@@ -98,10 +98,29 @@ magnet:?xt=urn:btmh:1220<infohash_v2_hex>&xt=urn:btih:<infohash_v1_hex>&dn=<url_
 
 ---
 
-## 7. Security & Provenance
+## 7. Security, Provenance & Multi-TB Extensions
 
 Every OpenFace manifest pairs the deterministic torrent metadata with:
-- Upstream Hugging Face Git commit SHA (`revision`)
-- Per-file full `SHA-256` checksums
-- Automated format safety audit (`safe` for `.safetensors`/`.gguf`/`.parquet`/`.json`/`.txt`, `caution_pickle` if `.bin`/`.pt`/`.pth`/`.pkl`/`.ckpt` files are present)
-- Multi-witness **Ed25519** cryptographic signatures over the canonical manifest digest.
+- Upstream Hugging Face Git commit SHA (`revision`) and optional `v0.2` dataset partition label (`subset`, canonical torrent name `<org>--<repo>--<subset>@<commit_12>`)
+- Per-file full `SHA-256` checksums and deterministic piece-aligned slices (allowing smaller volunteer nodes to collaboratively seed multi-TB archives)
+- Automated format & execution safety audit (`safe`, `caution_pickle` if `.pkl`/`.pickle`/`.bin`/`.pt`/`.pth`/`.ckpt`/`.joblib` files are present, and `has_python_code` if `.py`/`.pyc`/`.pyo` custom code files used by `trust_remote_code=True` are present)
+- Multi-witness **Ed25519** cryptographic signatures:
+  - Public keys and signature `R` points MUST use strict canonical encodings (`y < p`), reject all 8 small-order torsion points and `x = 0` sign-bit variants, and deduplicate by decoded 32-byte key.
+  - Domain-separated v2 attestations (`signature_v2_hex`) sign `"openface-witness-v2\n" + witness_id + "\n" + signed_at_rfc3339_utc + "\n" + hex(canonical_digest)`, binding witness identity and timestamp alongside the legacy v1 digest signature (`signature_hex`) for backward compatibility.
+
+---
+
+## 8. Serverless BEP-44 Signed DHT Pointers
+
+To enable zero-DNS, zero-HTTP fallback resolution (`openface pull --dht`, `openface resolve --dht`), witnesses also sign compact BEP-44 mutable Mainline DHT items using the same pinned Ed25519 keys:
+
+- **Fixed 24-byte Salt:** `"of1:" || SHA-256("openface-bep44-v1:" + canonical_key)[:20]`, where `canonical_key` is `<type>:<lowercase_repo_id>` (or `<type>:<lowercase_repo_id>::<lowercase_subset>` for partitioned archives).
+- **Compact Bencoded Payload (~140 bytes, strictly `<= 1000` bytes):**
+  - `v`: payload schema version (`1`)
+  - `i2`: 64-char hex `infohash_v2`
+  - `i1`: optional 40-char hex `infohash_v1`
+  - `r`: 40-char hex upstream commit SHA (`revision`)
+  - `sz`: total archive byte size
+  - `sc`: security bitmask (`bit 0 = has_pickle_files`, `bit 1 = has_python_code`) so offline DHT pulls preserve safety warnings
+  - `ts`: Unix UTC timestamp
+- **Keyless Republishing:** Mirrors (`OPENFACE_DHT_REPUBLISH=true`) and `openface-seeder` nodes store and periodically refresh these pre-signed BEP-44 envelopes across Mainline DHT without holding any private signing keys.

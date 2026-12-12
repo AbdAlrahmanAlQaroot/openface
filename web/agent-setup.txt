@@ -36,10 +36,12 @@ SETUP PATHS SUMMARY
   Enforces STORAGE_BUDGET, uses built-in BitTorrent + DHT + BEP-19 WebSeeds,
   and seeds piece-aligned BEP-47/BEP-52 slices for multi-TB archives.
 - Path B (Native Static Binary): Hosts without Docker, ARM64/RPi, macOS.
-  Pure-Go static binary compiled from tagged source or SHA-256 verified release.
-- Path C (Existing HF Cache & CLI Pulls — 0 Extra Disk): GPU/ML workstations.
-  `openface seed-hf-cache --seed` seeds existing HF caches via zero-copy symlinks;
-  `openface seed on --max-upload 5MB` seeds future `openface pull` downloads.
+  Pure-Go static binary compiled from tagged source (Go 1.27+) or SHA-256 verified release.
+- Path C (Cross-Seed, HF Cache & CLI Pulls — 0 Extra Disk): GPU/ML workstations & NAS.
+  `openface cross-seed --auto --daemon` seeds PirateFace, ModelScope, LM Studio,
+  Ollama, ComfyUI, HF Cache, and NAS folders by SHA-256 with 0 extra disk;
+  `openface seed-hf-cache --seed` handles HF caches; `openface pull --hf-cache`
+  writes directly into ~/.cache/huggingface/hub.
 - Path D (External BitTorrent Client): qBittorrent / Transmission / aria2c via
   watch-directory handoff (`ENABLE_P2P=false` + `/data/watch`).
 - Path E (Zero-Disk Indexer / Local HF_ENDPOINT / Independent Mirror): Stream
@@ -87,7 +89,7 @@ PATH A: DOCKER AUTO-HEALING SEEDER
 ===============================================================================
 PATH B: NATIVE STATIC BINARY (NO DOCKER)
 ===============================================================================
-Option 1 — Build from tagged source (Go 1.24+, pure Go, zero CGO):
+Option 1 — Build from tagged source (Go 1.27+, pure Go, zero CGO):
   git clone --branch v0.3.6 --depth 1 https://github.com/openface-ai/openface.git
   cd openface
   CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/openface ./cmd/openface
@@ -112,23 +114,28 @@ Optional persistence:
 - macOS (launchd): ~/Library/LaunchAgents/co.openface.seeder.plist
 
 ===============================================================================
-PATH C: ZERO-COPY HUGGING FACE CACHE & PULL SEEDING (0 EXTRA DISK)
+PATH C: CROSS-SEEDING, HUGGING FACE CACHE & PULL SEEDING (0 EXTRA DISK)
 ===============================================================================
-1. Preview discovered local HF snapshots (read-only):
-     openface seed-hf-cache --dry-run
+1. Universal cross-seeding (PirateFace, ModelScope, LM Studio, Ollama, ComfyUI, HF Cache, NAS):
+     # Read-only preview across standard local AI model caches
+     openface cross-seed --auto
 
-2. Seed existing snapshots without duplicating model weights:
+     # Register verified matches into background seeder daemon (0 extra disk)
+     openface cross-seed --auto --daemon
+
+     # Or scan specific PirateFace / ModelScope / NAS folders
+     openface cross-seed ~/Downloads/pirateface /mnt/nas/models --seed
+
+2. Dedicated Hugging Face cache seeder (also auto-submits unindexed HF repos):
+     openface seed-hf-cache --dry-run
      openface seed-hf-cache --api https://openface.co --out ~/openface-cache-torrents --seed
 
-   Multiple cache folders in one node:
-     openface seed-hf-cache \
-       --cache-dir ~/.cache/huggingface/hub \
-       --cache-dir /mnt/nvme2/hf-cache \
-       --api https://openface.co --seed
-
-3. Background seeding for future `openface pull` downloads:
+3. Pull directly into ~/.cache/huggingface/hub, selective quants, or serverless DHT:
      openface seed on --max-upload 5MB
-     openface pull Qwen/Qwen3-0.6B-FP8 --seed
+     openface pull --hf-cache Qwen/Qwen3-0.6B-FP8 --seed
+     openface pull --p2p --include "*Q4_K_M*.gguf" bartowski/Qwen3-32B-GGUF
+     openface pull --verify-hf Qwen/Qwen3-0.6B-FP8   # cross-check live against HF
+     openface pull --dht Qwen/Qwen3-0.6B-FP8         # serverless BEP-44 DHT fallback
      openface seed off   # stop anytime
 
 ===============================================================================
@@ -168,11 +175,12 @@ PATH E: ZERO-DISK INDEXING, LOCAL HF_ENDPOINT, AND MIRRORING
     openface serve --addr 127.0.0.1:8081 --catalog https://openface.co
     export HF_ENDPOINT=http://127.0.0.1:8081
 
-- Independent catalog + .torrent mirror:
+- Independent catalog + .torrent mirror (with keyless BEP-44 DHT refresh):
     docker run -d --name openface-mirror --restart unless-stopped \
       --security-opt no-new-privileges:true \
       -p 8080:8080 -v openface-mirror:/data \
       -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
+      -e OPENFACE_DHT_REPUBLISH=true \
       ghcr.io/openface-ai/openface-api:v0.3.6
 
 ===============================================================================

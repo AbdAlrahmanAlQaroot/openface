@@ -16,8 +16,8 @@ Before selecting a path, operators typically check local OS/architecture (`uname
 | Path | Best For | Summary |
 | :--- | :--- | :--- |
 | **Path A: Docker Auto-Seeder** | Linux VPS, homelab, NAS, Docker hosts | Runs `openface-seeder` in a non-root container with strict `STORAGE_BUDGET` enforcement, built-in P2P + DHT + BEP-19 WebSeeds, and automatic BEP-47/BEP-52 slice seeding for multi-TB archives. |
-| **Path B: Native Static Binary** | Hosts without Docker, ARM64/Raspberry Pi, macOS | Single pure-Go static binary (from tagged GitHub Releases with SHA-256 verification, or compiled from source with Go 1.24+). |
-| **Path C: Existing HF Cache / CLI Pulls** | GPU servers & ML workstations with cached weights | Zero-copy symlink seeding of `~/.cache/huggingface/hub` (`openface seed-hf-cache --seed`) and opt-in background seeding of `openface pull` downloads (polite `5 MB/s` default upload cap; stop anytime via `openface seed off`). |
+| **Path B: Native Static Binary** | Hosts without Docker, ARM64/Raspberry Pi, macOS | Single pure-Go static binary (from tagged GitHub Releases with SHA-256 verification, or compiled from source with Go 1.27+). |
+| **Path C: Cross-Seed, HF Cache & CLI Pulls** | GPU servers, ML workstations & NAS with existing weights | Zero-copy SHA-256 cross-seeding of **PirateFace, ModelScope, LM Studio, Ollama, ComfyUI, HF Cache, or NAS** (`openface cross-seed --auto --daemon`), dedicated HF cache seeding (`openface seed-hf-cache --seed`), and native `--hf-cache` / `--include` / `--dht` pulls with polite `5 MB/s` default upload cap. |
 | **Path D: External BitTorrent Client** | Existing qBittorrent, Transmission, or `aria2c` seedboxes | Watch-directory handoff (`ENABLE_P2P=false` + `/data/watch`). Drops only whole-archive `.torrent` files fitting within `STORAGE_BUDGET`. |
 | **Path E: Zero-Disk Indexer / Mirror** | High-bandwidth hosts with limited disk, or independent mirrors | Stream-hashes Hugging Face repos in ~64 MB RAM with 0 bytes written to disk, or runs an independent mirror of the catalog JSONL + `.torrent` index. |
 
@@ -73,7 +73,7 @@ Before selecting a path, operators typically check local OS/architecture (`uname
 
 ## Path B: Native Static Binary (No Docker)
 
-1. **Option 1 — Build from tagged source (Go 1.24+, pure Go, zero CGO):**
+1. **Option 1 — Build from tagged source (Go 1.27+, pure Go, zero CGO):**
 
    ```bash
    git clone --branch v0.3.6 --depth 1 https://github.com/openface-ai/openface.git
@@ -129,12 +129,15 @@ Before selecting a path, operators typically check local OS/architecture (`uname
    openface seed-hf-cache --api https://openface.co --out ~/openface-cache-torrents --seed
    ```
 
-3. **Pull directly to `~/.cache/huggingface/hub` and auto-seed (with polite bandwidth cap):**
+3. **Pull directly to `~/.cache/huggingface/hub`, selective GGUF quants, upstream cross-check, or serverless DHT (with polite bandwidth cap):**
 
    ```bash
    openface seed on --max-upload 5MB
    openface pull --hf-cache Qwen/Qwen3-0.6B-FP8 --seed
-   # Stop anytime:
+   openface pull --p2p --include "*Q4_K_M*.gguf" bartowski/Qwen3-32B-GGUF
+   openface pull --verify-hf Qwen/Qwen3-0.6B-FP8      # cross-check SHA-256s live against huggingface.co
+   openface pull --dht Qwen/Qwen3-0.6B-FP8            # serverless BEP-44 Mainline DHT fallback (zero DNS/HTTP)
+   # Stop background seeding anytime:
    openface seed off
    ```
 
@@ -187,13 +190,14 @@ In watch-dir mode (`ENABLE_P2P=false`), `openface-seeder` drops only whole-archi
   export HF_ENDPOINT=http://127.0.0.1:8081
   ```
 
-- **Run an independent catalog + `.torrent` mirror:**
+- **Run an independent catalog + `.torrent` mirror (with keyless BEP-44 DHT refresh):**
 
   ```bash
   docker run -d --name openface-mirror --restart unless-stopped \
     --security-opt no-new-privileges:true \
     -p 8080:8080 -v openface-mirror:/data \
     -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
+    -e OPENFACE_DHT_REPUBLISH=true \
     ghcr.io/openface-ai/openface-api:v0.3.6
   ```
 
