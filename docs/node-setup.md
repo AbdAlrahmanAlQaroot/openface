@@ -129,6 +129,11 @@ Before selecting a path, operators typically check local OS/architecture (`uname
    openface seed-hf-cache --api https://openface.co --out ~/openface-cache-torrents --seed
    ```
 
+   Keep `--out` the same between runs: it holds a hash cache (`<out>/hash-cache`) and a record
+   of verified pieces (`<out>/seed-links/.openface-local-completion`), so a restart re-reads only
+   files that changed (by path, inode, size, mtime and ctime) instead of the whole cache.
+   `--no-hash-cache` hashes everything from scratch.
+
 3. **Pull directly to `~/.cache/huggingface/hub`, selective GGUF quants, upstream cross-check, or serverless DHT (with polite bandwidth cap):**
 
    ```bash
