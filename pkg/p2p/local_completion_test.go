@@ -7,7 +7,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	g "github.com/anacrolix/generics"
 	"github.com/anacrolix/torrent"
+	"github.com/anacrolix/torrent/metainfo"
 	"github.com/openface-ai/openface/pkg/torrentpack"
 )
 
@@ -23,8 +25,13 @@ var localTestFiles = map[string][]byte{
 // data: <dataDir>/<torrent name>/<path>.
 func stageLocalTorrent(t *testing.T, dataDir string) (*torrentpack.PackResult, string) {
 	t.Helper()
+	return stageTorrentFiles(t, dataDir, "org--model@abc123", localTestFiles)
+}
+
+func stageTorrentFiles(t *testing.T, dataDir, name string, files map[string][]byte) (*torrentpack.PackResult, string) {
+	t.Helper()
 	var specs []torrentpack.FileSpec
-	for rel, data := range localTestFiles {
+	for rel, data := range files {
 		data := data
 		specs = append(specs, torrentpack.FileSpec{
 			RelPath: rel,
@@ -33,14 +40,14 @@ func stageLocalTorrent(t *testing.T, dataDir string) (*torrentpack.PackResult, s
 		})
 	}
 	res, err := torrentpack.PackStream(specs, torrentpack.PackOptions{
-		Name:        "org--model@abc123",
+		Name:        name,
 		PieceLength: localTestPieceLen,
 	})
 	if err != nil {
 		t.Fatalf("PackStream: %v", err)
 	}
 	root := filepath.Join(dataDir, res.Name)
-	for rel, data := range localTestFiles {
+	for rel, data := range files {
 		if err := os.MkdirAll(root, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -165,6 +172,97 @@ func TestSeedExistingLocalPrehashedReadsNothing(t *testing.T) {
 	}
 	if done, total := seedLocal(t, dataDir, res.TorrentBytes, SeedLocalOptions{TrustRecordedCompletion: true}); done != total {
 		t.Fatalf("restart after prehashed run: %d/%d bytes complete", done, total)
+	}
+}
+
+func TestOpenLocalCompletionAlwaysWrapsSharedDatabase(t *testing.T) {
+	dataDir := t.TempDir()
+	eng := newLocalTestEngine(t, dataDir)
+	defer eng.Close()
+	for call := 1; call <= 3; call++ {
+		pc, err := eng.openLocalCompletion()
+		if err != nil {
+			t.Fatalf("call %d: %v", call, err)
+		}
+		w, ok := pc.(readOnlyDataCompletion)
+		if !ok {
+			t.Fatalf("call %d: torrent storage got %T, want readOnlyDataCompletion", call, pc)
+		}
+		if w.Persistent() {
+			t.Fatalf("call %d: Persistent() = true; every completed piece would be flushed", call)
+		}
+		// A storage client closing its completion must not close the shared database.
+		if err := pc.Close(); err != nil {
+			t.Fatalf("call %d: Close: %v", call, err)
+		}
+		if err := pc.Set(metainfo.PieceKey{Index: call}, g.Some(true)); err != nil {
+			t.Fatalf("call %d: shared database closed by an earlier wrapper's Close: %v", call, err)
+		}
+	}
+	fi, err := os.Stat(filepath.Join(dataDir, localCompletionDirName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("completion dir mode %o, want 700", perm)
+	}
+}
+
+func TestSeedExistingLocalSharesCompletionAcrossTorrents(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file permissions")
+	}
+	dataDir := t.TempDir()
+	other := map[string][]byte{}
+	for rel, data := range localTestFiles {
+		other[rel] = bytes.ToLower(data) // same shape, different content and infohash
+	}
+	resA, rootA := stageLocalTorrent(t, dataDir)
+	resB, rootB := stageTorrentFiles(t, dataDir, "org--other@def456", other)
+	readOnly := func(root string, on bool) {
+		mode := os.FileMode(0o644)
+		if on {
+			mode = 0o444
+		}
+		for rel := range localTestFiles {
+			if err := os.Chmod(filepath.Join(root, rel), mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	readOnly(rootA, true)
+	readOnly(rootB, true)
+
+	// One engine, two read-only torrents verified through the shared database.
+	eng := newLocalTestEngine(t, dataDir)
+	for _, res := range []*torrentpack.PackResult{resA, resB} {
+		tor, err := eng.SeedExistingLocalWith(res.TorrentBytes, SeedLocalOptions{TrustRecordedCompletion: true})
+		if err != nil {
+			t.Fatalf("%s: %v", res.Name, err)
+		}
+		if tor.BytesCompleted() != tor.Length() {
+			t.Fatalf("%s: %d/%d bytes complete", res.Name, tor.BytesCompleted(), tor.Length())
+		}
+	}
+	eng.Close()
+
+	// Both results were recorded: after an in-place change to the second torrent's data, a new
+	// engine still trusts it (nothing re-read) and the first is unaffected.
+	readOnly(rootB, false)
+	if err := os.WriteFile(filepath.Join(rootB, "a.safetensors"), bytes.Repeat([]byte("X"), len(localTestFiles["a.safetensors"])), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	readOnly(rootB, true)
+	eng = newLocalTestEngine(t, dataDir)
+	defer eng.Close()
+	for _, res := range []*torrentpack.PackResult{resA, resB} {
+		tor, err := eng.SeedExistingLocalWith(res.TorrentBytes, SeedLocalOptions{TrustRecordedCompletion: true})
+		if err != nil {
+			t.Fatalf("restart %s: %v", res.Name, err)
+		}
+		if tor.BytesCompleted() != tor.Length() {
+			t.Fatalf("restart %s: %d/%d bytes complete; its verification was not recorded", res.Name, tor.BytesCompleted(), tor.Length())
+		}
 	}
 }
 

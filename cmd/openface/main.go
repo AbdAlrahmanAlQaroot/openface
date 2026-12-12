@@ -1155,7 +1155,7 @@ func cmdSeedHFCache(args []string) error {
 	witnessID := fs.String("witness-id", "hf-cache-witness", "Witness ID when using --sign-key")
 	dryRun := fs.Bool("dry-run", false, "Only list discovered cached repos without hashing")
 	hashCacheDir := fs.String("hash-cache", "", "Directory of saved per-file hashes; files unchanged since an earlier run (same path, inode, size, mtime, ctime) are not read again (default <out>/hash-cache)")
-	noHashCache := fs.Bool("no-hash-cache", false, "Hash every file from scratch, without reading or updating the hash cache")
+	noHashCache := fs.Bool("no-hash-cache", false, "Hash and verify everything from scratch: ignore the hash cache and recorded piece completion")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -1402,9 +1402,10 @@ func cmdSeedHFCache(args []string) error {
 		}
 		// Every staged file was (re)hashed by this run's pack, through the hash cache, so pieces
 		// verified by an earlier run are still valid; self-packed torrents need no check at all.
+		// --no-hash-cache is the from-scratch escape hatch: verify every piece again.
 		t, err := eng.SeedExistingLocalWith(item.torrentBytes, p2p.SeedLocalOptions{
-			TrustRecordedCompletion: true,
-			Prehashed:               item.prehashed,
+			TrustRecordedCompletion: !*noHashCache,
+			Prehashed:               item.prehashed && !*noHashCache,
 		})
 		if err != nil {
 			fmt.Printf("  [seed] skipped %s: %v\n", item.snap.RepoID, err)

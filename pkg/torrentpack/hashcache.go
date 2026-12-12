@@ -98,7 +98,7 @@ func NewDirHashCache(dir string) (*DirHashCache, error) {
 	if dir == "" {
 		return nil, fmt.Errorf("torrentpack: empty hash cache directory")
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
 	return &DirHashCache{dir: dir}, nil
@@ -173,7 +173,7 @@ func (c *DirHashCache) Put(key string, res FileHashResult) error {
 		return err
 	}
 	dir := filepath.Dir(p)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, ".tmp-*")

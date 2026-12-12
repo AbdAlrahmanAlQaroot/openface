@@ -408,24 +408,34 @@ func (e *Engine) SeedExistingLocalWith(torrentBytes []byte, opts SeedLocalOption
 func (e *Engine) openLocalCompletion() (storage.PieceCompletion, error) {
 	e.localCompletionMu.Lock()
 	defer e.localCompletionMu.Unlock()
-	if e.localCompletion != nil || e.localCompletionErr != nil {
-		return e.localCompletion, e.localCompletionErr
-	}
-	pc, err := storage.NewBoltPieceCompletion(filepath.Join(e.dataDir, localCompletionDirName))
-	if err != nil {
-		e.localCompletionErr = fmt.Errorf("p2p: open local piece completion: %w", err)
+	if e.localCompletionErr != nil {
 		return nil, e.localCompletionErr
 	}
-	e.localCompletion = pc
-	return readOnlyDataCompletion{pc}, nil
+	if e.localCompletion == nil {
+		dir := filepath.Join(e.dataDir, localCompletionDirName)
+		// Private like the other OpenFace caches; NewBoltPieceCompletion would create it 0750.
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			e.localCompletionErr = fmt.Errorf("p2p: create local piece completion dir: %w", err)
+			return nil, e.localCompletionErr
+		}
+		pc, err := storage.NewBoltPieceCompletion(dir)
+		if err != nil {
+			e.localCompletionErr = fmt.Errorf("p2p: open local piece completion: %w", err)
+			return nil, e.localCompletionErr
+		}
+		e.localCompletion = pc
+	}
+	// Every caller gets the wrapper: torrent storage must never see the raw database.
+	return readOnlyDataCompletion{e.localCompletion}, nil
 }
 
 // readOnlyDataCompletion is how torrent storage sees the shared completion database.
 //
 // Persistent reports false, which in anacrolix/torrent only means "don't fsync the data files
-// when a piece completes": local seeding never writes those files, and they are often
-// read-only (a read-only bind mount, a shared model archive), where every flush would fail
-// and log a warning per piece. The state itself is still saved.
+// when a piece completes": local seeding never writes those files. On Unix that flush is a
+// wasted fsync per verified piece; on Windows it opens each file for writing, which fails on
+// read-only data (a read-only bind mount, a shared model archive) and logs a warning per
+// piece. The state itself is still saved.
 //
 // Close is a no-op because the database is shared by every staged torrent; Engine.Close
 // closes it.

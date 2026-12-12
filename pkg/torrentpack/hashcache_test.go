@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -156,6 +157,34 @@ func TestHashCacheBindsPaddingAndPieceLength(t *testing.T) {
 	assertSameTorrent(t, got, want)
 	if got.ReusedFiles != 0 {
 		t.Fatalf("reused %d files across piece lengths, want 0", got.ReusedFiles)
+	}
+}
+
+func TestHashCacheIsPrivate(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "hash-cache")
+	cache, err := NewDirHashCache(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := hashCacheKey("id", testPieceLen, false)
+	if err := cache.Put(key, FileHashResult{SizeBytes: 0, SHA256Hex: strings.Repeat("0", 64)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{dir, filepath.Join(dir, key[:2])} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := fi.Mode().Perm(); perm != 0o700 {
+			t.Fatalf("%s: mode %o, want 700", p, perm)
+		}
+	}
+	fi, err := os.Stat(filepath.Join(dir, key[:2], key+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("entry mode %o, want 600", perm)
 	}
 }
 
