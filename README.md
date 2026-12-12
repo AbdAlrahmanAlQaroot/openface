@@ -14,8 +14,9 @@ OpenFace is an open-source archival protocol, CLI, self-healing BitTorrent v2 se
 - **Deterministic Hybrid BitTorrent v1+v2 (BEP-52) + HTTP WebSeeds (BEP-19):** Every repository commit is packed canonically with piece-aligned files (BEP-47) and per-file SHA-256 Merkle trees. Downloads work at full speed on Day 1 via HTTP WebSeeds (even with 0 P2P seeders) and seamlessly shift to Mainline DHT + community peers as the swarm grows.
 - **Coordinator-Free Determinism:** Any two people running `openface pack` on the same repository commit independently derive the **exact same `infohash_v2`** and join the exact same DHT swarm—even if `openface.co` disappears.
 - **Multi-TB Dataset Survival (v0.2):** Huge datasets (like `HuggingFaceFW/fineweb-2`) never require a single 20 TB volunteer node. Indexers can split repositories cleanly by `--include-prefix` / `--subset` / `--max-archive-size`, and seeders automatically adopt piece-aligned slices when an archive exceeds their remaining `STORAGE_BUDGET`.
-- **Zero-Copy HF Cache Seeding:** Turn models already sitting in `~/.cache/huggingface/hub/` into live swarm seeders without duplicating a single byte on disk.
-- **100% Forkable Catalog:** Anyone can clone the full catalog snapshot at [`https://openface.co/api/v1/snapshot/catalog.jsonl`](https://openface.co/api/v1/snapshot/catalog.jsonl) and launch an independent mirror on any domain, Tor `.onion`, or IPFS gateway.
+- **Zero-Copy Cross-Seeding & HF Cache Support:** Share existing weights from **PirateFace, ModelScope, LM Studio, Ollama, ComfyUI, `~/.cache/huggingface/hub`, or any NAS** by exact SHA-256 (`openface cross-seed --auto --daemon`) with 0 extra disk space — or pull directly into `~/.cache/huggingface/hub` (`openface pull --hf-cache`) so `transformers`/`vllm`/`diffusers` work offline with zero proxy.
+- **Serverless BEP-44 Signed DHT Fallback:** Pre-signed Ed25519 BEP-44 mutable pointers refreshed across Mainline BitTorrent DHT mean `openface pull` / `openface resolve --dht` still work even if every domain, mirror, and `.onion` goes offline.
+- **100% Forkable Catalog:** Anyone can clone the full catalog snapshot at [`https://openface.co/api/v1/snapshot/catalog.jsonl`](https://openface.co/api/v1/snapshot/catalog.jsonl) (gzip + ETag supported) and launch an independent mirror on any domain, Tor `.onion`, or IPFS gateway.
 
 ---
 
@@ -31,17 +32,21 @@ Or download pre-built static binaries (`linux/amd64`, `linux/arm64`, `darwin/arm
 
 ## Quickstart for Users
 
-### 1. Download a Verified Model or Dataset (+ Optional Zero-Copy Auto-Seeding)
+### 1. Download a Verified Model or Dataset (+ Native HF Cache, Selective GGUF Quants & Serverless DHT)
 
 ```bash
-# Multi-source parallel WebSeed pull with mandatory SHA-256 verification
-openface pull Qwen/Qwen3-0.6B-FP8
+# Pull directly into ~/.cache/huggingface/hub so transformers / vllm / diffusers load offline (zero proxy)
+openface pull --hf-cache Qwen/Qwen3-0.6B-FP8 --seed
 
-# Pull and automatically seed in the background with 0 extra disk space
-openface pull Qwen/Qwen3-0.6B-FP8 --seed
+# Pull ONLY a single GGUF quant from a 300 GB multi-quant repo over BitTorrent v2 P2P
+openface pull --p2p --include "*Q4_K_M*.gguf" bartowski/Qwen3-32B-GGUF
 
-# Or join the live BitTorrent v2 + DHT + WebSeed swarm directly
-openface pull --p2p black-forest-labs/FLUX.2-klein-4B
+# Serverless Mainline DHT pull (Ed25519 verified via BEP-44, zero HTTP/DNS calls)
+openface pull --dht Qwen/Qwen3-0.6B-FP8
+
+# Search the verified catalog from your terminal (offline-capable) or reverse-ID any local weight file
+openface search qwen
+openface find ./my-model.gguf
 
 # Manage the lightweight background seeder anytime (optional upload cap)
 openface seed on --max-upload 10MB   # auto-seed every future pull (add --autostart for login startup)
@@ -60,23 +65,20 @@ openface serve --addr 127.0.0.1:8081 --catalog https://openface.co
 export HF_ENDPOINT=http://127.0.0.1:8081
 ```
 
-### 3. Seed Models You Already Downloaded (Zero Extra Disk, Multi-Cache Supported)
+### 3. Cross-Seed Weights You Already Have on Disk (Zero Extra Disk)
+
+Turn existing weights from **PirateFace, ModelScope, LM Studio, Ollama, ComfyUI, Hugging Face Cache, or any NAS folder** into live OpenFace seeders without copying a single byte:
 
 ```bash
-# Scan ~/.cache/huggingface/hub, verify blob integrity, match verified swarms, and seed live
+# Auto-discover local AI model caches (HF, ModelScope, LM Studio, Ollama, llama.cpp, ComfyUI) and seed in background
+openface cross-seed --auto --daemon
+
+# Or scan specific PirateFace / ModelScope / NAS folders by SHA-256 (exact byte-size pre-filtered)
+openface cross-seed ~/Downloads/pirateface ~/.cache/lm-studio/models /mnt/nas/models --seed
+
+# Dedicated Hugging Face hub cache seeder (also auto-submits unindexed HF repos to witness workers)
 openface seed-hf-cache --seed
-
-# Seed across multiple HF cache folders on different drives in ONE node (deduplicated automatically)
-openface seed-hf-cache \
-  --cache-dir ~/.cache/huggingface/hub \
-  --cache-dir /mnt/nvme2/hf-cache \
-  --seed
-
-# Preview discovered snapshots first without hashing
-openface seed-hf-cache --dry-run
 ```
-
-Dereferences existing Hugging Face blobs through a lightweight symlink tree without copying weights or mutating `~/.cache/huggingface/hub/`, verifies HF content-addressed LFS blob SHA-256 digests to reject corrupted caches, matches both full `snapshot_download` and partial `from_pretrained()` caches per-file against canonical BEP-47/BEP-52 swarms, automatically submits healthy unindexed repos to the witness queue (`--auto-submit`), and promotes them into live seeding as soon as witness indexing finishes.
 
 ---
 
@@ -94,7 +96,7 @@ docker run -d --name openface-seeder --restart unless-stopped \
   -e STRATEGY=endangered-first \
   -e ENABLE_P2P=true \
   -e ENABLE_REBALANCE=true \
-  ghcr.io/openface-ai/openface-seeder:v0.3.3
+  ghcr.io/openface-ai/openface-seeder:v0.3.6
 ```
 
 **Using an AI coding/ops agent (Hermes, Antigravity, Cursor, Codex, etc.)?** Point it at the Git-auditable [docs/node-setup.md](docs/node-setup.md) reference doc and review exact commands before running anything:

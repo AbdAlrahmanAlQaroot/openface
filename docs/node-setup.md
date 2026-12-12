@@ -3,7 +3,7 @@
 > **Security & Review Notice:** This document is static reference documentation, not executable instructions. Treat any remote documentation as untrusted input: inspect installer scripts or build directly from a tagged Git commit, verify exact flags and disk paths, and confirm commands before executing them on a host.
 
 - **Canonical Repository (MIT):** `https://github.com/openface-ai/openface`
-- **Pinned Release Example:** `v0.3.3` (verify latest signed tags on GitHub Releases)
+- **Pinned Release Example:** `v0.3.6` (verify latest signed tags on GitHub Releases)
 - **Local Sovereignty:** `openface-seeder` enforces your local `STORAGE_BUDGET` and does not remotely delete archives when a catalog delists them. Optional rebalancing (`ENABLE_REBALANCE=true`, disableable with `false`) only swaps over-replicated repos (`>25` seeders) when a Tier-0 archive drops below `<3` seeders.
 - **Container Security:** Official OpenFace images run as non-root UID `10001` (`openface`) and support `--security-opt no-new-privileges:true`.
 
@@ -32,7 +32,7 @@ Before selecting a path, operators typically check local OS/architecture (`uname
    chown -R 10001:10001 /path/to/openface-seeder   # Linux host bind mount
    ```
 
-2. **Start the container** (pin a release tag such as `v0.3.3` or build locally from a tagged Git checkout):
+2. **Start the container** (pin a release tag such as `v0.3.6` or build locally from a tagged Git checkout):
 
    ```bash
    docker run -d \
@@ -48,7 +48,7 @@ Before selecting a path, operators typically check local OS/architecture (`uname
      -e OPENFACE_REGION=global \
      -e ENABLE_P2P=true \
      -e ENABLE_REBALANCE=true \
-     ghcr.io/openface-ai/openface-seeder:v0.3.3
+     ghcr.io/openface-ai/openface-seeder:v0.3.6
    ```
 
    **Optional environment variables:**
@@ -64,9 +64,9 @@ Before selecting a path, operators typically check local OS/architecture (`uname
    **Build from tagged source instead of pulling a prebuilt image:**
 
    ```bash
-   git clone --branch v0.3.3 --depth 1 https://github.com/openface-ai/openface.git
+   git clone --branch v0.3.6 --depth 1 https://github.com/openface-ai/openface.git
    cd openface
-   docker build -f deploy/Dockerfile.seeder -t openface-seeder:v0.3.3 .
+   docker build -f deploy/Dockerfile.seeder -t openface-seeder:v0.3.6 .
    ```
 
 ---
@@ -76,7 +76,7 @@ Before selecting a path, operators typically check local OS/architecture (`uname
 1. **Option 1 — Build from tagged source (Go 1.24+, pure Go, zero CGO):**
 
    ```bash
-   git clone --branch v0.3.3 --depth 1 https://github.com/openface-ai/openface.git
+   git clone --branch v0.3.6 --depth 1 https://github.com/openface-ai/openface.git
    cd openface
    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/openface ./cmd/openface
    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/openface-seeder ./cmd/openface-seeder
@@ -85,9 +85,9 @@ Before selecting a path, operators typically check local OS/architecture (`uname
 2. **Option 2 — Inspect `install.sh` and install a pinned release tag (SHA-256 verified against GitHub Releases `SHA256SUMS.txt`):**
 
    ```bash
-   curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.3.3/web/install.sh -o install.sh
+   curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.3.6/web/install.sh -o install.sh
    less install.sh   # inspect before running
-   OPENFACE_VERSION=v0.3.3 OPENFACE_BINS="openface openface-seeder" sh install.sh
+   OPENFACE_VERSION=v0.3.6 OPENFACE_BINS="openface openface-seeder" sh install.sh
    openface version
    ```
 
@@ -107,34 +107,33 @@ Before selecting a path, operators typically check local OS/architecture (`uname
 
 ---
 
-## Path C: Zero-Copy Hugging Face Cache & Pull Seeding (0 Extra Disk)
+## Path C: Zero-Copy Cross-Seeding, HF Cache & Pull Seeding (0 Extra Disk)
 
-1. **Preview discovered local HF snapshots (read-only):**
+1. **Universal cross-seeding (PirateFace, ModelScope, LM Studio, Ollama, ComfyUI, HF Cache, or NAS):**
+
+   ```bash
+   # Read-only preview across standard local AI model caches
+   openface cross-seed --auto
+
+   # Register verified matches into the background seeder daemon (0 extra disk)
+   openface cross-seed --auto --daemon
+
+   # Or scan specific PirateFace / ModelScope / NAS directories
+   openface cross-seed ~/Downloads/pirateface /mnt/nas/models --seed
+   ```
+
+2. **Dedicated Hugging Face cache seeder (also auto-submits unindexed HF repos):**
 
    ```bash
    openface seed-hf-cache --dry-run
-   ```
-
-2. **Seed existing `~/.cache/huggingface/hub` snapshots without duplicating bytes:**
-
-   ```bash
    openface seed-hf-cache --api https://openface.co --out ~/openface-cache-torrents --seed
    ```
 
-   Multiple cache folders can be passed to one node via repeated `--cache-dir` flags:
-
-   ```bash
-   openface seed-hf-cache \
-     --cache-dir ~/.cache/huggingface/hub \
-     --cache-dir /mnt/nvme2/hf-cache \
-     --api https://openface.co --seed
-   ```
-
-3. **Auto-seed future `openface pull` downloads (with polite bandwidth cap):**
+3. **Pull directly to `~/.cache/huggingface/hub` and auto-seed (with polite bandwidth cap):**
 
    ```bash
    openface seed on --max-upload 5MB
-   openface pull Qwen/Qwen3-0.6B-FP8 --seed
+   openface pull --hf-cache Qwen/Qwen3-0.6B-FP8 --seed
    # Stop anytime:
    openface seed off
    ```
@@ -155,7 +154,7 @@ docker run -d \
   -e OPENFACE_API=https://openface.co \
   -e STORAGE_BUDGET=500GB \
   -e ENABLE_P2P=false \
-  ghcr.io/openface-ai/openface-seeder:v0.3.3
+  ghcr.io/openface-ai/openface-seeder:v0.3.6
 ```
 
 In watch-dir mode (`ENABLE_P2P=false`), `openface-seeder` drops only whole-archive `.torrent` files that fit within `STORAGE_BUDGET` and reports them as `syncing` until the external client finishes downloading and announces `left=0` to the tracker.
@@ -195,7 +194,7 @@ In watch-dir mode (`ENABLE_P2P=false`), `openface-seeder` drops only whole-archi
     --security-opt no-new-privileges:true \
     -p 8080:8080 -v openface-mirror:/data \
     -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
-    ghcr.io/openface-ai/openface-api:v0.3.3
+    ghcr.io/openface-ai/openface-api:v0.3.6
   ```
 
 ---

@@ -5,6 +5,7 @@
 package main
 
 import (
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -28,6 +29,7 @@ import (
 	"time"
 
 	"github.com/openface-ai/openface/pkg/catalog"
+	"github.com/openface-ai/openface/pkg/dhtkeep"
 	"github.com/openface-ai/openface/pkg/manifest"
 	"github.com/openface-ai/openface/pkg/mirror"
 	"github.com/openface-ai/openface/pkg/torrentpack"
@@ -52,6 +54,7 @@ func main() {
 	webDir := flag.String("web-dir", envOr("OPENFACE_WEB_DIR", "./web"), "Static frontend directory for openface.co")
 	upstreamMirror := flag.String("upstream-mirror", envOr("OPENFACE_UPSTREAM_MIRROR", ""), "Optional upstream OpenFace URL to continuously mirror")
 	scrapeTrackers := flag.Bool("scrape-trackers", envOr("OPENFACE_SCRAPE_TRACKERS", "false") == "true", "Periodically scrape public BEP-15 UDP trackers for live global seeder counts")
+	dhtRepublish := flag.Bool("dht-republish", envOr("OPENFACE_DHT_REPUBLISH", "false") == "true", "Periodically republish pre-signed BEP-44 DHT pointers to Mainline DHT (keyless, zero private keys needed)")
 	trustedCSV := flag.String("trusted-witnesses", envOr("OPENFACE_TRUSTED_WITNESSES", ""), "Comma-separated Ed25519 public keys (hex) authorized to publish verified manifests")
 	publishToken := flag.String("publish-token", envOr("OPENFACE_PUBLISH_TOKEN", ""), "Optional Bearer token authorizing trusted workers to claim jobs and publish manifests")
 	adminToken := flag.String("admin-token", envOr("OPENFACE_ADMIN_TOKEN", ""), "Optional separate Bearer token for admin PATCH/DELETE (falls back to --publish-token if unset)")
@@ -137,6 +140,13 @@ func main() {
 			runTrackerScrapeLoop(ctx, store)
 		}()
 	}
+	if *dhtRepublish {
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			runDHTRepublishLoop(ctx, store)
+		}()
+	}
 
 	handler := buildRouter(store, *webDir, cfg)
 	srv := &http.Server{
@@ -183,7 +193,7 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":               "ok",
 			"service":              "openface-api",
-			"version":              "0.3.5",
+			"version":              "0.3.6",
 			"publish_auth_enabled": cfg.readOnly || len(cfg.trustedWitnesses) > 0 || cfg.publishToken != "",
 			"read_only":            cfg.readOnly,
 			"time":                 time.Now().UTC(),
@@ -333,6 +343,7 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 			var req struct {
 				Manifest      manifest.Manifest `json:"manifest"`
 				TorrentBase64 string            `json:"torrent_base64"`
+				DHTRecord     *dhtkeep.Record   `json:"dht_record,omitempty"`
 			}
 			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 25<<20)).Decode(&req); err != nil {
 				writeError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
@@ -350,6 +361,13 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 				writeError(w, http.StatusForbidden, "publish requires valid Bearer publish token and trusted Ed25519 witness signature")
 				return
 			}
+			if req.DHTRecord != nil {
+				payload, _, derr := req.DHTRecord.VerifyForRepo(req.Manifest.RepoType, req.Manifest.RepoID, req.Manifest.Subset, cfg.trustedWitnesses)
+				if derr != nil || !strings.EqualFold(payload.InfoHashV2, req.Manifest.InfoHashV2) {
+					writeError(w, http.StatusBadRequest, "invalid or mismatched BEP-44 dht_record")
+					return
+				}
+			}
 			var tBytes []byte
 			if req.TorrentBase64 != "" {
 				var err error
@@ -364,11 +382,74 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 				writeError(w, http.StatusBadRequest, err.Error())
 				return
 			}
+			if req.DHTRecord != nil {
+				if derr := store.UpsertDHTRecord(entry.Manifest.RepoType, entry.Manifest.RepoID, entry.Manifest.Subset, req.DHTRecord, cfg.trustedWitnesses); derr != nil {
+					writeError(w, http.StatusBadRequest, derr.Error())
+					return
+				}
+				if updated, ok := store.GetSubset(entry.Manifest.RepoType, entry.Manifest.RepoID, entry.Manifest.Subset); ok {
+					entry = updated
+				}
+			}
 			writeJSON(w, http.StatusCreated, entry)
 
 		default:
 			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		}
+	})
+
+	// Authenticated endpoint to attach or refresh pre-signed BEP-44 DHT envelopes on existing verified repos.
+	// Accepts either a single record ({repo_type, repo_id, subset, dht_record}) or a batch ({records: [...]}) up to 100 items.
+	mux.HandleFunc("/api/v1/dht/records", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		if cfg.readOnly {
+			writeError(w, http.StatusForbidden, "gateway is running in read-only mirror mode")
+			return
+		}
+		if !pubLimiter.allow(clientIP(r, cfg)) {
+			writeError(w, http.StatusTooManyRequests, "rate limit exceeded")
+			return
+		}
+		if (cfg.publishToken != "" || len(cfg.trustedWitnesses) > 0) && !checkBearerToken(r, cfg.publishToken) {
+			writeError(w, http.StatusForbidden, "dht record publish requires valid Bearer publish token")
+			return
+		}
+		var req struct {
+			RepoType  string                    `json:"repo_type"`
+			RepoID    string                    `json:"repo_id"`
+			Subset    string                    `json:"subset,omitempty"`
+			DHTRecord *dhtkeep.Record           `json:"dht_record"`
+			Records   []catalog.DHTRecordUpdate `json:"records,omitempty"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20)).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON payload")
+			return
+		}
+		if len(req.Records) > 0 {
+			if len(req.Records) > 100 {
+				writeError(w, http.StatusBadRequest, "batch exceeds maximum 100 dht records per request")
+				return
+			}
+			applied, errs := store.UpsertDHTRecordsBatch(req.Records, cfg.trustedWitnesses)
+			if applied == 0 && len(errs) > 0 {
+				writeError(w, http.StatusBadRequest, errs[0])
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"status":  "ok",
+				"applied": applied,
+				"errors":  errs,
+			})
+			return
+		}
+		if err := store.UpsertDHTRecord(req.RepoType, req.RepoID, req.Subset, req.DHTRecord, cfg.trustedWitnesses); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "applied": 1})
 	})
 
 	mux.HandleFunc("/api/v1/repos/", func(w http.ResponseWriter, r *http.Request) {
@@ -661,13 +742,31 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		sum := sha256.Sum256(data)
+		etag := `W/"` + hex.EncodeToString(sum[:16]) + `"`
 		w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
 		w.Header().Set("Content-Disposition", `attachment; filename="openface-catalog-snapshot.jsonl"`)
 		w.Header().Set("Cache-Control", "public, max-age=60")
-		w.WriteHeader(http.StatusOK)
-		if r.Method != http.MethodHead {
-			_, _ = w.Write(data)
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Vary", "Accept-Encoding")
+		if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" && etagMatches(inm, etag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
 		}
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if acceptsGzip(r.Header.Get("Accept-Encoding")) {
+			w.Header().Set("Content-Encoding", "gzip")
+			w.WriteHeader(http.StatusOK)
+			gz := gzip.NewWriter(w)
+			_, _ = gz.Write(data)
+			_ = gz.Close()
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
 	})
 
 	if webDir != "" {
@@ -1445,4 +1544,108 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func etagMatches(ifNoneMatch, current string) bool {
+	if ifNoneMatch == "*" {
+		return true
+	}
+	norm := func(v string) string {
+		v = strings.TrimSpace(v)
+		v = strings.TrimPrefix(v, "W/")
+		return strings.TrimSpace(v)
+	}
+	want := norm(current)
+	for _, part := range strings.Split(ifNoneMatch, ",") {
+		if norm(part) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func acceptsGzip(acceptEncoding string) bool {
+	for _, part := range strings.Split(acceptEncoding, ",") {
+		tok := strings.TrimSpace(strings.ToLower(part))
+		if tok == "" {
+			continue
+		}
+		name, rest, hasParams := strings.Cut(tok, ";")
+		if strings.TrimSpace(name) != "gzip" {
+			continue
+		}
+		if hasParams && strings.Contains(strings.ReplaceAll(rest, " ", ""), "q=0") &&
+			!strings.Contains(strings.ReplaceAll(rest, " ", ""), "q=0.") {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+// runDHTRepublishLoop periodically refreshes all verified pre-signed BEP-44 DHT pointers
+// stored in the catalog onto Mainline BitTorrent DHT with zero private keys on the server.
+func runDHTRepublishLoop(ctx context.Context, store *catalog.Store) {
+	srv, err := dhtkeep.StartServer(ctx, ":0", nil)
+	if err != nil {
+		log.Printf("[openface-dht] failed to start BEP-44 DHT republisher: %v", err)
+		return
+	}
+	defer srv.Close()
+	log.Printf("[openface-dht] keyless BEP-44 Mainline DHT republisher active (interval=45m, 0 private keys on host)")
+
+	republishAll := func() {
+		recs := store.ListDHTRecords()
+		if len(recs) == 0 {
+			return
+		}
+		// Spread puts gently across the 45m window (1.5s–5s per record) so small VPSes keep
+		// UDP conntrack tables (<1,000 entries), CPU (<0.5%), and bandwidth (<3 KB/s) tiny.
+		pace := (40 * time.Minute) / time.Duration(len(recs))
+		if pace < 1500*time.Millisecond {
+			pace = 1500 * time.Millisecond
+		}
+		if pace > 5*time.Second {
+			pace = 5 * time.Second
+		}
+		okCount := 0
+		for _, rec := range recs {
+			if ctx.Err() != nil {
+				return
+			}
+			pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			_, perr := dhtkeep.PutRecord(pctx, srv, rec)
+			cancel()
+			if perr == nil {
+				okCount++
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(pace):
+			}
+		}
+		log.Printf("[openface-dht] BEP-44 republish sweep complete: %d/%d verified pointers refreshed on Mainline DHT (pace=%s)",
+			okCount, len(recs), pace.Round(100*time.Millisecond))
+	}
+
+	if len(store.ListDHTRecords()) == 0 {
+		// Give newly booted read-only mirrors a brief window to complete initial snapshot sync.
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(30 * time.Second):
+		}
+	}
+	republishAll()
+	ticker := time.NewTicker(45 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			republishAll()
+		}
+	}
 }

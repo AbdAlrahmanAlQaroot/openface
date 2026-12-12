@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -24,6 +25,7 @@ import (
 	"golang.org/x/time/rate"
 
 	"github.com/openface-ai/openface/pkg/catalog"
+	"github.com/openface-ai/openface/pkg/dhtkeep"
 	"github.com/openface-ai/openface/pkg/torrentpack"
 )
 
@@ -179,6 +181,20 @@ func (e *Engine) Close() {
 	if e.client != nil {
 		e.client.Close()
 	}
+}
+
+// RepublishDHTRecord refreshes a pre-signed BEP-44 mutable DHT record through the
+// engine's existing Mainline DHT server (requiring zero extra ports and zero private keys).
+func (e *Engine) RepublishDHTRecord(ctx context.Context, rec *dhtkeep.Record) (int, error) {
+	if e == nil || e.client == nil {
+		return 0, fmt.Errorf("p2p: engine not running")
+	}
+	for _, ds := range e.client.DhtServers() {
+		if wrapper, ok := ds.(torrent.AnacrolixDhtServerWrapper); ok && wrapper.Server != nil {
+			return dhtkeep.PutRecord(ctx, wrapper.Server, rec)
+		}
+	}
+	return 0, fmt.Errorf("p2p: no active Mainline DHT server")
 }
 
 // TorrentName parses a raw .torrent blob and returns its validated single-segment root directory name.
@@ -471,8 +487,41 @@ func (e *Engine) FetchFileWithTorrent(ctx context.Context, entry *catalog.Entry,
 	return os.Rename(tmpPath, destPath)
 }
 
+// MatchFileGlobs reports whether relPath matches any case-insensitive glob pattern
+// (checked against both the full repo-relative path and its base filename).
+func MatchFileGlobs(relPath string, globs []string) bool {
+	if len(globs) == 0 {
+		return true
+	}
+	norm := strings.ToLower(strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(relPath)), "/"))
+	base := path.Base(norm)
+	for _, raw := range globs {
+		pat := strings.ToLower(strings.TrimSpace(raw))
+		if pat == "" {
+			continue
+		}
+		if norm == pat || base == pat {
+			return true
+		}
+		if ok, _ := path.Match(pat, norm); ok {
+			return true
+		}
+		if ok, _ := path.Match(pat, base); ok {
+			return true
+		}
+	}
+	return false
+}
+
 // DownloadRepo downloads an entire repository via P2P + WebSeed swarming with live progress callbacks.
 func (e *Engine) DownloadRepo(ctx context.Context, torrentBytes []byte, magnetURI string, onProgress func(done, total int64, peers int)) (*torrent.Torrent, error) {
+	return e.DownloadRepoFiltered(ctx, torrentBytes, magnetURI, nil, onProgress)
+}
+
+// DownloadRepoFiltered downloads either all files (when includeGlobs is empty) or strictly the
+// subset of piece-aligned files matching includeGlobs (ideal for grabbing a single .gguf quant
+// from a multi-hundred-GB repository).
+func (e *Engine) DownloadRepoFiltered(ctx context.Context, torrentBytes []byte, magnetURI string, includeGlobs []string, onProgress func(done, total int64, peers int)) (*torrent.Torrent, error) {
 	var t *torrent.Torrent
 	var err error
 	if len(torrentBytes) > 0 {
@@ -490,13 +539,42 @@ func (e *Engine) DownloadRepo(ctx context.Context, torrentBytes []byte, magnetUR
 		return nil, ctx.Err()
 	}
 
-	t.DownloadAll()
-	total := t.Length()
+	var selectedFiles []*torrent.File
+	var total int64
+	if len(includeGlobs) == 0 {
+		t.DownloadAll()
+		total = t.Length()
+	} else {
+		rootPrefix := strings.Trim(filepath.ToSlash(t.Name()), "/")
+		for _, f := range t.Files() {
+			dp := normalizeTorrentRelPath(rootPrefix, f.DisplayPath())
+			if isPadPath(dp) || !MatchFileGlobs(dp, includeGlobs) {
+				f.SetPriority(torrent.PiecePriorityNone)
+				continue
+			}
+			f.SetPriority(torrent.PiecePriorityNormal)
+			f.Download()
+			selectedFiles = append(selectedFiles, f)
+			total += f.Length()
+		}
+		if len(selectedFiles) == 0 {
+			t.Drop()
+			return nil, fmt.Errorf("p2p: no files in %s matched --include %v", t.Name(), includeGlobs)
+		}
+	}
+
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 
 	for {
-		done := t.BytesCompleted()
+		var done int64
+		if len(includeGlobs) == 0 {
+			done = t.BytesCompleted()
+		} else {
+			for _, f := range selectedFiles {
+				done += f.BytesCompleted()
+			}
+		}
 		if onProgress != nil {
 			onProgress(done, total, t.Stats().ActivePeers)
 		}

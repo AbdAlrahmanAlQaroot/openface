@@ -21,9 +21,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/openface-ai/openface/pkg/catalog"
+	"github.com/openface-ai/openface/pkg/dhtkeep"
 	"github.com/openface-ai/openface/pkg/manifest"
 	"github.com/openface-ai/openface/pkg/mirror"
 	"github.com/openface-ai/openface/pkg/p2p"
@@ -73,6 +76,8 @@ type Daemon struct {
 	usedBytes        int64
 	progress         map[string]*transferTracker // key (torrent name or infohash) -> progress state
 	lastHeartbeatSig string
+	dhtRepublishing  atomic.Bool
+	dhtWG            sync.WaitGroup
 }
 
 type transferTracker struct {
@@ -91,9 +96,10 @@ type adoptedRepo struct {
 	MagnetURI   string    `json:"magnet_uri,omitempty"`
 	SizeBytes   int64     `json:"size_bytes"`            // Bytes committed by this node (full or slice sum)
 	Full        bool      `json:"full"`                  // true = seeding whole archive (v0.1 default); false = seeding Slices only
-	Slices      []string  `json:"slices,omitempty"`      // Deterministic slice IDs seeded when Full == false
-	SliceFiles  []string  `json:"slice_files,omitempty"` // Repo-relative file paths for restart recovery
-	AdoptedAt   time.Time `json:"adopted_at"`
+	Slices      []string        `json:"slices,omitempty"`      // Deterministic slice IDs seeded when Full == false
+	SliceFiles  []string        `json:"slice_files,omitempty"` // Repo-relative file paths for restart recovery
+	DHTRecord   *dhtkeep.Record `json:"dht_record,omitempty"`  // Pre-signed BEP-44 envelope for keyless DHT refresh
+	AdoptedAt   time.Time       `json:"adopted_at"`
 }
 
 // ParseByteSize parses human-friendly budget strings like "500GB", "2TB", "50GiB", "100MB".
@@ -206,6 +212,7 @@ func NewDaemon(cfg Config) (*Daemon, error) {
 
 // Close releases any embedded BitTorrent engine resources.
 func (d *Daemon) Close() {
+	d.dhtWG.Wait()
 	if d.p2pEngine != nil {
 		d.p2pEngine.Close()
 	}
@@ -226,6 +233,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 	defer ticker.Stop()
 	progressTicker := time.NewTicker(5 * time.Second)
 	defer progressTicker.Stop()
+	dhtTicker := time.NewTicker(45 * time.Minute)
+	defer dhtTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -233,12 +242,63 @@ func (d *Daemon) Run(ctx context.Context) error {
 			return nil
 		case <-progressTicker.C:
 			d.logTransferProgress()
+		case <-dhtTicker.C:
+			d.startAsyncDHTRepublish(ctx)
 		case <-ticker.C:
 			if err := d.SyncOnce(ctx); err != nil {
 				log.Printf("[openface-seeder] sync error: %v", err)
 			}
 		}
 	}
+}
+
+// startAsyncDHTRepublish snapshots verified pre-signed BEP-44 DHT records from the main loop
+// and refreshes them in a single-flight background goroutine so SyncOnce and swarm heartbeats
+// are never delayed even on nodes holding hundreds of archives.
+func (d *Daemon) startAsyncDHTRepublish(ctx context.Context) {
+	if d.p2pEngine == nil || d.cfg.DryRun || len(d.adopted) == 0 {
+		return
+	}
+	if !d.dhtRepublishing.CompareAndSwap(false, true) {
+		return
+	}
+	var recs []*dhtkeep.Record
+	for _, rec := range d.adopted {
+		if rec.DHTRecord != nil {
+			cp := *rec.DHTRecord
+			recs = append(recs, &cp)
+		}
+	}
+	if len(recs) == 0 {
+		d.dhtRepublishing.Store(false)
+		return
+	}
+	eng := d.p2pEngine
+	d.dhtWG.Add(1)
+	go func() {
+		defer d.dhtWG.Done()
+		defer d.dhtRepublishing.Store(false)
+		okCount := 0
+		for _, r := range recs {
+			if ctx.Err() != nil {
+				return
+			}
+			pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			_, err := eng.RepublishDHTRecord(pctx, r)
+			cancel()
+			if err == nil {
+				okCount++
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(1 * time.Second):
+			}
+		}
+		if okCount > 0 {
+			log.Printf("[openface-seeder] refreshed %d/%d verified BEP-44 DHT pointers on Mainline DHT", okCount, len(recs))
+		}
+	}()
 }
 
 func (d *Daemon) logTransferProgress() {
@@ -389,6 +449,28 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 	// Pass 1: Adopt endangered verified archives (whole or sliced) that fit inside remaining budget.
 	for _, entry := range entries {
 		if d.tryAdoptEntry(ctx, entry) {
+			stateDirty = true
+		}
+	}
+
+	// Attach or upgrade verified pre-signed BEP-44 DHT envelopes on adopted repos (keyless refresh).
+	for ih, rec := range d.adopted {
+		live, ok := catalogByHash[ih]
+		if !ok || live.DHTRecord == nil {
+			continue
+		}
+		if rec.DHTRecord != nil && live.DHTRecord.Seq <= rec.DHTRecord.Seq {
+			continue
+		}
+		var checkKeys map[string]bool
+		if d.enforceWitness {
+			checkKeys = d.trustedWitnesses
+		}
+		if payload, _, derr := live.DHTRecord.VerifyForRepo(live.Manifest.RepoType, live.Manifest.RepoID, live.Manifest.Subset, checkKeys); derr == nil &&
+			strings.EqualFold(payload.InfoHashV2, ih) {
+			cp := *live.DHTRecord
+			rec.DHTRecord = &cp
+			d.adopted[ih] = rec
 			stateDirty = true
 		}
 	}

@@ -33,6 +33,7 @@ const state = {
   repoTab: "overview",
   repoPullSubtab: "pull",
   repoPullSeed: true,
+  repoPullHFCache: false,
   repoFileShowAll: false,
   fullEntryCache: new Map(),
   budget: "500GB",
@@ -41,7 +42,7 @@ const state = {
   nodeRole: "seeder",
   nodeBudget: "500GB",
   nodeRuntime: "docker",
-  cacheMode: "seed",
+  cacheMode: "auto",
   mirrorMode: "docker",
   installMode: "cli",
   siteConfig: {
@@ -641,13 +642,14 @@ function isOversizedForPublicWorker(m) {
   return (m.total_size_bytes || 0) > 250e9;
 }
 
-function buildPullCommand(m, origin, withSeed = true) {
+function buildPullCommand(m, origin, withSeed = true, withHFCache = false) {
   const rType = m?.repo_type === "dataset" ? "dataset" : "model";
   const typeFlag = rType !== "model" ? `--type ${rType} ` : "";
+  const hfFlag = withHFCache ? "--hf-cache " : "";
   const subFlag = m?.subset ? ` --subset ${shellQuote(m.subset)}` : "";
   const seedFlag = withSeed ? " --seed" : "";
   const catFlag = origin && origin !== "https://openface.co" ? ` --catalog ${shellQuote(origin)}` : "";
-  return `openface pull ${typeFlag}${shellQuote(m?.repo_id || "")}${subFlag}${seedFlag}${catFlag}`;
+  return `openface pull ${hfFlag}${typeFlag}${shellQuote(m?.repo_id || "")}${subFlag}${seedFlag}${catFlag}`;
 }
 
 function buildCLIIndexCommand(m, origin) {
@@ -1083,7 +1085,8 @@ function renderRepoDetail() {
 
   const files = Array.isArray(m.files) ? m.files : [];
   const fCount = Math.max(files.length, Number(e.file_count || 0));
-  const pullCmd = buildPullCommand(m, origin, state.repoPullSeed);
+  const pullCmd = buildPullCommand(m, origin, state.repoPullSeed, state.repoPullHFCache);
+  const dhtCmd = `openface pull --dht ${m.repo_type === "dataset" ? "--type dataset " : ""}${shellQuote(m.repo_id || "")}${m.subset ? " --subset " + shellQuote(m.subset) : ""}`;
   const hfCmd = `# 1. Start local P2P + WebSeed proxy\nopenface serve --p2p --addr 127.0.0.1:8081 --catalog ${shellQuote(origin)}\n# 2. Point transformers / vllm / diffusers at your proxy\nexport HF_ENDPOINT=http://127.0.0.1:8081`;
   const indexCmd = buildCLIIndexCommand(m, origin);
   const shareURL = `${origin}${window.location.pathname}?repo=${encodeURIComponent((m.repo_type || "model") + "/" + m.repo_id)}${m.subset ? "&subset=" + encodeURIComponent(m.subset) : ""}`;
@@ -1125,13 +1128,15 @@ function renderRepoDetail() {
           <div class="code-box">
             <div class="code-box-head">
               <span>Verified Multi-Source Pull</span>
-              <div style="display:inline-flex;align-items:center;gap:12px;">
+              <div style="display:inline-flex;align-items:center;gap:12px;flex-wrap:wrap;">
+                <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="repo-hfcache-cb" ${state.repoPullHFCache ? "checked" : ""}/> HF Cache (<code>--hf-cache</code>)</label>
                 <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="repo-seed-cb" ${state.repoPullSeed ? "checked" : ""}/> Auto-seed (<code>--seed</code>)</label>
                 <button type="button" class="copy-btn" data-copy="${escapeHTML(pullCmd)}">Copy</button>
               </div>
             </div>
             <pre>${escapeHTML(pullCmd)}</pre>
           </div>
+          ${e.dht_record ? `<p class="muted" style="font-size:0.78rem;margin:10px 0 0;">Serverless fallback active: <code>${escapeHTML(dhtCmd)}</code> resolves directly from Mainline DHT (Ed25519 verified) even if every domain &amp; mirror goes offline.</p>` : ""}
         `;
       }
       downloadCard = `
@@ -1269,6 +1274,7 @@ function renderRepoDetail() {
         <h1>${renderRepoName(e)}</h1>
         <div class="repo-outliers">
           ${e.has_torrent_blob ? `<span class="chip chip-safe">Hash-Verified</span>` : ""}
+          ${e.dht_record ? `<span class="chip chip-safe" title="Signed BEP-44 Mainline DHT pointer active (zero-DNS fallback)">BEP-44 DHT</span>` : ""}
           ${renderOutlierChips(e)}
         </div>
       </div>
@@ -1443,21 +1449,25 @@ function renderNodeRole() {
   const r = state.nodeRole;
 
   if (r === "cache") {
-    let cmd = `openface seed-hf-cache --api ${origin} --seed`;
-    let lbl = "Zero-Copy Live HF Cache Seeder";
-    if (state.cacheMode === "dryrun") {
-      lbl = "Preview Discovered Local HF Snapshots";
-      cmd = "openface seed-hf-cache --dry-run";
-    } else if (state.cacheMode === "multi") {
-      lbl = "One Node Across Multiple HF Cache Folders";
-      cmd = `openface seed-hf-cache \\\n  --cache-dir ~/.cache/huggingface/hub \\\n  --cache-dir /mnt/nvme2/hf-cache \\\n  --api ${origin} --seed`;
+    let cmd = `openface cross-seed --auto --api ${origin} --daemon`;
+    let lbl = "Auto Cross-Seed Existing Local Model Caches (Background Daemon)";
+    if (state.cacheMode === "custom") {
+      lbl = "Cross-Seed PirateFace, ModelScope, LM Studio, ComfyUI & NAS Folders";
+      cmd = `openface cross-seed \\\n  ~/Downloads/pirateface \\\n  ~/.cache/lm-studio/models \\\n  /mnt/nas/models \\\n  --api ${origin} --seed`;
+    } else if (state.cacheMode === "seed") {
+      lbl = "Dedicated Hugging Face Cache Seeder (Auto-Submits Unindexed Repos)";
+      cmd = `openface seed-hf-cache --api ${origin} --seed`;
+    } else if (state.cacheMode === "dryrun") {
+      lbl = "Preview Matched Local Weights (Zero Writes, Byte-Size Pre-Filtered)";
+      cmd = `openface cross-seed --auto --api ${origin}`;
     }
     panel.innerHTML = `
-      <h2>Seed Your Existing Hugging Face Cache (Zero Extra Disk)</h2>
-      <p class="muted">Creates zero-copy symlinks from <code>~/.cache/huggingface/hub</code> into canonical OpenFace swarms — verifies LFS SHA-256s and starts seeding immediately without duplicating bytes.</p>
+      <h2>Cross-Seed Existing Weights (Zero Extra Disk)</h2>
+      <p class="muted">Match existing weights from <strong>PirateFace, ModelScope, LM Studio, Ollama, ComfyUI, Hugging Face Cache, or any NAS folder</strong> by exact SHA-256 and seed OpenFace with 0 extra disk space via read-only symlinks.</p>
       <div class="segmented" style="margin-top:12px;">
-        <button type="button" class="seg${state.cacheMode === "seed" ? " active" : ""}" data-cache-mode="seed">Live Zero-Copy Seed</button>
-        <button type="button" class="seg${state.cacheMode === "multi" ? " active" : ""}" data-cache-mode="multi">Multiple Caches</button>
+        <button type="button" class="seg${state.cacheMode === "auto" ? " active" : ""}" data-cache-mode="auto">Auto Cross-Seed</button>
+        <button type="button" class="seg${state.cacheMode === "custom" ? " active" : ""}" data-cache-mode="custom">Custom / NAS Dirs</button>
+        <button type="button" class="seg${state.cacheMode === "seed" ? " active" : ""}" data-cache-mode="seed">HF Cache Only</button>
         <button type="button" class="seg${state.cacheMode === "dryrun" ? " active" : ""}" data-cache-mode="dryrun">Dry-Run Scan</button>
       </div>
       <div class="code-box"><div class="code-box-head"><span>${lbl}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(cmd)}">Copy</button></div><pre>${escapeHTML(cmd)}</pre></div>
@@ -1852,6 +1862,9 @@ function wireEvents() {
   document.addEventListener("change", (e) => {
     if (e.target.id === "repo-seed-cb") {
       state.repoPullSeed = e.target.checked;
+      renderRepoDetail();
+    } else if (e.target.id === "repo-hfcache-cb") {
+      state.repoPullHFCache = e.target.checked;
       renderRepoDetail();
     }
   });

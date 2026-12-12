@@ -149,6 +149,12 @@ func BuildCandidateList(primary string, extraMirrors []string) []string {
 // It fails over on transport errors, 5xx responses, and 429 rate-limit responses.
 // Non-retryable client responses (e.g. 404) are returned immediately from the first responsive host.
 func GetWithFailover(ctx context.Context, client *http.Client, bases []string, path string) (*http.Response, string, error) {
+	return GetWithHeadersFailover(ctx, client, bases, path, nil)
+}
+
+// GetWithHeadersFailover behaves like GetWithFailover while attaching optional request headers
+// (for example, If-None-Match for conditional ETag caching).
+func GetWithHeadersFailover(ctx context.Context, client *http.Client, bases []string, path string, headers map[string]string) (*http.Response, string, error) {
 	if client == nil {
 		client = http.DefaultClient
 	}
@@ -171,6 +177,11 @@ func GetWithFailover(ctx context.Context, client *http.Client, bases []string, p
 		if err != nil {
 			lastErr = err
 			continue
+		}
+		for hk, hv := range headers {
+			if strings.TrimSpace(hk) != "" && hv != "" {
+				req.Header.Set(hk, hv)
+			}
 		}
 		resp, err := client.Do(req)
 		if err != nil {

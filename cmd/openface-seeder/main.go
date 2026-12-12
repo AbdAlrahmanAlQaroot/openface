@@ -21,7 +21,7 @@ import (
 	"github.com/openface-ai/openface/pkg/updater"
 )
 
-const version = "0.3.5"
+const version = "0.3.6"
 
 func main() {
 	api := flag.String("api", envOr("OPENFACE_API", "https://openface.co"), "OpenFace catalog API URL")

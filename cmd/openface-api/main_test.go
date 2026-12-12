@@ -2,7 +2,10 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +19,7 @@ import (
 	"time"
 
 	"github.com/openface-ai/openface/pkg/catalog"
+	"github.com/openface-ai/openface/pkg/dhtkeep"
 	"github.com/openface-ai/openface/pkg/manifest"
 	"github.com/openface-ai/openface/pkg/torrentpack"
 )
@@ -997,6 +1001,233 @@ func TestSprint1HardeningReadOnlyCIDRRateLimitPadAndWitnessPublish(t *testing.T)
 	hAuth.ServeHTTP(recPadBad, httptest.NewRequest(http.MethodGet, "/ws/model/Qwen/WitnessReq/rev1/Qwen--WitnessReq@rev1/.pad/524288", nil))
 	if recPadBad.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for .pad length >= piece_length, got %d", recPadBad.Code)
+	}
+}
+
+func TestSnapshotGzipAndETag(t *testing.T) {
+	store, err := catalog.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pack, err := torrentpack.PackStream([]torrentpack.FileSpec{
+		{
+			RelPath: "model.safetensors",
+			Size:    128,
+			Open:    func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("z"), 128))), nil },
+		},
+	}, torrentpack.PackOptions{Name: "Qwen--SnapTest@rev1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpsertManifest(manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "Qwen/SnapTest",
+		RepoType:       "model",
+		Revision:       "rev1",
+		TotalSizeBytes: pack.TotalBytes,
+		PieceLength:    pack.PieceLength,
+		InfoHashV1:     pack.InfoHashV1,
+		InfoHashV2:     pack.InfoHashV2,
+		MagnetURI:      pack.MagnetURI,
+	}, pack.TorrentBytes); err != nil {
+		t.Fatal(err)
+	}
+	h := buildRouter(store, "", apiConfig{readOnly: true, upstreamHF: "https://huggingface.co"})
+
+	// 1. Plain request without Accept-Encoding -> uncompressed JSONL + ETag.
+	recPlain := httptest.NewRecorder()
+	h.ServeHTTP(recPlain, httptest.NewRequest(http.MethodGet, "/api/v1/snapshot/catalog.jsonl", nil))
+	if recPlain.Code != http.StatusOK {
+		t.Fatalf("plain snapshot HTTP %d", recPlain.Code)
+	}
+	etag := recPlain.Header().Get("ETag")
+	if etag == "" || recPlain.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("expected ETag and uncompressed body, headers=%+v", recPlain.Header())
+	}
+	plainBody := recPlain.Body.Bytes()
+	if !bytes.Contains(plainBody, []byte("Qwen/SnapTest")) {
+		t.Fatalf("missing repo in plain snapshot")
+	}
+
+	// 2. Gzip request -> Content-Encoding: gzip and identical decoded bytes.
+	reqGz := httptest.NewRequest(http.MethodGet, "/api/v1/snapshot/catalog.jsonl", nil)
+	reqGz.Header.Set("Accept-Encoding", "gzip, deflate")
+	recGz := httptest.NewRecorder()
+	h.ServeHTTP(recGz, reqGz)
+	if recGz.Code != http.StatusOK || recGz.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected gzip 200, got %d headers=%+v", recGz.Code, recGz.Header())
+	}
+	gzr, err := gzip.NewReader(bytes.NewReader(recGz.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("gzip decode failed: %v", err)
+	}
+	decoded, err := io.ReadAll(gzr)
+	_ = gzr.Close()
+	if err != nil || !bytes.Equal(decoded, plainBody) {
+		t.Fatalf("gzip decoded mismatch: err=%v len=%d vs %d", err, len(decoded), len(plainBody))
+	}
+
+	// 3. Conditional If-None-Match -> 304 Not Modified with empty body.
+	req304 := httptest.NewRequest(http.MethodGet, "/api/v1/snapshot/catalog.jsonl", nil)
+	req304.Header.Set("If-None-Match", etag)
+	rec304 := httptest.NewRecorder()
+	h.ServeHTTP(rec304, req304)
+	if rec304.Code != http.StatusNotModified || rec304.Body.Len() != 0 {
+		t.Fatalf("expected 304 empty body, got %d len=%d", rec304.Code, rec304.Body.Len())
+	}
+}
+
+func TestDHTRecordPublishValidationAndRollbackProtection(t *testing.T) {
+	store, err := catalog.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, untrustedPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubHex := hex.EncodeToString(pub)
+
+	pack, err := torrentpack.PackStream([]torrentpack.FileSpec{
+		{
+			RelPath: "model.safetensors",
+			Size:    64,
+			Open:    func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("m"), 64))), nil },
+		},
+	}, torrentpack.PackOptions{Name: "Qwen--DHTTest@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "Qwen/DHTTest",
+		RepoType:       "model",
+		Revision:       strings.Repeat("a", 40),
+		TotalSizeBytes: pack.TotalBytes,
+		PieceLength:    pack.PieceLength,
+		InfoHashV1:     pack.InfoHashV1,
+		InfoHashV2:     pack.InfoHashV2,
+		MagnetURI:      pack.MagnetURI,
+	}
+	if err := m.Sign("w1", priv); err != nil {
+		t.Fatal(err)
+	}
+	h := buildRouter(store, "", apiConfig{
+		publishToken:     "tok-dht",
+		trustedWitnesses: map[string]bool{pubHex: true},
+		upstreamHF:       "https://huggingface.co",
+	})
+
+	// 1. Untrusted DHTRecord on POST /api/v1/repos MUST be rejected (400).
+	badRec, err := dhtkeep.SignManifest(m, untrustedPriv, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyBad, _ := json.Marshal(map[string]any{
+		"manifest":       m,
+		"torrent_base64": base64.StdEncoding.EncodeToString(pack.TorrentBytes),
+		"dht_record":     badRec,
+	})
+	reqBad := httptest.NewRequest(http.MethodPost, "/api/v1/repos", bytes.NewReader(bodyBad))
+	reqBad.Header.Set("Authorization", "Bearer tok-dht")
+	recBad := httptest.NewRecorder()
+	h.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for untrusted dht_record, got %d (%s)", recBad.Code, recBad.Body.String())
+	}
+
+	// 2. Trusted DHTRecord on POST /api/v1/repos succeeds (201) and leaves manifest signature 100% intact.
+	goodRec10, err := dhtkeep.SignManifest(m, priv, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyGood, _ := json.Marshal(map[string]any{
+		"manifest":       m,
+		"torrent_base64": base64.StdEncoding.EncodeToString(pack.TorrentBytes),
+		"dht_record":     goodRec10,
+	})
+	reqGood := httptest.NewRequest(http.MethodPost, "/api/v1/repos", bytes.NewReader(bodyGood))
+	reqGood.Header.Set("Authorization", "Bearer tok-dht")
+	recGood := httptest.NewRecorder()
+	h.ServeHTTP(recGood, reqGood)
+	if recGood.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for valid dht_record publish, got %d (%s)", recGood.Code, recGood.Body.String())
+	}
+	stored, ok := store.Get("model", "Qwen/DHTTest")
+	if !ok || stored.DHTRecord == nil || stored.DHTRecord.Seq != 10 {
+		t.Fatalf("expected stored DHTRecord seq=10, got %+v", stored)
+	}
+	if _, ok := stored.Manifest.VerifyTrustedWitness(map[string]bool{pubHex: true}); !ok {
+		t.Fatalf("manifest Ed25519 signature must stay valid alongside DHTRecord")
+	}
+
+	// 3. POST /api/v1/dht/records without Bearer token MUST fail closed (403).
+	goodRec20, err := dhtkeep.SignManifest(m, priv, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upBody, _ := json.Marshal(map[string]any{
+		"repo_type":  "model",
+		"repo_id":    "Qwen/DHTTest",
+		"dht_record": goodRec20,
+	})
+	recNoAuth := httptest.NewRecorder()
+	h.ServeHTTP(recNoAuth, httptest.NewRequest(http.MethodPost, "/api/v1/dht/records", bytes.NewReader(upBody)))
+	if recNoAuth.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for unauthenticated /api/v1/dht/records, got %d", recNoAuth.Code)
+	}
+
+	// 4. Sequence rollback (seq=5 < 10) MUST be rejected (400).
+	oldRec5, _ := dhtkeep.SignManifest(m, priv, 5)
+	rbBody, _ := json.Marshal(map[string]any{
+		"repo_type":  "model",
+		"repo_id":    "Qwen/DHTTest",
+		"dht_record": oldRec5,
+	})
+	reqRB := httptest.NewRequest(http.MethodPost, "/api/v1/dht/records", bytes.NewReader(rbBody))
+	reqRB.Header.Set("Authorization", "Bearer tok-dht")
+	recRB := httptest.NewRecorder()
+	h.ServeHTTP(recRB, reqRB)
+	if recRB.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on DHT seq rollback, got %d (%s)", recRB.Code, recRB.Body.String())
+	}
+
+	// 5. Higher sequence (seq=20) with Bearer token succeeds (200) and appears in ListDHTRecords.
+	reqUp := httptest.NewRequest(http.MethodPost, "/api/v1/dht/records", bytes.NewReader(upBody))
+	reqUp.Header.Set("Authorization", "Bearer tok-dht")
+	recUp := httptest.NewRecorder()
+	h.ServeHTTP(recUp, reqUp)
+	if recUp.Code != http.StatusOK {
+		t.Fatalf("expected 200 on DHT seq upgrade, got %d (%s)", recUp.Code, recUp.Body.String())
+	}
+	if recs := store.ListDHTRecords(); len(recs) != 1 || recs[0].Seq != 20 {
+		t.Fatalf("expected ListDHTRecords seq=20, got %+v", recs)
+	}
+
+	// 6. Batch POST /api/v1/dht/records upgrades cleanly (seq=30) while rejecting >100 batch items.
+	goodRec30, _ := dhtkeep.SignManifest(m, priv, 30)
+	batchBody, _ := json.Marshal(map[string]any{
+		"records": []map[string]any{
+			{
+				"repo_type":  "model",
+				"repo_id":    "Qwen/DHTTest",
+				"dht_record": goodRec30,
+			},
+		},
+	})
+	reqBatch := httptest.NewRequest(http.MethodPost, "/api/v1/dht/records", bytes.NewReader(batchBody))
+	reqBatch.Header.Set("Authorization", "Bearer tok-dht")
+	recBatch := httptest.NewRecorder()
+	h.ServeHTTP(recBatch, reqBatch)
+	if recBatch.Code != http.StatusOK {
+		t.Fatalf("expected 200 on batch DHT upload, got %d (%s)", recBatch.Code, recBatch.Body.String())
+	}
+	if recs := store.ListDHTRecords(); len(recs) != 1 || recs[0].Seq != 30 {
+		t.Fatalf("expected ListDHTRecords seq=30 after batch, got %+v", recs)
 	}
 }
 

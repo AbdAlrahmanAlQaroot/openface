@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/openface-ai/openface/pkg/bencode"
+	"github.com/openface-ai/openface/pkg/dhtkeep"
 	"github.com/openface-ai/openface/pkg/manifest"
 	"github.com/openface-ai/openface/pkg/torrentpack"
 )
@@ -65,6 +66,7 @@ type Entry struct {
 	SubsetCount      int               `json:"subset_count,omitempty"`
 	HasTorrentBlob   bool              `json:"has_torrent_blob"`
 	SliceHealth      *SliceHealth      `json:"slice_health,omitempty"`
+	DHTRecord        *dhtkeep.Record   `json:"dht_record,omitempty"`
 	UpdatedAt        time.Time         `json:"updated_at"`
 }
 
@@ -530,6 +532,10 @@ func (s *Store) UpsertManifest(m manifest.Manifest, torrentBytes []byte) (*Entry
 		entry.TrackerLeechers = existing.TrackerLeechers
 		entry.TrackerScrapedAt = existing.TrackerScrapedAt
 	}
+	if exists && existing.DHTRecord != nil && strings.EqualFold(existing.Manifest.InfoHashV2, m.InfoHashV2) {
+		recCopy := *existing.DHTRecord
+		entry.DHTRecord = &recCopy
+	}
 	s.recomputeEntryHealthLocked(entry, now)
 	s.entries[k] = entry
 	if replacedOldHash != "" {
@@ -540,6 +546,109 @@ func (s *Store) UpsertManifest(m manifest.Manifest, torrentBytes []byte) (*Entry
 		return nil, err
 	}
 	return cloneEntry(entry), nil
+}
+
+// DHTRecordUpdate identifies a verified catalog target and its pre-signed BEP-44 record.
+type DHTRecordUpdate struct {
+	RepoType  string          `json:"repo_type"`
+	RepoID    string          `json:"repo_id"`
+	Subset    string          `json:"subset,omitempty"`
+	DHTRecord *dhtkeep.Record `json:"dht_record"`
+}
+
+// UpsertDHTRecord cryptographically verifies a pre-signed BEP-44 DHT envelope against
+// (repoType, repoID, subset), the stored verified entry's InfoHashV2, and trustedKeys,
+// rejecting invalid signatures, cross-repo replays, and sequence-number rollbacks.
+func (s *Store) UpsertDHTRecord(repoType, repoID, subset string, rec *dhtkeep.Record, trustedKeys map[string]bool) error {
+	applied, errs := s.UpsertDHTRecordsBatch([]DHTRecordUpdate{{
+		RepoType:  repoType,
+		RepoID:    repoID,
+		Subset:    subset,
+		DHTRecord: rec,
+	}}, trustedKeys)
+	if applied == 0 && len(errs) > 0 {
+		return errors.New(errs[0])
+	}
+	return nil
+}
+
+// UpsertDHTRecordsBatch verifies and applies a batch of pre-signed BEP-44 DHT envelopes
+// atomically under one lock and a single catalog.json persistence write.
+func (s *Store) UpsertDHTRecordsBatch(items []DHTRecordUpdate, trustedKeys map[string]bool) (int, []string) {
+	type verifiedItem struct {
+		key        string
+		repoID     string
+		infoHashV2 string
+		rec        dhtkeep.Record
+	}
+	var valid []verifiedItem
+	var errs []string
+	// Perform Ed25519 verification before taking the store write lock.
+	for _, it := range items {
+		if it.DHTRecord == nil {
+			errs = append(errs, fmt.Sprintf("%s: catalog: nil dht_record", it.RepoID))
+			continue
+		}
+		payload, _, err := it.DHTRecord.VerifyForRepo(it.RepoType, it.RepoID, it.Subset, trustedKeys)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("%s: catalog: invalid dht_record: %v", it.RepoID, err))
+			continue
+		}
+		valid = append(valid, verifiedItem{
+			key:        entrySubsetKey(it.RepoType, it.RepoID, it.Subset),
+			repoID:     it.RepoID,
+			infoHashV2: payload.InfoHashV2,
+			rec:        *it.DHTRecord,
+		})
+	}
+	if len(valid) == 0 {
+		return 0, errs
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	applied := 0
+	for _, v := range valid {
+		e, ok := s.entries[v.key]
+		if !ok || !e.HasTorrentBlob {
+			errs = append(errs, fmt.Sprintf("%s: catalog: verified entry %s not found for dht_record", v.repoID, v.key))
+			continue
+		}
+		if !strings.EqualFold(v.infoHashV2, e.Manifest.InfoHashV2) {
+			errs = append(errs, fmt.Sprintf("%s: catalog: dht_record infohash_v2 %s does not match stored %s", v.repoID, v.infoHashV2, e.Manifest.InfoHashV2))
+			continue
+		}
+		if e.DHTRecord != nil && v.rec.Seq < e.DHTRecord.Seq {
+			errs = append(errs, fmt.Sprintf("%s: catalog: refusing dht_record sequence rollback (%d < %d)", v.repoID, v.rec.Seq, e.DHTRecord.Seq))
+			continue
+		}
+		cp := v.rec
+		e.DHTRecord = &cp
+		applied++
+	}
+	if applied > 0 {
+		if err := s.saveLocked(); err != nil {
+			errs = append(errs, fmt.Sprintf("catalog: save failed: %v", err))
+		}
+	}
+	return applied, errs
+}
+
+// ListDHTRecords returns copies of all verified pre-signed BEP-44 records currently stored
+// on verified catalog entries (for keyless periodic Mainline DHT republishing).
+func (s *Store) ListDHTRecords() []*dhtkeep.Record {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]*dhtkeep.Record, 0, len(s.entries))
+	for _, e := range s.entries {
+		if !e.HasTorrentBlob || e.DHTRecord == nil {
+			continue
+		}
+		cp := *e.DHTRecord
+		out = append(out, &cp)
+	}
+	return out
 }
 
 func (s *Store) gcUnreferencedInfoHashLocked(ih string) {
@@ -994,6 +1103,7 @@ func (s *Store) SearchPaginated(f QueryFilters) SearchPage {
 	for _, se := range matched[start:end] {
 		if f.Slim {
 			se.entry.Manifest.Files = nil
+			se.entry.DHTRecord = nil
 			if !f.IncludeSlices && se.entry.SliceHealth != nil {
 				se.entry.SliceHealth.Slices = nil
 			}
@@ -1978,6 +2088,28 @@ func (s *Store) ImportSnapshotJSONLVerified(jsonlData []byte, trustedWitnesses m
 
 		incoming.Health = ClassifyHealth(incoming.SeederCount)
 		incoming.VerifiedWitness = incoming.Manifest.VerifiedWitnessCount()
+		if incoming.DHTRecord != nil {
+			payload, _, derr := incoming.DHTRecord.VerifyForRepo(
+				incoming.Manifest.RepoType, incoming.Manifest.RepoID, incoming.Manifest.Subset,
+				func() map[string]bool {
+					if enforceWitness {
+						return trustedWitnesses
+					}
+					return nil
+				}(),
+			)
+			if derr != nil || !strings.EqualFold(payload.InfoHashV2, incoming.Manifest.InfoHashV2) {
+				incoming.DHTRecord = nil
+			}
+		}
+		// Never regress an existing verified DHTRecord to an older sequence number on same-hash mirror sync.
+		if existing, ok := s.entries[k]; ok && existing.DHTRecord != nil &&
+			strings.EqualFold(existing.Manifest.InfoHashV2, incoming.Manifest.InfoHashV2) {
+			if incoming.DHTRecord == nil || existing.DHTRecord.Seq > incoming.DHTRecord.Seq {
+				cpDHT := *existing.DHTRecord
+				incoming.DHTRecord = &cpDHT
+			}
+		}
 		cp := incoming
 		if cp.HasTorrentBlob && cp.SliceHealth == nil {
 			s.recomputeEntryHealthLocked(&cp, now)
@@ -2237,6 +2369,12 @@ func (s *Store) load() error {
 		}
 		e.VerifiedWitness = e.Manifest.VerifiedWitnessCount()
 		if e.HasTorrentBlob {
+			if e.DHTRecord != nil {
+				if payload, _, derr := e.DHTRecord.VerifyForRepo(e.Manifest.RepoType, e.Manifest.RepoID, e.Manifest.Subset, nil); derr != nil ||
+					!strings.EqualFold(payload.InfoHashV2, e.Manifest.InfoHashV2) {
+					e.DHTRecord = nil
+				}
+			}
 			// Ensure verified entries always have up-to-date SliceHealth and witness counts after upgrades/restarts.
 			if len(s.heartbeats) > 0 || len(s.sliceHeartbeats) > 0 || len(s.syncingHeartbeats) > 0 || e.SliceHealth == nil {
 				s.recomputeEntryHealthLocked(e, now)
@@ -2246,6 +2384,7 @@ func (s *Store) load() error {
 			e.SyncingCount = 0
 			e.Health = ClassifyHealth(0)
 			e.SliceHealth = nil
+			e.DHTRecord = nil
 		}
 	}
 	if prunedPlaceholder {
@@ -2345,6 +2484,10 @@ func writeFileAtomic(dest string, data []byte, perm os.FileMode) error {
 func cloneEntry(e *Entry) *Entry {
 	cp := *e
 	cp.SliceHealth = cloneSliceHealth(e.SliceHealth)
+	if e.DHTRecord != nil {
+		d := *e.DHTRecord
+		cp.DHTRecord = &d
+	}
 	cp.VerifiedOrg = IsOfficialOrg(e.Manifest.RepoID)
 	cp.FileCount = len(e.Manifest.Files)
 	eff := manifest.EffectiveSecurity(e.Manifest)

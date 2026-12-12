@@ -242,3 +242,18 @@ func TestSeedExistingLocalPartialFromPretrainedCache(t *testing.T) {
 		t.Fatalf("expected README.md to remain incomplete, got full %d / %d", tor.BytesCompleted(), tor.Length())
 	}
 }
+
+func TestMatchFileGlobs(t *testing.T) {
+	if !MatchFileGlobs("gguf/Qwen3-32B-Q4_K_M.gguf", []string{"*q4_k_m*.gguf"}) {
+		t.Fatalf("expected case-insensitive basename glob to match nested path")
+	}
+	if !MatchFileGlobs("config.json", []string{"*Q4_K_M*.gguf", "config.json"}) {
+		t.Fatalf("expected exact match in multi-glob list")
+	}
+	if MatchFileGlobs("Qwen3-32B-Q8_0.gguf", []string{"*Q4_K_M*.gguf"}) {
+		t.Fatalf("unexpected match for Q8_0 against Q4_K_M glob")
+	}
+	if !MatchFileGlobs("anything.bin", nil) {
+		t.Fatalf("empty glob list should match all files")
+	}
+}

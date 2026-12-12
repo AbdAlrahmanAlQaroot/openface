@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/openface-ai/openface/pkg/catalog"
+	"github.com/openface-ai/openface/pkg/dhtkeep"
 	"github.com/openface-ai/openface/pkg/hfclient"
 )
 
@@ -187,10 +188,16 @@ func (w *Worker) claimJob(ctx context.Context) (*catalog.ArchiveJob, error) {
 }
 
 func (w *Worker) publishArchive(ctx context.Context, res *hfclient.IndexResult) error {
-	payload, err := json.Marshal(map[string]any{
+	reqMap := map[string]any{
 		"manifest":       res.Manifest,
 		"torrent_base64": base64.StdEncoding.EncodeToString(res.Pack.TorrentBytes),
-	})
+	}
+	if len(w.cfg.SignKey) > 0 && res.Manifest != nil {
+		if rec, err := dhtkeep.SignManifest(*res.Manifest, w.cfg.SignKey, 0); err == nil {
+			reqMap["dht_record"] = rec
+		}
+	}
+	payload, err := json.Marshal(reqMap)
 	if err != nil {
 		return err
 	}

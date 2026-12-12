@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/openface-ai/openface/pkg/catalog"
+	"github.com/openface-ai/openface/pkg/crossseed"
 	"github.com/openface-ai/openface/pkg/mirror"
 	"github.com/openface-ai/openface/pkg/p2p"
 	"github.com/openface-ai/openface/pkg/seeder"
@@ -49,16 +50,19 @@ type seedConfig struct {
 }
 
 type seedRegistryEntry struct {
-	RepoID      string    `json:"repo_id"`
-	RepoType    string    `json:"repo_type"`
-	Subset      string    `json:"subset,omitempty"`
-	InfoHashV1  string    `json:"infohash_v1,omitempty"`
-	InfoHashV2  string    `json:"infohash_v2"`
-	TorrentName string    `json:"torrent_name"`
-	SourceDir   string    `json:"source_dir"`
-	SizeBytes   int64     `json:"size_bytes"`
-	Files       []string  `json:"files,omitempty"`
-	AddedAt     time.Time `json:"added_at"`
+	RepoID        string            `json:"repo_id"`
+	RepoType      string            `json:"repo_type"`
+	Subset        string            `json:"subset,omitempty"`
+	InfoHashV1    string            `json:"infohash_v1,omitempty"`
+	InfoHashV2    string            `json:"infohash_v2"`
+	TorrentName   string            `json:"torrent_name"`
+	SourceDir     string            `json:"source_dir,omitempty"`
+	SizeBytes     int64             `json:"size_bytes"`
+	Files         []string          `json:"files,omitempty"`
+	FileMap       map[string]string `json:"file_map,omitempty"` // Optional manifest relPath -> local absPath (used by cross-seed)
+	Partial       bool              `json:"partial,omitempty"`
+	CoveredSlices []string          `json:"covered_slices,omitempty"`
+	AddedAt       time.Time         `json:"added_at"`
 }
 
 func defaultSeedHome() string {
@@ -145,7 +149,7 @@ func saveSeedRegistry(home string, items []seedRegistryEntry) error {
 		return err
 	}
 	tmp := seedRegistryPath(home) + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
 		return err
 	}
 	return os.Rename(tmp, seedRegistryPath(home))
@@ -453,17 +457,36 @@ func cmdSeedStatus(args []string) error {
 	fmt.Printf("  Log file          : %s\n", seedLogPath(*home))
 
 	if len(reg) > 0 {
-		fmt.Println("\nRegistered pulled archives:")
+		fmt.Println("\nRegistered archives:")
 		for _, it := range reg {
 			label := it.RepoID
 			if it.Subset != "" {
 				label += " [" + it.Subset + "]"
 			}
 			diskState := "ready"
-			if _, err := os.Stat(it.SourceDir); err != nil {
+			srcLabel := it.SourceDir
+			if len(it.FileMap) > 0 {
+				aliveFiles := 0
+				totalTracked := 0
+				for _, p := range it.FileMap {
+					if p == "" {
+						continue
+					}
+					totalTracked++
+					if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
+						aliveFiles++
+					}
+				}
+				srcLabel = fmt.Sprintf("cross-seed (%d/%d files)", aliveFiles, totalTracked)
+				if aliveFiles == 0 {
+					diskState = "missing on disk (will auto-prune)"
+				} else if it.Partial {
+					diskState = "ready (partial)"
+				}
+			} else if _, err := os.Stat(it.SourceDir); err != nil {
 				diskState = "missing on disk (will auto-prune)"
 			}
-			fmt.Printf("  - %-38s  %9s  [%s]  %s\n", label, formatSeedBytes(it.SizeBytes), diskState, it.SourceDir)
+			fmt.Printf("  - %-38s  %9s  [%s]  %s\n", label, formatSeedBytes(it.SizeBytes), diskState, srcLabel)
 		}
 	}
 	return nil
@@ -629,11 +652,24 @@ func cmdSeedRun(args []string) error {
 		kept := make([]seedRegistryEntry, 0, len(reg))
 		for _, it := range reg {
 			ih := strings.ToLower(strings.TrimSpace(it.InfoHashV2))
-			if !isValidHex64(ih) || it.SourceDir == "" {
+			if !isValidHex64(ih) || (it.SourceDir == "" && len(it.FileMap) == 0) {
 				pruned = true
 				continue
 			}
-			if fi, err := os.Stat(it.SourceDir); err != nil || !fi.IsDir() {
+			if len(it.FileMap) > 0 {
+				anyAlive := false
+				for _, localPath := range it.FileMap {
+					if fi, err := os.Stat(localPath); err == nil && fi.Mode().IsRegular() {
+						anyAlive = true
+						break
+					}
+				}
+				if !anyAlive {
+					log.Printf("[openface-seed] cross-seed source files removed; unregistering %s", it.RepoID)
+					pruned = true
+					continue
+				}
+			} else if fi, err := os.Stat(it.SourceDir); err != nil || !fi.IsDir() {
 				log.Printf("[openface-seed] source dir removed (%s); unregistering %s", it.SourceDir, it.RepoID)
 				pruned = true
 				continue
@@ -658,7 +694,7 @@ func cmdSeedRun(args []string) error {
 
 		// Load newly registered entries cleanly via zero-copy symlinks.
 		for ih, it := range wanted {
-			if prev, ok := active[ih]; ok && prev.SourceDir == it.SourceDir {
+			if prev, ok := active[ih]; ok && prev.SourceDir == it.SourceDir && len(prev.FileMap) == len(it.FileMap) {
 				continue
 			}
 			tPath := filepath.Join(seedTorrentsDir(*home), ih+".torrent")
@@ -677,7 +713,22 @@ func cmdSeedRun(args []string) error {
 				log.Printf("[openface-seed] unsafe torrent name for %s: %v", it.RepoID, err)
 				continue
 			}
-			if err := prepareSeedLinkTree(seedDataDir(*home), tName, it.SourceDir, it.Files); err != nil {
+			if len(it.FileMap) > 0 {
+				var mfiles []crossseed.MatchedFile
+				for rel, localPath := range it.FileMap {
+					sz := int64(1)
+					if localPath == "" {
+						sz = 0
+					}
+					mfiles = append(mfiles, crossseed.MatchedFile{ManifestPath: rel, LocalPath: localPath, SizeBytes: sz})
+				}
+				if linkRoot, err := crossseed.StageMatch(seedDataDir(*home), tName, mfiles); err != nil {
+					log.Printf("[openface-seed] cross-seed symlink prep failed for %s: %v", it.RepoID, err)
+					continue
+				} else {
+					_ = crossseed.StagePadFilesFromTorrent(linkRoot, tBytes)
+				}
+			} else if err := prepareSeedLinkTree(seedDataDir(*home), tName, it.SourceDir, it.Files); err != nil {
 				log.Printf("[openface-seed] symlink prep failed for %s: %v", it.RepoID, err)
 				continue
 			}
@@ -688,8 +739,12 @@ func cmdSeedRun(args []string) error {
 			it.InfoHashV1 = v1
 			it.TorrentName = tName
 			active[ih] = it
+			srcLabel := it.SourceDir
+			if srcLabel == "" {
+				srcLabel = fmt.Sprintf("cross-seed (%d files)", len(it.FileMap))
+			}
 			log.Printf("[openface-seed] verifying & seeding %s (%s zero-copy from %s)",
-				it.RepoID, formatSeedBytes(it.SizeBytes), it.SourceDir)
+				it.RepoID, formatSeedBytes(it.SizeBytes), srcLabel)
 		}
 	}
 
@@ -701,7 +756,11 @@ func cmdSeedRun(args []string) error {
 		progress := eng.Progress()
 		verifiedNames := make(map[string]bool, len(progress))
 		verifiedHashes := make(map[string]bool, len(progress))
+		completedBytesByName := make(map[string]int64, len(progress))
 		for _, tp := range progress {
+			if tp.Name != "" {
+				completedBytesByName[tp.Name] = tp.BytesCompleted
+			}
 			if tp.Seeding {
 				if tp.Name != "" {
 					verifiedNames[tp.Name] = true
@@ -712,18 +771,30 @@ func cmdSeedRun(args []string) error {
 			}
 		}
 		var ready []string
+		var slices []catalog.SliceReport
 		for ih, it := range active {
-			if verifiedNames[it.TorrentName] ||
+			fullVerified := verifiedNames[it.TorrentName] ||
 				(it.InfoHashV1 != "" && verifiedHashes[strings.ToLower(it.InfoHashV1)]) ||
-				verifiedHashes[ih] {
+				verifiedHashes[ih]
+			if !it.Partial && fullVerified {
 				ready = append(ready, ih)
+			} else if len(it.CoveredSlices) > 0 && completedBytesByName[it.TorrentName] > 0 {
+				slices = append(slices, catalog.SliceReport{
+					InfoHash: ih,
+					SliceIDs: it.CoveredSlices,
+				})
 			}
 		}
-		if len(ready) == 0 {
+		if len(ready) == 0 && len(slices) == 0 {
 			return
 		}
 		sort.Strings(ready)
-		sig := strings.Join(ready, ",")
+		sort.Slice(slices, func(i, j int) bool { return slices[i].InfoHash < slices[j].InfoHash })
+		sigParts := append([]string{}, ready...)
+		for _, sl := range slices {
+			sigParts = append(sigParts, sl.InfoHash+":"+strings.Join(sl.SliceIDs, "+"))
+		}
+		sig := strings.Join(sigParts, ",")
 		if !force && sig == lastSentSig {
 			return
 		}
@@ -731,6 +802,7 @@ func cmdSeedRun(args []string) error {
 			"peer_id":    cfg.PeerID,
 			"region":     cfg.Region,
 			"infohashes": ready,
+			"slices":     slices,
 		}
 		body, _ := json.Marshal(payload)
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.CatalogAPI+"/api/v1/swarm/heartbeat", bytes.NewReader(body))

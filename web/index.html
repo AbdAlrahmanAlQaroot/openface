@@ -27,8 +27,8 @@
   <meta name="twitter:description" content="Censorship-resistant archival for open-source AI models and datasets. BitTorrent v2 swarms, HTTP WebSeeds, zero-copy HF cache seeding, and drop-in HF_ENDPOINT mirrors." />
   <meta name="twitter:image" content="https://openface.co/og-card.png?v=3" />
   <meta name="twitter:image:alt" content="OpenFace — The permanent archive for open-source AI." />
-  <script src="/theme-init.js?v=39"></script>
-  <link rel="stylesheet" href="/styles.css?v=39" />
+  <script src="/theme-init.js?v=40"></script>
+  <link rel="stylesheet" href="/styles.css?v=40" />
 </head>
 <body>
   <!-- Clean Top Navigation -->
@@ -160,22 +160,22 @@
           </div>
           <div class="card-grid-3">
             <div class="start-card">
-              <h3>Pull &amp; Verify Weights</h3>
-              <p class="muted">SHA-256 verified multi-source downloads via BitTorrent + HTTP WebSeeds.</p>
+              <h3>Pull Directly to HF Cache</h3>
+              <p class="muted">SHA-256 verified BitTorrent + WebSeed downloads straight into <code>~/.cache/huggingface/hub</code> — offline ready, zero proxy.</p>
               <div class="mini-code">
-                <code>openface pull Qwen/Qwen3-0.6B-FP8 --seed</code>
-                <button type="button" class="copy-btn" data-copy="openface pull Qwen/Qwen3-0.6B-FP8 --seed">Copy</button>
+                <code>openface pull --hf-cache Qwen/Qwen3-0.6B-FP8 --seed</code>
+                <button type="button" class="copy-btn" data-copy="openface pull --hf-cache Qwen/Qwen3-0.6B-FP8 --seed">Copy</button>
               </div>
               <button type="button" class="text-link" data-nav="node" data-role="cli">Install CLI →</button>
             </div>
             <div class="start-card">
-              <h3>Seed Spare Disk or HF Cache</h3>
-              <p class="muted">Auto-adopt endangered Tier-0 archives up to your disk cap, or seed existing HF weights with zero extra disk.</p>
+              <h3>Cross-Seed Existing Weights</h3>
+              <p class="muted">Share existing PirateFace, ModelScope, LM Studio, Ollama, ComfyUI, HF Cache, or NAS weights by SHA-256 with zero extra disk.</p>
               <div class="mini-code">
-                <code>openface seed-hf-cache --seed</code>
-                <button type="button" class="copy-btn" data-copy="openface seed-hf-cache --seed">Copy</button>
+                <code>openface cross-seed --auto --daemon</code>
+                <button type="button" class="copy-btn" data-copy="openface cross-seed --auto --daemon">Copy</button>
               </div>
-              <button type="button" class="text-link" data-nav="node" data-role="seeder">Configure Seeder →</button>
+              <button type="button" class="text-link" data-nav="node" data-role="cache">Cross-Seed Guide →</button>
             </div>
             <div class="start-card">
               <h3>Run an Independent Mirror</h3>
@@ -461,7 +461,7 @@
 
         <div class="role-tabs" id="node-role-tabs">
           <button type="button" class="role-tab active" data-role="seeder">Seed Spare Disk</button>
-          <button type="button" class="role-tab" data-role="cache">Seed HF Cache</button>
+          <button type="button" class="role-tab" data-role="cache">Cross-Seed Weights</button>
           <button type="button" class="role-tab" data-role="cli">Install CLI</button>
           <button type="button" class="role-tab" data-role="mirror">Run a Mirror</button>
           <button type="button" class="role-tab" data-role="worker">Witness Worker</button>
@@ -531,6 +531,6 @@
   </div>
 
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
-  <script src="/app.js?v=39"></script>
+  <script src="/app.js?v=40"></script>
 </body>
 </html>
