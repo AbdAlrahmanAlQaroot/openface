@@ -1154,6 +1154,8 @@ func cmdSeedHFCache(args []string) error {
 	signKey := fs.String("sign-key", "", "Optional Ed25519 witness key file when using --publish")
 	witnessID := fs.String("witness-id", "hf-cache-witness", "Witness ID when using --sign-key")
 	dryRun := fs.Bool("dry-run", false, "Only list discovered cached repos without hashing")
+	hashCacheDir := fs.String("hash-cache", "", "Directory of saved per-file hashes; files unchanged since an earlier run (same path, inode, size, mtime, ctime) are not read again (default <out>/hash-cache)")
+	noHashCache := fs.Bool("no-hash-cache", false, "Hash and verify everything from scratch: ignore the hash cache and recorded piece completion")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -1194,6 +1196,19 @@ func cmdSeedHFCache(args []string) error {
 		return err
 	}
 
+	var hashCache torrentpack.HashCache
+	if !*noHashCache {
+		dir := strings.TrimSpace(*hashCacheDir)
+		if dir == "" {
+			dir = filepath.Join(*outDir, "hash-cache")
+		}
+		hc, err := torrentpack.NewDirHashCache(dir)
+		if err != nil {
+			return fmt.Errorf("hash cache: %w", err)
+		}
+		hashCache = hc
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -1219,12 +1234,17 @@ func cmdSeedHFCache(args []string) error {
 		webSeeds = append(webSeeds, hf.ResolveBaseURL(s.RepoType, s.RepoID, s.Revision))
 
 		packRes, err := torrentpack.PackDirectory(s.SnapshotPath, torrentpack.PackOptions{
-			Name:     torrentpack.CanonicalRepoName(s.RepoID, s.Revision),
-			WebSeeds: webSeeds,
+			Name:      torrentpack.CanonicalRepoName(s.RepoID, s.Revision),
+			WebSeeds:  webSeeds,
+			HashCache: hashCache,
 		})
 		if err != nil {
 			fmt.Printf("  skipped (%v)\n", err)
 			continue
+		}
+		if packRes.ReusedFiles > 0 {
+			fmt.Printf("  reused saved hashes for %d/%d unchanged files (%.1f GB not re-read)\n",
+				packRes.ReusedFiles, len(packRes.Files), float64(packRes.ReusedBytes)/1e9)
 		}
 
 		// Defense Layer 1 (Offline): verify every HF LFS blob's SHA-256 matches its content-addressed blob filename.
@@ -1380,7 +1400,13 @@ func cmdSeedHFCache(args []string) error {
 			fmt.Printf("  [seed] skipped %s (stage error: %v)\n", item.snap.RepoID, err)
 			return false
 		}
-		t, err := eng.SeedExistingLocal(item.torrentBytes)
+		// Every staged file was (re)hashed by this run's pack, through the hash cache, so pieces
+		// verified by an earlier run are still valid; self-packed torrents need no check at all.
+		// --no-hash-cache is the from-scratch escape hatch: verify every piece again.
+		t, err := eng.SeedExistingLocalWith(item.torrentBytes, p2p.SeedLocalOptions{
+			TrustRecordedCompletion: !*noHashCache,
+			Prehashed:               item.prehashed && !*noHashCache,
+		})
 		if err != nil {
 			fmt.Printf("  [seed] skipped %s: %v\n", item.snap.RepoID, err)
 			return false
@@ -1545,6 +1571,9 @@ type cacheSeedCandidate struct {
 	fullMatch       bool
 	coveredSliceIDs []string
 	statusLabel     string
+	// prehashed: torrentBytes has the same infohash as this run's own pack of the snapshot,
+	// so its piece hashes were computed from exactly the staged files and need no re-check.
+	prehashed bool
 }
 
 type pendingCacheSnapshot struct {
@@ -1643,6 +1672,7 @@ func evaluateCachedSnapshot(
 		matchedBytes: packRes.TotalBytes,
 		matchedSwarm: false,
 		statusLabel:  "UNINDEXED LOCAL",
+		prehashed:    true,
 	}
 	if apiBase == "" {
 		return defaultCand, false, "", nil
@@ -1688,6 +1718,8 @@ func evaluateCachedSnapshot(
 			matchedSwarm: true,
 			fullMatch:    true,
 			statusLabel:  "SWARM MATCH (100% FULL)",
+			// Same infohash_v2 as our pack: identical info dictionary, identical piece hashes.
+			prehashed: true,
 		}, false, "", nil
 	}
 

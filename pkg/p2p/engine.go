@@ -17,8 +17,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
+	g "github.com/anacrolix/generics"
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
 	"github.com/anacrolix/torrent/storage"
@@ -64,7 +66,17 @@ type Engine struct {
 	client    *torrent.Client
 	dataDir   string
 	extraLnrs []io.Closer
+
+	// localCompletion records which pieces of locally staged torrents were verified, so a
+	// restart does not re-read them (see SeedLocalOptions). Opened on first use.
+	localCompletionMu  sync.Mutex
+	localCompletion    storage.PieceCompletion
+	localCompletionErr error
 }
+
+// localCompletionDirName is the directory under DataDir holding the persistent piece
+// completion database for SeedExistingLocalWith.
+const localCompletionDirName = ".openface-local-completion"
 
 // NewEngine starts a pure-Go BitTorrent + Mainline DHT + WebSeed engine.
 func NewEngine(cfg Config) (*Engine, error) {
@@ -181,6 +193,12 @@ func (e *Engine) Close() {
 	if e.client != nil {
 		e.client.Close()
 	}
+	e.localCompletionMu.Lock()
+	if e.localCompletion != nil {
+		_ = e.localCompletion.Close()
+		e.localCompletion = nil
+	}
+	e.localCompletionMu.Unlock()
 }
 
 // RepublishDHTRecord refreshes a pre-signed BEP-44 mutable DHT record through the
@@ -301,6 +319,29 @@ func (e *Engine) SeedArchiveSlice(torrentBytes []byte, magnetURI string, allowed
 // and verifies the local pieces in-place for immediate seeding without downloading or
 // overwriting any upstream cache files.
 func (e *Engine) SeedExistingLocal(torrentBytes []byte) (*torrent.Torrent, error) {
+	return e.SeedExistingLocalWith(torrentBytes, SeedLocalOptions{})
+}
+
+// SeedLocalOptions controls how much of a staged local torrent SeedExistingLocalWith re-reads
+// before seeding. The zero value verifies every piece, as SeedExistingLocal always has.
+type SeedLocalOptions struct {
+	// TrustRecordedCompletion keeps piece verification results in a database under DataDir
+	// and, on later runs, skips re-hashing the pieces it records as complete (their files must
+	// still exist with the right sizes). Set it only when the caller has re-established in
+	// this run that the staged files are the content those pieces were verified from, as
+	// seed-hf-cache does by re-packing every snapshot before seeding it.
+	TrustRecordedCompletion bool
+	// Prehashed marks every piece complete without reading any data. Set it only when the
+	// caller itself hashed exactly these staged files into this torrent's info dictionary
+	// (its own pack result has the same infohash), so a verify pass would only repeat those
+	// reads. Implies TrustRecordedCompletion.
+	Prehashed bool
+}
+
+// SeedExistingLocalWith is SeedExistingLocal with control over re-verification (see
+// SeedLocalOptions). It returns once every piece not already known to be complete has
+// been verified.
+func (e *Engine) SeedExistingLocalWith(torrentBytes []byte, opts SeedLocalOptions) (*torrent.Torrent, error) {
 	mi, err := metainfo.Load(bytes.NewReader(torrentBytes))
 	if err != nil {
 		return nil, fmt.Errorf("p2p: load metainfo: %w", err)
@@ -312,12 +353,31 @@ func (e *Engine) SeedExistingLocal(torrentBytes []byte) (*torrent.Torrent, error
 	// Use a dedicated read-preserving storage backend that safely follows our staged
 	// zero-copy symlinks into ~/.cache/huggingface/hub/blobs without touching permissions,
 	// mmap, or files inside the original HF cache directory.
-	spec.Storage = storage.NewFileOpts(storage.NewFileClientOpts{
+	fileOpts := storage.NewFileClientOpts{
 		ClientBaseDir:                 e.dataDir,
 		DisableMmap:                   true,
 		KeepFileModes:                 true,
 		FollowSymlinksOutOfTorrentDir: true,
-	})
+	}
+	trusted := false
+	if opts.TrustRecordedCompletion || opts.Prehashed {
+		// Without the database (another process holds it) this falls back to verifying
+		// everything, the default behaviour.
+		if pc, err := e.openLocalCompletion(); err == nil {
+			if opts.Prehashed {
+				if err := markAllPiecesComplete(pc, mi, spec); err != nil {
+					return nil, err
+				}
+			}
+			fileOpts.PieceCompletion = pc
+			// Completion must come from the database alone. With part files on (the
+			// default), anacrolix treats every file under its final name as complete without
+			// hashing it, and renames a file to .part when one of its pieces fails a check.
+			fileOpts.UsePartFiles = g.Some(false)
+			trusted = true
+		}
+	}
+	spec.Storage = storage.NewFileOpts(fileOpts)
 	t, _, err := e.client.AddTorrentSpec(spec)
 	if err != nil {
 		return nil, err
@@ -328,8 +388,85 @@ func (e *Engine) SeedExistingLocal(torrentBytes []byte) (*torrent.Torrent, error
 	for _, f := range t.Files() {
 		f.SetPriority(torrent.PiecePriorityNone)
 	}
-	t.VerifyData()
+	if !trusted {
+		t.VerifyData()
+		return t, nil
+	}
+	// Verify only what the database does not record as complete.
+	for i := 0; i < t.NumPieces(); i++ {
+		if t.PieceState(i).Complete {
+			continue
+		}
+		if err := t.Piece(i).VerifyData(); err != nil {
+			break // torrent closed
+		}
+	}
 	return t, nil
+}
+
+// openLocalCompletion opens the persistent piece completion database once per Engine.
+func (e *Engine) openLocalCompletion() (storage.PieceCompletion, error) {
+	e.localCompletionMu.Lock()
+	defer e.localCompletionMu.Unlock()
+	if e.localCompletionErr != nil {
+		return nil, e.localCompletionErr
+	}
+	if e.localCompletion == nil {
+		dir := filepath.Join(e.dataDir, localCompletionDirName)
+		// Private like the other OpenFace caches; NewBoltPieceCompletion would create it 0750.
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			e.localCompletionErr = fmt.Errorf("p2p: create local piece completion dir: %w", err)
+			return nil, e.localCompletionErr
+		}
+		pc, err := storage.NewBoltPieceCompletion(dir)
+		if err != nil {
+			e.localCompletionErr = fmt.Errorf("p2p: open local piece completion: %w", err)
+			return nil, e.localCompletionErr
+		}
+		e.localCompletion = pc
+	}
+	// Every caller gets the wrapper: torrent storage must never see the raw database.
+	return readOnlyDataCompletion{e.localCompletion}, nil
+}
+
+// readOnlyDataCompletion is how torrent storage sees the shared completion database.
+//
+// Persistent reports false, which in anacrolix/torrent only means "don't fsync the data files
+// when a piece completes": local seeding never writes those files. On Unix that flush is a
+// wasted fsync per verified piece; on Windows it opens each file for writing, which fails on
+// read-only data (a read-only bind mount, a shared model archive) and logs a warning per
+// piece. The state itself is still saved.
+//
+// Close is a no-op because the database is shared by every staged torrent; Engine.Close
+// closes it.
+type readOnlyDataCompletion struct {
+	storage.PieceCompletion
+}
+
+func (readOnlyDataCompletion) Persistent() bool { return false }
+
+func (readOnlyDataCompletion) Close() error { return nil }
+
+// markAllPiecesComplete records every piece of the torrent as complete in pc, under the
+// infohash anacrolix/torrent keys storage by (the v1 infohash when present).
+func markAllPiecesComplete(pc storage.PieceCompletion, mi *metainfo.MetaInfo, spec *torrent.TorrentSpec) error {
+	info, err := mi.UnmarshalInfo()
+	if err != nil {
+		return fmt.Errorf("p2p: unmarshal info: %w", err)
+	}
+	ih := spec.InfoHash
+	if ih.IsZero() {
+		if !spec.InfoHashV2.Ok {
+			return fmt.Errorf("p2p: torrent has no infohash")
+		}
+		ih = *spec.InfoHashV2.Value.ToShort()
+	}
+	for i := 0; i < info.NumPieces(); i++ {
+		if err := pc.Set(metainfo.PieceKey{InfoHash: ih, Index: i}, g.Some(true)); err != nil {
+			return fmt.Errorf("p2p: record piece %d complete: %w", i, err)
+		}
+	}
+	return nil
 }
 
 // DropArchive stops seeding/downloading an active torrent cleanly and releases its handles.

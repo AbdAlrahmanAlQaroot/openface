@@ -34,6 +34,10 @@ type FileSpec struct {
 	RelPath string // Forward-slash normalized relative path (e.g. "model-00001-of-00004.safetensors")
 	Size    int64
 	Open    func() (io.ReadCloser, error)
+	// CacheID optionally identifies the file's exact on-disk state (CollectDirectoryFiles sets
+	// it from the resolved path, inode, size, mtime and ctime). When it is set and
+	// PackOptions.HashCache is non-nil, the file's hashes are reused while it is unchanged.
+	CacheID string
 }
 
 // PackedFile holds verified cryptographic metadata for each packed file.
@@ -53,6 +57,10 @@ type PackOptions struct {
 	WebSeeds    []string
 	Comment     string
 	CreatedAt   time.Time
+	// HashCache, when set, reuses per-file hashes from earlier runs for files whose
+	// FileSpec.CacheID is unchanged, so re-packing an unchanged directory reads no file data.
+	// Cached results produce byte-identical torrents.
+	HashCache HashCache
 }
 
 // PackResult contains the complete .torrent file bytes, deterministic infohashes,
@@ -66,6 +74,9 @@ type PackResult struct {
 	MagnetURI    string
 	TorrentBytes []byte
 	Files        []PackedFile
+	// ReusedFiles and ReusedBytes count the files whose hashes came from PackOptions.HashCache.
+	ReusedFiles int
+	ReusedBytes int64
 }
 
 // PackDirectory walks dir, dereferences symlinks (supporting ~/.cache/huggingface/hub snapshots),
@@ -152,12 +163,17 @@ func collectDirectoryFilesVisited(dir string, visited map[string]bool) ([]FileSp
 		}
 
 		filePath := path
+		cacheID := ""
+		if realPath, err := filepath.EvalSymlinks(path); err == nil {
+			cacheID = fileCacheID(realPath, info)
+		}
 		specs = append(specs, FileSpec{
 			RelPath: norm,
 			Size:    info.Size(),
 			Open: func() (io.ReadCloser, error) {
 				return os.Open(filePath)
 			},
+			CacheID: cacheID,
 		})
 		return nil
 	})
@@ -206,20 +222,18 @@ func PackStream(specs []FileSpec, opts PackOptions) (*PackResult, error) {
 	var v1PiecesBuf []byte
 	packedFiles := make([]PackedFile, 0, len(sorted))
 	var actualTotal int64
+	var reusedFiles int
+	var reusedBytes int64
 
 	for i, s := range sorted {
 		hasLaterNonEmpty := i < lastNonEmptyIdx
-		rc, err := s.Open()
+		res, reused, err := hashFileSpec(s, pieceLen, hasLaterNonEmpty, opts.HashCache)
 		if err != nil {
-			return nil, fmt.Errorf("torrentpack: open %s: %w", s.RelPath, err)
+			return nil, err
 		}
-		res, hashErr := StreamHashFile(rc, pieceLen, hasLaterNonEmpty)
-		closeErr := rc.Close()
-		if hashErr != nil {
-			return nil, fmt.Errorf("torrentpack: hash %s: %w", s.RelPath, hashErr)
-		}
-		if closeErr != nil {
-			return nil, fmt.Errorf("torrentpack: close %s: %w", s.RelPath, closeErr)
+		if reused {
+			reusedFiles++
+			reusedBytes += res.SizeBytes
 		}
 
 		actualTotal += res.SizeBytes
@@ -328,6 +342,8 @@ func PackStream(specs []FileSpec, opts PackOptions) (*PackResult, error) {
 		MagnetURI:    magnet,
 		TorrentBytes: torrentBytes,
 		Files:        packedFiles,
+		ReusedFiles:  reusedFiles,
+		ReusedBytes:  reusedBytes,
 	}, nil
 }
 
