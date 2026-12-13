@@ -275,7 +275,8 @@ func TestTier0PreservationMultiWitnessAndNonDestructiveSeed(t *testing.T) {
 	}
 
 	// Publishing a verified subset for a multi-TB dataset (e.g. fineweb-2 [isl_Latn]) MUST prune
-	// the redundant unindexed parent placeholder and never re-duplicate it on SeedFromFile!
+	// the redundant unindexed parent placeholder and never re-duplicate it on SeedFromFile, while
+	// keeping fineweb-2 at Tier 1 (not promoting bulk pretraining shards to Tier 0).
 	subPack, err := torrentpack.PackStream([]torrentpack.FileSpec{
 		{
 			RelPath: "data/isl_Latn/train/000_00000.parquet",
@@ -302,8 +303,8 @@ func TestTier0PreservationMultiWitnessAndNonDestructiveSeed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpsertManifest fineweb-2 subset failed: %v", err)
 	}
-	if subEntry.Manifest.Tier != 0 {
-		t.Fatalf("expected fineweb-2 subset to inherit Tier 0 from parent target, got Tier %d", subEntry.Manifest.Tier)
+	if subEntry.Manifest.Tier != 1 {
+		t.Fatalf("expected fineweb-2 subset to stay Tier 1, got Tier %d", subEntry.Manifest.Tier)
 	}
 	// Re-running SeedFromFile must NOT re-insert the unindexed parent placeholder.
 	if _, err := store.SeedFromFile(seedPath); err != nil {
@@ -312,6 +313,38 @@ func TestTier0PreservationMultiWitnessAndNonDestructiveSeed(t *testing.T) {
 	fwResults := store.Search(QueryFilters{Query: "fineweb-2", Tier: -1})
 	if len(fwResults) != 1 || fwResults[0].Manifest.Subset != "isl_Latn" {
 		t.Fatalf("expected exactly 1 fineweb-2 entry (isl_Latn) with no duplicate parent placeholder, got %d entries", len(fwResults))
+	}
+
+	// Publishing a verified subset for a Tier-0 dataset (wikimedia/wikipedia) MUST still inherit Tier 0
+	// from its curated Tier-0 parent target and prune the parent placeholder.
+	wikiPack, err := torrentpack.PackStream([]torrentpack.FileSpec{
+		{
+			RelPath: "20231101.en/train-00000.parquet",
+			Size:    24,
+			Open:    func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("W"), 24))), nil },
+		},
+	}, torrentpack.PackOptions{Name: "wikimedia--wikipedia--en@rev1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wikiEntry, err := store.UpsertManifest(manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "wikimedia/wikipedia",
+		RepoType:       "dataset",
+		Revision:       "rev1",
+		Subset:         "en",
+		Tier:           1,
+		TotalSizeBytes: wikiPack.TotalBytes,
+		PieceLength:    wikiPack.PieceLength,
+		InfoHashV1:     wikiPack.InfoHashV1,
+		InfoHashV2:     wikiPack.InfoHashV2,
+		MagnetURI:      wikiPack.MagnetURI,
+	}, wikiPack.TorrentBytes)
+	if err != nil {
+		t.Fatalf("UpsertManifest wikipedia subset failed: %v", err)
+	}
+	if wikiEntry.Manifest.Tier != 0 {
+		t.Fatalf("expected Tier-0 wikipedia subset to inherit Tier 0 from parent target, got Tier %d", wikiEntry.Manifest.Tier)
 	}
 }
 

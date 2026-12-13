@@ -433,7 +433,7 @@
     "repo_type": "dataset",
     "revision": "main",
     "license": "ODC-BY-1.0",
-    "tier": 0,
+    "tier": 1,
     "tags": ["pretraining", "multilingual", "parquet", "5b-docs", "foundational"],
     "summary": "Multilingual open pretraining corpus spanning 1,000+ languages and 5B+ curated documents (supports v0.2 language subsets & slice seeding).",
     "total_size_bytes": 20400000000000,
