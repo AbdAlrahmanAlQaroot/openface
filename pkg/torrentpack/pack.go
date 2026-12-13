@@ -100,9 +100,53 @@ func CollectDirectoryFiles(dir string) ([]FileSpec, error) {
 		return nil, err
 	}
 	sort.Slice(specs, func(i, j int) bool {
-		return specs[i].RelPath < specs[j].RelPath
+		return CompareCanonicalPaths(specs[i].RelPath, specs[j].RelPath) < 0
 	})
 	return specs, nil
+}
+
+// CompareCanonicalPaths compares two forward-slash-separated relative paths
+// component-by-component in raw UTF-8 byte order. This matches the depth-first
+// traversal order of a BEP-52 bencoded v2 "file tree" so hybrid v1 "files" and
+// v2 "file tree" entries always appear in identical order even when one
+// directory name is a prefix of another (e.g. "20231101.be/..." vs
+// "20231101.be-x-old/...").
+func CompareCanonicalPaths(a, b string) int {
+	for {
+		ia := strings.IndexByte(a, '/')
+		ib := strings.IndexByte(b, '/')
+
+		var segA, restA string
+		if ia >= 0 {
+			segA, restA = a[:ia], a[ia+1:]
+		} else {
+			segA = a
+		}
+
+		var segB, restB string
+		if ib >= 0 {
+			segB, restB = b[:ib], b[ib+1:]
+		} else {
+			segB = b
+		}
+
+		if segA != segB {
+			if segA < segB {
+				return -1
+			}
+			return 1
+		}
+		if ia < 0 && ib < 0 {
+			return 0
+		}
+		if ia < 0 {
+			return -1
+		}
+		if ib < 0 {
+			return 1
+		}
+		a, b = restA, restB
+	}
 }
 
 func collectDirectoryFilesVisited(dir string, visited map[string]bool) ([]FileSpec, error) {
@@ -196,7 +240,7 @@ func PackStream(specs []FileSpec, opts PackOptions) (*PackResult, error) {
 		sorted[i].RelPath = strings.TrimPrefix(filepath.ToSlash(sorted[i].RelPath), "/")
 	}
 	sort.Slice(sorted, func(i, j int) bool {
-		return sorted[i].RelPath < sorted[j].RelPath
+		return CompareCanonicalPaths(sorted[i].RelPath, sorted[j].RelPath) < 0
 	})
 
 	var totalBytes int64

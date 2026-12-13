@@ -33,7 +33,7 @@ Non-deterministic fields (`creation date`, `created by`, `comment`, `announce`, 
    Symlinks inside snapshots (such as Hugging Face's `~/.cache/huggingface/hub/models--*/snapshots/<rev>/` symlinks pointing to `../../blobs/<sha256>`) MUST be dereferenced to their target regular files before packing.
 4. **Canonical Path Normalization & Sorting:**
    - Paths use forward slashes (`/`) only, relative to the snapshot root, UTF-8 encoded, no leading `./` or `/`.
-   - Files are sorted strictly lexicographically by raw UTF-8 byte order of their normalized path.
+   - Files are sorted strictly lexicographically **per path component** (splitting on `/`, comparing each segment by raw UTF-8 byte order). This guarantees that the v1 `info.files` list matches the exact depth-first traversal order of the BEP-52 bencoded v2 `info["file tree"]` (e.g., `20231101.be/...` precedes `20231101.be-x-old/...`).
    - Empty directories are ignored.
 
 ---
