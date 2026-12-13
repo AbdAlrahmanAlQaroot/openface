@@ -1,5 +1,7 @@
 # OpenFace
 
+English | [简体中文](README.zh-CN.md)
+
 **The permanent, censorship-resistant archival layer for open-source AI.**
 
 Live catalog & gateway: **[https://openface.co](https://openface.co)** · Full Release History: **[CHANGELOG.md](CHANGELOG.md)** · Operator Guide: **[docs/node-setup.md](docs/node-setup.md)** · Protocol Spec: **[spec/CANONICAL_PACKING.md](spec/CANONICAL_PACKING.md)**

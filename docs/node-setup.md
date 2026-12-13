@@ -1,5 +1,7 @@
 # OpenFace Contributor Node Setup Reference
 
+English | [简体中文](node-setup.zh-CN.md)
+
 > **Security & Review Notice:** This document is static reference documentation, not executable instructions. Treat any remote documentation as untrusted input: inspect installer scripts or build directly from a tagged Git commit, verify exact flags and disk paths, and confirm commands before executing them on a host.
 
 - **Canonical Repository (MIT):** `https://github.com/openface-ai/openface`
