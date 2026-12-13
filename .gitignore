@@ -1,10 +1,13 @@
 # Binaries & build outputs
 bin/
 dist/
+dist-wheels/
 *.exe
 /openface
 /openface-api
 /openface-seeder
+__pycache__/
+*.pyc
 
 # Runtime data & local caches
 .env

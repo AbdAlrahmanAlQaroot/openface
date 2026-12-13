@@ -485,8 +485,8 @@ func (s *Server) lookupEntry(ctx context.Context, repoType, repoID string) (*cat
 	if gotType == "" {
 		gotType = "model"
 	}
-	if !strings.EqualFold(strings.Trim(e.Manifest.RepoID, "/"), strings.Trim(repoID, "/")) || gotType != strings.ToLower(repoType) {
-		log.Printf("[hfproxy] SECURITY: rejected substituted manifest for %s:%s (gateway returned %s:%s)", repoType, repoID, gotType, e.Manifest.RepoID)
+	if !strings.EqualFold(strings.Trim(e.Manifest.RepoID, "/"), strings.Trim(repoID, "/")) || gotType != strings.ToLower(repoType) || strings.TrimSpace(e.Manifest.Subset) != "" {
+		log.Printf("[hfproxy] SECURITY: rejected substituted or partial-subset manifest for %s:%s (gateway returned %s:%s subset=%q)", repoType, repoID, gotType, e.Manifest.RepoID, e.Manifest.Subset)
 		return nil, false
 	}
 	if !s.AllowUnverified {

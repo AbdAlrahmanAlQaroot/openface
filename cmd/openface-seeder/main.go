@@ -21,7 +21,7 @@ import (
 	"github.com/openface-ai/openface/pkg/updater"
 )
 
-const version = "0.3.7"
+const version = "0.4.0"
 
 func main() {
 	api := flag.String("api", envOr("OPENFACE_API", "https://openface.co"), "OpenFace catalog API URL")
@@ -43,6 +43,7 @@ func main() {
 	endangeredSeeders := flag.Int("rebalance-endangered-seeders", envIntOr("REBALANCE_ENDANGERED_SEEDERS", seeder.DefaultEndangeredThreshold), "Tier-0 seeder count threshold triggering rescue rebalancing")
 	minHoldStr := flag.String("rebalance-min-hold", envOr("REBALANCE_MIN_HOLD", "30m"), "Minimum duration to hold an adopted repo before eligible for rebalance swap")
 	pollSec := flag.Int("poll-seconds", 300, "Swarm rebalance & heartbeat interval in seconds")
+	metricsAddr := flag.String("metrics-addr", envOr("OPENFACE_METRICS_ADDR", ""), "Optional local HTTP status & Prometheus metrics listen addr (e.g. 127.0.0.1:9090; empty = disabled)")
 	dryRun := flag.Bool("dry-run", false, "Log planned adoptions without writing files or sending heartbeats")
 	once := flag.Bool("once", false, "Run a single sync cycle and exit")
 	showVersion := flag.Bool("version", false, "Print version info and exit")
@@ -114,6 +115,7 @@ func main() {
 		OverReplicatedThreshold: *overSeeders,
 		EndangeredThreshold:     *endangeredSeeders,
 		MinHoldDuration:         minHold,
+		MetricsAddr:             strings.TrimSpace(*metricsAddr),
 		DryRun:                  *dryRun,
 	})
 	if err != nil {

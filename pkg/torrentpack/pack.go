@@ -488,6 +488,12 @@ func insertFileTree(root map[string]any, pathParts []string, length int64, piece
 	}
 }
 
+// ShouldExcludePath reports whether a repo-relative slash path is excluded by OpenFace's
+// canonical packing rules (VCS/cache metadata, OS junk, and transient temp/lock files).
+func ShouldExcludePath(normPath string) bool {
+	return shouldExcludePath(normPath)
+}
+
 func shouldExcludePath(normPath string) bool {
 	if normPath == ".git" || strings.HasPrefix(normPath, ".git/") ||
 		normPath == ".huggingface" || strings.HasPrefix(normPath, ".huggingface/") ||

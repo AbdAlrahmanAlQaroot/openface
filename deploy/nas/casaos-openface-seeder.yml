@@ -1,0 +1,75 @@
+name: openface-seeder
+services:
+  openface-seeder:
+    image: ghcr.io/openface-ai/openface-seeder:latest
+    container_name: openface-seeder
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      OPENFACE_API: "https://openface.co"
+      STORAGE_BUDGET: "500GB"
+      STRATEGY: "endangered-first"
+      MAX_UPLOAD_RATE: "25MB"
+      OPENFACE_REGION: "casaos"
+      OPENFACE_METRICS_ADDR: ":9090"
+    ports:
+      - target: 6881
+        published: "6881"
+        protocol: tcp
+      - target: 6881
+        published: "6881"
+        protocol: udp
+      - target: 9090
+        published: "9090"
+        protocol: tcp
+    volumes:
+      - type: bind
+        source: /DATA/AppData/openface-seeder
+        target: /data
+    x-casaos:
+      envs:
+        - container: STORAGE_BUDGET
+          description:
+            en_us: "Maximum storage pledged to preserve open-source AI (e.g. 100GB, 500GB, 2TB)"
+        - container: MAX_UPLOAD_RATE
+          description:
+            en_us: "Optional polite upload bandwidth cap per second (e.g. 10MB, 25MB, 0=unlimited)"
+        - container: STRATEGY
+          description:
+            en_us: "endangered-first (recommended) or tier0-only"
+      ports:
+        - container: "6881"
+          description:
+            en_us: "BitTorrent P2P & Mainline DHT port"
+        - container: "9090"
+          description:
+            en_us: "Local OpenFace seeder status dashboard & Prometheus metrics"
+      volumes:
+        - container: /data
+          description:
+            en_us: "Persistent directory for verified archives and local transfer stats"
+x-casaos:
+  architectures:
+    - amd64
+    - arm64
+  main: openface-seeder
+  author: OpenFace Maintainers
+  category: Backup
+  description:
+    en_us: "Self-healing community BitTorrent v2 seeder preserving endangered open-source AI models and datasets up to your strict STORAGE_BUDGET cap."
+  developer: openface-ai
+  homepage: https://openface.co
+  icon: https://openface.co/logo.png
+  index: /
+  port_map: "9090"
+  scheme: http
+  tagline:
+    en_us: "Preserve open-source AI with spare NAS storage"
+  tips:
+    before_install:
+      en_us: "The container runs non-root as UID 10001. Ensure /DATA/AppData/openface-seeder is writable by UID 10001 (chown -R 10001:10001 /DATA/AppData/openface-seeder) before starting."
+  title:
+    en_us: OpenFace Seeder

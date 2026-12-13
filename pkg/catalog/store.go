@@ -34,7 +34,37 @@ const (
 	HealthEndangered HealthStatus = "endangered" // 0-2 active seeders
 	HealthVulnerable HealthStatus = "vulnerable" // 3-9 active seeders
 	HealthImmortal   HealthStatus = "immortal"   // 10+ active seeders
+
+	UpstreamAlive    = "alive"
+	UpstreamDeleted  = "deleted"
+	UpstreamGated    = "gated"
+	UpstreamModified = "modified"
+
+	// Canary hysteresis thresholds prevent transient upstream blips from triggering RESCUED status.
+	CanaryMinConfirmations = 3
+	CanaryMinConfirmSpan   = 6 * time.Hour
 )
+
+// IsRescuedUpstream reports whether an archived repository has been confirmed deleted or gated upstream.
+func IsRescuedUpstream(status string) bool {
+	s := strings.ToLower(strings.TrimSpace(status))
+	return s == UpstreamDeleted || s == UpstreamGated
+}
+
+func sanitizeUpstreamStatus(status string) string {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case UpstreamAlive:
+		return UpstreamAlive
+	case UpstreamDeleted:
+		return UpstreamDeleted
+	case UpstreamGated:
+		return UpstreamGated
+	case UpstreamModified:
+		return UpstreamModified
+	default:
+		return ""
+	}
+}
 
 // ClassifyHealth maps an active seeder count to an OpenFace survival band.
 func ClassifyHealth(seeders int) HealthStatus {
@@ -48,26 +78,46 @@ func ClassifyHealth(seeders int) HealthStatus {
 	}
 }
 
+// SubsetSummary describes one indexed partition/subset of a multi-subset repository
+// for the single-repo Dataset Subset Switcher API response.
+type SubsetSummary struct {
+	Subset         string       `json:"subset"`
+	SizeBytes      int64        `json:"size_bytes"`
+	SeederCount    int          `json:"seeder_count"`
+	Health         HealthStatus `json:"health"`
+	HasTorrentBlob bool         `json:"has_torrent_blob"`
+	InfoHashV2     string       `json:"infohash_v2,omitempty"`
+	PartIndex      int          `json:"part_index,omitempty"`
+	PartTotal      int          `json:"part_total,omitempty"`
+}
+
 // Entry combines an immutable OpenFace Manifest with live swarm health telemetry.
 type Entry struct {
-	Manifest         manifest.Manifest `json:"manifest"`
-	SeederCount      int               `json:"seeder_count"`
-	SyncingCount     int               `json:"syncing_count,omitempty"`
-	TrackerSeeders   int               `json:"tracker_seeders,omitempty"`
-	TrackerLeechers  int               `json:"tracker_leechers,omitempty"`
-	TrackerScrapedAt time.Time         `json:"tracker_scraped_at,omitempty"`
-	Health           HealthStatus      `json:"health"`
-	VerifiedWitness  int               `json:"verified_witnesses"`
-	VerifiedOrg      bool              `json:"verified_org"`
-	HasPickleFiles   bool              `json:"has_pickle_files,omitempty"`
-	HasPythonCode    bool              `json:"has_python_code,omitempty"`
-	PythonFiles      []string          `json:"python_files,omitempty"`
-	FileCount        int               `json:"file_count,omitempty"`
-	SubsetCount      int               `json:"subset_count,omitempty"`
-	HasTorrentBlob   bool              `json:"has_torrent_blob"`
-	SliceHealth      *SliceHealth      `json:"slice_health,omitempty"`
-	DHTRecord        *dhtkeep.Record   `json:"dht_record,omitempty"`
-	UpdatedAt        time.Time         `json:"updated_at"`
+	Manifest            manifest.Manifest `json:"manifest"`
+	SeederCount         int               `json:"seeder_count"`
+	SyncingCount        int               `json:"syncing_count,omitempty"`
+	TrackerSeeders      int               `json:"tracker_seeders,omitempty"`
+	TrackerLeechers     int               `json:"tracker_leechers,omitempty"`
+	TrackerScrapedAt    time.Time         `json:"tracker_scraped_at,omitzero"`
+	Health              HealthStatus      `json:"health"`
+	VerifiedWitness     int               `json:"verified_witnesses"`
+	VerifiedOrg         bool              `json:"verified_org"`
+	HasPickleFiles      bool              `json:"has_pickle_files,omitempty"`
+	HasPythonCode       bool              `json:"has_python_code,omitempty"`
+	PythonFiles         []string          `json:"python_files,omitempty"`
+	FileCount           int               `json:"file_count,omitempty"`
+	SubsetCount         int               `json:"subset_count,omitempty"`
+	Subsets             []SubsetSummary   `json:"subsets,omitempty"`
+	HasTorrentBlob      bool              `json:"has_torrent_blob"`
+	SliceHealth         *SliceHealth    `json:"slice_health,omitempty"`
+	DHTRecord           *dhtkeep.Record `json:"dht_record,omitempty"`
+	UpstreamStatus      string          `json:"upstream_status,omitempty"`
+	UpstreamCheckedAt   time.Time       `json:"upstream_checked_at,omitzero"`
+	UpstreamLatestRev   string          `json:"upstream_latest_rev,omitempty"`
+	UpstreamFailStreak  int             `json:"upstream_fail_streak,omitempty"`
+	UpstreamFirstFailAt time.Time       `json:"upstream_first_fail_at,omitzero"`
+	UpstreamPendingKind string          `json:"upstream_pending_kind,omitempty"`
+	UpdatedAt           time.Time       `json:"updated_at"`
 }
 
 // TrackerCounts holds aggregated live BitTorrent tracker counts for one infohash_v1.
@@ -102,12 +152,15 @@ type Stats struct {
 	EndangeredCount     int   `json:"endangered_count"`
 	VulnerableCount     int   `json:"vulnerable_count"`
 	ImmortalCount       int   `json:"immortal_count"`
-	ActiveSeedNodes     int   `json:"active_seed_nodes"`
-	MaxSwarmSeeders     int   `json:"max_swarm_seeders"`
-	ActiveSwarmSeeders  int   `json:"active_swarm_seeders"`
-	ActiveSwarmLeechers int   `json:"active_swarm_leechers"`
-	QueuedJobs          int   `json:"queued_jobs"`
-	Tier0CoveragePct    int   `json:"tier0_coverage_pct"`
+	RescuedCount         int   `json:"rescued_count"`
+	ActiveSeedNodes      int   `json:"active_seed_nodes"`
+	ActiveSyncingNodes   int   `json:"active_syncing_nodes"`
+	MaxSwarmSeeders      int   `json:"max_swarm_seeders"`
+	ActiveSwarmSeeders   int   `json:"active_swarm_seeders"`
+	ActiveSwarmLeechers  int   `json:"active_swarm_leechers"`
+	VerifiedWitnessCount int   `json:"verified_witness_count"`
+	QueuedJobs           int   `json:"queued_jobs"`
+	Tier0CoveragePct     int   `json:"tier0_coverage_pct"`
 }
 
 // QueryFilters controls catalog search, filtering, sorting, and server-side pagination.
@@ -536,6 +589,14 @@ func (s *Store) UpsertManifest(m manifest.Manifest, torrentBytes []byte) (*Entry
 		recCopy := *existing.DHTRecord
 		entry.DHTRecord = &recCopy
 	}
+	if exists && strings.EqualFold(existing.Manifest.Revision, m.Revision) {
+		entry.UpstreamStatus = existing.UpstreamStatus
+		entry.UpstreamCheckedAt = existing.UpstreamCheckedAt
+		entry.UpstreamLatestRev = existing.UpstreamLatestRev
+		entry.UpstreamFailStreak = existing.UpstreamFailStreak
+		entry.UpstreamFirstFailAt = existing.UpstreamFirstFailAt
+		entry.UpstreamPendingKind = existing.UpstreamPendingKind
+	}
 	s.recomputeEntryHealthLocked(entry, now)
 	s.entries[k] = entry
 	if replacedOldHash != "" {
@@ -546,6 +607,162 @@ func (s *Store) UpsertManifest(m manifest.Manifest, torrentBytes []byte) (*Entry
 		return nil, err
 	}
 	return cloneEntry(entry), nil
+}
+
+// Sentinel errors for strict append-only multi-witness co-signing.
+var (
+	ErrCoSignNotFound     = errors.New("catalog: co-sign target entry not found")
+	ErrCoSignUnauthorized = errors.New("catalog: witness key is not authorized for co-signing")
+	ErrCoSignInvalid      = errors.New("catalog: invalid co-sign attestation")
+)
+
+// CoSignEntry strictly appends a verified v2 Ed25519 attestation from an allowlisted independent
+// witness key onto an existing verified catalog entry without modifying Files, Summary, Tier,
+// InfoHashV2, or any existing witness attestation.
+// All expensive cryptographic hashing and Ed25519 verification happens lock-free so unauthenticated
+// spam can never stall the global catalog write lock.
+// Returns (entry, added, err); added=false with err=nil signals an idempotent duplicate key.
+func (s *Store) CoSignEntry(repoType, repoID, subset, expectedInfoHashV2 string, att manifest.Attestation, allowedKeys map[string]bool) (*Entry, bool, error) {
+	pk, ok := manifest.ParseCanonicalEd25519PublicKey(att.PublicKeyHex)
+	if !ok {
+		return nil, false, fmt.Errorf("%w: invalid or small-order Ed25519 public key", ErrCoSignInvalid)
+	}
+	pkHex := hex.EncodeToString(pk[:])
+
+	// 1. Check allowlist BEFORE acquiring any lock or performing cryptographic work.
+	if len(allowedKeys) == 0 {
+		return nil, false, ErrCoSignUnauthorized
+	}
+	authorized := false
+	for k, allow := range allowedKeys {
+		if !allow {
+			continue
+		}
+		if apk, valid := manifest.ParseCanonicalEd25519PublicKey(k); valid && apk == pk {
+			authorized = true
+			break
+		}
+	}
+	if !authorized {
+		return nil, false, ErrCoSignUnauthorized
+	}
+
+	att.WitnessID = strings.TrimSpace(att.WitnessID)
+	if att.WitnessID == "" || len(att.WitnessID) > 128 || strings.ContainsAny(att.WitnessID, "\r\n\x00") {
+		return nil, false, fmt.Errorf("%w: witness_id must be 1..128 safe characters", ErrCoSignInvalid)
+	}
+	sigV1Hex := strings.ToLower(strings.TrimSpace(att.SignatureHex))
+	sigV2Hex := strings.ToLower(strings.TrimSpace(att.SignatureV2Hex))
+	if len(sigV1Hex) != 128 || len(sigV2Hex) != 128 {
+		return nil, false, fmt.Errorf("%w: canonical 128-char hex signature_hex and signature_v2_hex are required", ErrCoSignInvalid)
+	}
+	sigV1Raw, err1 := hex.DecodeString(sigV1Hex)
+	sigV2Raw, err2 := hex.DecodeString(sigV2Hex)
+	if err1 != nil || err2 != nil || len(sigV1Raw) != 64 || len(sigV2Raw) != 64 ||
+		!manifest.ValidateEd25519PublicKey(sigV1Raw[:32]) || !manifest.ValidateEd25519PublicKey(sigV2Raw[:32]) {
+		return nil, false, fmt.Errorf("%w: malformed or non-canonical Ed25519 signature", ErrCoSignInvalid)
+	}
+	if att.SignedAt.IsZero() {
+		return nil, false, fmt.Errorf("%w: signed_at is required", ErrCoSignInvalid)
+	}
+	att.PublicKeyHex = pkHex
+	att.SignatureHex = sigV1Hex
+	att.SignatureV2Hex = sigV2Hex
+	att.SignedAt = att.SignedAt.UTC().Truncate(time.Second)
+
+	k := entrySubsetKey(repoType, repoID, subset)
+	wantHash := strings.TrimSpace(expectedInfoHashV2)
+
+	// 2. Snapshot immutable manifest under brief RLock and short-circuit idempotent duplicates.
+	s.mu.RLock()
+	e, exists := s.entries[k]
+	if !exists || !e.HasTorrentBlob {
+		s.mu.RUnlock()
+		return nil, false, ErrCoSignNotFound
+	}
+	if wantHash != "" && !strings.EqualFold(e.Manifest.InfoHashV2, wantHash) {
+		storedHash := e.Manifest.InfoHashV2
+		s.mu.RUnlock()
+		return nil, false, fmt.Errorf("%w: infohash_v2 mismatch (got=%s stored=%s)", ErrCoSignInvalid, wantHash, storedHash)
+	}
+	for _, existing := range e.Manifest.Attestations {
+		epk, valid := manifest.ParseCanonicalEd25519PublicKey(existing.PublicKeyHex)
+		if valid && epk == pk && strings.TrimSpace(existing.SignatureV2Hex) != "" {
+			cp := cloneEntry(e)
+			s.mu.RUnlock()
+			return cp, false, nil
+		}
+	}
+	snapHash := e.Manifest.InfoHashV2
+	manifestCopy := e.Manifest
+	manifestCopy.Attestations = nil
+	s.mu.RUnlock()
+
+	// 3. Compute CanonicalDigest and verify both v1 + v2 Ed25519 signatures completely lock-free.
+	digest, err := manifestCopy.CanonicalDigest()
+	if err != nil {
+		return nil, false, fmt.Errorf("%w: %v", ErrCoSignInvalid, err)
+	}
+	if !manifest.VerifyAttestationWithDigest(att, digest) {
+		return nil, false, fmt.Errorf("%w: Ed25519 v2 signature verification failed", ErrCoSignInvalid)
+	}
+
+	// 4. Acquire write lock only to commit copy-on-write attestation slice + atomic persistence.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	e, exists = s.entries[k]
+	if !exists || !e.HasTorrentBlob {
+		return nil, false, ErrCoSignNotFound
+	}
+	if !strings.EqualFold(e.Manifest.InfoHashV2, snapHash) {
+		return nil, false, fmt.Errorf("%w: target manifest changed during verification; retry", ErrCoSignInvalid)
+	}
+
+	prevAtts := e.Manifest.Attestations
+	prevCount := e.VerifiedWitness
+	prevUpdated := e.UpdatedAt
+
+	for i, existing := range prevAtts {
+		epk, valid := manifest.ParseCanonicalEd25519PublicKey(existing.PublicKeyHex)
+		if !valid || epk != pk {
+			continue
+		}
+		if strings.TrimSpace(existing.SignatureV2Hex) == "" {
+			// Copy-on-write upgrade from legacy v1 to v2 so concurrent JSON readers never race.
+			nextAtts := append([]manifest.Attestation(nil), prevAtts...)
+			nextAtts[i] = att
+			e.Manifest.Attestations = nextAtts
+			e.VerifiedWitness = e.Manifest.VerifiedWitnessCount()
+			e.UpdatedAt = time.Now().UTC().Truncate(time.Second)
+			if err := s.saveLocked(); err != nil {
+				e.Manifest.Attestations = prevAtts
+				e.VerifiedWitness = prevCount
+				e.UpdatedAt = prevUpdated
+				return nil, false, err
+			}
+			return cloneEntry(e), true, nil
+		}
+		return cloneEntry(e), false, nil
+	}
+
+	if len(prevAtts) >= manifest.MaxAttestations {
+		return nil, false, fmt.Errorf("%w: maximum attestations (%d) reached", ErrCoSignInvalid, manifest.MaxAttestations)
+	}
+
+	nextAtts := make([]manifest.Attestation, len(prevAtts)+1)
+	copy(nextAtts, prevAtts)
+	nextAtts[len(prevAtts)] = att
+	e.Manifest.Attestations = nextAtts
+	e.VerifiedWitness = e.Manifest.VerifiedWitnessCount()
+	e.UpdatedAt = time.Now().UTC().Truncate(time.Second)
+	if err := s.saveLocked(); err != nil {
+		e.Manifest.Attestations = prevAtts
+		e.VerifiedWitness = prevCount
+		e.UpdatedAt = prevUpdated
+		return nil, false, err
+	}
+	return cloneEntry(e), true, nil
 }
 
 // DHTRecordUpdate identifies a verified catalog target and its pre-signed BEP-44 record.
@@ -681,6 +898,73 @@ func (s *Store) GetSubset(repoType, repoID, subset string) (*Entry, bool) {
 		return nil, false
 	}
 	return cloneEntry(e), true
+}
+
+// GetSubsetWithSubsets atomically fetches a catalog entry plus any sibling subset summaries under
+// a single RLock. Exact subset matching is preserved unless fallbackFirst is explicitly true
+// (used only by the Web UI ?default_subset=1 route so CLI/proxy callers never silently resolve
+// an unsubsetted request to a single partition).
+func (s *Store) GetSubsetWithSubsets(repoType, repoID, subset string, fallbackFirst bool) (*Entry, []SubsetSummary, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	subsets := s.listRepoSubsetsLocked(repoType, repoID)
+	e, ok := s.entries[entrySubsetKey(repoType, repoID, subset)]
+	if !ok && subset == "" && fallbackFirst && len(subsets) > 0 {
+		e, ok = s.entries[entrySubsetKey(repoType, repoID, subsets[0].Subset)]
+	}
+	if !ok {
+		return nil, subsets, false
+	}
+	cp := cloneEntry(e)
+	if len(subsets) > 1 {
+		cp.SubsetCount = len(subsets)
+		cp.Subsets = subsets
+	}
+	return cp, subsets, true
+}
+
+// ListRepoSubsets returns all catalog partitions/subsets sharing (repoType, repoID),
+// sorted deterministically by subset label so single-repo pages can render a 1-click switcher.
+func (s *Store) ListRepoSubsets(repoType, repoID string) []SubsetSummary {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.listRepoSubsetsLocked(repoType, repoID)
+}
+
+func (s *Store) listRepoSubsetsLocked(repoType, repoID string) []SubsetSummary {
+	wantType := strings.ToLower(strings.TrimSpace(repoType))
+	if wantType == "" {
+		wantType = "model"
+	}
+	wantRepo := strings.ToLower(strings.Trim(strings.TrimSpace(repoID), "/"))
+	var out []SubsetSummary
+	for _, e := range s.entries {
+		rt := strings.ToLower(strings.TrimSpace(e.Manifest.RepoType))
+		if rt == "" {
+			rt = "model"
+		}
+		if rt != wantType || strings.ToLower(strings.Trim(e.Manifest.RepoID, "/")) != wantRepo {
+			continue
+		}
+		out = append(out, SubsetSummary{
+			Subset:         e.Manifest.Subset,
+			SizeBytes:      e.Manifest.TotalSizeBytes,
+			SeederCount:    e.SeederCount,
+			Health:         e.Health,
+			HasTorrentBlob: e.HasTorrentBlob,
+			InfoHashV2:     e.Manifest.InfoHashV2,
+			PartIndex:      e.Manifest.PartIndex,
+			PartTotal:      e.Manifest.PartTotal,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].HasTorrentBlob != out[j].HasTorrentBlob {
+			return out[i].HasTorrentBlob
+		}
+		return strings.ToLower(out[i].Subset) < strings.ToLower(out[j].Subset)
+	})
+	return out
 }
 
 // HasVerifiedRepo returns true if the catalog currently lists at least one verified entry
@@ -933,8 +1217,14 @@ func (s *Store) SearchPaginated(f QueryFilters) SearchPage {
 		if f.OfficialOnly && !IsOfficialOrg(e.Manifest.RepoID) {
 			continue
 		}
-		if f.Health != "" && !strings.EqualFold(string(e.Health), f.Health) {
-			continue
+		if f.Health != "" {
+			if strings.EqualFold(f.Health, "rescued") {
+				if !e.HasTorrentBlob || !IsRescuedUpstream(e.UpstreamStatus) {
+					continue
+				}
+			} else if !strings.EqualFold(string(e.Health), f.Health) {
+				continue
+			}
 		}
 		if f.Tier >= 0 && e.Manifest.Tier != f.Tier {
 			continue
@@ -1032,12 +1322,18 @@ func (s *Store) SearchPaginated(f QueryFilters) SearchPage {
 			return strings.ToLower(matched[i].entry.Manifest.Subset) < strings.ToLower(matched[j].entry.Manifest.Subset)
 		})
 	default:
-		// Default "endangered": Verified archives first, then Tier-0, then lowest bottleneck replication,
-		// then lowest slice coverage percentage so volunteers rescue endangered slices first.
+		// Default "endangered": Verified archives first, then confirmed upstream-deleted/gated
+		// RESCUED archives still below Immortal (<10 seeders), then Tier-0, then lowest
+		// bottleneck replication, then lowest slice coverage percentage.
 		sort.Slice(matched, func(i, j int) bool {
 			a, b := matched[i].entry, matched[j].entry
 			if a.HasTorrentBlob != b.HasTorrentBlob {
 				return a.HasTorrentBlob
+			}
+			aRescuedNeed := IsRescuedUpstream(a.UpstreamStatus) && a.SeederCount < 10
+			bRescuedNeed := IsRescuedUpstream(b.UpstreamStatus) && b.SeederCount < 10
+			if aRescuedNeed != bRescuedNeed {
+				return aRescuedNeed
 			}
 			if a.Manifest.Tier != b.Manifest.Tier {
 				return a.Manifest.Tier < b.Manifest.Tier
@@ -1933,6 +2229,8 @@ func (s *Store) Stats() Stats {
 	tier0Total := 0
 	tier0Safe := 0
 	uniquePeers := make(map[string]bool)
+	syncingPeers := make(map[string]bool)
+	witnessKeys := make(map[[32]byte]bool)
 	now := time.Now().UTC()
 	cutoff := now.Add(-s.peerTTL)
 
@@ -1941,6 +2239,14 @@ func (s *Store) Stats() Stats {
 		if e.HasTorrentBlob {
 			st.VerifiedRepos++
 			st.VerifiedBytes += e.Manifest.TotalSizeBytes
+			if IsRescuedUpstream(e.UpstreamStatus) {
+				st.RescuedCount++
+			}
+			for _, att := range e.Manifest.Attestations {
+				if pk, ok := manifest.ParseCanonicalEd25519PublicKey(att.PublicKeyHex); ok {
+					witnessKeys[pk] = true
+				}
+			}
 			ts, tl := s.freshTrackerCountsLocked(e, now)
 			if ts > st.MaxSwarmSeeders {
 				st.MaxSwarmSeeders = ts
@@ -1991,11 +2297,15 @@ func (s *Store) Stats() Stats {
 	for _, peers := range s.syncingHeartbeats {
 		for pid, rec := range peers {
 			if rec.LastSeen.After(cutoff) {
-				uniquePeers[peerCountKey(pid, rec)] = true
+				k := peerCountKey(pid, rec)
+				uniquePeers[k] = true
+				syncingPeers[k] = true
 			}
 		}
 	}
 	st.ActiveSeedNodes = len(uniquePeers)
+	st.ActiveSyncingNodes = len(syncingPeers)
+	st.VerifiedWitnessCount = len(witnessKeys)
 
 	for _, j := range s.jobs {
 		if j.Status == "queued" || j.Status == "indexing" {
@@ -2088,6 +2398,19 @@ func (s *Store) ImportSnapshotJSONLVerified(jsonlData []byte, trustedWitnesses m
 
 		incoming.Health = ClassifyHealth(incoming.SeederCount)
 		incoming.VerifiedWitness = incoming.Manifest.VerifiedWitnessCount()
+		incoming.Subsets = nil
+		incoming.SubsetCount = 0
+		if incoming.HasTorrentBlob {
+			incoming.UpstreamStatus = sanitizeUpstreamStatus(incoming.UpstreamStatus)
+			incoming.UpstreamPendingKind = sanitizeUpstreamStatus(incoming.UpstreamPendingKind)
+		} else {
+			incoming.UpstreamStatus = ""
+			incoming.UpstreamCheckedAt = time.Time{}
+			incoming.UpstreamLatestRev = ""
+			incoming.UpstreamFailStreak = 0
+			incoming.UpstreamFirstFailAt = time.Time{}
+			incoming.UpstreamPendingKind = ""
+		}
 		if incoming.DHTRecord != nil {
 			payload, _, derr := incoming.DHTRecord.VerifyForRepo(
 				incoming.Manifest.RepoType, incoming.Manifest.RepoID, incoming.Manifest.Subset,
@@ -2274,6 +2597,180 @@ func (s *Store) ListInfoHashesV1() []string {
 		}
 	}
 	return out
+}
+
+// NextCanaryTarget selects the verified (repo_type, repo_id) pair whose oldest upstream
+// check timestamp is stalest (never-checked repos first), deduplicating across subsets so
+// multi-partition datasets are probed once per cycle. Repos checked within minAge or whose
+// canonical key ("type:repo_id") has an active backoff in skipUntil are skipped so transient
+// failures never head-of-line starve the rest of the catalog.
+func (s *Store) NextCanaryTarget(now time.Time, minAge time.Duration, skipUntil map[string]time.Time) (repoType, repoID string, ok bool) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	type cand struct {
+		repoType  string
+		repoID    string
+		checkedAt time.Time
+	}
+	byRepo := make(map[string]cand)
+	for _, e := range s.entries {
+		if !e.HasTorrentBlob || e.Manifest.RepoID == "" {
+			continue
+		}
+		rt := strings.ToLower(strings.TrimSpace(e.Manifest.RepoType))
+		if rt == "" {
+			rt = "model"
+		}
+		k := entryKey(rt, e.Manifest.RepoID)
+		if skipUntil != nil {
+			if until, blocked := skipUntil[k]; blocked && now.Before(until) {
+				continue
+			}
+		}
+		cur, exists := byRepo[k]
+		if !exists || e.UpstreamCheckedAt.Before(cur.checkedAt) {
+			byRepo[k] = cand{
+				repoType:  rt,
+				repoID:    e.Manifest.RepoID,
+				checkedAt: e.UpstreamCheckedAt,
+			}
+		}
+	}
+	if len(byRepo) == 0 {
+		return "", "", false
+	}
+	var best cand
+	found := false
+	for _, c := range byRepo {
+		if minAge > 0 && !c.checkedAt.IsZero() && now.Sub(c.checkedAt) < minAge {
+			continue
+		}
+		if !found || c.checkedAt.Before(best.checkedAt) ||
+			(c.checkedAt.Equal(best.checkedAt) && (c.repoType < best.repoType ||
+				(c.repoType == best.repoType && strings.ToLower(c.repoID) < strings.ToLower(best.repoID)))) {
+			best = c
+			found = true
+		}
+	}
+	if !found {
+		return "", "", false
+	}
+	return best.repoType, best.repoID, true
+}
+
+// RecordUpstreamCheck updates upstream liveness telemetry for all verified catalog entries
+// belonging to (repoType, repoID). To prevent transient upstream blips from triggering false
+// RESCUED badges, transitions to "deleted" or "gated" require at least CanaryMinConfirmations
+// consecutive observations spanning at least CanaryMinConfirmSpan. Sibling subsets of the same
+// repository synchronize their streak and confirmed status deterministically.
+func (s *Store) RecordUpstreamCheck(repoType, repoID, observedStatus, latestRev string, now time.Time) (statusChanged bool, confirmedStatus string) {
+	obs := sanitizeUpstreamStatus(observedStatus)
+	if obs == "" {
+		return false, ""
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	now = now.UTC().Truncate(time.Second)
+	latestRev = strings.TrimSpace(latestRev)
+	wantType := strings.ToLower(strings.TrimSpace(repoType))
+	if wantType == "" {
+		wantType = "model"
+	}
+	wantRepo := strings.ToLower(strings.Trim(strings.TrimSpace(repoID), "/"))
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var matching []*Entry
+	for _, e := range s.entries {
+		if !e.HasTorrentBlob {
+			continue
+		}
+		rt := strings.ToLower(strings.TrimSpace(e.Manifest.RepoType))
+		if rt == "" {
+			rt = "model"
+		}
+		if rt != wantType || strings.ToLower(strings.Trim(e.Manifest.RepoID, "/")) != wantRepo {
+			continue
+		}
+		matching = append(matching, e)
+	}
+	if len(matching) == 0 {
+		return false, ""
+	}
+
+	// Aggregate repo-wide streak across sibling subsets so newly added subsets inherit the repo's
+	// sustained deletion/gating confirmation instead of lagging for 6 hours.
+	repoAlreadyConfirmed := false
+	maxStreak := 0
+	var earliestFail time.Time
+	if obs == UpstreamDeleted || obs == UpstreamGated {
+		for _, e := range matching {
+			if e.UpstreamStatus == obs {
+				repoAlreadyConfirmed = true
+			}
+			if e.UpstreamPendingKind == obs {
+				if e.UpstreamFailStreak > maxStreak {
+					maxStreak = e.UpstreamFailStreak
+				}
+				if !e.UpstreamFirstFailAt.IsZero() && (earliestFail.IsZero() || e.UpstreamFirstFailAt.Before(earliestFail)) {
+					earliestFail = e.UpstreamFirstFailAt
+				}
+			}
+		}
+		maxStreak++
+		if earliestFail.IsZero() {
+			earliestFail = now
+		}
+	}
+
+	for _, e := range matching {
+		prevStatus := e.UpstreamStatus
+		e.UpstreamCheckedAt = now
+
+		switch obs {
+		case UpstreamAlive, UpstreamModified:
+			e.UpstreamFailStreak = 0
+			e.UpstreamFirstFailAt = time.Time{}
+			e.UpstreamPendingKind = ""
+			if latestRev != "" {
+				e.UpstreamLatestRev = latestRev
+			}
+			if latestRev != "" && e.Manifest.Revision != "" && !strings.EqualFold(latestRev, e.Manifest.Revision) {
+				e.UpstreamStatus = UpstreamModified
+			} else {
+				e.UpstreamStatus = UpstreamAlive
+			}
+		case UpstreamDeleted, UpstreamGated:
+			e.UpstreamPendingKind = obs
+			e.UpstreamFailStreak = maxStreak
+			e.UpstreamFirstFailAt = earliestFail
+			if repoAlreadyConfirmed ||
+				(maxStreak >= CanaryMinConfirmations && now.Sub(earliestFail) >= CanaryMinConfirmSpan) {
+				e.UpstreamStatus = obs
+			}
+		}
+
+		if e.UpstreamStatus != prevStatus {
+			statusChanged = true
+			e.UpdatedAt = now
+		}
+		if confirmedStatus == "" || IsRescuedUpstream(e.UpstreamStatus) {
+			confirmedStatus = e.UpstreamStatus
+		}
+	}
+
+	if statusChanged {
+		_ = s.saveLocked()
+	} else {
+		s.markDirtyLocked()
+	}
+	return statusChanged, confirmedStatus
 }
 
 // WitnessSummary summarizes an active cryptographic witness key across the catalog.
@@ -2483,6 +2980,12 @@ func writeFileAtomic(dest string, data []byte, perm os.FileMode) error {
 
 func cloneEntry(e *Entry) *Entry {
 	cp := *e
+	if len(e.Manifest.Attestations) > 0 {
+		cp.Manifest.Attestations = append([]manifest.Attestation(nil), e.Manifest.Attestations...)
+	}
+	if len(e.Subsets) > 0 {
+		cp.Subsets = append([]SubsetSummary(nil), e.Subsets...)
+	}
 	cp.SliceHealth = cloneSliceHealth(e.SliceHealth)
 	if e.DHTRecord != nil {
 		d := *e.DHTRecord

@@ -3,6 +3,8 @@ package updater
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -10,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -108,5 +111,88 @@ func TestCheckLatestCachingAndVerifiedInstall(t *testing.T) {
 	afterBad, _ := os.ReadFile(dest)
 	if !bytes.Equal(afterBad, payload) {
 		t.Fatal("existing binary was corrupted after rejected update")
+	}
+}
+
+func TestFetchChecksumsEd25519SignatureVerification(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubHex := hex.EncodeToString(pub)
+	sumsContent := strings.Repeat("a", 64) + "  openface-linux-amd64\n"
+	validSig, err := SignChecksums("v0.4.0", []byte(sumsContent), priv)
+	if err != nil {
+		t.Fatalf("SignChecksums: %v", err)
+	}
+
+	var serveSig string
+	var serveSums string
+	var sigStatus int
+
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/SHA256SUMS.txt"):
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(serveSums)), Header: make(http.Header)}, nil
+			case strings.HasSuffix(r.URL.Path, "/SHA256SUMS.txt.sig"):
+				return &http.Response{StatusCode: sigStatus, Body: io.NopCloser(strings.NewReader(serveSig)), Header: make(http.Header)}, nil
+			default:
+				return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("not found")), Header: make(http.Header)}, nil
+			}
+		}),
+	}
+
+	opts := Options{
+		CurrentVersion:           "0.3.7",
+		DownloadBaseURL:          "https://mock.local/dl",
+		HTTPClient:               client,
+		ReleaseSigningPublicKeys: []string{pubHex},
+		RequireSignedChecksums:   true,
+	}
+
+	// 1. Valid tag-bound Ed25519 signature succeeds.
+	serveSums = sumsContent
+	serveSig = validSig + "\n"
+	sigStatus = 200
+	sums, err := FetchChecksums(context.Background(), "v0.4.0", opts)
+	if err != nil {
+		t.Fatalf("expected valid signed checksums to succeed: %v", err)
+	}
+	if sums["openface-linux-amd64"] != strings.Repeat("a", 64) {
+		t.Fatalf("unexpected parsed checksum: %+v", sums)
+	}
+
+	// 1b. Cross-release rollback/downgrade attack (replaying v0.4.0 sig under tag v0.4.2) MUST fail!
+	if _, err := FetchChecksums(context.Background(), "v0.4.2", opts); err == nil {
+		t.Fatal("expected cross-release replay of v0.4.0 signature under v0.4.2 to fail closed")
+	}
+
+	// 2. Tampered checksums fail closed.
+	serveSums = strings.Repeat("b", 64) + "  openface-linux-amd64\n"
+	if _, err := FetchChecksums(context.Background(), "v0.4.0", opts); err == nil {
+		t.Fatal("expected tampered checksums to fail Ed25519 verification")
+	}
+
+	// 3. Missing signature file fails closed when signing is required.
+	serveSums = sumsContent
+	sigStatus = 404
+	if _, err := FetchChecksums(context.Background(), "v0.4.0", opts); err == nil {
+		t.Fatal("expected 404 SHA256SUMS.txt.sig to fail closed")
+	}
+
+	// 4. Small-order Ed25519 public key (identity point) must be rejected.
+	smallOrderKey := "01" + strings.Repeat("00", 31)
+	smallOrderSig := "01" + strings.Repeat("00", 63)
+	if err := VerifyChecksumsSignature("v0.4.0", []byte(sumsContent), smallOrderSig, []string{smallOrderKey}); err == nil {
+		t.Fatal("expected small-order Ed25519 key to be rejected")
+	}
+
+	// 5. Blank/whitespace-only signing keys MUST fail closed rather than silently disabling verification.
+	blankOpts := opts
+	blankOpts.ReleaseSigningPublicKeys = []string{"  "}
+	blankOpts.RequireSignedChecksums = false
+	if _, err := FetchChecksums(context.Background(), "v0.4.0", blankOpts); err == nil {
+		t.Fatal("expected blank ReleaseSigningPublicKeys to fail closed")
 	}
 }

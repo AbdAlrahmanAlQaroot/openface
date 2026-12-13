@@ -27,8 +27,8 @@
   <meta name="twitter:description" content="Censorship-resistant archival for open-source AI models and datasets. BitTorrent v2 swarms, HTTP WebSeeds, zero-copy HF cache seeding, and drop-in HF_ENDPOINT mirrors." />
   <meta name="twitter:image" content="https://openface.co/og-card.png?v=3" />
   <meta name="twitter:image:alt" content="OpenFace — The permanent archive for open-source AI." />
-  <script src="/theme-init.js?v=40"></script>
-  <link rel="stylesheet" href="/styles.css?v=40" />
+  <script src="/theme-init.js?v=41"></script>
+  <link rel="stylesheet" href="/styles.css?v=42" />
 </head>
 <body>
   <!-- Clean Top Navigation -->
@@ -92,6 +92,7 @@
             <button type="button" class="quick-pill" data-nav="datasets" id="home-pill-datasets">Datasets</button>
             <button type="button" class="quick-pill" data-jump-format="multimodal">Multimodal</button>
             <button type="button" class="quick-pill" data-jump-format="gguf">GGUF Quants</button>
+            <button type="button" class="quick-pill" data-jump-health="rescued" id="home-pill-rescued">Rescued</button>
             <button type="button" class="quick-pill" data-nav="swarm">Endangered Tier-0</button>
           </div>
         </div>
@@ -105,20 +106,21 @@
             <strong class="stat-val text-safe" id="stat-verified">—</strong>
             <span class="stat-sub" id="stat-verified-bytes">Real .torrent &amp; SHA-256</span>
           </div>
-          <div class="stat-cell">
-            <span class="stat-lbl">Catalog</span>
-            <strong class="stat-val" id="stat-repos">—</strong>
-            <span class="stat-sub" id="stat-breakdown">Loading…</span>
+          <div class="stat-cell" title="Total active BitTorrent seeder peers across tracked swarms (a volunteer seeding multiple repos counts per swarm)">
+            <span class="stat-lbl">Active Seeders</span>
+            <strong class="stat-val text-safe" id="stat-seeders">—</strong>
+            <span class="stat-sub" id="stat-seeders-sub">Loading swarm…</span>
+          </div>
+          <div class="stat-cell" title="Live BitTorrent peers actively downloading weights across all tracked swarms">
+            <span class="stat-lbl">Active Leechers</span>
+            <strong class="stat-val" id="stat-leechers">—</strong>
+            <span class="stat-sub" id="stat-leechers-sub">Loading downloads…</span>
           </div>
           <div class="stat-cell">
-            <span class="stat-lbl">Live Swarm</span>
-            <strong class="stat-val text-safe" id="stat-nodes">—</strong>
-            <span class="stat-sub" id="stat-queue-sub">Loading swarm…</span>
-          </div>
-          <div class="stat-cell">
-            <span class="stat-lbl">Tier-0 Indexed</span>
+            <span class="stat-lbl">Tier-0 Coverage</span>
             <strong class="stat-val text-safe" id="stat-coverage">—</strong>
             <div class="progress-track"><div class="progress-fill" id="stat-coverage-bar" style="width:0%"></div></div>
+            <span class="stat-sub" id="stat-coverage-sub" style="margin-top:4px;">Loading catalog…</span>
           </div>
         </div>
 
@@ -161,12 +163,12 @@
           <div class="card-grid-3">
             <div class="start-card">
               <h3>Pull Directly to HF Cache</h3>
-              <p class="muted">SHA-256 verified BitTorrent + WebSeed downloads straight into <code>~/.cache/huggingface/hub</code> — offline ready, zero proxy.</p>
+              <p class="muted">SHA-256 verified BitTorrent + WebSeed downloads straight into <code>~/.cache/huggingface/hub</code> on macOS, Linux, Windows &amp; Python (<code>pip install openface-ai</code>).</p>
               <div class="mini-code">
                 <code>openface pull --hf-cache Qwen/Qwen3-0.6B-FP8 --seed</code>
                 <button type="button" class="copy-btn" data-copy="openface pull --hf-cache Qwen/Qwen3-0.6B-FP8 --seed">Copy</button>
               </div>
-              <button type="button" class="text-link" data-nav="node" data-role="cli">Install CLI →</button>
+              <button type="button" class="text-link" data-nav="node" data-role="cli">Install CLI (macOS / Linux / Windows / PyPI) →</button>
             </div>
             <div class="start-card">
               <h3>Cross-Seed Existing Weights</h3>
@@ -249,6 +251,7 @@
             <div class="filter-label">Swarm Health</div>
             <div class="filter-options" id="filter-health">
               <button type="button" class="filter-opt active" data-health="">Any Health</button>
+              <button type="button" class="filter-opt" data-health="rescued"><span class="dot dot-rescued"></span>Rescued (Deleted/Gated)</button>
               <button type="button" class="filter-opt" data-health="endangered"><span class="dot dot-danger"></span>Endangered (&lt;3)</button>
               <button type="button" class="filter-opt" data-health="vulnerable"><span class="dot dot-warn"></span>Vulnerable (3–9)</button>
               <button type="button" class="filter-opt" data-health="immortal"><span class="dot dot-safe"></span>Immortal (10+)</button>
@@ -346,6 +349,30 @@
           <p class="muted">Volunteer nodes monitor replication across the catalog and automatically seed the most endangered archives within their disk cap.</p>
         </div>
 
+        <!-- Live Swarm Activity Strip -->
+        <div class="stats-bar swarm-stats-bar">
+          <div class="stat-cell" title="Distinct volunteer seeders and background pull daemons sending live heartbeats">
+            <span class="stat-lbl">Unique Seeder Nodes</span>
+            <strong class="stat-val text-safe" id="swarm-stat-nodes">—</strong>
+            <span class="stat-sub" id="swarm-stat-nodes-sub">Loading nodes…</span>
+          </div>
+          <div class="stat-cell" title="Total active BitTorrent seeder peers across all tracked swarms (multi-repo nodes count per swarm)">
+            <span class="stat-lbl">Total Swarm Seeders</span>
+            <strong class="stat-val text-safe" id="swarm-stat-seeders">—</strong>
+            <span class="stat-sub" id="swarm-stat-seeders-sub">Loading tracker scrape…</span>
+          </div>
+          <div class="stat-cell" title="Active BitTorrent peers currently downloading verified weights across all swarms">
+            <span class="stat-lbl">Active Leechers</span>
+            <strong class="stat-val" id="swarm-stat-leechers">—</strong>
+            <span class="stat-sub" id="swarm-stat-leechers-sub">Loading downloads…</span>
+          </div>
+          <div class="stat-cell" title="Archives confirmed deleted or gated upstream on Hugging Face and preserved on OpenFace P2P">
+            <span class="stat-lbl">Rescued &amp; Witnesses</span>
+            <strong class="stat-val" id="swarm-stat-rescued">—</strong>
+            <span class="stat-sub" id="swarm-stat-rescued-sub">Loading canary…</span>
+          </div>
+        </div>
+
         <!-- Live Network Survival Breakdown -->
         <div class="panel" style="margin-bottom:24px;">
           <div class="survival-head">
@@ -409,7 +436,7 @@
 
           <div class="pledge-right">
             <div class="pledge-preview-head">
-              <strong>Rescued Archives</strong>
+              <strong>Archives Your Node Would Seed</strong>
               <span class="mono-sm muted" id="planner-utilization">—</span>
             </div>
             <div class="rescue-list" id="planner-rescue-list"></div>
@@ -531,6 +558,6 @@
   </div>
 
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
-  <script src="/app.js?v=40"></script>
+  <script src="/app.js?v=42"></script>
 </body>
 </html>

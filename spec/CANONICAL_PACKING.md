@@ -26,8 +26,8 @@ Non-deterministic fields (`creation date`, `created by`, `comment`, `announce`, 
    Normalized repository identifier using `--` separator and optional short commit suffix, or canonical `<org>--<repo>@<commit_12>` when revision-pinned (e.g., `Qwen--Qwen2.5-7B-Instruct@a09a35458c70`).
 2. **Excluded Paths:**
    - `.git/` directory and `.git` pointer files
-   - `.DS_Store`, `Thumbs.db`, `*.tmp`, `*.part`
-   - `.huggingface/` internal client download metadata
+   - `.huggingface/` and `.no_exist/` internal Hugging Face client cache directories
+   - `.DS_Store`, `Thumbs.db`, `*.tmp`, `*.part`, `*.incomplete`, `*.lock`, `*.metadata`
    - OpenFace sidecar files (`openface.manifest.v1.json`, `*.openface.torrent`)
 3. **Symlink Handling:**  
    Symlinks inside snapshots (such as Hugging Face's `~/.cache/huggingface/hub/models--*/snapshots/<rev>/` symlinks pointing to `../../blobs/<sha256>`) MUST be dereferenced to their target regular files before packing.
@@ -69,7 +69,8 @@ OpenFace generates **Hybrid v1+v2** torrents so every archive works simultaneous
 - Zero-byte files have `length: 0` and omit `pieces root`.
 
 ### 4.2 Hybrid v1 Alignment Padding
-- In `info.files` (v1 list), every file whose size is not an exact multiple of `piece length` (except the final file) is followed by a virtual padding file under `.pad/<pad_length>` with `"attr": "p"` and `"length": pad_length` so each real file begins on a piece boundary matching BEP-52 alignment.
+- In `info.files` (v1 list), every non-empty file whose size is not an exact multiple of `piece length` — **provided at least one non-empty file follows it in canonical sort order** (`hasLaterNonEmpty`) — is followed by a virtual padding file under `.pad/<pad_length>` with `"attr": "p"` and `"length": pad_length` so each subsequent real file begins on a piece boundary matching BEP-52 alignment.
+- Trailing zero-byte files after the last non-empty file never trigger trailing padding after the last non-empty file.
 - `info.pieces` contains the concatenated 20-byte `SHA-1` hashes of each aligned piece (with padding bytes treated as `0x00`).
 
 ### 4.3 `info` Dictionary Fields (Sorted Keys per Bencode)
@@ -103,7 +104,7 @@ magnet:?xt=urn:btmh:1220<infohash_v2_hex>&xt=urn:btih:<infohash_v1_hex>&dn=<url_
 Every OpenFace manifest pairs the deterministic torrent metadata with:
 - Upstream Hugging Face Git commit SHA (`revision`) and optional `v0.2` dataset partition label (`subset`, canonical torrent name `<org>--<repo>--<subset>@<commit_12>`)
 - Per-file full `SHA-256` checksums and deterministic piece-aligned slices (allowing smaller volunteer nodes to collaboratively seed multi-TB archives)
-- Automated format & execution safety audit (`safe`, `caution_pickle` if `.pkl`/`.pickle`/`.bin`/`.pt`/`.pth`/`.ckpt`/`.joblib` files are present, and `has_python_code` if `.py`/`.pyc`/`.pyo` custom code files used by `trust_remote_code=True` are present)
+- Automated format & execution safety audit (`safe`, `caution_pickle` if `.pkl`/`.pickle`/`.bin`/`.pt`/`.pth`/`.ckpt`/`.joblib` files are present, `caution_python_code` if `.py`/`.pyc`/`.pyo` custom code files used by `trust_remote_code=True` are present, or `caution_pickle_and_code` if both are present)
 - Multi-witness **Ed25519** cryptographic signatures:
   - Public keys and signature `R` points MUST use strict canonical encodings (`y < p`), reject all 8 small-order torsion points and `x = 0` sign-bit variants, and deduplicate by decoded 32-byte key.
   - Domain-separated v2 attestations (`signature_v2_hex`) sign `"openface-witness-v2\n" + witness_id + "\n" + signed_at_rfc3339_utc + "\n" + hex(canonical_digest)`, binding witness identity and timestamp alongside the legacy v1 digest signature (`signature_hex`) for backward compatibility.
@@ -124,3 +125,22 @@ To enable zero-DNS, zero-HTTP fallback resolution (`openface pull --dht`, `openf
   - `sc`: security bitmask (`bit 0 = has_pickle_files`, `bit 1 = has_python_code`) so offline DHT pulls preserve safety warnings
   - `ts`: Unix UTC timestamp
 - **Keyless Republishing:** Mirrors (`OPENFACE_DHT_REPUBLISH=true`) and `openface-seeder` nodes store and periodically refresh these pre-signed BEP-44 envelopes across Mainline DHT without holding any private signing keys.
+
+---
+
+## 9. Normative Test Vectors & Zero-Dependency Reference Verifier
+
+Any independent implementation of OpenFace Spec v1 (Go, Python, Rust, C++) MUST reproduce the exact `infohash_v1`, `infohash_v2`, per-file `pieces_root`, and canonical file ordering in [`spec/test_vectors.json`](./test_vectors.json).
+
+The normative vectors cover:
+1. **Prefix-collision directory sorting (`Issue #4` regression):** `20231101.be/a.txt` MUST sort before `20231101.be-x-old/b.txt` in both v1 `info.files` and v2 `info["file tree"]`.
+2. **Sibling directory vs. file ordering & nested `.pad` alignment:** `a/z.bin` vs `a.txt` with exact BEP-47 padding between non-empty files.
+3. **Trailing zero-byte files:** Verifies zero-byte files omit `pieces root` and do not introduce trailing `.pad` entries after the final non-empty file.
+4. **Multi-piece BEP-52 Merkle tree & `piece layers`:** Verifies non-power-of-two block counts spanning multiple pieces (`piece length = 256 KiB` with `> 256 KiB` payload) produce identical `pieces root`, `piece layers`, v1 SHA-1 pieces, and hybrid infohashes.
+
+Run the zero-dependency Python 3 standard-library reference verifier (or `go test ./pkg/torrentpack`) to validate both the test vectors and any live `.torrent` file:
+
+```bash
+python3 spec/verify_packing.py
+python3 spec/verify_packing.py --torrent path/to/archive.openface.torrent
+```

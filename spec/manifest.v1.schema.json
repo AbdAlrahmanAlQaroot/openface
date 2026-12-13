@@ -35,6 +35,25 @@
       "type": "string",
       "description": "Exact upstream Git commit SHA pinned by this archive"
     },
+    "subset": {
+      "type": "string",
+      "description": "Optional v0.2 dataset subset or partition label (e.g. eng_Latn, eng_Latn-p001-of-004)"
+    },
+    "include_prefixes": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Optional repo-relative path prefixes included in this sub-archive"
+    },
+    "part_index": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Optional 1-based partition index when split via --max-archive-size"
+    },
+    "part_total": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Optional total number of partitions in the split"
+    },
     "upstream_url": {
       "type": "string",
       "format": "uri"
@@ -103,10 +122,21 @@
       "properties": {
         "status": {
           "type": "string",
-          "enum": ["safe", "caution_pickle", "unknown"]
+          "enum": [
+            "safe",
+            "caution_pickle",
+            "caution_python_code",
+            "caution_pickle_and_code",
+            "unknown"
+          ]
         },
         "has_pickle_files": { "type": "boolean" },
         "pickle_files": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "has_python_code": { "type": "boolean" },
+        "python_files": {
           "type": "array",
           "items": { "type": "string" }
         },
@@ -123,6 +153,11 @@
           "witness_id": { "type": "string" },
           "public_key_hex": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
           "signature_hex": { "type": "string", "pattern": "^[0-9a-f]{128}$" },
+          "signature_v2_hex": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{128}$",
+            "description": "Domain-separated Ed25519 signature binding witness_id, signed_at (RFC3339 UTC), and CanonicalDigest"
+          },
           "signed_at": { "type": "string", "format": "date-time" }
         }
       }

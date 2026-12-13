@@ -1,0 +1,46 @@
+# OpenFace Community Auto-Seeder — Hardened Docker Compose Kit
+# Works out of the box on TrueNAS SCALE, Synology DSM, Portainer, Proxmox LXC, and Linux servers.
+#
+# Quick start:
+#   mkdir -p ./openface-data && sudo chown 10001:10001 ./openface-data
+#   docker compose -f docker-compose.seeder.yml up -d
+#
+# Local status dashboard & Prometheus metrics (loopback-only by default):
+#   http://127.0.0.1:9090/        (HTML status dashboard)
+#   http://127.0.0.1:9090/api/stats
+#   http://127.0.0.1:9090/metrics
+
+services:
+  openface-seeder:
+    image: ghcr.io/openface-ai/openface-seeder:latest
+    container_name: openface-seeder
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    environment:
+      OPENFACE_API: "https://openface.co"
+      STORAGE_BUDGET: "500GB"           # Strict cap: e.g. 100GB, 500GB, 2TB, 10TB
+      STRATEGY: "endangered-first"      # endangered-first (default) or tier0-only
+      OPENFACE_REGION: "homelab"        # Optional region label (e.g. us-east, eu-west)
+      ENABLE_P2P: "true"
+      TORRENT_PORT: "6881"
+      MAX_UPLOAD_RATE: "25MB"           # Optional polite upload cap (e.g. 10MB, 50MB, 0=unlimited)
+      ENABLE_REBALANCE: "true"          # Swaps >25-seeder repos to rescue endangered Tier-0 / RESCUED archives
+      OPENFACE_METRICS_ADDR: ":9090"    # Local status dashboard + Prometheus /metrics (bound to 127.0.0.1 below)
+    ports:
+      - "6881:6881/tcp"
+      - "6881:6881/udp"
+      - "127.0.0.1:9090:9090/tcp"
+    volumes:
+      - ./openface-data:/data
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -275,20 +275,23 @@ func TestFallbackStorageSliceDownloadAndVerify(t *testing.T) {
 	deadline := time.Now().Add(10 * time.Second)
 	wantBytes := int64(len(shard1))
 	var got int64
+	verified := false
 	for time.Now().Before(deadline) {
 		got = 0
+		verified = false
 		for _, f := range dlTor.Files() {
 			if normalizeTorrentRelPath(dlTor.Name(), f.DisplayPath()) == "shard-001.safetensors" {
 				got = f.BytesCompleted()
+				verified = filePiecesAllComplete(dlTor, f)
 			}
 		}
-		if got == wantBytes {
+		if got == wantBytes && verified {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	if got != wantBytes {
-		t.Fatalf("slice download did not finish: got %d/%d bytes (dlStats=%+v)", got, wantBytes, dlTor.Stats())
+	if got != wantBytes || !verified {
+		t.Fatalf("slice download did not finish: got %d/%d bytes verified=%v (dlStats=%+v)", got, wantBytes, verified, dlTor.Stats())
 	}
 
 	// Verify assigned file promoted cleanly and unassigned file was never created on disk.

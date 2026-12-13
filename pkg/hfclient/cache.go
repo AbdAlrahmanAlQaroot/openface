@@ -20,13 +20,17 @@ type CachedSnapshot struct {
 	CacheRoot    string // Resolved hub cache directory where this snapshot lives
 }
 
-// DefaultHFCacheDir resolves the standard Hugging Face Hub cache directory on macOS/Linux/Windows.
+// DefaultHFCacheDir resolves the standard Hugging Face Hub cache directory on macOS/Linux/Windows,
+// matching huggingface_hub precedence: HF_HUB_CACHE -> HF_HOME/hub -> XDG_CACHE_HOME/huggingface/hub -> ~/.cache/huggingface/hub.
 func DefaultHFCacheDir() string {
-	if env := os.Getenv("HF_HUB_CACHE"); env != "" {
+	if env := strings.TrimSpace(os.Getenv("HF_HUB_CACHE")); env != "" {
 		return env
 	}
-	if env := os.Getenv("HF_HOME"); env != "" {
+	if env := strings.TrimSpace(os.Getenv("HF_HOME")); env != "" {
 		return filepath.Join(env, "hub")
+	}
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); xdg != "" {
+		return filepath.Join(xdg, "huggingface", "hub")
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {

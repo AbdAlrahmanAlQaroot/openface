@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"container/heap"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -85,8 +86,10 @@ type delayConn struct {
 	baseDelay time.Duration
 	jitterMax time.Duration
 
+	writeMu   sync.Mutex // serializes Write callers so queue order stays strictly monotonic
 	mu        sync.Mutex
 	closed    bool
+	doneOnce  bool
 	writeErr  error
 	lastUntil time.Time
 	queue     chan delayedFrame
@@ -115,19 +118,38 @@ func newDelayConn(conn net.Conn, minD, maxD time.Duration) *delayConn {
 	return dc
 }
 
+func (dc *delayConn) closeDoneLocked() {
+	if !dc.doneOnce {
+		dc.doneOnce = true
+		close(dc.done)
+	}
+}
+
+func (dc *delayConn) errOrClosed() error {
+	dc.mu.Lock()
+	defer dc.mu.Unlock()
+	if dc.writeErr != nil {
+		return dc.writeErr
+	}
+	return net.ErrClosed
+}
+
 func (dc *delayConn) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
+	dc.writeMu.Lock()
+	defer dc.writeMu.Unlock()
+
 	dc.mu.Lock()
-	if dc.closed {
-		dc.mu.Unlock()
-		return 0, net.ErrClosed
-	}
 	if dc.writeErr != nil {
 		err := dc.writeErr
 		dc.mu.Unlock()
 		return 0, err
+	}
+	if dc.closed {
+		dc.mu.Unlock()
+		return 0, net.ErrClosed
 	}
 	now := time.Now()
 	d := dc.baseDelay
@@ -144,14 +166,30 @@ func (dc *delayConn) Write(p []byte) (int, error) {
 	cp := make([]byte, len(p))
 	copy(cp, p)
 	select {
+	case <-dc.done:
+		return 0, dc.errOrClosed()
+	default:
+	}
+	select {
 	case dc.queue <- delayedFrame{payload: cp, deliverAt: deliverAt}:
 		return len(p), nil
 	case <-dc.done:
-		return 0, net.ErrClosed
+		return 0, dc.errOrClosed()
+	}
+}
+
+func (dc *delayConn) drainQueue() {
+	for {
+		select {
+		case <-dc.queue:
+		default:
+			return
+		}
 	}
 }
 
 func (dc *delayConn) flushLoop() {
+	defer dc.drainQueue()
 	for {
 		select {
 		case <-dc.done:
@@ -162,13 +200,25 @@ func (dc *delayConn) flushLoop() {
 				select {
 				case <-t.C:
 				case <-dc.done:
-					t.Stop()
+					if !t.Stop() {
+						select {
+						case <-t.C:
+						default:
+						}
+					}
 					return
 				}
+			}
+			select {
+			case <-dc.done:
+				return
+			default:
 			}
 			if _, err := dc.Conn.Write(frame.payload); err != nil {
 				dc.mu.Lock()
 				dc.writeErr = err
+				dc.closed = true
+				dc.closeDoneLocked()
 				dc.mu.Unlock()
 				return
 			}
@@ -178,10 +228,8 @@ func (dc *delayConn) flushLoop() {
 
 func (dc *delayConn) Close() error {
 	dc.mu.Lock()
-	if !dc.closed {
-		dc.closed = true
-		close(dc.done)
-	}
+	dc.closed = true
+	dc.closeDoneLocked()
 	dc.mu.Unlock()
 	return dc.Conn.Close()
 }
@@ -206,6 +254,23 @@ type delayedPacket struct {
 	addr      net.Addr
 	deliverAt time.Time
 }
+
+type delayedPacketHeap []delayedPacket
+
+func (h delayedPacketHeap) Len() int           { return len(h) }
+func (h delayedPacketHeap) Less(i, j int) bool { return h[i].deliverAt.Before(h[j].deliverAt) }
+func (h delayedPacketHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *delayedPacketHeap) Push(x any)        { *h = append(*h, x.(delayedPacket)) }
+func (h *delayedPacketHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	old[n-1] = delayedPacket{}
+	*h = old[:n-1]
+	return item
+}
+
+const maxPendingDelayPackets = 2048
 
 func newDelayPacketConn(pc net.PacketConn, minD, maxD time.Duration) *delayPacketConn {
 	dp := &delayPacketConn{
@@ -276,20 +341,70 @@ func (dp *delayPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	}
 }
 
-func (dp *delayPacketConn) flushLoop() {
+func (dp *delayPacketConn) drainQueue() {
 	for {
 		select {
-		case <-dp.done:
+		case <-dp.queue:
+		default:
 			return
-		case pkt := <-dp.queue:
-			if wait := time.Until(pkt.deliverAt); wait > 0 {
-				t := time.NewTimer(wait)
+		}
+	}
+}
+
+func (dp *delayPacketConn) flushLoop() {
+	defer dp.drainQueue()
+	var h delayedPacketHeap
+	heap.Init(&h)
+
+	for {
+		if len(h) == 0 {
+			select {
+			case <-dp.done:
+				return
+			case pkt := <-dp.queue:
+				heap.Push(&h, pkt)
+			}
+			continue
+		}
+
+		wait := time.Until(h[0].deliverAt)
+		if wait <= 0 {
+			pkt := heap.Pop(&h).(delayedPacket)
+			select {
+			case <-dp.done:
+				return
+			default:
+			}
+			_, _ = dp.PacketConn.WriteTo(pkt.payload, pkt.addr)
+			continue
+		}
+
+		t := time.NewTimer(wait)
+		select {
+		case <-dp.done:
+			if !t.Stop() {
 				select {
 				case <-t.C:
-				case <-dp.done:
-					t.Stop()
-					return
+				default:
 				}
+			}
+			return
+		case pkt := <-dp.queue:
+			if !t.Stop() {
+				select {
+				case <-t.C:
+				default:
+				}
+			}
+			if len(h) < maxPendingDelayPackets {
+				heap.Push(&h, pkt)
+			}
+		case <-t.C:
+			pkt := heap.Pop(&h).(delayedPacket)
+			select {
+			case <-dp.done:
+				return
+			default:
 			}
 			_, _ = dp.PacketConn.WriteTo(pkt.payload, pkt.addr)
 		}

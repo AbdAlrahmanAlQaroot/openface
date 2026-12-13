@@ -11,10 +11,18 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 )
 
 // PrimaryURL is the canonical primary OpenFace gateway.
 const PrimaryURL = "https://openface.co"
+
+// DefaultPerAttemptTimeout bounds how long a single failover candidate may stall before
+// returning response headers when multiple mirror candidates are available.
+// Once response headers arrive, the body read continues under the caller's original context.
+var DefaultPerAttemptTimeout = 8 * time.Second
 
 // Mirror describes a public OpenFace catalog gateway / read-only mirror.
 type Mirror struct {
@@ -145,9 +153,76 @@ func BuildCandidateList(primary string, extraMirrors []string) []string {
 	return out
 }
 
+// cancelOnCloseReadCloser ensures an attempt's context cancel function is released once
+// the caller closes resp.Body, without prematurely cancelling active body streaming.
+type cancelOnCloseReadCloser struct {
+	io.ReadCloser
+	once   sync.Once
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnCloseReadCloser) Close() error {
+	err := c.ReadCloser.Close()
+	c.once.Do(c.cancel)
+	return err
+}
+
+func doWithHeaderTimeout(ctx context.Context, client *http.Client, req *http.Request, headerTimeout time.Duration) (*http.Response, error) {
+	if headerTimeout <= 0 {
+		return client.Do(req.WithContext(ctx))
+	}
+	attemptCtx, cancel := context.WithCancel(ctx)
+	var done atomic.Bool
+	timer := time.AfterFunc(headerTimeout, func() {
+		if done.CompareAndSwap(false, true) {
+			cancel()
+		}
+	})
+	resp, err := client.Do(req.WithContext(attemptCtx))
+	won := done.CompareAndSwap(false, true)
+	timer.Stop()
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	if !won {
+		// Timer fired concurrently just as headers arrived; attemptCtx is already canceled,
+		// so fail this attempt cleanly so failover advances to the next mirror.
+		if resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		cancel()
+		return nil, context.DeadlineExceeded
+	}
+	if resp.Body != nil {
+		resp.Body = &cancelOnCloseReadCloser{ReadCloser: resp.Body, cancel: cancel}
+	} else {
+		cancel()
+	}
+	return resp, nil
+}
+
+func filterValidBases(bases []string) []string {
+	out := make([]string, 0, len(bases))
+	for _, b := range bases {
+		if nb := normalizeBaseURL(b); nb != "" {
+			out = append(out, nb)
+		}
+	}
+	return out
+}
+
+func isRetryablePublicGetStatus(code int) bool {
+	return code >= 500 ||
+		code == http.StatusTooManyRequests ||
+		code == http.StatusForbidden ||
+		code == http.StatusUnavailableForLegalReasons
+}
+
 // GetWithFailover sends a GET request for path (e.g. "/api/v1/stats") across bases in order.
-// It fails over on transport errors, 5xx responses, and 429 rate-limit responses.
-// Non-retryable client responses (e.g. 404) are returned immediately from the first responsive host.
+// It fails over on transport errors, header timeouts, 5xx responses, 429 rate limits,
+// and censorship/WAF blocks (451/403). Non-retryable client responses (e.g. 404) are
+// returned immediately from the first responsive host.
 func GetWithFailover(ctx context.Context, client *http.Client, bases []string, path string) (*http.Response, string, error) {
 	return GetWithHeadersFailover(ctx, client, bases, path, nil)
 }
@@ -161,19 +236,17 @@ func GetWithHeadersFailover(ctx context.Context, client *http.Client, bases []st
 	if len(bases) == 0 {
 		bases = BuildCandidateList(PrimaryURL, nil)
 	}
+	validBases := filterValidBases(bases)
+	if len(validBases) == 0 {
+		return nil, "", fmt.Errorf("no valid OpenFace mirror URLs configured")
+	}
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
 	}
 
 	var lastErr error
-	var lastResp *http.Response
-	var lastBase string
-	for i, base := range bases {
-		base = normalizeBaseURL(base)
-		if base == "" {
-			continue
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+path, nil)
+	for i, base := range validBases {
+		req, err := http.NewRequest(http.MethodGet, base+path, nil)
 		if err != nil {
 			lastErr = err
 			continue
@@ -183,7 +256,11 @@ func GetWithHeadersFailover(ctx context.Context, client *http.Client, bases []st
 				req.Header.Set(hk, hv)
 			}
 		}
-		resp, err := client.Do(req)
+		var attemptTimeout time.Duration
+		if i < len(validBases)-1 {
+			attemptTimeout = DefaultPerAttemptTimeout
+		}
+		resp, err := doWithHeaderTimeout(ctx, client, req, attemptTimeout)
 		if err != nil {
 			lastErr = err
 			if ctx.Err() != nil {
@@ -191,27 +268,17 @@ func GetWithHeadersFailover(ctx context.Context, client *http.Client, bases []st
 			}
 			continue
 		}
-		// Return 2xx or non-retryable 4xx (except 429) immediately.
-		if resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
-			if lastResp != nil {
-				_ = lastResp.Body.Close()
-			}
+		// Return 2xx or non-retryable 4xx (such as 404) immediately.
+		if !isRetryablePublicGetStatus(resp.StatusCode) {
 			return resp, base, nil
 		}
-		// Retryable status (5xx / 429): keep last response if this is the final candidate.
-		if lastResp != nil {
-			_ = lastResp.Body.Close()
-		}
-		if i == len(bases)-1 {
+		// Retryable status (5xx / 429 / 451 / 403): return directly on the final candidate.
+		if i == len(validBases)-1 {
 			return resp, base, nil
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
 		lastErr = fmt.Errorf("GET %s%s returned HTTP %d", base, path, resp.StatusCode)
-		lastBase = base
-	}
-	if lastResp != nil {
-		return lastResp, lastBase, nil
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("no valid OpenFace mirror URLs configured")
@@ -220,7 +287,7 @@ func GetWithHeadersFailover(ctx context.Context, client *http.Client, bases []st
 }
 
 // PostJSONWithFailover posts a JSON payload across bases in order, failing over on
-// transport errors, 5xx responses, or 429 rate-limit responses.
+// transport errors, header timeouts, 5xx responses, 429 rate-limit responses, or 451 blocks.
 func PostJSONWithFailover(ctx context.Context, client *http.Client, bases []string, path string, body []byte) (*http.Response, string, error) {
 	if client == nil {
 		client = http.DefaultClient
@@ -228,23 +295,27 @@ func PostJSONWithFailover(ctx context.Context, client *http.Client, bases []stri
 	if len(bases) == 0 {
 		bases = BuildCandidateList(PrimaryURL, nil)
 	}
+	validBases := filterValidBases(bases)
+	if len(validBases) == 0 {
+		return nil, "", fmt.Errorf("no valid OpenFace mirror URLs configured")
+	}
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
 	}
 
 	var lastErr error
-	for i, base := range bases {
-		base = normalizeBaseURL(base)
-		if base == "" {
-			continue
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+path, bytes.NewReader(body))
+	for i, base := range validBases {
+		req, err := http.NewRequest(http.MethodPost, base+path, bytes.NewReader(body))
 		if err != nil {
 			lastErr = err
 			continue
 		}
 		req.Header.Set("Content-Type", "application/json")
-		resp, err := client.Do(req)
+		var attemptTimeout time.Duration
+		if i < len(validBases)-1 {
+			attemptTimeout = DefaultPerAttemptTimeout
+		}
+		resp, err := doWithHeaderTimeout(ctx, client, req, attemptTimeout)
 		if err != nil {
 			lastErr = err
 			if ctx.Err() != nil {
@@ -252,10 +323,10 @@ func PostJSONWithFailover(ctx context.Context, client *http.Client, bases []stri
 			}
 			continue
 		}
-		if resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
+		if resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusUnavailableForLegalReasons {
 			return resp, base, nil
 		}
-		if i == len(bases)-1 {
+		if i == len(validBases)-1 {
 			return resp, base, nil
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))

@@ -25,7 +25,8 @@ Local sovereignty notes:
 - `openface-seeder` enforces the configured local `STORAGE_BUDGET` and does not
   remotely delete archives if a catalog delists them.
 - Optional rebalancing (`ENABLE_REBALANCE=true`, disableable with `false`) only
-  swaps over-replicated repos (>25 seeders) to rescue Tier-0 repos (<3 seeders).
+  swaps over-replicated repos (>25 seeders) to rescue Tier-0 or upstream-deleted
+  RESCUED repos (<3 seeders), and never evicts RESCUED archives.
 - Official containers run as non-root UID 10001 (`openface`) and support
   `--security-opt no-new-privileges:true`.
 
@@ -55,13 +56,14 @@ PATH A: DOCKER AUTO-HEALING SEEDER
      mkdir -p /path/to/openface-seeder
      chown -R 10001:10001 /path/to/openface-seeder   # Linux host bind mount
 
-2. Start the container (pin a release tag like `v0.3.7` or build from source):
+2. Start the container (pin a release tag like `v0.4.0` or build from source):
      docker run -d \
        --name openface-seeder \
        --restart unless-stopped \
        --security-opt no-new-privileges:true \
        -p 6881:6881/tcp \
        -p 6881:6881/udp \
+       -p 127.0.0.1:9090:9090/tcp \
        -v openface_seeder_data:/data \
        -e OPENFACE_API=https://openface.co \
        -e STORAGE_BUDGET=250GB \
@@ -69,7 +71,8 @@ PATH A: DOCKER AUTO-HEALING SEEDER
        -e OPENFACE_REGION=global \
        -e ENABLE_P2P=true \
        -e ENABLE_REBALANCE=true \
-       ghcr.io/openface-ai/openface-seeder:v0.3.7
+       -e OPENFACE_METRICS_ADDR=:9090 \
+       ghcr.io/openface-ai/openface-seeder:v0.4.0
 
    Optional environment variables:
    - STORAGE_BUDGET: 50GB, 100GB, 250GB, 500GB, 2TB, 20TB
@@ -79,39 +82,54 @@ PATH A: DOCKER AUTO-HEALING SEEDER
    - MAX_UPLOAD_RATE: optional upload cap (e.g. 10MB)
    - LATENCY_PAD_MS: optional P2P/DHT RTT padding range behind a VPN (e.g. 50-200)
    - ENABLE_REBALANCE: true (default) or false
+   - OPENFACE_METRICS_ADDR: optional local HTML/JSON/Prometheus dashboard (empty = off)
    - TORRENT_PORT: default 6881 (TCP + UDP)
 
    Build from tagged source instead of pulling a prebuilt image:
-     git clone --branch v0.3.7 --depth 1 https://github.com/openface-ai/openface.git
+     git clone --branch v0.4.0 --depth 1 https://github.com/openface-ai/openface.git
      cd openface
-     docker build -f deploy/Dockerfile.seeder -t openface-seeder:v0.3.7 .
+     docker build -f deploy/Dockerfile.seeder -t openface-seeder:v0.4.0 .
+
+   Homelab / NAS templates (Docker Compose, Unraid XML, CasaOS): deploy/nas/
 
 ===============================================================================
 PATH B: NATIVE STATIC BINARY (NO DOCKER)
 ===============================================================================
 Option 1 — Build from tagged source (Go 1.27+, pure Go, zero CGO):
-  git clone --branch v0.3.7 --depth 1 https://github.com/openface-ai/openface.git
+  git clone --branch v0.4.0 --depth 1 https://github.com/openface-ai/openface.git
   cd openface
   CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/openface ./cmd/openface
   CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/openface-seeder ./cmd/openface-seeder
 
 Option 2 — Download, inspect, and run pinned SHA-256 verified installer:
-  curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.3.7/web/install.sh -o install.sh
+  # macOS / Linux:
+  curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.0/web/install.sh -o install.sh
   less install.sh
-  OPENFACE_VERSION=v0.3.7 OPENFACE_BINS="openface openface-seeder" sh install.sh
+  OPENFACE_VERSION=v0.4.0 OPENFACE_BINS="openface openface-seeder" sh install.sh
   openface version
+  # Windows PowerShell:
+  irm https://openface.co/install.ps1 | iex
+
+Option 3 — Python / PyPI (bundled static binary + optional huggingface_hub P2P hook):
+  pip install openface-ai
+  # Or ephemerally without installing:
+  uvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8
+  (Disable or reorder the Python hook via OPENFACE_DISABLE=1 or OPENFACE_HF_FIRST=1.)
 
 Run natively:
   # Dry-run preview (writes nothing)
   openface-seeder --api https://openface.co --data-dir ~/.openface-seeder --budget 100GB --dry-run --once
 
-  # Run continuously
-  openface-seeder --api https://openface.co --data-dir ~/.openface-seeder --budget 100GB --strategy endangered-first --region global
+  # Run continuously (optional loopback dashboard + Prometheus /metrics)
+  openface-seeder --api https://openface.co --data-dir ~/.openface-seeder --budget 100GB --strategy endangered-first --region global --metrics-addr 127.0.0.1:9090
 
 Optional persistence:
 - Linux (systemd user unit): ~/.config/systemd/user/openface-seeder.service
   with ExecStart=%h/.local/bin/openface-seeder --api https://openface.co --data-dir %h/.openface-seeder --budget 100GB
 - macOS (launchd): ~/Library/LaunchAgents/co.openface.seeder.plist
+- Windows (CLI daemon): `openface seed on --autostart` registers a headless
+  Startup launcher; `seed-hf-cache` and `cross-seed` fall back to same-volume
+  hardlinks automatically when symlink privileges are unavailable.
 
 External drives / filesystems (macOS HFS+ & exFAT):
 - Prefer a sparse-capable filesystem (APFS on macOS; ext4/XFS/Btrfs/ZFS on Linux;
@@ -159,7 +177,7 @@ For hosts already running qBittorrent, Transmission, Deluge, or aria2c:
     -e OPENFACE_API=https://openface.co \
     -e STORAGE_BUDGET=500GB \
     -e ENABLE_P2P=false \
-    ghcr.io/openface-ai/openface-seeder:v0.3.7
+    ghcr.io/openface-ai/openface-seeder:v0.4.0
 
 In watch-dir mode, only whole-archive .torrent files fitting within
 STORAGE_BUDGET are written to /data/watch, and heartbeats report syncing until
@@ -183,17 +201,21 @@ PATH E: ZERO-DISK INDEXING, LOCAL HF_ENDPOINT, AND MIRRORING
     openface serve --addr 127.0.0.1:8081 --catalog https://openface.co
     export HF_ENDPOINT=http://127.0.0.1:8081
 
+- Independent witness co-signing (allowlisted Ed25519 witness keys):
+    openface co-sign Qwen/Qwen3-0.6B-FP8 --from-hf --sign-key witness.key --witness-id my-lab
+
 - Independent catalog + .torrent mirror (with keyless BEP-44 DHT refresh):
     docker run -d --name openface-mirror --restart unless-stopped \
       --security-opt no-new-privileges:true \
       -p 8080:8080 -v openface-mirror:/data \
       -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
       -e OPENFACE_DHT_REPUBLISH=true \
-      ghcr.io/openface-ai/openface-api:v0.3.7
+      ghcr.io/openface-ai/openface-api:v0.4.0
 
 ===============================================================================
 POST-SETUP HEALTH CHECKS & MANAGEMENT
 ===============================================================================
+- Local impact:  openface status   (or --markdown / --json; optional http://127.0.0.1:9090/ dashboard)
 - Logs:          docker logs --tail 30 openface-seeder
 - Live stats:    curl -fsSL https://openface.co/api/v1/stats
 - Disk check:    df -h

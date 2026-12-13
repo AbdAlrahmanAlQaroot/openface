@@ -73,3 +73,34 @@ func TestDelayConnPreservesOrderAndPadsLatency(t *testing.T) {
 		t.Fatalf("expected >=50ms latency padding, got %v", firstArrival)
 	}
 }
+
+func TestDelayConnWriteDoesNotDeadlockOnPeerDisconnect(t *testing.T) {
+	c1, c2 := net.Pipe()
+	dc := newDelayConn(c1, 5*time.Millisecond, 5*time.Millisecond)
+	defer dc.Close()
+
+	// Immediately close the peer end so flushLoop hits a write error on the first frame.
+	_ = c2.Close()
+
+	done := make(chan error, 1)
+	go func() {
+		// Write more than the 256-slot channel buffer; previously this deadlocked forever
+		// because flushLoop exited on write error without closing dc.done.
+		for i := 0; i < 400; i++ {
+			if _, err := dc.Write([]byte("chunk")); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatalf("expected write error after peer disconnect, got nil")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("delayConn.Write deadlocked after peer disconnect")
+	}
+}

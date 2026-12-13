@@ -38,6 +38,7 @@ type Config struct {
 	ListenPort           int           // 0 = ephemeral port
 	Seed                 bool          // Continue seeding pieces back to the swarm
 	DisableDHT           bool
+	DisableWebSeeds      bool          // Disable BEP-19 HTTP WebSeeds (e.g. untrusted raw magnet pulls)
 	MaxUploadBytesPerSec int64         // 0 = unlimited; caps peer upload bandwidth when > 0
 	LatencyPadMin        time.Duration // Optional minimum outbound P2P/DHT RTT padding (0 = disabled)
 	LatencyPadMax        time.Duration // Optional maximum outbound P2P/DHT RTT padding (0 = disabled)
@@ -113,6 +114,7 @@ func NewEngine(cfg Config) (*Engine, error) {
 	tc.DefaultStorage = newDefaultFileStorage(cfg.DataDir, fsProbe)
 	tc.Seed = cfg.Seed
 	tc.NoDHT = cfg.DisableDHT
+	tc.DisableWebseeds = cfg.DisableWebSeeds
 	tc.ListenPort = cfg.ListenPort
 	tc.HTTPUserAgent = "openface-p2p/1.0 (+https://openface.co)"
 
@@ -697,6 +699,34 @@ func (e *Engine) DownloadRepo(ctx context.Context, torrentBytes []byte, magnetUR
 // subset of piece-aligned files matching includeGlobs (ideal for grabbing a single .gguf quant
 // from a multi-hundred-GB repository).
 func (e *Engine) DownloadRepoFiltered(ctx context.Context, torrentBytes []byte, magnetURI string, includeGlobs []string, onProgress func(done, total int64, peers int)) (*torrent.Torrent, error) {
+	if len(includeGlobs) == 0 {
+		return e.DownloadRepoMatching(ctx, torrentBytes, magnetURI, nil, "", onProgress)
+	}
+	return e.DownloadRepoMatching(ctx, torrentBytes, magnetURI, func(dp string) bool {
+		return MatchFileGlobs(dp, includeGlobs)
+	}, fmt.Sprintf("--include %v", includeGlobs), onProgress)
+}
+
+// filePiecesAllComplete reports whether every piece spanning f has passed cryptographic
+// hash verification and completed storage MarkComplete (including .part file promotion).
+// Unlike f.BytesCompleted() — which counts unverified dirty chunks — this returns true
+// strictly after verification and promotion finish.
+func filePiecesAllComplete(t *torrent.Torrent, f *torrent.File) bool {
+	if f.Length() == 0 {
+		return true
+	}
+	begin, end := f.BeginPieceIndex(), f.EndPieceIndex()
+	for i := begin; i < end; i++ {
+		if !t.PieceState(i).Complete {
+			return false
+		}
+	}
+	return true
+}
+
+// DownloadRepoMatching downloads either all files (when matchFn is nil) or strictly the subset of
+// piece-aligned files for which matchFn(normalizedRelPath) returns true.
+func (e *Engine) DownloadRepoMatching(ctx context.Context, torrentBytes []byte, magnetURI string, matchFn func(relPath string) bool, filterDesc string, onProgress func(done, total int64, peers int)) (*torrent.Torrent, error) {
 	var t *torrent.Torrent
 	var err error
 	if len(torrentBytes) > 0 {
@@ -716,14 +746,14 @@ func (e *Engine) DownloadRepoFiltered(ctx context.Context, torrentBytes []byte, 
 
 	var selectedFiles []*torrent.File
 	var total int64
-	if len(includeGlobs) == 0 {
+	if matchFn == nil {
 		t.DownloadAll()
 		total = t.Length()
 	} else {
 		rootPrefix := strings.Trim(filepath.ToSlash(t.Name()), "/")
 		for _, f := range t.Files() {
 			dp := normalizeTorrentRelPath(rootPrefix, f.DisplayPath())
-			if isPadPath(dp) || !MatchFileGlobs(dp, includeGlobs) {
+			if isPadPath(dp) || !matchFn(dp) {
 				f.SetPriority(torrent.PiecePriorityNone)
 				continue
 			}
@@ -734,7 +764,10 @@ func (e *Engine) DownloadRepoFiltered(ctx context.Context, torrentBytes []byte, 
 		}
 		if len(selectedFiles) == 0 {
 			t.Drop()
-			return nil, fmt.Errorf("p2p: no files in %s matched --include %v", t.Name(), includeGlobs)
+			if filterDesc == "" {
+				filterDesc = "filter"
+			}
+			return nil, fmt.Errorf("p2p: no files in %s matched %s", t.Name(), filterDesc)
 		}
 	}
 
@@ -743,17 +776,24 @@ func (e *Engine) DownloadRepoFiltered(ctx context.Context, torrentBytes []byte, 
 
 	for {
 		var done int64
-		if len(includeGlobs) == 0 {
+		allVerified := true
+		if matchFn == nil {
 			done = t.BytesCompleted()
+			if total > 0 {
+				allVerified = t.Complete().Bool()
+			}
 		} else {
 			for _, f := range selectedFiles {
 				done += f.BytesCompleted()
+				if !filePiecesAllComplete(t, f) {
+					allVerified = false
+				}
 			}
 		}
 		if onProgress != nil {
 			onProgress(done, total, t.Stats().ActivePeers)
 		}
-		if done >= total {
+		if done >= total && allVerified {
 			return t, nil
 		}
 		select {
@@ -764,7 +804,9 @@ func (e *Engine) DownloadRepoFiltered(ctx context.Context, torrentBytes []byte, 
 	}
 }
 
-// Stats aggregates live P2P swarm activity across all active torrents.
+// Stats aggregates live P2P swarm activity across the engine lifetime.
+// BytesRead and BytesWritten come from the client-level monotonic ConnStats counters so
+// torrent evictions or removals never cause counter drops or double-counting.
 func (e *Engine) Stats() SwarmStats {
 	var st SwarmStats
 	if e == nil || e.client == nil {
@@ -773,11 +815,11 @@ func (e *Engine) Stats() SwarmStats {
 	torrents := e.client.Torrents()
 	st.ActiveTorrents = len(torrents)
 	for _, t := range torrents {
-		ts := t.Stats()
-		st.ConnectedPeers += ts.ActivePeers
-		st.BytesRead += ts.BytesReadData.Int64()
-		st.BytesWritten += ts.BytesWrittenData.Int64()
+		st.ConnectedPeers += t.Stats().ActivePeers
 	}
+	cs := e.client.ConnStats()
+	st.BytesRead = cs.BytesReadData.Int64()
+	st.BytesWritten = cs.BytesWrittenData.Int64()
 	return st
 }
 
@@ -799,6 +841,7 @@ func (e *Engine) Progress() []TorrentProgress {
 			tp.TotalBytes = t.Length()
 			rootPrefix := strings.Trim(filepath.ToSlash(t.Name()), "/")
 			var done, target int64
+			allVerified := true
 			for _, f := range t.Files() {
 				dp := normalizeTorrentRelPath(rootPrefix, f.DisplayPath())
 				if isPadPath(dp) {
@@ -809,14 +852,18 @@ func (e *Engine) Progress() []TorrentProgress {
 				}
 				done += f.BytesCompleted()
 				target += f.Length()
+				if !filePiecesAllComplete(t, f) {
+					allVerified = false
+				}
 			}
 			if target == 0 && tp.TotalBytes > 0 {
 				done = t.BytesCompleted()
 				target = tp.TotalBytes
+				allVerified = t.Complete().Bool()
 			}
 			tp.BytesCompleted = done
 			tp.TargetBytes = target
-			tp.Seeding = target > 0 && done >= target
+			tp.Seeding = target > 0 && done >= target && allVerified
 		}
 		out = append(out, tp)
 	}

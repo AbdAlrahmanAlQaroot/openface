@@ -4,8 +4,12 @@ package updater
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -18,13 +22,17 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/openface-ai/openface/pkg/manifest"
 )
 
 const (
 	DefaultLatestAPIURL    = "https://api.github.com/repos/openface-ai/openface/releases/latest"
 	DefaultDownloadBaseURL = "https://github.com/openface-ai/openface/releases/download"
 	DefaultCheckInterval   = 24 * time.Hour
+	checksumsSigDomain     = "openface-release-sums-v1\n"
 	maxSumsBytes           = 1 << 20
+	maxSigBytes            = 4 << 10
 	maxBinaryBytes         = 128 << 20
 )
 
@@ -40,15 +48,17 @@ type CheckResult struct {
 
 // Options configures update checking and self-update downloads.
 type Options struct {
-	CurrentVersion  string
-	TargetVersion   string // Optional explicit tag (e.g. "v0.2.7"); empty = latest release
-	CacheDir        string
-	LatestAPIURL    string
-	DownloadBaseURL string
-	HTTPClient      *http.Client
-	ForceCheck      bool
-	GOOS            string
-	GOARCH          string
+	CurrentVersion           string
+	TargetVersion            string // Optional explicit tag (e.g. "v0.2.7"); empty = latest release
+	CacheDir                 string
+	LatestAPIURL             string
+	DownloadBaseURL          string
+	HTTPClient               *http.Client
+	ForceCheck               bool
+	GOOS                     string
+	GOARCH                   string
+	ReleaseSigningPublicKeys []string // Optional Ed25519 hex public keys to verify SHA256SUMS.txt.sig
+	RequireSignedChecksums   bool     // Fail closed if SHA256SUMS.txt.sig is missing or invalid
 }
 
 type cachedCheck struct {
@@ -228,6 +238,19 @@ func AssetName(binName, goos, goarch string) string {
 	return fmt.Sprintf("%s-%s-%s%s", binName, goos, goarch, ext)
 }
 
+func isHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < 64; i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 // ParseSHA256Sums parses a sha256sum file into filename -> lowercase hex sha256.
 func ParseSHA256Sums(r io.Reader) map[string]string {
 	out := make(map[string]string)
@@ -240,17 +263,149 @@ func ParseSHA256Sums(r io.Reader) map[string]string {
 		sum := strings.ToLower(fields[0])
 		name := strings.TrimPrefix(fields[1], "*")
 		name = filepath.Base(name)
-		if len(sum) == 64 {
+		if isHex64(sum) {
 			out[name] = sum
 		}
+	}
+	if sc.Err() != nil {
+		return nil
 	}
 	return out
 }
 
+func checksumsSigningMessage(tag string, sumsBytes []byte) []byte {
+	normTag := NormalizeVersion(tag)
+	msg := make([]byte, 0, len(checksumsSigDomain)+len(normTag)+1+len(sumsBytes))
+	msg = append(msg, checksumsSigDomain...)
+	msg = append(msg, normTag...)
+	msg = append(msg, '\n')
+	msg = append(msg, sumsBytes...)
+	return msg
+}
+
+// SignChecksums signs raw SHA256SUMS.txt bytes bound to the normalized release tag using
+// an Ed25519 release signing key over "openface-release-sums-v1\n<version>\n<sumsBytes>".
+func SignChecksums(tag string, sumsBytes []byte, priv ed25519.PrivateKey) (string, error) {
+	if !IsSafeReleaseTag(tag) {
+		return "", fmt.Errorf("updater: invalid release tag %q", tag)
+	}
+	if len(priv) != ed25519.PrivateKeySize {
+		return "", fmt.Errorf("updater: invalid Ed25519 private key length %d", len(priv))
+	}
+	pub := priv.Public().(ed25519.PublicKey)
+	if !manifest.ValidateEd25519PublicKey(pub) {
+		return "", fmt.Errorf("updater: invalid or small-order Ed25519 public key")
+	}
+	sig := ed25519.Sign(priv, checksumsSigningMessage(tag, sumsBytes))
+	return hex.EncodeToString(sig), nil
+}
+
+func parseEd25519Signatures(sigText string) [][]byte {
+	var sigs [][]byte
+	for _, line := range strings.Split(sigText, "\n") {
+		s := strings.TrimSpace(line)
+		if s == "" || strings.HasPrefix(s, "#") {
+			continue
+		}
+		if idx := strings.LastIndex(s, ":"); idx >= 0 {
+			s = strings.TrimSpace(s[idx+1:])
+		}
+		if len(s) == ed25519.SignatureSize*2 {
+			if raw, err := hex.DecodeString(s); err == nil && len(raw) == ed25519.SignatureSize {
+				sigs = append(sigs, raw)
+				continue
+			}
+		}
+		if raw, err := base64.StdEncoding.DecodeString(s); err == nil && len(raw) == ed25519.SignatureSize {
+			sigs = append(sigs, raw)
+			continue
+		}
+		if raw, err := base64.RawStdEncoding.DecodeString(s); err == nil && len(raw) == ed25519.SignatureSize {
+			sigs = append(sigs, raw)
+		}
+	}
+	return sigs
+}
+
+// VerifyChecksumsSignature verifies that sigText carries a canonical, non-small-order Ed25519
+// signature over "openface-release-sums-v1\n<version>\n<sumsBytes>" from at least one trusted key.
+// Binding the release tag prevents cross-release rollback/downgrade attacks.
+func VerifyChecksumsSignature(tag string, sumsBytes []byte, sigText string, trustedPubKeysHex []string) error {
+	if !IsSafeReleaseTag(tag) {
+		return fmt.Errorf("updater: invalid release tag %q", tag)
+	}
+	if len(trustedPubKeysHex) == 0 {
+		return fmt.Errorf("updater: signed checksums required but no trusted release signing keys configured")
+	}
+	var validKeys [][32]byte
+	for _, k := range trustedPubKeysHex {
+		pk, ok := manifest.ParseCanonicalEd25519PublicKey(k)
+		if !ok {
+			return fmt.Errorf("updater: rejected invalid or small-order release signing key %q", k)
+		}
+		validKeys = append(validKeys, pk)
+	}
+	sigs := parseEd25519Signatures(sigText)
+	if len(sigs) == 0 {
+		return fmt.Errorf("updater: SHA256SUMS.txt.sig contains no valid 64-byte Ed25519 signature")
+	}
+	msg := checksumsSigningMessage(tag, sumsBytes)
+	for _, sig := range sigs {
+		if !manifest.ValidateEd25519PublicKey(sig[:32]) {
+			continue
+		}
+		for _, pk := range validKeys {
+			if ed25519.Verify(ed25519.PublicKey(pk[:]), msg, sig) {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("updater: SHA256SUMS.txt.sig failed Ed25519 verification against %d trusted key(s)", len(validKeys))
+}
+
+func resolveReleaseSigningKeys(opts Options) ([]string, bool, error) {
+	var rawKeys []string
+	configured := opts.RequireSignedChecksums
+	if len(opts.ReleaseSigningPublicKeys) > 0 {
+		configured = true
+		for _, k := range opts.ReleaseSigningPublicKeys {
+			if s := strings.TrimSpace(k); s != "" {
+				rawKeys = append(rawKeys, s)
+			}
+		}
+	} else if envVal, envSet := os.LookupEnv("OPENFACE_RELEASE_SIGNING_KEYS"); envSet && envVal != "" {
+		configured = true
+		for _, part := range strings.Split(envVal, ",") {
+			if s := strings.TrimSpace(part); s != "" {
+				rawKeys = append(rawKeys, s)
+			}
+		}
+	}
+	if !configured {
+		return nil, false, nil
+	}
+	if len(rawKeys) == 0 {
+		return nil, true, fmt.Errorf("updater: release signing keys configured/required but no valid keys provided")
+	}
+	for _, k := range rawKeys {
+		if _, ok := manifest.ParseCanonicalEd25519PublicKey(k); !ok {
+			return nil, true, fmt.Errorf("updater: rejected invalid or small-order release signing key %q", k)
+		}
+	}
+	return rawKeys, true, nil
+}
+
 // FetchChecksums downloads and parses SHA256SUMS.txt for the given release tag.
+// When ReleaseSigningPublicKeys (or OPENFACE_RELEASE_SIGNING_KEYS) are configured, or
+// RequireSignedChecksums is true, FetchChecksums validates keys up front, fetches
+// SHA256SUMS.txt.sig, and fails closed unless a valid tag-bound Ed25519 signature verifies.
 func FetchChecksums(ctx context.Context, tag string, opts Options) (map[string]string, error) {
 	if !IsSafeReleaseTag(tag) {
 		return nil, fmt.Errorf("invalid release tag %q", tag)
+	}
+	keys, verifySig, keyErr := resolveReleaseSigningKeys(opts)
+	if keyErr != nil {
+		return nil, keyErr
 	}
 	base := opts.DownloadBaseURL
 	if base == "" {
@@ -275,7 +430,42 @@ func FetchChecksums(ctx context.Context, tag string, opts Options) (map[string]s
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("fetch SHA256SUMS.txt HTTP %d", resp.StatusCode)
 	}
-	sums := ParseSHA256Sums(io.LimitReader(resp.Body, maxSumsBytes))
+	sumsBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxSumsBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(sumsBytes) > maxSumsBytes {
+		return nil, fmt.Errorf("SHA256SUMS.txt exceeds maximum safety limit (%d bytes)", maxSumsBytes)
+	}
+
+	if verifySig {
+		sigURL := fmt.Sprintf("%s/%s/SHA256SUMS.txt.sig", base, tag)
+		sigReq, err := http.NewRequestWithContext(ctx, http.MethodGet, sigURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		sigReq.Header.Set("User-Agent", "openface-updater/"+NormalizeVersion(opts.CurrentVersion))
+		sigResp, err := client.Do(sigReq)
+		if err != nil {
+			return nil, fmt.Errorf("fetch SHA256SUMS.txt.sig: %w", err)
+		}
+		defer sigResp.Body.Close()
+		if sigResp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("fetch SHA256SUMS.txt.sig HTTP %d (signed checksums required)", sigResp.StatusCode)
+		}
+		sigBytes, err := io.ReadAll(io.LimitReader(sigResp.Body, maxSigBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(sigBytes) > maxSigBytes {
+			return nil, fmt.Errorf("SHA256SUMS.txt.sig exceeds maximum safety limit (%d bytes)", maxSigBytes)
+		}
+		if err := VerifyChecksumsSignature(tag, sumsBytes, string(sigBytes), keys); err != nil {
+			return nil, err
+		}
+	}
+
+	sums := ParseSHA256Sums(bytes.NewReader(sumsBytes))
 	if len(sums) == 0 {
 		return nil, fmt.Errorf("empty SHA256SUMS.txt for %s", tag)
 	}
@@ -375,16 +565,30 @@ func InstallVerifiedBinary(ctx context.Context, tag, binName, destPath string, s
 
 func atomicReplaceBinary(tmpPath, destPath, goos string) error {
 	if goos == "windows" {
-		oldPath := destPath + ".old"
-		_ = os.Remove(oldPath)
+		// Clean up any stale unlocked .old.* files from earlier upgrades best-effort.
+		if matches, err := filepath.Glob(destPath + ".old*"); err == nil {
+			for _, m := range matches {
+				_ = os.Remove(m)
+			}
+		}
+		var randBuf [4]byte
+		_, _ = rand.Read(randBuf[:])
+		oldPath := destPath + ".old." + hex.EncodeToString(randBuf[:])
+		movedOld := false
 		if _, err := os.Stat(destPath); err == nil {
 			if err := os.Rename(destPath, oldPath); err != nil {
 				return err
 			}
+			movedOld = true
 		}
 		if err := os.Rename(tmpPath, destPath); err != nil {
-			_ = os.Rename(oldPath, destPath)
+			if movedOld {
+				_ = os.Rename(oldPath, destPath)
+			}
 			return err
+		}
+		if movedOld {
+			_ = os.Remove(oldPath)
 		}
 		return nil
 	}
@@ -402,7 +606,7 @@ func NotifyIfOutdated(currentVersion, cacheDir string, w io.Writer) {
 	res, err := CheckLatest(ctx, Options{
 		CurrentVersion: currentVersion,
 		CacheDir:       cacheDir,
-		HTTPClient:     &http.Client{Timeout: 2 * time.Second},
+		HTTPClient:     defaultHTTPClient(2*time.Second, DefaultLatestAPIURL),
 	})
 	if err != nil || !res.UpdateAvailable {
 		return

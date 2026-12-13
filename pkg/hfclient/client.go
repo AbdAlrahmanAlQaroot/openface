@@ -247,6 +247,46 @@ type IndexResult struct {
 	Manifest *manifest.Manifest
 }
 
+// OpenFileStream opens a read-only zero-disk HTTP stream for a single Hugging Face file at revision,
+// using parallel ordered range prefetching automatically for files >= 8 MiB.
+func (c *Client) OpenFileStream(ctx context.Context, repoType, repoID, revision, relPath string, size int64, onProgress func(done, total int64, bps float64)) (io.ReadCloser, error) {
+	if c.HTTPClient == nil {
+		c.HTTPClient = NewClient(c.Token).HTTPClient
+	}
+	cleanRepo := strings.Trim(strings.TrimSpace(repoID), "/")
+	repoParts := strings.Split(cleanRepo, "/")
+	if len(repoParts) != 2 || repoParts[0] == "" || repoParts[1] == "" ||
+		strings.Contains(cleanRepo, "..") || strings.ContainsAny(cleanRepo, "\\\r\n?#\x00 ") {
+		return nil, fmt.Errorf("hfclient: invalid repo_id %q", repoID)
+	}
+	rev := strings.TrimSpace(revision)
+	if rev == "" || strings.Contains(rev, "..") || strings.ContainsAny(rev, "/\\\r\n?#\x00 ") {
+		return nil, fmt.Errorf("hfclient: invalid revision %q", revision)
+	}
+	cleanPath := strings.TrimPrefix(strings.TrimSpace(relPath), "/")
+	if cleanPath == "" || strings.ContainsAny(cleanPath, "\\\r\n?#\x00") {
+		return nil, fmt.Errorf("hfclient: invalid relative file path %q", relPath)
+	}
+	for _, seg := range strings.Split(cleanPath, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return nil, fmt.Errorf("hfclient: unsafe path segment in %q", relPath)
+		}
+	}
+	fileURL := c.ResolveFileURL(repoType, cleanRepo, rev, cleanPath)
+	if size >= prefetchThreshold {
+		return newParallelRangeReader(ctx, c.HTTPClient, fileURL, c.Token, size, prefetchWorkers, prefetchChunkSize, onProgress), nil
+	}
+	resp, err := c.doWithRetry(ctx, fileURL)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		return nil, fmt.Errorf("GET %s returned HTTP %d", fileURL, resp.StatusCode)
+	}
+	return resp.Body, nil
+}
+
 // EntrySize returns the authoritative byte size for a Hugging Face tree entry (preferring LFS size).
 func EntrySize(e TreeEntry) int64 {
 	if e.LFS != nil && e.LFS.Size > 0 {

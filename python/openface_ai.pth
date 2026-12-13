@@ -1,0 +1,1 @@
+import os; exec("try:\n if os.environ.get('OPENFACE_DISABLE','').strip().lower() not in ('1','true','yes','on') and os.environ.get('OPENFACE_HOOK_MODE','').strip().lower() != 'off':\n  __import__('openface_ai.hf_hook', fromlist=['auto_install']).auto_install()\nexcept Exception:\n pass\n")

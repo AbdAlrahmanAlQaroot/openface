@@ -30,18 +30,29 @@ func cmdUpdate(args []string) error {
 	checkOnly := fs.Bool("check", false, "Check whether a newer release is available without installing")
 	targetVer := fs.String("version", "", "Install a specific release tag (e.g. v0.2.6); defaults to latest")
 	installAll := fs.Bool("all", false, "Also install/upgrade openface-seeder and openface-api alongside openface")
+	signingKeys := fs.String("signing-keys", "", "Optional comma-separated Ed25519 public keys (hex) to verify SHA256SUMS.txt.sig")
+	requireSigned := fs.Bool("require-signed", false, "Fail closed if SHA256SUMS.txt.sig is missing or invalid")
 	quiet := fs.Bool("quiet", false, "Only print output when an upgrade occurs or an error happens (ideal for cron/systemd timers)")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"check": true, "all": true, "quiet": true})); err != nil {
+	if err := fs.Parse(reorderFlags(args, map[string]bool{"check": true, "all": true, "require-signed": true, "quiet": true})); err != nil {
 		return err
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	var pubKeys []string
+	if strings.TrimSpace(*signingKeys) != "" {
+		for _, k := range strings.Split(*signingKeys, ",") {
+			pubKeys = append(pubKeys, strings.TrimSpace(k))
+		}
+	}
+
 	opts := updater.Options{
-		CurrentVersion: version,
-		CacheDir:       defaultOpenFaceHome(),
-		ForceCheck:     true,
+		CurrentVersion:           version,
+		CacheDir:                 defaultOpenFaceHome(),
+		ForceCheck:               true,
+		ReleaseSigningPublicKeys: pubKeys,
+		RequireSignedChecksums:   *requireSigned,
 	}
 
 	var tag string

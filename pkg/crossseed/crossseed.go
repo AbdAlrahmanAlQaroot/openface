@@ -15,6 +15,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -460,6 +461,7 @@ func StageMatch(stageBaseDir, torrentName string, files []MatchedFile) (string, 
 		return "", err
 	}
 
+	seenSources := make(map[string]bool, len(files))
 	for _, mf := range files {
 		dst, err := safeJoinUnder(linkRoot, mf.ManifestPath)
 		if err != nil {
@@ -479,17 +481,46 @@ func StageMatch(stageBaseDir, torrentName string, files []MatchedFile) (string, 
 		if err != nil {
 			return "", err
 		}
-		if fi, err := os.Stat(src); err != nil || !fi.Mode().IsRegular() {
+		realSrc, err := filepath.EvalSymlinks(src)
+		if err != nil {
+			realSrc = src
+		}
+		if fi, err := os.Stat(realSrc); err != nil || !fi.Mode().IsRegular() {
 			return "", fmt.Errorf("crossseed: missing regular file %s", src)
 		}
 		_ = os.Remove(dst)
-		if err := os.Symlink(src, dst); err != nil {
-			if linkErr := os.Link(src, dst); linkErr != nil {
-				return "", fmt.Errorf("crossseed: symlink %s -> %s: %w", dst, src, err)
+		if seenSources[realSrc] {
+			if err := copyIndependentFile(realSrc, dst); err != nil {
+				return "", fmt.Errorf("crossseed: copy duplicate blob %s -> %s: %w", realSrc, dst, err)
+			}
+			continue
+		}
+		seenSources[realSrc] = true
+		if err := os.Symlink(realSrc, dst); err != nil {
+			if linkErr := os.Link(realSrc, dst); linkErr != nil {
+				return "", fmt.Errorf("crossseed: stage %s -> %s: symlink failed (%v) and hardlink failed (%v); on Windows enable Developer Mode or keep staging and model folders on the same drive", dst, realSrc, err, linkErr)
 			}
 		}
 	}
 	return linkRoot, nil
+}
+
+func copyIndependentFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(dst)
+		return err
+	}
+	return out.Close()
 }
 
 // StagePadFiles creates zero-block sparse BEP-47 .pad/<len> files under linkRoot for any
@@ -639,8 +670,11 @@ func safeJoinUnder(baseDir, relPath string) (string, error) {
 	if strings.ContainsRune(relPath, 0) {
 		return "", fmt.Errorf("nul byte in path")
 	}
+	if strings.ContainsRune(relPath, ':') {
+		return "", fmt.Errorf("colon not allowed in relative path")
+	}
 	raw := strings.ReplaceAll(relPath, "\\", "/")
-	if strings.HasPrefix(raw, "/") || (len(raw) >= 2 && raw[1] == ':') {
+	if strings.HasPrefix(raw, "/") {
 		return "", fmt.Errorf("absolute path not allowed")
 	}
 	for _, seg := range strings.Split(raw, "/") {
@@ -653,7 +687,12 @@ func safeJoinUnder(baseDir, relPath string) (string, error) {
 		return "", err
 	}
 	joined := filepath.Clean(filepath.Join(absBase, filepath.FromSlash(raw)))
-	if joined == absBase || !strings.HasPrefix(joined, absBase+string(filepath.Separator)) {
+	prefix := absBase
+	sep := string(filepath.Separator)
+	if !strings.HasSuffix(prefix, sep) {
+		prefix += sep
+	}
+	if joined == absBase || !strings.HasPrefix(joined, prefix) {
 		return "", fmt.Errorf("path escapes base directory")
 	}
 	return joined, nil
@@ -793,6 +832,21 @@ func DiscoverDefaultModelDirs() []DiscoveredSource {
 		add("llama.cpp Cache", filepath.Join(home, ".cache", "llama.cpp"))
 		add("ComfyUI Models", filepath.Join(home, "ComfyUI", "models"))
 		add("ComfyUI Models", filepath.Join(home, "comfyui", "models"))
+	}
+
+	// Windows ecosystem model cache locations (%LOCALAPPDATA% / %USERPROFILE%) — gated strictly
+	// to Windows so macOS never triggers a TCC prompt for ~/Documents.
+	if runtime.GOOS == "windows" {
+		if localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localAppData != "" {
+			add("Hugging Face Hub", filepath.Join(localAppData, "HuggingFace", "hub"))
+			add("llama.cpp Cache", filepath.Join(localAppData, "llama.cpp"))
+			add("Ollama Blobs", filepath.Join(localAppData, "Ollama", "models", "blobs"))
+			add("LM Studio", filepath.Join(localAppData, "LM Studio", "models"))
+			add("ComfyUI Models", filepath.Join(localAppData, "ComfyUI", "models"))
+		}
+		if home != "" {
+			add("ComfyUI Models", filepath.Join(home, "Documents", "ComfyUI", "models"))
+		}
 	}
 
 	seen := make(map[string]bool)

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"testing"
+	"time"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -114,6 +115,52 @@ func TestGetWithFailoverDoesNotMask404(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusNotFound || winner != "https://primary.example" || fallbackCalled {
 		t.Fatalf("expected direct 404 from primary without hitting fallback (status=%d winner=%s fallbackCalled=%v)", resp.StatusCode, winner, fallbackCalled)
+	}
+}
+
+func TestGetWithFailoverOn451And403AndHeaderSubTimeout(t *testing.T) {
+	orig := DefaultPerAttemptTimeout
+	DefaultPerAttemptTimeout = 60 * time.Millisecond
+	t.Cleanup(func() { DefaultPerAttemptTimeout = orig })
+
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Host {
+			case "blocked451.example":
+				return makeResp(http.StatusUnavailableForLegalReasons, "censored"), nil
+			case "waf403.example":
+				return makeResp(http.StatusForbidden, "isp waf block"), nil
+			case "blackhole.example":
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			case "healthy.example":
+				return makeResp(http.StatusOK, "rescued-from-mirror"), nil
+			default:
+				return makeResp(http.StatusNotFound, "missing"), nil
+			}
+		}),
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	resp, winner, err := GetWithFailover(ctx, client,
+		[]string{"https://blocked451.example", "https://waf403.example", "https://blackhole.example", "https://healthy.example"},
+		"/api/v1/stats")
+	if err != nil {
+		t.Fatalf("GetWithFailover failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if winner != "https://healthy.example" {
+		t.Fatalf("expected https://healthy.example, got %s", winner)
+	}
+	if time.Since(start) > 1*time.Second {
+		t.Fatalf("blackholed mirror consumed too much of caller deadline: %v", time.Since(start))
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != "rescued-from-mirror" {
+		t.Fatalf("unexpected body: %q", string(body))
 	}
 }
 

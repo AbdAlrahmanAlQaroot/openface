@@ -10,8 +10,11 @@ import (
 )
 
 func configureDetachedProc(cmd *exec.Cmd) {
-	const detachedProcess = 0x00000008
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: detachedProcess}
+	const (
+		detachedProcess       = 0x00000008
+		createNewProcessGroup = 0x00000200
+	)
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: detachedProcess | createNewProcessGroup}
 }
 
 func isProcessAlive(pid int) bool {

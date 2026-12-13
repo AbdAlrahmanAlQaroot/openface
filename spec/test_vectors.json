@@ -1,0 +1,188 @@
+{
+  "spec_version": "openface.packing.v1",
+  "vectors": [
+    {
+      "id": "prefix-collision-directories",
+      "description": "Issue #4 regression: 20231101.be/... MUST precede 20231101.be-x-old/... in both v1 files and v2 file tree.",
+      "name": "wikimedia--wikipedia@deadbeef1234",
+      "files": [
+        {
+          "path": "20231101.be-x-old/train-00000.parquet",
+          "content_utf8": "belarusian-taraskievica-shard\n"
+        },
+        {
+          "path": "20231101.be/train-00000.parquet",
+          "content_utf8": "belarusian-standard-shard\n"
+        },
+        {
+          "path": "README.md",
+          "content_utf8": "# Wikipedia Snapshot\n"
+        }
+      ],
+      "expected": {
+        "piece_length": 262144,
+        "infohash_v1": "4c503926912c07f85a763847dc7eb6b2ad8433eb",
+        "infohash_v2": "8eae61c5aa5cc027acef54a31b4ad882aa6b8ff794603b244361f4e435fe6f36",
+        "piece_layers_sha256": "959a45d44e6fcf58361ed004681556fe50129f2109e817dec098c00c9e5d2578",
+        "files": [
+          {
+            "path": "20231101.be/train-00000.parquet",
+            "size_bytes": 26,
+            "sha256": "b1ea9dcf8d6c965bbe0b47caef32176830fbfbc7f11184c8a964a6f125b3d1e5",
+            "pieces_root": "b1ea9dcf8d6c965bbe0b47caef32176830fbfbc7f11184c8a964a6f125b3d1e5"
+          },
+          {
+            "path": "20231101.be-x-old/train-00000.parquet",
+            "size_bytes": 30,
+            "sha256": "f16269fa2f22326ede9df7f1b26f138d69d390c57344d4d5b4de148c1b04fdd4",
+            "pieces_root": "f16269fa2f22326ede9df7f1b26f138d69d390c57344d4d5b4de148c1b04fdd4"
+          },
+          {
+            "path": "README.md",
+            "size_bytes": 21,
+            "sha256": "1fc072dd81387fc5d6f06016c585880fcf2707a424e1ff98f3a297fdd996c1c1",
+            "pieces_root": "1fc072dd81387fc5d6f06016c585880fcf2707a424e1ff98f3a297fdd996c1c1"
+          }
+        ]
+      }
+    },
+    {
+      "id": "sibling-dir-vs-file-and-padding",
+      "description": "Per-component sort places a/z.bin before a.txt and inserts BEP-47 .pad between non-empty files.",
+      "name": "openface--vector-sibling@0123456789ab",
+      "files": [
+        {
+          "path": "a.txt",
+          "content_utf8": "sibling file after directory a/\n"
+        },
+        {
+          "path": "a/z.bin",
+          "content_utf8": "nested file inside directory a/\n"
+        },
+        {
+          "path": "sub-old/weight.bin",
+          "content_utf8": "hyphenated dir after sub/\n"
+        },
+        {
+          "path": "sub/weight.bin",
+          "content_utf8": "prefix dir before sub-old/\n"
+        }
+      ],
+      "expected": {
+        "piece_length": 262144,
+        "infohash_v1": "1490d9d07e3628f970f435d5d042b9a700ffebd4",
+        "infohash_v2": "970d452cbd09e54fc0978408f807628b16251d5813f173b9b081a5460e365545",
+        "piece_layers_sha256": "959a45d44e6fcf58361ed004681556fe50129f2109e817dec098c00c9e5d2578",
+        "files": [
+          {
+            "path": "a/z.bin",
+            "size_bytes": 32,
+            "sha256": "77c5d37928d26be2679b8f90cc4fb912307875ab450ed42b87e013cc88bdf9a1",
+            "pieces_root": "77c5d37928d26be2679b8f90cc4fb912307875ab450ed42b87e013cc88bdf9a1"
+          },
+          {
+            "path": "a.txt",
+            "size_bytes": 32,
+            "sha256": "9b2201e94ee04696dd7fa4e83605da2885d918858c0f28abd91b8d09f600a316",
+            "pieces_root": "9b2201e94ee04696dd7fa4e83605da2885d918858c0f28abd91b8d09f600a316"
+          },
+          {
+            "path": "sub/weight.bin",
+            "size_bytes": 27,
+            "sha256": "07cf07a73f21e760dcf355b59cadb84c927a5f5014b2a1b9c4c77b419f40bef6",
+            "pieces_root": "07cf07a73f21e760dcf355b59cadb84c927a5f5014b2a1b9c4c77b419f40bef6"
+          },
+          {
+            "path": "sub-old/weight.bin",
+            "size_bytes": 26,
+            "sha256": "f6eea33bc0773080c6d7fa222dd1d77a1560934cc74603291b0029cb10807f3b",
+            "pieces_root": "f6eea33bc0773080c6d7fa222dd1d77a1560934cc74603291b0029cb10807f3b"
+          }
+        ]
+      }
+    },
+    {
+      "id": "trailing-zero-byte-files",
+      "description": "Zero-byte files omit pieces_root and never trigger trailing BEP-47 .pad after the last non-empty file.",
+      "name": "openface--vector-empty@abcdef012345",
+      "files": [
+        {
+          "path": "00-empty-leading.txt",
+          "content_utf8": ""
+        },
+        {
+          "path": "01-weights.safetensors",
+          "content_utf8": "openface-non-empty-payload"
+        },
+        {
+          "path": "99-empty-trailing.txt",
+          "content_utf8": ""
+        }
+      ],
+      "expected": {
+        "piece_length": 262144,
+        "infohash_v1": "2a33962afd64f239fe7b60d6af5cbe5f283ae2da",
+        "infohash_v2": "8de742ada4fabbbca38b7725d6ccb48a92f52135da82b204c74d036c387c38fc",
+        "piece_layers_sha256": "959a45d44e6fcf58361ed004681556fe50129f2109e817dec098c00c9e5d2578",
+        "files": [
+          {
+            "path": "00-empty-leading.txt",
+            "size_bytes": 0,
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "pieces_root": ""
+          },
+          {
+            "path": "01-weights.safetensors",
+            "size_bytes": 26,
+            "sha256": "f98fadb0b05766bd7b0908689e97a5c66f9d4a03ce8a01ac162952acd5f4ab6f",
+            "pieces_root": "f98fadb0b05766bd7b0908689e97a5c66f9d4a03ce8a01ac162952acd5f4ab6f"
+          },
+          {
+            "path": "99-empty-trailing.txt",
+            "size_bytes": 0,
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "pieces_root": ""
+          }
+        ]
+      }
+    },
+    {
+      "id": "multi-piece-bep52-merkle",
+      "description": "Multi-piece file (> 256 KiB, non-power-of-two 16 KiB blocks) exercises BEP-52 piece layers and zero-subtree padding.",
+      "name": "openface--vector-multipiece@fedcba987654",
+      "files": [
+        {
+          "path": "config.json",
+          "content_utf8": "{\"arch\":\"openface-test\"}\n"
+        },
+        {
+          "path": "model.safetensors",
+          "pattern": {
+            "length": 600000,
+            "seed": 7
+          }
+        }
+      ],
+      "expected": {
+        "piece_length": 262144,
+        "infohash_v1": "f1c949023379dd7a3836c6ce4f7936fd6b5e7fa5",
+        "infohash_v2": "9a585724b2a26af6a1a31697a37e993f73f785c32c34f9ccd7f4d19d620c2715",
+        "piece_layers_sha256": "5b0afa073d2e3f20f66aa7b8dec2fc5f64294efaf5f0601b3939974384d35381",
+        "files": [
+          {
+            "path": "config.json",
+            "size_bytes": 25,
+            "sha256": "13631a4cdca0f80aa273f6cadba45a352e5b4cf987fcbb515e5a88b3fa3810fa",
+            "pieces_root": "13631a4cdca0f80aa273f6cadba45a352e5b4cf987fcbb515e5a88b3fa3810fa"
+          },
+          {
+            "path": "model.safetensors",
+            "size_bytes": 600000,
+            "sha256": "0aa85d3d807cec4e83f4575b3ea3e09c072b1da40beae35aa38fe94a54b14b1a",
+            "pieces_root": "0655717f1e8523c40412e51419e15a48450c170e7bc8fae64a3353594f344573"
+          }
+        ]
+      }
+    }
+  ]
+}

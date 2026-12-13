@@ -55,6 +55,7 @@ type parallelRangeReader struct {
 	slots     map[int]*chunkSlot
 	dispatchQ chan int
 	wg        sync.WaitGroup
+	closeOnce sync.Once
 }
 
 func newParallelRangeReader(
@@ -346,8 +347,13 @@ func (r *parallelRangeReader) fetchRange(start, end int64) ([]byte, error) {
 			continue
 		}
 		if resp.StatusCode != http.StatusPartialContent && !(start == 0 && resp.StatusCode == http.StatusOK) {
+			code := resp.StatusCode
 			resp.Body.Close()
-			lastErr = fmt.Errorf("HTTP %d for range %d-%d", resp.StatusCode, start, end)
+			lastErr = fmt.Errorf("HTTP %d for range %d-%d", code, start, end)
+			// Fail fast on permanent client errors (400/401/403/404/410/451) instead of stalling 60s.
+			if code >= 400 && code < 500 && code != http.StatusRequestTimeout {
+				return nil, lastErr
+			}
 			if sErr := sleepWithContext(r.ctx, backoffDelay(attempt, "")); sErr != nil {
 				return nil, sErr
 			}
@@ -417,9 +423,10 @@ func (r *parallelRangeReader) Read(p []byte) (int, error) {
 }
 
 func (r *parallelRangeReader) Close() error {
-	r.cancel()
-	close(r.dispatchQ)
-	r.wg.Wait()
+	r.closeOnce.Do(func() {
+		r.cancel()
+		r.wg.Wait()
+	})
 	return nil
 }
 

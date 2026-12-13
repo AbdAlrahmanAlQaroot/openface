@@ -1,0 +1,377 @@
+package seeder
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/openface-ai/openface/pkg/catalog"
+	"github.com/openface-ai/openface/pkg/manifest"
+)
+
+func TestStatsStoreRollingWindowsAndRestartPersistence(t *testing.T) {
+	dir := t.TempDir()
+	st := OpenStatsStore(dir)
+
+	day1 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	day10 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	day13 := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+
+	// Day 1 transfer (12 days ago -> inside 30d, outside 7d).
+	st.RecordSessionCounters(day1, 1000, 500, 2, 4, 10_000)
+	// Day 10 transfer (3 days ago -> inside 7d and 30d).
+	st.RecordSessionCounters(day10, 3500, 1500, 2, 5, 10_000)
+	// Day 13 transfer (today).
+	st.RecordSessionCounters(day13, 5500, 2500, 3, 6, 10_000)
+	if err := st.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	// Simulate process restart by opening a fresh StatsStore from the same directory!
+	st2 := OpenStatsStore(dir)
+	// Session counter resets to 0 and uploads 400 more bytes today.
+	st2.RecordSessionCounters(day13.Add(5*time.Second), 400, 100, 3, 7, 10_000)
+	if err := st2.Flush(); err != nil {
+		t.Fatalf("Flush after restart: %v", err)
+	}
+
+	sum := st2.Summary(day13.Add(5 * time.Second))
+	if sum.LifetimeUploaded != 5900 || sum.LifetimeDownloaded != 2600 {
+		t.Fatalf("lifetime mismatch: up=%d dn=%d want 5900/2600", sum.LifetimeUploaded, sum.LifetimeDownloaded)
+	}
+	if sum.TodayUploaded != 2400 || sum.TodayDownloaded != 1100 {
+		t.Fatalf("today mismatch: up=%d dn=%d want 2400/1100", sum.TodayUploaded, sum.TodayDownloaded)
+	}
+	if sum.Last7DaysUploaded != 4900 {
+		t.Fatalf("7d uploaded=%d want 4900", sum.Last7DaysUploaded)
+	}
+	if sum.Last30DaysUploaded != 5900 {
+		t.Fatalf("30d uploaded=%d want 5900", sum.Last30DaysUploaded)
+	}
+
+	// Read-only helper matches persisted totals.
+	ro, ok := ReadStatsSummary(dir, day13.Add(5*time.Second))
+	if !ok || ro.LifetimeUploaded != 5900 || ro.TodayUploaded != 2400 {
+		t.Fatalf("ReadStatsSummary mismatch: ok=%v %+v", ok, ro)
+	}
+}
+
+func TestDaemonMetricsHandlerEndpoints(t *testing.T) {
+	dir := t.TempDir()
+	d, err := NewDaemon(Config{
+		DataDir:           dir,
+		StorageBudget:     500_000_000_000,
+		Strategy:          "endangered-first",
+		Region:            "eu-central",
+		EnableEmbeddedP2P: false,
+		DryRun:            true,
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon: %v", err)
+	}
+	defer d.Close()
+
+	d.stats.RecordSessionCounters(time.Now().UTC(), 1234567, 7654321, 2, 9, 250_000_000)
+
+	h := d.MetricsHandler()
+
+	// 1. /api/stats JSON
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/stats", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/stats status=%d", rec.Code)
+	}
+	var snap MetricsSnapshot
+	if err := json.NewDecoder(rec.Body).Decode(&snap); err != nil {
+		t.Fatalf("decode /api/stats: %v", err)
+	}
+	if snap.Stats.LifetimeUploaded != 1234567 || snap.Stats.ActivePeers != 9 {
+		t.Fatalf("unexpected /api/stats payload: %+v", snap.Stats)
+	}
+
+	// 2. /metrics Prometheus
+	recProm := httptest.NewRecorder()
+	h.ServeHTTP(recProm, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if recProm.Code != http.StatusOK || !strings.Contains(recProm.Body.String(), "openface_seeder_uploaded_bytes_total 1234567") {
+		t.Fatalf("unexpected /metrics output: %d %s", recProm.Code, recProm.Body.String())
+	}
+
+	// 3. / HTML status page with strict CSP
+	recHTML := httptest.NewRecorder()
+	h.ServeHTTP(recHTML, httptest.NewRequest(http.MethodGet, "/", nil))
+	if recHTML.Code != http.StatusOK || !strings.Contains(recHTML.Body.String(), "OpenFace Local Seeder") {
+		t.Fatalf("unexpected / HTML status=%d", recHTML.Code)
+	}
+	if !strings.Contains(recHTML.Header().Get("Content-Security-Policy"), "default-src 'none'") {
+		t.Fatalf("missing strict CSP on local status page: %q", recHTML.Header().Get("Content-Security-Policy"))
+	}
+}
+
+func TestRebalanceNeverEvictsRescuedUpstreamArchive(t *testing.T) {
+	dir := t.TempDir()
+	d, err := NewDaemon(Config{
+		DataDir:                 dir,
+		StorageBudget:           100_000_000, // 100 MB cap
+		Strategy:                "endangered-first",
+		EnableEmbeddedP2P:       false,
+		OverReplicatedThreshold: 25,
+		EndangeredThreshold:     3,
+		MinHoldDuration:         -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	rescuedIH := strings.Repeat("a", 64)
+	endangeredIH := strings.Repeat("b", 64)
+
+	d.adopted[rescuedIH] = adoptedRepo{
+		RepoID:     "org/deleted-classic",
+		RepoType:   "model",
+		InfoHashV2: rescuedIH,
+		SizeBytes:  80_000_000,
+		Full:       true,
+		AdoptedAt:  time.Now().UTC().Add(-24 * time.Hour),
+	}
+	d.usedBytes = 80_000_000
+
+	rescuedLive := catalog.Entry{
+		Manifest:       manifest.Manifest{RepoID: "org/deleted-classic", RepoType: "model", Tier: 2, InfoHashV2: rescuedIH, TotalSizeBytes: 80_000_000},
+		SeederCount:    100, // Heavily over-replicated (> 25)
+		HasTorrentBlob: true,
+		UpstreamStatus: catalog.UpstreamDeleted,
+	}
+	endangeredTarget := catalog.Entry{
+		Manifest:       manifest.Manifest{RepoID: "org/tier0-endangered", RepoType: "model", Tier: 0, InfoHashV2: endangeredIH, TotalSizeBytes: 80_000_000},
+		SeederCount:    1,
+		HasTorrentBlob: true,
+	}
+
+	changed := d.rebalanceForEndangeredTier0(
+		context.Background(),
+		[]catalog.Entry{endangeredTarget, rescuedLive},
+		map[string]catalog.Entry{rescuedIH: rescuedLive, endangeredIH: endangeredTarget},
+	)
+	if changed {
+		t.Fatal("rebalance MUST NOT evict an archive deleted upstream (RESCUED)")
+	}
+	if _, stillHeld := d.adopted[rescuedIH]; !stillHeld {
+		t.Fatal("rescued archive was unexpectedly evicted from local disk")
+	}
+}
+
+func TestStatsFlushDoesNotOverwriteCleanAndDryRunNeverWrites(t *testing.T) {
+	dir := t.TempDir()
+	// Pre-write an unparseable/busy stats file and verify Flush() on a clean store does NOT clobber it.
+	statsPath := filepath.Join(dir, statsFilename)
+	sentinel := []byte(`{"corrupt_sentinel": true}`)
+	if err := os.WriteFile(statsPath, sentinel, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := OpenStatsStore(dir)
+	if err := st.Flush(); err != nil {
+		t.Fatalf("clean Flush: %v", err)
+	}
+	got, _ := os.ReadFile(statsPath)
+	if string(got) != string(sentinel) {
+		t.Fatalf("clean Flush overwrote existing stats file: got %q", string(got))
+	}
+
+	// DryRun daemon Close() must not flush dirty stats to disk.
+	dryDir := t.TempDir()
+	d, err := NewDaemon(Config{DataDir: dryDir, StorageBudget: 10_000, DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.stats.dirty = true
+	d.Close()
+	if _, err := os.Stat(filepath.Join(dryDir, statsFilename)); !os.IsNotExist(err) {
+		t.Fatalf("DryRun Close() unexpectedly created %s", statsFilename)
+	}
+}
+
+func TestMetricsSecurityMiddlewareBlocksDNSRebindingAndCrossOrigin(t *testing.T) {
+	dir := t.TempDir()
+	d, err := NewDaemon(Config{
+		DataDir:       dir,
+		StorageBudget: 100_000,
+		MetricsAddr:   "127.0.0.1:9090",
+		DryRun:        true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	h := d.MetricsHandler()
+
+	// Valid loopback Host succeeds.
+	reqOK := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/api/stats", nil)
+	recOK := httptest.NewRecorder()
+	h.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 on loopback Host, got %d", recOK.Code)
+	}
+
+	// DNS rebinding Host must be rejected with 403.
+	reqRebind := httptest.NewRequest(http.MethodGet, "http://evil.rebind.test:9090/api/stats", nil)
+	recRebind := httptest.NewRecorder()
+	h.ServeHTTP(recRebind, reqRebind)
+	if recRebind.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on DNS-rebound Host, got %d", recRebind.Code)
+	}
+
+	// Cross-origin Origin header must be rejected with 403.
+	reqOrigin := httptest.NewRequest(http.MethodGet, "http://localhost:9090/api/stats", nil)
+	reqOrigin.Header.Set("Origin", "https://attacker.example")
+	recOrigin := httptest.NewRecorder()
+	h.ServeHTTP(recOrigin, reqOrigin)
+	if recOrigin.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-origin Origin, got %d", recOrigin.Code)
+	}
+
+	// Cross-site Sec-Fetch-Site on /metrics must be rejected with 403.
+	reqSFS := httptest.NewRequest(http.MethodGet, "http://localhost:9090/metrics", nil)
+	reqSFS.Header.Set("Sec-Fetch-Site", "cross-site")
+	recSFS := httptest.NewRecorder()
+	h.ServeHTTP(recSFS, reqSFS)
+	if recSFS.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-site /metrics, got %d", recSFS.Code)
+	}
+
+	// POST / must be rejected with 405.
+	reqPost := httptest.NewRequest(http.MethodPost, "http://localhost:9090/", nil)
+	recPost := httptest.NewRecorder()
+	h.ServeHTTP(recPost, reqPost)
+	if recPost.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 on POST /, got %d", recPost.Code)
+	}
+}
+
+func TestRebalanceTier0OnlySkipsNonTier0RescuedAndUsesRescuedThreshold(t *testing.T) {
+	dir := t.TempDir()
+	d, err := NewDaemon(Config{
+		DataDir:                 dir,
+		StorageBudget:           100_000_000,
+		Strategy:                "tier0-only",
+		OverReplicatedThreshold: 25,
+		EndangeredThreshold:     3,
+		MinHoldDuration:         -1,
+		AllowUnverified:         true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	heldIH := strings.Repeat("c", 64)
+	tier2RescuedIH := strings.Repeat("d", 64)
+	d.adopted[heldIH] = adoptedRepo{
+		RepoID:     "org/popular",
+		RepoType:   "model",
+		InfoHashV2: heldIH,
+		SizeBytes:  80_000_000,
+		Full:       true,
+		AdoptedAt:  time.Now().UTC().Add(-24 * time.Hour),
+	}
+	d.usedBytes = 80_000_000
+
+	heldLive := catalog.Entry{
+		Manifest:       manifest.Manifest{RepoID: "org/popular", RepoType: "model", Tier: 1, InfoHashV2: heldIH, TotalSizeBytes: 80_000_000},
+		SeederCount:    50,
+		HasTorrentBlob: true,
+	}
+	tier2Rescued := catalog.Entry{
+		Manifest:       manifest.Manifest{RepoID: "org/deleted-tier2", RepoType: "model", Tier: 2, InfoHashV2: tier2RescuedIH, TotalSizeBytes: 80_000_000},
+		SeederCount:    5, // < 10 rescued threshold, >= 3 normal endangered threshold
+		HasTorrentBlob: true,
+		UpstreamStatus: catalog.UpstreamDeleted,
+	}
+
+	// Under tier0-only, Tier-2 rescued target must NOT trigger eviction.
+	changed := d.rebalanceForEndangeredTier0(
+		context.Background(),
+		[]catalog.Entry{tier2Rescued, heldLive},
+		map[string]catalog.Entry{heldIH: heldLive, tier2RescuedIH: tier2Rescued},
+	)
+	if changed {
+		t.Fatal("tier0-only strategy must not evict for a Tier-2 rescued target")
+	}
+	if _, stillHeld := d.adopted[heldIH]; !stillHeld {
+		t.Fatal("healthy archive was evicted under tier0-only for a Tier-2 target")
+	}
+
+	// endangeredRescueBytesNeeded must respect the elevated rescued threshold (10) for seederCount=5.
+	if got := d.endangeredRescueBytesNeeded(tier2Rescued, 10); got != 80_000_000 {
+		t.Fatalf("expected rescued archive with 5 seeders (<10) to need 80MB, got %d", got)
+	}
+	if got := d.endangeredRescueBytesNeeded(tier2Rescued, 3); got != 0 {
+		t.Fatalf("expected non-rescued threshold 3 to return 0 for seederCount=5, got %d", got)
+	}
+}
+
+func TestLocalMilestonesPersistenceAndDashboardChart(t *testing.T) {
+	dir := t.TempDir()
+	st := OpenStatsStore(dir)
+	day := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+
+	// Record 150 GB uploaded on a 50 GB allocation (3x ratio -> earns Hello Swarm, First Seed, 100 GB Club, Small but Mighty!)
+	st.RecordSessionCounters(day, 150_000_000_000, 50_000_000_000, 2, 5, 50_000_000_000)
+	st.RecordMilestones(day, 2, 1, 1, 1)
+	if err := st.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-open after restart: previously earned milestones remain earned even with zero live Tier-0/Rescued counts!
+	st2 := OpenStatsStore(dir)
+	sum := st2.Summary(day)
+	if len(sum.RecentDaily) != recentDailyWindow {
+		t.Fatalf("expected %d daily chart points, got %d", recentDailyWindow, len(sum.RecentDaily))
+	}
+	if sum.ActiveDays != 1 {
+		t.Fatalf("expected 1 active day, got %d", sum.ActiveDays)
+	}
+	milestones, next := EvaluateLocalMilestones(MilestoneInput{
+		LifetimeUploaded: sum.LifetimeUploaded,
+		SeededBytes:      50_000_000_000,
+		ArchivesSeeded:   2,
+		ActiveDays:       sum.ActiveDays,
+		PersistedEarned:  sum.PersistedEarned,
+		Now:              day.Add(24 * time.Hour),
+	})
+	earned := make(map[string]bool)
+	for _, m := range milestones {
+		if m.Earned {
+			earned[m.ID] = true
+		}
+	}
+	for _, want := range []string{"hello_swarm", "first_seed", "club_100gb", "small_but_mighty", "quiet_guardian", "first_rescue"} {
+		if !earned[want] {
+			t.Fatalf("expected milestone %q to be earned (got %+v)", want, earned)
+		}
+	}
+	if next == nil || next.ID != "terabyte_club" {
+		t.Fatalf("expected next milestone terabyte_club, got %+v", next)
+	}
+
+	// Verify local dashboard renders daily chart, impact callout, and local milestones under strict CSP.
+	d, err := NewDaemon(Config{DataDir: dir, StorageBudget: 500_000_000_000, DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	rec := httptest.NewRecorder()
+	d.MetricsHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	body := rec.Body.String()
+	for _, want := range []string{"Daily Upload Delivery", "Local Milestones", "Terabyte Club", "helped deliver"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("local dashboard missing %q", want)
+		}
+	}
+}

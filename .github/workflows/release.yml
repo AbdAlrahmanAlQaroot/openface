@@ -12,37 +12,100 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
-      - name: Run Go Vet & Race Tests
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Run Go Vet & Tests (Linux / macOS)
+        if: runner.os != 'Windows'
         run: |
           go vet ./...
           go test -race -count=1 ./...
-      - name: Verify Static Builds
+      - name: Run Go Vet & Tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          go vet ./...
+          go test -count=1 ./...
+      - name: Verify Spec Packing Vectors & Python Hook/Wheel Tests
+        run: |
+          python spec/verify_packing.py
+          python -m unittest discover -s python/tests -v
+      - name: Validate PowerShell Installer Syntax & Windows Wheel E2E
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $script = (Resolve-Path "web/install.ps1").Path
+          # Validate PowerShell 7+ parser
+          $tok = $null; $errs = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$tok, [ref]$errs)
+          if ($errs.Count -gt 0) {
+            $errs | ForEach-Object { Write-Error $_.ToString() }
+            exit 1
+          }
+          # Validate Windows PowerShell 5.1 parser
+          powershell.exe -NoProfile -Command "`$t=`$null; `$e=`$null; [void][System.Management.Automation.Language.Parser]::ParseFile('$script', [ref]`$t, [ref]`$e); if (`$e.Count -gt 0) { `$e | ForEach-Object { Write-Error `$_.ToString() }; exit 1 }"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Build real Windows binaries, package win_amd64 wheel, install + test real huggingface_hub hook
+          New-Item -ItemType Directory -Force -Path dist-win, wheels-win | Out-Null
+          $env:CGO_ENABLED = "0"
+          go build -trimpath -ldflags="-s -w" -o dist-win/openface-windows-amd64.exe ./cmd/openface
+          go build -trimpath -ldflags="-s -w" -o dist-win/openface-seeder-windows-amd64.exe ./cmd/openface-seeder
+          go build -trimpath -ldflags="-s -w" -o dist-win/openface-api-windows-amd64.exe ./cmd/openface-api
+          python python/scripts/build_wheels.py --version v0.4.0 --dist-dir dist-win --out-dir wheels-win
+          python -m venv .win-venv
+          & .\.win-venv\Scripts\pip.exe install (Get-ChildItem wheels-win\*.whl)[0].FullName huggingface_hub
+          & .\.win-venv\Scripts\openface.exe version
+          & .\.win-venv\Scripts\openface.exe status
+          & .\.win-venv\Scripts\python.exe -c "import huggingface_hub; assert getattr(huggingface_hub.hf_hub_download, '_openface_wrapped', False), 'hook not active'"
+          $env:OPENFACE_DISABLE = "1"
+          & .\.win-venv\Scripts\python.exe -c "import huggingface_hub; assert not getattr(huggingface_hub.hf_hub_download, '_openface_wrapped', False), 'hook not disabled'"
+      - name: Verify Static Builds, Frontend, NAS Templates & Docker Images (Linux)
+        if: runner.os == 'Linux'
         run: |
           CGO_ENABLED=0 go build ./cmd/openface
           CGO_ENABLED=0 go build ./cmd/openface-api
           CGO_ENABLED=0 go build ./cmd/openface-seeder
+          node --check web/app.js
+          python3 -c "import xml.etree.ElementTree as ET, json; ET.parse('deploy/nas/unraid-openface-seeder.xml'); json.load(open('spec/test_vectors.json')); json.load(open('spec/manifest.v1.schema.json'))"
+          docker build -f deploy/Dockerfile.seeder -t openface-seeder:ci-test .
+          docker build -f deploy/Dockerfile.api -t openface-api:ci-test .
 
   release-binaries:
     needs: test
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
-      - name: Cross-compile static binaries
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Cross-compile static binaries (6 targets incl. windows/arm64)
         run: |
           mkdir -p dist
-          for pair in "linux amd64" "linux arm64" "darwin amd64" "darwin arm64" "windows amd64"; do
+          for pair in "linux amd64" "linux arm64" "darwin amd64" "darwin arm64" "windows amd64" "windows arm64"; do
             set -- $pair
             ext=""
             [ "$1" = "windows" ] && ext=".exe"
@@ -50,11 +113,51 @@ jobs:
             CGO_ENABLED=0 GOOS=$1 GOARCH=$2 go build -trimpath -ldflags="-s -w" -o "dist/openface-seeder-$1-$2$ext" ./cmd/openface-seeder
             CGO_ENABLED=0 GOOS=$1 GOARCH=$2 go build -trimpath -ldflags="-s -w" -o "dist/openface-api-$1-$2$ext" ./cmd/openface-api
           done
-          (cd dist && sha256sum * > SHA256SUMS.txt)
+          (cd dist && sha256sum openface-* > SHA256SUMS.txt)
+      - name: Build openface-ai PyPI platform wheels & Homebrew formula
+        run: |
+          python3 python/scripts/build_wheels.py --version "${GITHUB_REF_NAME}" --dist-dir dist --out-dir dist-wheels
+          python3 deploy/homebrew/render_formula.py --version "${GITHUB_REF_NAME}" --sums dist/SHA256SUMS.txt --out dist/openface.rb
+          cp dist-wheels/*.whl dist/
+          (cd dist && sha256sum *.whl openface.rb >> SHA256SUMS.txt)
+      - name: Upload wheel artifacts for isolated PyPI publish job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: openface-ai-wheels
+          path: dist-wheels/*.whl
+          retention-days: 7
+      - name: Generate SLSA Build Provenance Attestation
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            dist/openface-*
+            dist/openface.rb
+            dist/SHA256SUMS.txt
+            dist/*.whl
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: dist/*
+
+  publish-pypi:
+    needs: release-binaries
+    if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_PYPI_PUBLISH == 'true'
+    environment:
+      name: pypi
+      url: https://pypi.org/p/openface-ai
+    permissions:
+      id-token: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built openface-ai wheels
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: openface-ai-wheels
+          path: dist-wheels
+      - name: Publish openface-ai wheels to PyPI (OIDC Trusted Publishing)
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          packages-dir: dist-wheels/
 
   publish-docker:
     needs: test
@@ -64,15 +167,17 @@ jobs:
       packages: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build & Push openface-api image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: deploy/Dockerfile.api
@@ -82,7 +187,7 @@ jobs:
             ghcr.io/${{ github.repository_owner }}/openface-api:latest
             ${{ startsWith(github.ref, 'refs/tags/v') && format('ghcr.io/{0}/openface-api:{1}', github.repository_owner, github.ref_name) || '' }}
       - name: Build & Push openface-seeder image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: deploy/Dockerfile.seeder

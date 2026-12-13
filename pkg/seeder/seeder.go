@@ -61,6 +61,7 @@ type Config struct {
 	MinHoldDuration         time.Duration   // Minimum hold time before an adopted repo can be swapped (0 = 30m default; <0 = no hold)
 	TrustedWitnesses        map[string]bool // Optional explicit Ed25519 witness public key set (hex); defaults to OpenFace pins when CatalogAPI is openface.co
 	AllowUnverified         bool            // Set true to allow adopting manifests without trusted Ed25519 witness attestation
+	MetricsAddr             string          // Optional local HTTP listen addr for / , /api/stats , /metrics (e.g. "127.0.0.1:9090"; empty = off)
 	DryRun                  bool
 }
 
@@ -75,9 +76,15 @@ type Daemon struct {
 	adopted          map[string]adoptedRepo // infohash_v2 -> adopted repo (full or sliced)
 	usedBytes        int64
 	progress         map[string]*transferTracker // key (torrent name or infohash) -> progress state
+	stats            *StatsStore
+	mu               sync.RWMutex     // guards adoptedSnap & usedBytesSnap for lock-free HTTP metrics reads
+	adoptedSnap      []AdoptedSummary // read-only snapshot refreshed whenever adopted changes
+	usedBytesSnap    int64
 	lastHeartbeatSig string
 	dhtRepublishing  atomic.Bool
 	dhtWG            sync.WaitGroup
+	metricsWG        sync.WaitGroup
+	metricsCancel    context.CancelFunc
 }
 
 type transferTracker struct {
@@ -98,6 +105,9 @@ type adoptedRepo struct {
 	Full        bool      `json:"full"`                  // true = seeding whole archive (v0.1 default); false = seeding Slices only
 	Slices      []string        `json:"slices,omitempty"`      // Deterministic slice IDs seeded when Full == false
 	SliceFiles  []string        `json:"slice_files,omitempty"` // Repo-relative file paths for restart recovery
+	Tier        *int            `json:"tier,omitempty"`        // Cached catalog tier for offline `openface status`
+	Endangered  bool            `json:"endangered,omitempty"`  // Cached endangered status for offline `openface status`
+	Rescued     bool            `json:"rescued,omitempty"`     // Cached upstream-deleted RESCUED status for offline `openface status`
 	DHTRecord   *dhtkeep.Record `json:"dht_record,omitempty"`  // Pre-signed BEP-44 envelope for keyless DHT refresh
 	AdoptedAt   time.Time       `json:"adopted_at"`
 }
@@ -190,6 +200,7 @@ func NewDaemon(cfg Config) (*Daemon, error) {
 		enforceWitness:   enforce,
 		adopted:          make(map[string]adoptedRepo),
 		progress:         make(map[string]*transferTracker),
+		stats:            OpenStatsStore(cfg.DataDir),
 	}
 	if cfg.EnableEmbeddedP2P && !cfg.DryRun {
 		eng, err := p2p.NewEngine(p2p.Config{
@@ -207,14 +218,30 @@ func NewDaemon(cfg Config) (*Daemon, error) {
 		d.progressFn = eng.Progress
 	}
 	d.loadState()
+	d.refreshAdoptedSnapshot()
 	return d, nil
 }
 
-// Close releases any embedded BitTorrent engine resources.
+// Close releases any embedded BitTorrent engine resources and flushes local transfer stats.
 func (d *Daemon) Close() {
+	d.mu.Lock()
+	cancelMetrics := d.metricsCancel
+	d.metricsCancel = nil
+	d.mu.Unlock()
+	if cancelMetrics != nil {
+		cancelMetrics()
+	}
+	d.metricsWG.Wait()
 	d.dhtWG.Wait()
 	if d.p2pEngine != nil {
+		if !d.cfg.DryRun && d.stats != nil {
+			st := d.p2pEngine.Stats()
+			d.stats.RecordSessionCounters(time.Now().UTC(), st.BytesWritten, st.BytesRead, st.ActiveTorrents, st.ConnectedPeers, d.usedBytes)
+		}
 		d.p2pEngine.Close()
+	}
+	if d.stats != nil && !d.cfg.DryRun {
+		_ = d.stats.Flush()
 	}
 }
 
@@ -223,6 +250,18 @@ func (d *Daemon) Run(ctx context.Context) error {
 	log.Printf("[openface-seeder] starting peer=%s budget=%d bytes strategy=%s rebalance=%v (>%d -> <%d) api=%s",
 		d.cfg.PeerID, d.cfg.StorageBudget, d.cfg.Strategy, !d.cfg.DisableRebalance,
 		d.cfg.OverReplicatedThreshold, d.cfg.EndangeredThreshold, d.cfg.CatalogAPI)
+
+	d.startMetricsServer(ctx)
+	defer func() {
+		d.mu.Lock()
+		cancelMetrics := d.metricsCancel
+		d.metricsCancel = nil
+		d.mu.Unlock()
+		if cancelMetrics != nil {
+			cancelMetrics()
+		}
+		d.metricsWG.Wait()
+	}()
 
 	if err := d.SyncOnce(ctx); err != nil {
 		log.Printf("[openface-seeder] initial sync warning: %v", err)
@@ -304,6 +343,12 @@ func (d *Daemon) startAsyncDHTRepublish(ctx context.Context) {
 func (d *Daemon) logTransferProgress() {
 	if d.p2pEngine == nil || d.cfg.DryRun {
 		return
+	}
+	if d.stats != nil {
+		st := d.p2pEngine.Stats()
+		nowUTC := time.Now().UTC()
+		d.stats.RecordSessionCounters(nowUTC, st.BytesWritten, st.BytesRead, st.ActiveTorrents, st.ConnectedPeers, d.usedBytes)
+		d.stats.RecordMilestones(nowUTC, len(d.adopted), 0, 0, 0)
 	}
 	items := d.p2pEngine.Progress()
 	if len(items) == 0 {
@@ -484,12 +529,53 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 		}
 	}
 
+	// Refresh cached local tier/endangered/rescued metadata on adopted entries for offline `openface status`.
+	var tier0Count, endangeredCount, rescuedCount int
+	for ih, rec := range d.adopted {
+		if live, ok := catalogByHash[ih]; ok {
+			t := live.Manifest.Tier
+			isEndangered := live.Health == catalog.HealthEndangered
+			isRescued := catalog.IsRescuedUpstream(live.UpstreamStatus)
+			if t == 0 {
+				tier0Count++
+			}
+			if isEndangered {
+				endangeredCount++
+			}
+			if isRescued {
+				rescuedCount++
+			}
+			if rec.Tier == nil || *rec.Tier != t || rec.Endangered != isEndangered || rec.Rescued != isRescued {
+				tCopy := t
+				rec.Tier = &tCopy
+				rec.Endangered = isEndangered
+				rec.Rescued = isRescued
+				d.adopted[ih] = rec
+				stateDirty = true
+			}
+		} else {
+			if rec.Tier != nil && *rec.Tier == 0 {
+				tier0Count++
+			}
+			if rec.Endangered {
+				endangeredCount++
+			}
+			if rec.Rescued {
+				rescuedCount++
+			}
+		}
+	}
+
 	if d.cfg.DryRun {
 		return nil
 	}
 
 	if stateDirty {
 		d.saveState()
+	}
+
+	if d.stats != nil {
+		d.stats.RecordMilestones(time.Now().UTC(), len(d.adopted), tier0Count, endangeredCount, rescuedCount)
 	}
 
 	if err := d.sendHeartbeat(ctx); err != nil {
@@ -679,13 +765,26 @@ func (d *Daemon) rebalanceForEndangeredTier0(ctx context.Context, entries []cata
 
 	for _, target := range entries {
 		ih := strings.ToLower(strings.TrimSpace(target.Manifest.InfoHashV2))
-		if !isHex64(ih) || !target.HasTorrentBlob || target.Manifest.Tier != 0 {
+		if !isHex64(ih) || !target.HasTorrentBlob {
+			continue
+		}
+		if d.cfg.Strategy == "tier0-only" && target.Manifest.Tier != 0 {
+			// Prevent evicting healthy local archives for targets tryAdoptEntry will refuse under tier0-only.
+			continue
+		}
+		isRescued := catalog.IsRescuedUpstream(target.UpstreamStatus)
+		isHighPriority := target.Manifest.Tier == 0 || (isRescued && target.SeederCount < 10)
+		if !isHighPriority {
 			continue
 		}
 		if existing, ok := d.adopted[ih]; ok && existing.Full {
 			continue
 		}
-		neededBytes := d.endangeredRescueBytesNeeded(target)
+		rescueThreshold := d.cfg.EndangeredThreshold
+		if isRescued && rescueThreshold < 10 {
+			rescueThreshold = 10
+		}
+		neededBytes := d.endangeredRescueBytesNeeded(target, rescueThreshold)
 		if neededBytes <= 0 || neededBytes <= d.remainingBudget() || neededBytes > d.cfg.StorageBudget {
 			continue
 		}
@@ -705,6 +804,10 @@ func (d *Daemon) rebalanceForEndangeredTier0(ctx context.Context, entries []cata
 			live, inCatalog := catalogByHash[heldIH]
 			if !inCatalog {
 				// Never remotely wipe an archive just because a gateway delisted it!
+				continue
+			}
+			if catalog.IsRescuedUpstream(live.UpstreamStatus) {
+				// Never evict an archive deleted or gated upstream, even if heavily replicated.
 				continue
 			}
 			// Require higher replication safety margin (2x) before ever swapping out a held Tier-0 archive.
@@ -783,14 +886,17 @@ func (d *Daemon) rebalanceForEndangeredTier0(ctx context.Context, entries []cata
 }
 
 // endangeredRescueBytesNeeded returns the minimum bytes required to rescue target (either whole repo
-// or its smallest unadopted endangered slice), or 0 if target is not endangered below EndangeredThreshold.
-func (d *Daemon) endangeredRescueBytesNeeded(target catalog.Entry) int64 {
+// or its smallest unadopted endangered slice), or 0 if target is not endangered below threshold.
+func (d *Daemon) endangeredRescueBytesNeeded(target catalog.Entry, threshold int) int64 {
 	if target.Manifest.TotalSizeBytes <= 0 {
 		return 0
 	}
+	if threshold <= 0 {
+		threshold = d.cfg.EndangeredThreshold
+	}
 	ih := strings.ToLower(strings.TrimSpace(target.Manifest.InfoHashV2))
 	existing, already := d.adopted[ih]
-	if target.SeederCount < d.cfg.EndangeredThreshold && !already {
+	if target.SeederCount < threshold && !already {
 		if target.Manifest.TotalSizeBytes <= d.cfg.StorageBudget {
 			return target.Manifest.TotalSizeBytes
 		}
@@ -801,7 +907,7 @@ func (d *Daemon) endangeredRescueBytesNeeded(target catalog.Entry) int64 {
 	// Check endangered unadopted slices for large archives (or partially held archives).
 	slices := entrySlices(target)
 	if len(slices) <= 1 {
-		if target.SeederCount < d.cfg.EndangeredThreshold && !already {
+		if target.SeederCount < threshold && !already {
 			return target.Manifest.TotalSizeBytes
 		}
 		return 0
@@ -815,7 +921,7 @@ func (d *Daemon) endangeredRescueBytesNeeded(target catalog.Entry) int64 {
 		if held[sl.SliceID] || sl.SizeBytes <= 0 {
 			continue
 		}
-		if sl.SeederCount < d.cfg.EndangeredThreshold {
+		if sl.SeederCount < threshold {
 			if smallestEndangered == 0 || sl.SizeBytes < smallestEndangered {
 				smallestEndangered = sl.SizeBytes
 			}
@@ -1169,7 +1275,35 @@ func (d *Daemon) loadState() {
 	}
 }
 
+func (d *Daemon) refreshAdoptedSnapshot() {
+	snap := make([]AdoptedSummary, 0, len(d.adopted))
+	for _, rec := range d.adopted {
+		var tierCopy *int
+		if rec.Tier != nil {
+			t := *rec.Tier
+			tierCopy = &t
+		}
+		snap = append(snap, AdoptedSummary{
+			RepoID:     rec.RepoID,
+			RepoType:   rec.RepoType,
+			Subset:     rec.Subset,
+			InfoHashV2: rec.InfoHashV2,
+			SizeBytes:  rec.SizeBytes,
+			Full:       rec.Full,
+			Slices:     append([]string(nil), rec.Slices...),
+			Tier:       tierCopy,
+			Endangered: rec.Endangered,
+			Rescued:    rec.Rescued,
+		})
+	}
+	d.mu.Lock()
+	d.adoptedSnap = snap
+	d.usedBytesSnap = d.usedBytes
+	d.mu.Unlock()
+}
+
 func (d *Daemon) saveState() {
+	d.refreshAdoptedSnapshot()
 	items := make([]adoptedRepo, 0, len(d.adopted))
 	for _, it := range d.adopted {
 		items = append(items, it)
@@ -1178,9 +1312,33 @@ func (d *Daemon) saveState() {
 	if err != nil {
 		return
 	}
-	tmp := d.statePath() + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err == nil {
-		_ = os.Rename(tmp, d.statePath())
+	dst := d.statePath()
+	f, err := os.CreateTemp(filepath.Dir(dst), ".seeder-state-*.tmp")
+	if err != nil {
+		return
+	}
+	tmp := f.Name()
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := f.Chmod(0o644); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := renameWithRetry(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
 	}
 }
 

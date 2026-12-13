@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -21,6 +22,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -38,6 +40,7 @@ import (
 
 type apiConfig struct {
 	trustedWitnesses  map[string]bool
+	cosignWitnesses   map[string]bool
 	publishToken      string
 	adminToken        string
 	readOnly          bool
@@ -55,7 +58,10 @@ func main() {
 	upstreamMirror := flag.String("upstream-mirror", envOr("OPENFACE_UPSTREAM_MIRROR", ""), "Optional upstream OpenFace URL to continuously mirror")
 	scrapeTrackers := flag.Bool("scrape-trackers", envOr("OPENFACE_SCRAPE_TRACKERS", "false") == "true", "Periodically scrape public BEP-15 UDP trackers for live global seeder counts")
 	dhtRepublish := flag.Bool("dht-republish", envOr("OPENFACE_DHT_REPUBLISH", "false") == "true", "Periodically republish pre-signed BEP-44 DHT pointers to Mainline DHT (keyless, zero private keys needed)")
+	upstreamCanary := flag.Bool("upstream-canary", envOr("OPENFACE_UPSTREAM_CANARY", "false") == "true", "Periodically probe upstream Hugging Face liveness to flag deleted/gated RESCUED archives")
+	canaryIntervalStr := flag.String("upstream-canary-interval", envOr("OPENFACE_UPSTREAM_CANARY_INTERVAL", "25s"), "Interval between upstream canary repo checks (e.g. 25s)")
 	trustedCSV := flag.String("trusted-witnesses", envOr("OPENFACE_TRUSTED_WITNESSES", ""), "Comma-separated Ed25519 public keys (hex) authorized to publish verified manifests")
+	cosignCSV := flag.String("cosign-witnesses", envOr("OPENFACE_COSIGN_WITNESSES", ""), "Optional comma-separated Ed25519 public keys (hex) authorized to append v2 co-signatures (defaults to --trusted-witnesses)")
 	publishToken := flag.String("publish-token", envOr("OPENFACE_PUBLISH_TOKEN", ""), "Optional Bearer token authorizing trusted workers to claim jobs and publish manifests")
 	adminToken := flag.String("admin-token", envOr("OPENFACE_ADMIN_TOKEN", ""), "Optional separate Bearer token for admin PATCH/DELETE (falls back to --publish-token if unset)")
 	readOnly := flag.Bool("read-only", envOr("OPENFACE_READ_ONLY", "false") == "true", "Disable write endpoints (auto-enabled when --upstream-mirror is set)")
@@ -86,6 +92,13 @@ func main() {
 	if keyErr != nil {
 		log.Fatalf("invalid --trusted-witnesses configuration: %v", keyErr)
 	}
+	parsedCosignWitnesses, cosignErr := manifest.ParseTrustedWitnessKeysStrict(*cosignCSV)
+	if cosignErr != nil {
+		log.Fatalf("invalid --cosign-witnesses configuration: %v", cosignErr)
+	}
+	if len(parsedCosignWitnesses) == 0 {
+		parsedCosignWitnesses = parsedWitnesses
+	}
 	isMirror := strings.TrimSpace(*upstreamMirror) != ""
 	effectiveReadOnly := *readOnly || isMirror
 	if !effectiveReadOnly && strings.TrimSpace(*publishToken) == "" && !*insecureDev {
@@ -101,6 +114,7 @@ func main() {
 
 	cfg := apiConfig{
 		trustedWitnesses:  parsedWitnesses,
+		cosignWitnesses:   parsedCosignWitnesses,
 		publishToken:      strings.TrimSpace(*publishToken),
 		adminToken:        strings.TrimSpace(*adminToken),
 		readOnly:          effectiveReadOnly,
@@ -147,6 +161,17 @@ func main() {
 			runDHTRepublishLoop(ctx, store)
 		}()
 	}
+	if *upstreamCanary {
+		cInterval, perr := time.ParseDuration(strings.TrimSpace(*canaryIntervalStr))
+		if perr != nil || cInterval < 2*time.Second {
+			cInterval = 25 * time.Second
+		}
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			runUpstreamCanaryLoop(ctx, store, cfg.upstreamHF, cInterval)
+		}()
+	}
 
 	handler := buildRouter(store, *webDir, cfg)
 	srv := &http.Server{
@@ -185,6 +210,7 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 	jobsLimiter := newRateLimiter(5, time.Minute)
 	hbLimiter := newRateLimiter(60, time.Minute)
 	pubLimiter := newRateLimiter(60, time.Minute)
+	cosignLimiter := newRateLimiter(30, time.Minute)
 	snapshotLimiter := newRateLimiter(30, time.Minute)
 	torrentLimiter := newRateLimiter(180, time.Minute)
 	padLimiter := newRateLimiter(600, time.Minute)
@@ -193,7 +219,7 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":               "ok",
 			"service":              "openface-api",
-			"version":              "0.3.7",
+			"version":              "0.4.0",
 			"publish_auth_enabled": cfg.readOnly || len(cfg.trustedWitnesses) > 0 || cfg.publishToken != "",
 			"read_only":            cfg.readOnly,
 			"time":                 time.Now().UTC(),
@@ -233,10 +259,13 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 		fmt.Fprintf(w, "openface_endangered_repos %d\n", st.EndangeredCount)
 		fmt.Fprintf(w, "openface_vulnerable_repos %d\n", st.VulnerableCount)
 		fmt.Fprintf(w, "openface_immortal_repos %d\n", st.ImmortalCount)
+		fmt.Fprintf(w, "openface_rescued_repos %d\n", st.RescuedCount)
 		fmt.Fprintf(w, "openface_active_seed_nodes %d\n", st.ActiveSeedNodes)
+		fmt.Fprintf(w, "openface_active_syncing_nodes %d\n", st.ActiveSyncingNodes)
 		fmt.Fprintf(w, "openface_max_swarm_seeders %d\n", st.MaxSwarmSeeders)
 		fmt.Fprintf(w, "openface_active_swarm_seeders %d\n", st.ActiveSwarmSeeders)
 		fmt.Fprintf(w, "openface_active_swarm_leechers %d\n", st.ActiveSwarmLeechers)
+		fmt.Fprintf(w, "openface_verified_witnesses %d\n", st.VerifiedWitnessCount)
 		fmt.Fprintf(w, "openface_queued_jobs %d\n", st.QueuedJobs)
 		fmt.Fprintf(w, "openface_tier0_coverage_pct %d\n", st.Tier0CoveragePct)
 	})
@@ -246,6 +275,70 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 		writeJSON(w, http.StatusOK, map[string]any{
 			"count": len(list),
 			"items": list,
+		})
+	})
+
+	// Strict append-only independent witness co-signing endpoint.
+	// Requires a canonical, allowlisted Ed25519 key signing a domain-separated v2 attestation
+	// over the stored entry's CanonicalDigest; never modifies files, summary, tier, or existing signatures.
+	mux.HandleFunc("/api/v1/witnesses/cosign", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		if cfg.readOnly {
+			writeError(w, http.StatusForbidden, "this OpenFace instance is a read-only mirror; co-sign on the primary gateway")
+			return
+		}
+		if !cosignLimiter.allow(clientIP(r, cfg)) {
+			writeError(w, http.StatusTooManyRequests, "rate limit exceeded for witness co-signing")
+			return
+		}
+		allowed := cfg.cosignWitnesses
+		if len(allowed) == 0 {
+			allowed = cfg.trustedWitnesses
+		}
+		if len(allowed) == 0 {
+			writeError(w, http.StatusForbidden, "no co-sign witness keys configured on this gateway")
+			return
+		}
+		var req struct {
+			RepoType    string               `json:"repo_type"`
+			RepoID      string               `json:"repo_id"`
+			Subset      string               `json:"subset,omitempty"`
+			InfoHashV2  string               `json:"infohash_v2"`
+			Attestation manifest.Attestation `json:"attestation"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid co-sign JSON payload: "+err.Error())
+			return
+		}
+		if strings.TrimSpace(req.RepoID) == "" || strings.TrimSpace(req.InfoHashV2) == "" {
+			writeError(w, http.StatusBadRequest, "repo_id and infohash_v2 are required")
+			return
+		}
+		entry, added, err := store.CoSignEntry(req.RepoType, req.RepoID, req.Subset, req.InfoHashV2, req.Attestation, allowed)
+		if err != nil {
+			switch {
+			case errors.Is(err, catalog.ErrCoSignUnauthorized):
+				writeError(w, http.StatusForbidden, err.Error())
+			case errors.Is(err, catalog.ErrCoSignNotFound):
+				writeError(w, http.StatusNotFound, err.Error())
+			case errors.Is(err, catalog.ErrCoSignInvalid):
+				writeError(w, http.StatusBadRequest, err.Error())
+			default:
+				writeError(w, http.StatusInternalServerError, err.Error())
+			}
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":             "ok",
+			"added":              added,
+			"already_signed":     !added,
+			"repo_id":            entry.Manifest.RepoID,
+			"subset":             entry.Manifest.Subset,
+			"infohash_v2":        entry.Manifest.InfoHashV2,
+			"verified_witnesses": entry.VerifiedWitness,
 		})
 	})
 
@@ -464,7 +557,8 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 
 		switch r.Method {
 		case http.MethodGet:
-			entry, ok := store.GetSubset(repoType, repoID, subset)
+			fallbackFirst := r.URL.Query().Get("default_subset") == "1" || strings.EqualFold(r.URL.Query().Get("default_subset"), "true")
+			entry, _, ok := store.GetSubsetWithSubsets(repoType, repoID, subset, fallbackFirst)
 			if !ok {
 				writeError(w, http.StatusNotFound, "repository not found in OpenFace catalog")
 				return
@@ -1188,13 +1282,17 @@ func serveStaticBuffered(webDir string) http.Handler {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		rel := strings.TrimPrefix(filepath.Clean("/"+r.URL.Path), "/")
+		if strings.ContainsAny(r.URL.Path, "\\\x00") {
+			http.NotFound(w, r)
+			return
+		}
+		rel := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
 		if rel == "" {
 			rel = "index.html"
 		}
-		// Never expose hidden dotfiles (.env, .DS_Store, .git) via static handler.
+		// Never expose hidden dotfiles (.env, .DS_Store, .git) via static handler on any OS.
 		for _, seg := range strings.Split(rel, "/") {
-			if strings.HasPrefix(seg, ".") {
+			if seg == "" || strings.HasPrefix(seg, ".") {
 				http.NotFound(w, r)
 				return
 			}
@@ -1228,7 +1326,7 @@ func serveStaticBuffered(webDir string) http.Handler {
 			w.Header().Set("Content-Type", "image/svg+xml")
 		case ".png":
 			w.Header().Set("Content-Type", "image/png")
-		case ".sh", ".txt":
+		case ".sh", ".ps1", ".txt":
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		default:
 			w.Header().Set("Content-Type", http.DetectContentType(data))
@@ -1385,72 +1483,38 @@ func runTrackerScrapeLoop(ctx context.Context, store *catalog.Store) {
 		if len(hashes) == 0 {
 			return
 		}
-		merged := make(map[string]catalog.TrackerCounts, len(hashes))
-		respondedTrackers := make(map[string]bool, len(udpTrackers))
 
-		for i := 0; i < len(hashes); i += 50 {
-			end := i + 50
-			if end > len(hashes) {
-				end = len(hashes)
-			}
-			batch := hashes[i:end]
+		// Query ALL configured UDP trackers concurrently (one worker per tracker reusing its
+		// BEP-15 connection_id across 74-hash batches with per-tracker circuit breaking) and
+		// take max(seeders) / max(leechers) per infohash so peers on any public tracker count.
+		sctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		defer cancel()
+		rawMerged, responded := tracker.ScrapeAllUDP(sctx, udpTrackers, hashes)
 
-			// Query ALL configured UDP trackers in parallel and take max(seeders) / max(leechers)
-			// per infohash so peers announcing to any public tracker are never missed.
-			var wg sync.WaitGroup
-			var mu sync.Mutex
-			batchSuccess := false
-			for _, tr := range udpTrackers {
-				wg.Add(1)
-				go func(trackerURL string) {
-					defer wg.Done()
-					sctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-					defer cancel()
-					results, err := tracker.ScrapeUDP(sctx, trackerURL, batch)
-					if err != nil {
-						return
-					}
-					mu.Lock()
-					defer mu.Unlock()
-					batchSuccess = true
-					respondedTrackers[trackerURL] = true
-					for _, res := range results {
-						h := strings.ToLower(strings.TrimSpace(res.InfoHashV1))
-						cur := merged[h]
-						if res.Seeders > cur.Seeders {
-							cur.Seeders = res.Seeders
-						}
-						if res.Leechers > cur.Leechers {
-							cur.Leechers = res.Leechers
-						}
-						merged[h] = cur
-					}
-				}(tr)
-			}
-			wg.Wait()
-			if !batchSuccess {
-				continue
-			}
-		}
-
-		if len(merged) == 0 {
+		if len(rawMerged) == 0 {
 			log.Printf("[tracker-scrape] warning: 0/%d UDP trackers responded for %d verified swarms", len(udpTrackers), len(hashes))
 			return
 		}
-		store.UpdateTrackerScrapeBatch(merged)
 
+		merged := make(map[string]catalog.TrackerCounts, len(rawMerged))
 		maxSeeders := 0
 		totSeeders := 0
 		totLeechers := 0
-		for _, tc := range merged {
-			if tc.Seeders > maxSeeders {
-				maxSeeders = tc.Seeders
+		for h, res := range rawMerged {
+			merged[h] = catalog.TrackerCounts{
+				Seeders:  res.Seeders,
+				Leechers: res.Leechers,
 			}
-			totSeeders += tc.Seeders
-			totLeechers += tc.Leechers
+			if res.Seeders > maxSeeders {
+				maxSeeders = res.Seeders
+			}
+			totSeeders += res.Seeders
+			totLeechers += res.Leechers
 		}
+		store.UpdateTrackerScrapeBatch(merged)
+
 		log.Printf("[tracker-scrape] scraped %d verified swarms across %d/%d UDP trackers (max_seeders=%d, total_seeders=%d, active_downloads=%d)",
-			len(merged), len(respondedTrackers), len(udpTrackers), maxSeeders, totSeeders, totLeechers)
+			len(merged), len(responded), len(udpTrackers), maxSeeders, totSeeders, totLeechers)
 	}
 
 	// Scrape immediately shortly after startup so live BitTorrent swarm counts appear within seconds.
@@ -1647,5 +1711,132 @@ func runDHTRepublishLoop(ctx context.Context, store *catalog.Store) {
 		case <-ticker.C:
 			republishAll()
 		}
+	}
+}
+
+func probeUpstreamRepo(ctx context.Context, client *http.Client, upstreamHF, repoType, repoID string) (status, latestRev string, retryAfter time.Duration, err error) {
+	base := strings.TrimRight(strings.TrimSpace(upstreamHF), "/")
+	if base == "" {
+		base = "https://huggingface.co"
+	}
+	kind := "models"
+	if strings.EqualFold(repoType, "dataset") {
+		kind = "datasets"
+	}
+	parts := strings.Split(strings.Trim(strings.TrimSpace(repoID), "/"), "/")
+	if len(parts) != 2 {
+		return "", "", 0, fmt.Errorf("invalid repo id %q", repoID)
+	}
+	endpoint := fmt.Sprintf("%s/api/%s/%s/%s?expand[]=sha&expand[]=gated", base, kind, url.PathEscape(parts[0]), url.PathEscape(parts[1]))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", "", 0, err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "openface-canary/0.4 (+https://openface.co)")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", "", 0, err
+	}
+	defer resp.Body.Close()
+
+	switch resp.StatusCode {
+	case http.StatusOK:
+		var meta struct {
+			SHA   string `json:"sha"`
+			Gated any    `json:"gated"`
+		}
+		if derr := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&meta); derr != nil {
+			return "", "", 0, derr
+		}
+		// Hugging Face returns `"gated": "auto"` or `"gated": "manual"` on gated repos even on HTTP 200.
+		if isHFGatedField(meta.Gated) {
+			return catalog.UpstreamGated, strings.TrimSpace(meta.SHA), 0, nil
+		}
+		return catalog.UpstreamAlive, strings.TrimSpace(meta.SHA), 0, nil
+	case http.StatusNotFound, http.StatusGone, http.StatusUnavailableForLegalReasons:
+		return catalog.UpstreamDeleted, "", 0, nil
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return catalog.UpstreamGated, "", 0, nil
+	case http.StatusTooManyRequests:
+		wait := 120 * time.Second
+		if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+			if secs, convErr := strconv.Atoi(ra); convErr == nil {
+				if secs < 10 {
+					secs = 10
+				} else if secs > 900 {
+					secs = 900
+				}
+				wait = time.Duration(secs) * time.Second
+			}
+		}
+		return "", "", wait, fmt.Errorf("upstream rate limited (HTTP 429)")
+	default:
+		return "", "", 0, fmt.Errorf("upstream transient HTTP %d", resp.StatusCode)
+	}
+}
+
+func isHFGatedField(v any) bool {
+	switch x := v.(type) {
+	case bool:
+		return x
+	case string:
+		s := strings.ToLower(strings.TrimSpace(x))
+		return s != "" && s != "false" && s != "0" && s != "none"
+	default:
+		return false
+	}
+}
+
+func runUpstreamCanaryLoop(ctx context.Context, store *catalog.Store, upstreamHF string, interval time.Duration) {
+	client := &http.Client{Timeout: 12 * time.Second}
+	const (
+		minRecheckAge = 30 * time.Minute
+		errorBackoff  = 20 * time.Minute
+	)
+	skipUntil := make(map[string]time.Time)
+	log.Printf("[upstream-canary] monitoring upstream availability (interval=%s, min_recheck=%s, confirmations=%d/%s)",
+		interval, minRecheckAge, catalog.CanaryMinConfirmations, catalog.CanaryMinConfirmSpan)
+
+	timer := time.NewTimer(15 * time.Second)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+
+		now := time.Now().UTC()
+		for k, until := range skipUntil {
+			if !now.Before(until) {
+				delete(skipUntil, k)
+			}
+		}
+
+		nextWait := interval
+		repoType, repoID, ok := store.NextCanaryTarget(now, minRecheckAge, skipUntil)
+		if ok {
+			pctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+			obs, latestRev, retryAfter, err := probeUpstreamRepo(pctx, client, upstreamHF, repoType, repoID)
+			cancel()
+			if err != nil {
+				// Back off this single failing repo so it never head-of-line starves the catalog.
+				skipKey := strings.ToLower(repoType + ":" + strings.Trim(repoID, "/"))
+				skipUntil[skipKey] = time.Now().UTC().Add(errorBackoff)
+				if retryAfter > nextWait {
+					nextWait = retryAfter
+				}
+			} else if obs != "" {
+				changed, confirmed := store.RecordUpstreamCheck(repoType, repoID, obs, latestRev, time.Now().UTC())
+				if changed && catalog.IsRescuedUpstream(confirmed) {
+					log.Printf("[upstream-canary] RESCUED CONFIRMED: %s/%s is %s upstream — promoted to rescue priority",
+						repoType, repoID, confirmed)
+				}
+			}
+		}
+		timer.Reset(nextWait)
 	}
 }

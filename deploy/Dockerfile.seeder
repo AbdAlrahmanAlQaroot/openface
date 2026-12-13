@@ -24,6 +24,6 @@ ENV OPENFACE_API=https://openface.co \
     STRATEGY=endangered-first \
     ENABLE_P2P=true \
     TORRENT_PORT=6881
-EXPOSE 6881/tcp 6881/udp
+EXPOSE 6881/tcp 6881/udp 9090/tcp
 VOLUME ["/data"]
 ENTRYPOINT ["/usr/local/bin/openface-seeder"]

@@ -113,19 +113,52 @@ func loadSeedConfig(home string) seedConfig {
 	return cfg
 }
 
-func saveSeedConfig(home string, cfg seedConfig) error {
-	if err := os.MkdirAll(home, 0o755); err != nil {
+func writeFileAtomic(dst string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(dst)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
+	f, err := os.CreateTemp(dir, ".openface-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	var renameErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		if renameErr = os.Rename(tmp, dst); renameErr == nil {
+			return nil
+		}
+		time.Sleep(time.Duration(attempt+1) * 15 * time.Millisecond)
+	}
+	_ = os.Remove(tmp)
+	return renameErr
+}
+
+func saveSeedConfig(home string, cfg seedConfig) error {
 	raw, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := seedConfigPath(home) + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, seedConfigPath(home))
+	return writeFileAtomic(seedConfigPath(home), raw, 0o600)
 }
 
 func loadSeedRegistry(home string) []seedRegistryEntry {
@@ -141,18 +174,11 @@ func loadSeedRegistry(home string) []seedRegistryEntry {
 }
 
 func saveSeedRegistry(home string, items []seedRegistryEntry) error {
-	if err := os.MkdirAll(home, 0o755); err != nil {
-		return err
-	}
 	raw, err := json.MarshalIndent(items, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := seedRegistryPath(home) + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, seedRegistryPath(home))
+	return writeFileAtomic(seedRegistryPath(home), raw, 0o600)
 }
 
 type daemonPIDRecord struct {
@@ -182,9 +208,6 @@ func readDaemonPID(home string) int {
 }
 
 func writeDaemonPID(home string, pid int) error {
-	if err := os.MkdirAll(home, 0o755); err != nil {
-		return err
-	}
 	exe, _ := os.Executable()
 	rec := daemonPIDRecord{
 		PID:       pid,
@@ -195,11 +218,7 @@ func writeDaemonPID(home string, pid int) error {
 	if err != nil {
 		return err
 	}
-	tmp := seedPIDPath(home) + ".tmp"
-	if err := os.WriteFile(tmp, append(raw, '\n'), 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, seedPIDPath(home))
+	return writeFileAtomic(seedPIDPath(home), append(raw, '\n'), 0o600)
 }
 
 func isSeedDaemonRunning(home string) (int, bool) {
@@ -353,16 +372,21 @@ func cmdSeedOn(args []string) error {
 			pid, err = ensureSeedDaemonRunning(*home, "", settingsChanged)
 		} else {
 			fmt.Printf("[openface] login autostart installed (%s)\n", svcPath)
-			deadline := time.Now().Add(3 * time.Second)
-			for time.Now().Before(deadline) {
-				if p, running := isSeedDaemonRunning(*home); running {
-					pid = p
-					break
+			if runtime.GOOS == "windows" {
+				// Windows Startup folder launchers run on next login; start the background daemon now.
+				pid, err = ensureSeedDaemonRunning(*home, "", settingsChanged)
+			} else {
+				deadline := time.Now().Add(3 * time.Second)
+				for time.Now().Before(deadline) {
+					if p, running := isSeedDaemonRunning(*home); running {
+						pid = p
+						break
+					}
+					time.Sleep(100 * time.Millisecond)
 				}
-				time.Sleep(100 * time.Millisecond)
-			}
-			if pid == 0 {
-				pid, err = ensureSeedDaemonRunning(*home, "", false)
+				if pid == 0 {
+					pid, err = ensureSeedDaemonRunning(*home, "", false)
+				}
 			}
 		}
 	} else {
@@ -644,6 +668,19 @@ func cmdSeedRun(args []string) error {
 
 	active := make(map[string]seedRegistryEntry) // infohash_v2 -> active entry
 	httpClient := &http.Client{Timeout: 20 * time.Second}
+	statsStore := seeder.OpenStatsStore(*home)
+	sampleStats := func() {
+		var seededBytes int64
+		for _, it := range active {
+			seededBytes += it.SizeBytes
+		}
+		st := eng.Stats()
+		statsStore.RecordSessionCounters(time.Now().UTC(), st.BytesWritten, st.BytesRead, st.ActiveTorrents, st.ConnectedPeers, seededBytes)
+	}
+	defer func() {
+		sampleStats()
+		_ = statsStore.Flush()
+	}()
 
 	syncRegistry := func() {
 		reg := loadSeedRegistry(*home)
@@ -841,6 +878,7 @@ func cmdSeedRun(args []string) error {
 			return nil
 		case <-reloadTicker.C:
 			syncRegistry()
+			sampleStats()
 			sendHeartbeat(false)
 		case <-hbTicker.C:
 			sendHeartbeat(true)
@@ -1045,6 +1083,7 @@ func prepareSeedLinkTree(dataDir, torrentName, sourceDir string, manifestFiles [
 		return err
 	}
 
+	seenSources := make(map[string]bool)
 	linkFile := func(rel string) error {
 		src, err := safeJoinUnder(sourceDir, rel)
 		if err != nil {
@@ -1054,17 +1093,28 @@ func prepareSeedLinkTree(dataDir, torrentName, sourceDir string, manifestFiles [
 		if err != nil {
 			return err
 		}
-		if _, err := os.Stat(src); err != nil {
-			return err
+		realSrc, err := filepath.EvalSymlinks(src)
+		if err != nil {
+			realSrc = src
+		}
+		if fi, err := os.Stat(realSrc); err != nil || !fi.Mode().IsRegular() {
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("non-regular source file %q", rel)
 		}
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return err
 		}
 		_ = os.Remove(dst)
-		if err := os.Symlink(src, dst); err != nil {
+		if seenSources[realSrc] {
+			return copyFileIndependent(realSrc, dst)
+		}
+		seenSources[realSrc] = true
+		if err := os.Symlink(realSrc, dst); err != nil {
 			// Fallback to hardlink (still 0 bytes duplicated) on platforms disallowing symlinks.
-			if linkErr := os.Link(src, dst); linkErr != nil {
-				return err
+			if linkErr := os.Link(realSrc, dst); linkErr != nil {
+				return fmt.Errorf("stage %s -> %s: symlink failed (%v) and hardlink failed (%v); on Windows enable Developer Mode or keep staging and model folders on the same drive", dst, realSrc, err, linkErr)
 			}
 		}
 		return nil
@@ -1212,9 +1262,50 @@ WantedBy=default.target
 		_ = exec.Command("systemctl", "--user", "enable", "--now", "openface-seed.service").Run()
 		return unitPath, nil
 
+	case "windows":
+		appData := strings.TrimSpace(os.Getenv("APPDATA"))
+		if appData == "" {
+			appData = filepath.Join(userHome, "AppData", "Roaming")
+		}
+		cleanExe := strings.TrimRight(filepath.Clean(exe), `\/`)
+		cleanHome := strings.TrimRight(filepath.Clean(home), `\/`)
+		if hasUnsafeWindowsLauncherChar(cleanExe) || hasUnsafeWindowsLauncherChar(cleanHome) {
+			return "", fmt.Errorf("cannot create Windows Startup launcher: unsafe characters in path")
+		}
+		startupDir := filepath.Join(appData, "Microsoft", "Windows", "Start Menu", "Programs", "Startup")
+		if err := os.MkdirAll(startupDir, 0o755); err != nil {
+			return "", err
+		}
+		// Remove any legacy .cmd launcher to avoid double-launching.
+		_ = os.Remove(filepath.Join(startupDir, "openface-seed.cmd"))
+		vbsPath := filepath.Join(startupDir, "openface-seed.vbs")
+		// Headless WScript.Shell launcher (windowStyle=0, waitOnReturn=False): avoids flashing
+		// a console window and prevents CTRL_CLOSE_EVENT from terminating the daemon on exit.
+		script := fmt.Sprintf("Set WshShell = CreateObject(\"WScript.Shell\")\r\nWshShell.Run \"\"\"%s\"\" seed run --home \"\"%s\"\"\", 0, False\r\n", cleanExe, cleanHome)
+		if err := os.WriteFile(vbsPath, []byte(script), 0o644); err != nil {
+			return "", err
+		}
+		return vbsPath, nil
+
 	default:
 		return "", fmt.Errorf("login autostart not supported on %s", runtime.GOOS)
 	}
+}
+
+func hasUnsafeWindowsLauncherChar(s string) bool {
+	if s == "" {
+		return true
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+		switch r {
+		case '"', '!', '%', '&', '|', '<', '>', '^':
+			return true
+		}
+	}
+	return false
 }
 
 func removeAutostartService() {
@@ -1235,5 +1326,13 @@ func removeAutostartService() {
 			_ = exec.Command("systemctl", "--user", "disable", "--now", "openface-seed.service").Run()
 			_ = os.Remove(unitPath)
 		}
+	case "windows":
+		appData := strings.TrimSpace(os.Getenv("APPDATA"))
+		if appData == "" {
+			appData = filepath.Join(userHome, "AppData", "Roaming")
+		}
+		startupDir := filepath.Join(appData, "Microsoft", "Windows", "Start Menu", "Programs", "Startup")
+		_ = os.Remove(filepath.Join(startupDir, "openface-seed.vbs"))
+		_ = os.Remove(filepath.Join(startupDir, "openface-seed.cmd"))
 	}
 }

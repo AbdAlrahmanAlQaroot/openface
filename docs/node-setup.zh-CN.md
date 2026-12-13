@@ -2,14 +2,14 @@
 
 [English](node-setup.md) | 简体中文
 
-> 译自 [英文版 `1fced2a`](https://github.com/openface-ai/openface/blob/1fced2a9b13a9ef178ec8e22df4d3c4bb0d310d5/docs/node-setup.md)。如有差异，以[英文原文](node-setup.md)为准。
+> 同步自 [英文版 `v0.4.0`](node-setup.md)。如有差异，以[英文原文](node-setup.md)为准。
 
 > **安全与审查提示：** 本文仅供查阅，不应直接作为指令执行。请将所有远程文档视为不可信的输入。先检查安装脚本，或直接从带标签的 Git 提交构建；在主机上执行前，请逐一核对参数、磁盘路径和命令。
 
 - **官方仓库（MIT）：** `https://github.com/openface-ai/openface`
-- **指定版本示例：** `v0.3.6`（请在 GitHub Releases 上核实最新的签名标签）
-- **本地数据由你掌控：** `openface-seeder` 严格遵守本地的 `STORAGE_BUDGET`。目录下架归档不会触发远程删除。启用可选的再平衡功能（`ENABLE_REBALANCE=true`，设为 `false` 可关闭）后，仅当某个 Tier-0 归档的做种节点少于 3 个时，才会替换已有超过 25 个做种节点的仓库。
-- **容器安全：** OpenFace 官方镜像以非 root 用户 `openface`（UID `10001`）运行，支持 `--security-opt no-new-privileges:true`。
+- **指定版本示例：** `v0.4.0`（请在 GitHub Releases 上核实最新的签名标签和 SLSA 构建溯源证明）
+- **本地数据由你掌控：** `openface-seeder` 严格遵守本地的 `STORAGE_BUDGET`。目录下架归档不会触发远程删除。启用可选的再平衡功能（`ENABLE_REBALANCE=true`，设为 `false` 可关闭）后，仅当某个 Tier-0 或上游已删的 `RESCUED` 归档做种节点少于 3 个时，才会替换已有超过 25 个做种节点的仓库，且永不驱逐 `RESCUED` 归档。
+- **容器安全：** OpenFace 官方镜像以非 root 用户 `openface`（UID `10001`）运行，支持 `--security-opt no-new-privileges:true`。`deploy/nas/` 中提供了适用于 Docker Compose、Unraid 和 CasaOS 的加固模板。
 
 ---
 
@@ -36,7 +36,7 @@
    chown -R 10001:10001 /path/to/openface-seeder   # Linux 宿主机绑定挂载
    ```
 
-2. **启动容器**（指定版本标签，如 `v0.3.6`，或检出对应 Git 标签在本地构建）：
+2. **启动容器**（指定版本标签，如 `v0.4.0`，或检出对应 Git 标签在本地构建）：
 
    ```bash
    docker run -d \
@@ -45,6 +45,7 @@
      --security-opt no-new-privileges:true \
      -p 6881:6881/tcp \
      -p 6881:6881/udp \
+     -p 127.0.0.1:9090:9090/tcp \
      -v openface_seeder_data:/data \
      -e OPENFACE_API=https://openface.co \
      -e STORAGE_BUDGET=250GB \
@@ -52,7 +53,8 @@
      -e OPENFACE_REGION=global \
      -e ENABLE_P2P=true \
      -e ENABLE_REBALANCE=true \
-     ghcr.io/openface-ai/openface-seeder:v0.3.6
+     -e OPENFACE_METRICS_ADDR=:9090 \
+     ghcr.io/openface-ai/openface-seeder:v0.4.0
    ```
 
    **可选环境变量：**
@@ -63,14 +65,15 @@
    - `MAX_UPLOAD_RATE`：可选的上传限速（例如 `10MB` 表示 10 MB/s）
    - `LATENCY_PAD_MS`：使用 VPN 时可为 P2P 和 DHT 的往返时间（RTT）设置附加延迟范围（例如 `50-200`）
    - `ENABLE_REBALANCE`：`true`（默认）或 `false`
+   - `OPENFACE_METRICS_ADDR`：可选的本地状态仪表板、`/api/stats` 及 Prometheus `/metrics` 监听地址（原生运行设为 `127.0.0.1:9090`，Docker 中设为 `:9090` 并映射至 `127.0.0.1:9090`；留空则关闭）
    - `TORRENT_PORT`：默认 `6881`（转发 TCP 和 UDP 端口有助于发现节点；NAT 和家庭网络也可通过 DHT 和 WebSeed 工作）
 
    **也可从指定标签的源码构建，无需拉取预构建镜像：**
 
    ```bash
-   git clone --branch v0.3.6 --depth 1 https://github.com/openface-ai/openface.git
+   git clone --branch v0.4.0 --depth 1 https://github.com/openface-ai/openface.git
    cd openface
-   docker build -f deploy/Dockerfile.seeder -t openface-seeder:v0.3.6 .
+   docker build -f deploy/Dockerfile.seeder -t openface-seeder:v0.4.0 .
    ```
 
 ---
@@ -80,34 +83,62 @@
 1. **方式一：从指定标签的源码构建（Go 1.27+，纯 Go，无 CGO 依赖）：**
 
    ```bash
-   git clone --branch v0.3.6 --depth 1 https://github.com/openface-ai/openface.git
+   git clone --branch v0.4.0 --depth 1 https://github.com/openface-ai/openface.git
    cd openface
    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/openface ./cmd/openface
    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/openface-seeder ./cmd/openface-seeder
    ```
 
-2. **方式二：检查 `install.sh` 并安装指定版本（对照 GitHub Releases 中的 `SHA256SUMS.txt` 校验 SHA-256）：**
+2. **方式二：检查并运行带 SHA-256 校验的官方安装脚本：**
 
    ```bash
-   curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.3.6/web/install.sh -o install.sh
+   # macOS / Linux
+   curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.0/web/install.sh -o install.sh
    less install.sh   # 运行前检查脚本
-   OPENFACE_VERSION=v0.3.6 OPENFACE_BINS="openface openface-seeder" sh install.sh
+   OPENFACE_VERSION=v0.4.0 OPENFACE_BINS="openface openface-seeder" sh install.sh
    openface version
    ```
 
-3. **直接运行：**
+   ```powershell
+   # Windows PowerShell（自动校验 SHA-256，安装至 %LOCALAPPDATA%\OpenFace\bin 并更新用户 PATH）
+   irm https://openface.co/install.ps1 | iex
+   ```
+
+3. **方式三：通过 Python / PyPI 安装（内置静态二进制文件 + 零配置 `huggingface_hub` P2P 钩子）：**
+
+   ```bash
+   pip install openface-ai
+   # 或免安装直接运行：
+   uvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8
+   ```
+
+   *可随时通过 `OPENFACE_DISABLE=1` 或 `OPENFACE_HF_FIRST=1` 关闭或调整 Python 钩子；需要身份验证的受限仓库请求会直接透传至 Hugging Face。*
+
+4. **直接运行：**
 
    ```bash
    # 试运行预览（不写入数据）
    openface-seeder --api https://openface.co --data-dir ~/.openface-seeder --budget 100GB --dry-run --once
 
-   # 持续运行
-   openface-seeder --api https://openface.co --data-dir ~/.openface-seeder --budget 100GB --strategy endangered-first --region global
+   # 持续运行（加上 --metrics-addr 127.0.0.1:9090 可开启本地仪表板与 Prometheus /metrics）
+   openface-seeder --api https://openface.co --data-dir ~/.openface-seeder --budget 100GB --strategy endangered-first --region global --metrics-addr 127.0.0.1:9090
    ```
 
-4. **可选：配置后台服务。**
+5. **可选：配置后台服务与开机自启：**
    - **Linux（`systemd --user`）：** 创建 `~/.config/systemd/user/openface-seeder.service`，设置 `ExecStart=%h/.local/bin/openface-seeder --api https://openface.co --data-dir %h/.openface-seeder --budget 100GB`，再用 `systemctl --user enable --now openface-seeder` 启用并启动。
    - **macOS（`launchd`）：** 创建 `~/Library/LaunchAgents/co.openface.seeder.plist`，设置 `RunAtLoad` 和 `KeepAlive`，再用 `launchctl load -w` 加载。
+   - **Windows（CLI 后台做种进程）：** `openface seed on --autostart` 会自动注册无窗口的启动文件夹登录项；若无 Windows 符号链接权限，`seed-hf-cache` 和 `cross-seed` 会自动回退为同卷硬链接（`os.Link`）。
+
+6. **外置硬盘与文件系统（macOS HFS+ / exFAT）：**
+   - 为获得最佳性能并在切片下载时最小化磁盘占用，建议使用支持稀疏文件的文件系统（macOS 上的 **APFS**；Linux 上的 **ext4**、**XFS**、**Btrfs** 或 **ZFS**；Windows 上的 **NTFS**）。
+   - OpenFace 会自动检测不支持 `SEEK_DATA` 的文件系统（例如 macOS **日志式 HFS+**、**exFAT** 或部分 SMB/FUSE 挂载），并自动回退至基于 `ReadAt` 的分片哈希校验与非 `mmap` 文件 I/O，确保校验正常完成。
+   - 但由于 HFS+ 和 exFAT 原生不支持稀疏文件，BitTorrent 对未完成分片的乱序写入仍会在磁盘上补零填充至最高写入偏移。在 macOS 外置 HFS+/exFAT 硬盘上，无需格式化即可通过创建动态 APFS `.sparsebundle` 避免此问题，并将 `--data-dir` 指向挂载后的 APFS 卷：
+
+     ```bash
+     hdiutil create -size 500g -type SPARSEBUNDLE -fs APFS -volname OpenFaceData /Volumes/<YourDrive>/openface.sparsebundle
+     hdiutil attach /Volumes/<YourDrive>/openface.sparsebundle
+     openface-seeder --api https://openface.co --data-dir /Volumes/OpenFaceData --budget 450GB
+     ```
 
 ---
 
@@ -166,7 +197,7 @@ docker run -d \
   -e OPENFACE_API=https://openface.co \
   -e STORAGE_BUDGET=500GB \
   -e ENABLE_P2P=false \
-  ghcr.io/openface-ai/openface-seeder:v0.3.6
+  ghcr.io/openface-ai/openface-seeder:v0.4.0
 ```
 
 在监视目录模式（`ENABLE_P2P=false`）下，`openface-seeder` 仅在整个归档不超过 `STORAGE_BUDGET` 时才投放对应的 `.torrent` 文件。在外部客户端完成下载并向 Tracker 通告 `left=0` 之前，节点一直将这些归档的状态报告为 `syncing`。
@@ -199,6 +230,14 @@ docker run -d \
   export HF_ENDPOINT=http://127.0.0.1:8081
   ```
 
+- **独立流式核验并追加联合见证签名（需白名单 Ed25519 见证密钥）：**
+
+  ```bash
+  openface co-sign Qwen/Qwen3-0.6B-FP8 --from-hf --sign-key witness.key --witness-id my-lab
+  # 或核验本地权重目录：
+  openface co-sign Qwen/Qwen3-0.6B-FP8 --dir ./Qwen--Qwen3-0.6B-FP8 --sign-key witness.key --witness-id my-lab
+  ```
+
 - **运行独立的目录和 `.torrent` 镜像（支持无密钥刷新 BEP-44 DHT 记录）：**
 
   ```bash
@@ -207,13 +246,14 @@ docker run -d \
     -p 8080:8080 -v openface-mirror:/data \
     -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
     -e OPENFACE_DHT_REPUBLISH=true \
-    ghcr.io/openface-ai/openface-api:v0.3.6
+    ghcr.io/openface-ai/openface-api:v0.4.0
   ```
 
 ---
 
 ## 部署后的健康检查与管理
 
+- **查看本地贡献、14 天上传历史与里程碑（100% 本地）：** 运行 `openface status`（或 `openface status --markdown` / `openface status --json`），或在启用 `--metrics-addr` / `OPENFACE_METRICS_ADDR` 后打开 `http://127.0.0.1:9090/`（同时提供 `/api/stats` 与 Prometheus `/metrics`）。
 - **检查节点日志：** `docker logs --tail 30 openface-seeder`（查找 `starting peer=... budget=...`、`adopted FULL` 或 `adopted SLICES`，以及 `heartbeat synced`，并确认没有反复出现的 HTTP 或权限错误）。
 - **查看实时网络统计：** `curl -fsSL https://openface.co/api/v1/stats`
 - **确认磁盘用量未超出预算：** `df -h`

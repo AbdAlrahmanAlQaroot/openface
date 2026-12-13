@@ -27,8 +27,9 @@ type WriteCacheOptions struct {
 	RepoID     string // "org/repo"
 	Revision   string // Strict 40-char lowercase hex git commit SHA
 	Files      []CacheFileSpec
-	MoveSource bool // Move staged files into blobs/ via atomic rename (0 extra bytes copied on same FS)
-	UpdateRef  bool // Write refs/main -> Revision (defaults true when WriteToHFCache called with UpdateRef=true)
+	MoveSource          bool // Move staged files into blobs/ via atomic rename (0 extra bytes copied on same FS)
+	UpdateRef           bool // Write refs/main -> Revision
+	PreserveExistingRef bool // When UpdateRef is true, do not overwrite an existing non-empty refs/main pointing at another commit
 }
 
 // WrittenSnapshot describes the finalized Hugging Face cache snapshot ready for
@@ -201,8 +202,16 @@ func WriteToHFCache(opts WriteCacheOptions) (*WrittenSnapshot, error) {
 		if linfo, lerr := os.Lstat(refMain); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
 			return nil, fmt.Errorf("hfcache: refusing to overwrite symlinked refs/main at %s", refMain)
 		}
-		if err := writeCacheFileAtomic(refMain, []byte(rev), 0o644); err != nil {
-			return nil, fmt.Errorf("hfcache: write refs/main: %w", err)
+		skipWrite := false
+		if opts.PreserveExistingRef {
+			if existing, rerr := os.ReadFile(refMain); rerr == nil && isHex40String(strings.ToLower(strings.TrimSpace(string(existing)))) {
+				skipWrite = true
+			}
+		}
+		if !skipWrite {
+			if err := writeCacheFileAtomic(refMain, []byte(rev), 0o644); err != nil {
+				return nil, fmt.Errorf("hfcache: write refs/main: %w", err)
+			}
 		}
 	}
 
