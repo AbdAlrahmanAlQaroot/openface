@@ -24,6 +24,7 @@ import (
 	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/manifest"
 	"github.com/openface-ai/openface/pkg/snapshotcache"
+	"github.com/openface-ai/openface/pkg/torrentpack"
 )
 
 // DefaultMinAnchorBytes is the minimum byte size for a matched file to anchor a
@@ -505,7 +506,7 @@ func StagePadFiles(linkRoot string, m manifest.Manifest, matched []MatchedFile) 
 	sorted := make([]manifest.FileEntry, len(m.Files))
 	copy(sorted, m.Files)
 	sort.Slice(sorted, func(i, j int) bool {
-		return normalizeRel(sorted[i].Path) < normalizeRel(sorted[j].Path)
+		return torrentpack.CompareCanonicalPaths(normalizeRel(sorted[i].Path), normalizeRel(sorted[j].Path)) < 0
 	})
 	lastNonEmpty := -1
 	for i, f := range sorted {
