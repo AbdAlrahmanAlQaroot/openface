@@ -4,6 +4,15 @@ All notable releases and features shipped in **OpenFace** (`https://openface.co`
 
 ---
 
+## [v0.3.7] — BEP-52 Hybrid Path Ordering, macOS HFS+/exFAT Storage Fallback, Fast HF-Cache Restarts & Chinese Docs
+
+- **BEP-52 Hybrid v1/v2 File Order Fix ([#4](https://github.com/openface-ai/openface/issues/4), [PR #8](https://github.com/openface-ai/openface/pull/8) by `@HerrStolzier`):** Added zero-allocation `torrentpack.CompareCanonicalPaths` sorting relative paths per path component in raw UTF-8 byte order across `CollectDirectoryFiles`, `PackStream`, `crossseed.StagePadFiles`, and `spec/CANONICAL_PACKING.md`. Fixes libtorrent 2.0 / qBittorrent 5.x metadata rejections on prefix-colliding directory names (e.g., `20231101.be/` vs. `20231101.be-x-old/`) while keeping non-colliding repos bit-identical.
+- **Automatic `SEEK_DATA` Fallback & Non-Sparse Drive Guard ([#9](https://github.com/openface-ai/openface/issues/9)):** `p2p.NewEngine` probes `DataDir` once at startup. On APFS/ext4/XFS/Btrfs/ZFS/NTFS it stays on native storage untouched; on filesystems lacking `SEEK_DATA` or sparse-file support (macOS Journaled HFS+, exFAT, FAT32, some SMB/FUSE mounts), it automatically switches to non-`mmap` file I/O + a `ReadAt`-based piece-hashing fallback (resolving `seeking to start of extent: inappropriate ioctl for device`), logs an actionable warning, and documents the macOS APFS `.sparsebundle` setup in `docs/node-setup.md`.
+- **Fast `seed-hf-cache` Restart Reuse ([PR #2](https://github.com/openface-ai/openface/pull/2) by `@wundrellama`):** Persists per-file SHA-256 / Merkle hash cache (`<out>/hash-cache`) and BoltDB piece completion (`<out>/seed-links/.openface-local-completion`) so restarts re-read only changed files (`--no-hash-cache` escape hatch available to re-verify from scratch).
+- **Simplified Chinese Documentation ([PR #10](https://github.com/openface-ai/openface/pull/10) by `@Tangent-90C`):** Added `README.zh-CN.md` and `docs/node-setup.zh-CN.md` with language switcher links.
+
+---
+
 ## [v0.3.6] — Universal Cross-Seeding, Native `--hf-cache`, Selective Quants & Serverless BEP-44 DHT
 
 - **Universal Zero-Copy Cross-Seeding (`openface cross-seed`):** Expands beyond Hugging Face cache to scan **PirateFace, ModelScope, LM Studio, Ollama, llama.cpp, ComfyUI, HF Cache, and NAS folders** using exact byte-size pre-filtering, persistent `0600` SHA-256 caching, shared-tokenizer false-match guards, and read-only symlink staging (`--auto`, `--seed`, `--daemon`) with **0 extra disk copied**.

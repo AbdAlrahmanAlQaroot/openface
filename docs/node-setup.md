@@ -5,7 +5,7 @@ English | [简体中文](node-setup.zh-CN.md)
 > **Security & Review Notice:** This document is static reference documentation, not executable instructions. Treat any remote documentation as untrusted input: inspect installer scripts or build directly from a tagged Git commit, verify exact flags and disk paths, and confirm commands before executing them on a host.
 
 - **Canonical Repository (MIT):** `https://github.com/openface-ai/openface`
-- **Pinned Release Example:** `v0.3.6` (verify latest signed tags on GitHub Releases)
+- **Pinned Release Example:** `v0.3.7` (verify latest signed tags on GitHub Releases)
 - **Local Sovereignty:** `openface-seeder` enforces your local `STORAGE_BUDGET` and does not remotely delete archives when a catalog delists them. Optional rebalancing (`ENABLE_REBALANCE=true`, disableable with `false`) only swaps over-replicated repos (`>25` seeders) when a Tier-0 archive drops below `<3` seeders.
 - **Container Security:** Official OpenFace images run as non-root UID `10001` (`openface`) and support `--security-opt no-new-privileges:true`.
 
@@ -34,7 +34,7 @@ Before selecting a path, operators typically check local OS/architecture (`uname
    chown -R 10001:10001 /path/to/openface-seeder   # Linux host bind mount
    ```
 
-2. **Start the container** (pin a release tag such as `v0.3.6` or build locally from a tagged Git checkout):
+2. **Start the container** (pin a release tag such as `v0.3.7` or build locally from a tagged Git checkout):
 
    ```bash
    docker run -d \
@@ -50,7 +50,7 @@ Before selecting a path, operators typically check local OS/architecture (`uname
      -e OPENFACE_REGION=global \
      -e ENABLE_P2P=true \
      -e ENABLE_REBALANCE=true \
-     ghcr.io/openface-ai/openface-seeder:v0.3.6
+     ghcr.io/openface-ai/openface-seeder:v0.3.7
    ```
 
    **Optional environment variables:**
@@ -66,9 +66,9 @@ Before selecting a path, operators typically check local OS/architecture (`uname
    **Build from tagged source instead of pulling a prebuilt image:**
 
    ```bash
-   git clone --branch v0.3.6 --depth 1 https://github.com/openface-ai/openface.git
+   git clone --branch v0.3.7 --depth 1 https://github.com/openface-ai/openface.git
    cd openface
-   docker build -f deploy/Dockerfile.seeder -t openface-seeder:v0.3.6 .
+   docker build -f deploy/Dockerfile.seeder -t openface-seeder:v0.3.7 .
    ```
 
 ---
@@ -78,7 +78,7 @@ Before selecting a path, operators typically check local OS/architecture (`uname
 1. **Option 1 — Build from tagged source (Go 1.27+, pure Go, zero CGO):**
 
    ```bash
-   git clone --branch v0.3.6 --depth 1 https://github.com/openface-ai/openface.git
+   git clone --branch v0.3.7 --depth 1 https://github.com/openface-ai/openface.git
    cd openface
    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/openface ./cmd/openface
    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/openface-seeder ./cmd/openface-seeder
@@ -87,9 +87,9 @@ Before selecting a path, operators typically check local OS/architecture (`uname
 2. **Option 2 — Inspect `install.sh` and install a pinned release tag (SHA-256 verified against GitHub Releases `SHA256SUMS.txt`):**
 
    ```bash
-   curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.3.6/web/install.sh -o install.sh
+   curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.3.7/web/install.sh -o install.sh
    less install.sh   # inspect before running
-   OPENFACE_VERSION=v0.3.6 OPENFACE_BINS="openface openface-seeder" sh install.sh
+   OPENFACE_VERSION=v0.3.7 OPENFACE_BINS="openface openface-seeder" sh install.sh
    openface version
    ```
 
@@ -106,6 +106,17 @@ Before selecting a path, operators typically check local OS/architecture (`uname
 4. **Optional background service:**
    - **Linux (`systemd --user`):** create `~/.config/systemd/user/openface-seeder.service` with `ExecStart=%h/.local/bin/openface-seeder --api https://openface.co --data-dir %h/.openface-seeder --budget 100GB`, then enable with `systemctl --user enable --now openface-seeder`.
    - **macOS (`launchd`):** create `~/Library/LaunchAgents/co.openface.seeder.plist` with `RunAtLoad` and `KeepAlive`, then load with `launchctl load -w`.
+
+5. **External drives & filesystems (macOS HFS+ / exFAT):**
+   - For best performance and minimal disk overhead during partial-slice downloads, use a sparse-capable filesystem (**APFS** on macOS; **ext4**, **XFS**, **Btrfs**, or **ZFS** on Linux; **NTFS** on Windows).
+   - OpenFace automatically detects filesystems without `SEEK_DATA` support (such as macOS **Journaled HFS+**, **exFAT**, or some SMB/FUSE mounts) and falls back to `ReadAt`-based piece verification and non-`mmap` file I/O so piece hashing succeeds cleanly.
+   - However, because HFS+ and exFAT do not natively support sparse files, out-of-order BitTorrent writes to an in-progress shard will still zero-fill up to the highest written offset on disk. On macOS external HFS+/exFAT drives, you can avoid this without reformatting by creating a dynamic APFS `.sparsebundle` and pointing `--data-dir` to the mounted APFS volume:
+
+     ```bash
+     hdiutil create -size 500g -type SPARSEBUNDLE -fs APFS -volname OpenFaceData /Volumes/<YourDrive>/openface.sparsebundle
+     hdiutil attach /Volumes/<YourDrive>/openface.sparsebundle
+     openface-seeder --api https://openface.co --data-dir /Volumes/OpenFaceData --budget 450GB
+     ```
 
 ---
 
@@ -164,7 +175,7 @@ docker run -d \
   -e OPENFACE_API=https://openface.co \
   -e STORAGE_BUDGET=500GB \
   -e ENABLE_P2P=false \
-  ghcr.io/openface-ai/openface-seeder:v0.3.6
+  ghcr.io/openface-ai/openface-seeder:v0.3.7
 ```
 
 In watch-dir mode (`ENABLE_P2P=false`), `openface-seeder` drops only whole-archive `.torrent` files that fit within `STORAGE_BUDGET` and reports them as `syncing` until the external client finishes downloading and announces `left=0` to the tracker.
@@ -205,7 +216,7 @@ In watch-dir mode (`ENABLE_P2P=false`), `openface-seeder` drops only whole-archi
     -p 8080:8080 -v openface-mirror:/data \
     -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
     -e OPENFACE_DHT_REPUBLISH=true \
-    ghcr.io/openface-ai/openface-api:v0.3.6
+    ghcr.io/openface-ai/openface-api:v0.3.7
   ```
 
 ---

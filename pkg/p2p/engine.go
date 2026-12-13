@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -67,6 +68,11 @@ type Engine struct {
 	dataDir   string
 	extraLnrs []io.Closer
 
+	// fsProbe records filesystem capabilities probed on DataDir at startup.
+	// noSeekData is true only when SEEK_DATA failed so zero-value test Engines keep defaults.
+	fsProbe    FSProbe
+	noSeekData bool
+
 	// localCompletion records which pieces of locally staged torrents were verified, so a
 	// restart does not re-read them (see SeedLocalOptions). Opened on first use.
 	localCompletionMu  sync.Mutex
@@ -87,9 +93,24 @@ func NewEngine(cfg Config) (*Engine, error) {
 		return nil, err
 	}
 
+	fsProbe := ProbeDataDirFS(cfg.DataDir)
+	if !fsProbe.SupportsSeekData {
+		log.Printf("[openface-p2p] WARNING: %s does not support SEEK_DATA (%v); enabling ReadAt piece-hashing fallback and non-mmap file I/O",
+			cfg.DataDir, fsProbe.SeekDataErr)
+	}
+	if !fsProbe.SupportsSparseFiles {
+		if runtime.GOOS == "darwin" {
+			log.Printf("[openface-p2p] WARNING: %s does not support sparse files (e.g. HFS+ or exFAT); in-progress large shards will allocate zeroed blocks on disk. Recommend APFS or a dynamic APFS .sparsebundle on external macOS drives (see docs/node-setup.md).",
+				cfg.DataDir)
+		} else {
+			log.Printf("[openface-p2p] WARNING: %s does not support sparse files (e.g. exFAT/FAT32); in-progress large shards will allocate zeroed blocks on disk. Recommend ext4, XFS, Btrfs, or ZFS.",
+				cfg.DataDir)
+		}
+	}
+
 	tc := torrent.NewDefaultClientConfig()
 	tc.DataDir = cfg.DataDir
-	tc.DefaultStorage = storage.NewFile(cfg.DataDir)
+	tc.DefaultStorage = newDefaultFileStorage(cfg.DataDir, fsProbe)
 	tc.Seed = cfg.Seed
 	tc.NoDHT = cfg.DisableDHT
 	tc.ListenPort = cfg.ListenPort
@@ -162,7 +183,12 @@ func NewEngine(cfg Config) (*Engine, error) {
 		return nil, fmt.Errorf("p2p: start client: %w", err)
 	}
 
-	eng := &Engine{client: cl, dataDir: cfg.DataDir}
+	eng := &Engine{
+		client:     cl,
+		dataDir:    cfg.DataDir,
+		fsProbe:    fsProbe,
+		noSeekData: !fsProbe.SupportsSeekData,
+	}
 	if padEnabled {
 		// Outgoing latency-padded TCP dialers (IPv4 + IPv6).
 		cl.AddDialer(&delayTCPDialer{network: "tcp4", dialer: net.Dialer{Timeout: 15 * time.Second}, minD: padMin, maxD: padMax})
@@ -180,6 +206,14 @@ func NewEngine(cfg Config) (*Engine, error) {
 		}
 	}
 	return eng, nil
+}
+
+// DataDirFSProbe returns the filesystem capabilities detected for the engine's data directory.
+func (e *Engine) DataDirFSProbe() FSProbe {
+	if e == nil {
+		return FSProbe{}
+	}
+	return e.fsProbe
 }
 
 // Close gracefully shuts down the embedded BitTorrent client.
@@ -377,7 +411,11 @@ func (e *Engine) SeedExistingLocalWith(torrentBytes []byte, opts SeedLocalOption
 			trusted = true
 		}
 	}
-	spec.Storage = storage.NewFileOpts(fileOpts)
+	localStorage := storage.NewFileOpts(fileOpts)
+	if e.noSeekData {
+		localStorage = wrapNoSeekDataStorage(localStorage)
+	}
+	spec.Storage = localStorage
 	t, _, err := e.client.AddTorrentSpec(spec)
 	if err != nil {
 		return nil, err
