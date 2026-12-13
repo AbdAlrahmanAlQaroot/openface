@@ -89,3 +89,89 @@ func TestExploreOrgFormatAndSizeFilters(t *testing.T) {
 		t.Fatalf("size range expected 1 item (240GB), got %d", res.Total)
 	}
 }
+
+func TestSearchBoostsOfficialAndSafeOverUnverifiedCustomCode(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mustUpsert := func(m manifest.Manifest) {
+		t.Helper()
+		m.SchemaVersion = manifest.SchemaVersion
+		m.Security = manifest.AuditSecurity(m.Files)
+		if _, err := store.UpsertManifest(m, nil); err != nil {
+			t.Fatalf("UpsertManifest(%s): %v", m.RepoID, err)
+		}
+	}
+
+	// Alphabetically earlier unverified forks with custom .py code and pickle weights
+	mustUpsert(manifest.Manifest{
+		RepoID:         "aa-unverified/Qwen-Uncensored-CustomPy",
+		RepoType:       "model",
+		Revision:       "111111",
+		InfoHashV2:     "1111111111111111111111111111111111111111111111111111111111111111",
+		TotalSizeBytes: 5_000_000_000,
+		Tier:           2,
+		Files: []manifest.FileEntry{
+			{Path: "modeling_qwen.py", SizeBytes: 4096},
+			{Path: "model.safetensors", SizeBytes: 5_000_000_000},
+		},
+	})
+	mustUpsert(manifest.Manifest{
+		RepoID:         "ab-unverified/Qwen-Pickle-Fork",
+		RepoType:       "model",
+		Revision:       "222222",
+		InfoHashV2:     "2222222222222222222222222222222222222222222222222222222222222222",
+		TotalSizeBytes: 5_000_000_000,
+		Tier:           2,
+		Files: []manifest.FileEntry{
+			{Path: "pytorch_model.bin", SizeBytes: 5_000_000_000},
+		},
+	})
+	mustUpsert(manifest.Manifest{
+		RepoID:         "ac-unverified/Qwen-Clean-Fork",
+		RepoType:       "model",
+		Revision:       "333333",
+		InfoHashV2:     "3333333333333333333333333333333333333333333333333333333333333333",
+		TotalSizeBytes: 5_000_000_000,
+		Tier:           2,
+		Files: []manifest.FileEntry{
+			{Path: "model.safetensors", SizeBytes: 5_000_000_000},
+		},
+	})
+	// Official Qwen SafeTensors archive (alphabetically AFTER aa-/ab-/ac-)
+	mustUpsert(manifest.Manifest{
+		RepoID:         "Qwen/Qwen3-32B",
+		RepoType:       "model",
+		Revision:       "444444",
+		InfoHashV2:     "4444444444444444444444444444444444444444444444444444444444444444",
+		TotalSizeBytes: 64_000_000_000,
+		Tier:           0,
+		Files: []manifest.FileEntry{
+			{Path: "model.safetensors", SizeBytes: 64_000_000_000},
+		},
+	})
+
+	res := store.SearchPaginated(QueryFilters{Query: "Qwen", Tier: -1})
+	if res.Total != 4 {
+		t.Fatalf("expected 4 results for Qwen, got %d", res.Total)
+	}
+	if res.Items[0].Manifest.RepoID != "Qwen/Qwen3-32B" {
+		t.Fatalf("expected official SafeTensors repo Qwen/Qwen3-32B first, got %q (order: %s, %s, %s, %s)",
+			res.Items[0].Manifest.RepoID,
+			res.Items[0].Manifest.RepoID,
+			res.Items[1].Manifest.RepoID,
+			res.Items[2].Manifest.RepoID,
+			res.Items[3].Manifest.RepoID,
+		)
+	}
+	if res.Items[1].Manifest.RepoID != "ac-unverified/Qwen-Clean-Fork" {
+		t.Fatalf("expected clean fork second ahead of custom .py and pickle forks, got %q", res.Items[1].Manifest.RepoID)
+	}
+	// OfficialOnly filter returns exclusively official org repos
+	off := store.SearchPaginated(QueryFilters{Query: "Qwen", OfficialOnly: true, Tier: -1})
+	if off.Total != 1 || off.Items[0].Manifest.RepoID != "Qwen/Qwen3-32B" {
+		t.Fatalf("expected OfficialOnly=true to return only Qwen/Qwen3-32B, got %d items", off.Total)
+	}
+}

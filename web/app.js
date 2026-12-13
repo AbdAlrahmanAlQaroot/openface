@@ -3,6 +3,7 @@ const state = {
   type: "model", // "model" or "dataset" when in Explore
   q: "",
   status: "",
+  official: "",
   tier: "-1",
   license: "",
   health: "",
@@ -244,6 +245,7 @@ function writeURLState(push = false) {
   } else if (state.view === "models" || state.view === "datasets") {
     if (state.q) params.set("q", state.q);
     if (state.status) params.set("status", state.status);
+    if (state.official === "1") params.set("official", "1");
     if (state.type === "dataset") params.set("type", "dataset");
     if (state.tier !== "-1") params.set("tier", state.tier);
     if (state.license) params.set("license", state.license);
@@ -267,6 +269,8 @@ function readInitialURLState() {
   state.q = (params.get("q") || "").trim();
   const st = (params.get("status") || "").toLowerCase();
   state.status = st === "verified" || st === "target" ? st : "";
+  const off = (params.get("official") || "").toLowerCase();
+  state.official = (off === "1" || off === "true") ? "1" : "";
   const tp = (params.get("type") || "").toLowerCase();
   state.type = tp === "dataset" ? "dataset" : "model";
   const tr = params.get("tier");
@@ -614,6 +618,7 @@ async function fetchRepos(scrollToTop = false, allowPageClamp = true, pushHistor
   const params = new URLSearchParams();
   if (state.q) params.set("q", state.q);
   if (state.status) params.set("status", state.status);
+  if (state.official === "1") params.set("official", "1");
   if (state.type) params.set("type", state.type);
   if (state.tier !== "-1") params.set("tier", state.tier);
   if (state.license) params.set("license", state.license);
@@ -813,6 +818,7 @@ function swarmStatusText(entry) {
   const dl = entry.tracker_leechers || 0;
   const dlSuffix = dl > 0 ? ` · ${dl} dl` : "";
   const syncing = entry.syncing_count || 0;
+  const rescued = entry.upstream_status === "deleted" || entry.upstream_status === "gated";
   const sh = entry.slice_health;
   if (sh && sh.total_slices > 1) {
     const effFull = Math.max(sh.full_seeders || 0, entry.seeder_count || 0);
@@ -820,8 +826,13 @@ function swarmStatusText(entry) {
     if (effFull > 0 && sh.partial_seeders > 0) return `${effFull} full · +${sh.partial_seeders} slice${dlSuffix}`;
   }
   const seeders = entry.seeder_count || 0;
-  if (seeders === 0 && syncing > 0) {
-    return `0 seeded · ${syncing} syncing${dlSuffix}`;
+  if (seeders === 0) {
+    if (rescued) {
+      return syncing > 0 ? `0 P2P · ${syncing} syncing${dlSuffix}` : `0 P2P · needs rescue${dlSuffix}`;
+    }
+    return syncing > 0
+      ? `0 P2P · ${syncing} syncing · WebSeed active${dlSuffix}`
+      : `0 P2P · WebSeed active${dlSuffix}`;
   }
   return seederLabel(seeders) + dlSuffix;
 }
@@ -893,6 +904,7 @@ function syncExploreUI() {
   if ($("#page-size-select")) $("#page-size-select").value = String(state.limit);
 
   $$("#filter-status .filter-opt").forEach((b) => b.classList.toggle("active", b.dataset.status === state.status));
+  $$("#filter-official .filter-opt").forEach((b) => b.classList.toggle("active", b.dataset.official === state.official));
   $$("#filter-tier .filter-opt").forEach((b) => b.classList.toggle("active", b.dataset.tier === state.tier));
   $$("#filter-health .filter-opt").forEach((b) => b.classList.toggle("active", b.dataset.health === state.health));
   $$("#filter-format .fpill").forEach((b) => {
@@ -948,7 +960,8 @@ function renderCatalog() {
 function renderResultsMeta() {
   const pills = [];
   if (state.org) pills.push(["org", `org: ${state.org}`]);
-  if (state.status) pills.push(["status", `status: ${state.status}`]);
+  if (state.status) pills.push(["status", state.status === "verified" ? "status: hash-indexed" : `status: ${state.status}`]);
+  if (state.official === "1") pills.push(["official", "official orgs only"]);
   if (state.format) pills.push(["format", `format: ${FORMAT_LABELS[state.format] || state.format}`]);
   if (state.size) pills.push(["size", `size: ${SIZE_LABELS[state.size] || state.size}`]);
   if (state.tier !== "-1") pills.push(["tier", `tier: ${state.tier}`]);
@@ -1005,7 +1018,7 @@ function renderPagination() {
 
 function clearExploreFiltersState() {
   clearTimeout(searchTimer);
-  state.q = state.status = state.license = state.health = state.tag = state.org = state.format = state.size = "";
+  state.q = state.status = state.official = state.license = state.health = state.tag = state.org = state.format = state.size = "";
   state.tier = "-1";
   state.sort = "endangered";
   state.userPickedSort = false;
@@ -1292,6 +1305,7 @@ function renderRepoDetail() {
           <h3>Provenance &amp; Swarm</h3>
           <table class="kv-table">
             <tr><td>Status</td><td><i class="dot ${healthDotClass(e)}"></i> ${escapeHTML(swarmStatusText(e))}</td></tr>
+            ${e.has_torrent_blob ? `<tr><td>Download Source</td><td>${(e.upstream_status === "deleted" || e.upstream_status === "gated") ? "OpenFace P2P Swarm (upstream removed)" : ((e.seeder_count || 0) > 0 ? "BitTorrent v2 P2P + HTTP WebSeed (SHA-256 verified)" : "HTTP WebSeed active now (SHA-256 verified; P2P replicating)")}</td></tr>` : ""}
             ${(Number(e.syncing_count) || 0) > 0 ? `<tr><td>Syncing Nodes</td><td>${Number(e.syncing_count) || 0} actively downloading</td></tr>` : ""}
             <tr><td>Archive Size</td><td>${formatBytes(m.total_size_bytes)}</td></tr>
             <tr><td>License</td><td>${escapeHTML(m.license || "unknown")}</td></tr>
@@ -1484,12 +1498,14 @@ function renderRescuePlanner() {
   let activeUsed = 0;
   const picked = [];
   const allowPartialSlices = state.plannerRuntime !== "watchdir";
-  for (const entry of state.allEntries.filter((e) => e.has_torrent_blob)) {
+  // Focus on archives that actually need volunteer copies (exclude already Immortal >=10 seeders).
+  const candidates = state.allEntries.filter((e) => e.has_torrent_blob && (e.seeder_count || 0) < 10);
+  for (const entry of candidates) {
     if (strategy === "tier0-only" && entry.manifest.tier !== 0) continue;
     const sz = entry.manifest.total_size_bytes || 0;
     const rem = budgetBytes - activeUsed;
     if (sz > 0 && sz <= rem) {
-      picked.push({ entry, mode: "full", bytes: sz, sliceCount: 0, totalSlices: entry.slice_health?.total_slices || 1 });
+      picked.push({ entry, mode: "full", bytes: sz, totalBytes: sz, sliceCount: 0, totalSlices: entry.slice_health?.total_slices || 1 });
       activeUsed += sz;
     } else if (allowPartialSlices && entry.slice_health?.slices?.length > 1 && rem > 0) {
       const sortedSlices = [...entry.slice_health.slices].sort((a, b) => (a.seeder_count || 0) - (b.seeder_count || 0));
@@ -1501,8 +1517,10 @@ function renderRescuePlanner() {
           count++;
         }
       }
-      if (count > 0) {
-        picked.push({ entry, mode: "slice", bytes: sliceBytes, sliceCount: count, totalSlices: entry.slice_health.total_slices });
+      // Avoid picking tiny leftover metadata dust slices (<10 MB) on multi-GB archives.
+      const isDustSlice = sz >= 1e9 && sliceBytes < 10 * 1024 * 1024;
+      if (count > 0 && !isDustSlice) {
+        picked.push({ entry, mode: "slice", bytes: sliceBytes, totalBytes: sz, sliceCount: count, totalSlices: entry.slice_health.total_slices });
         activeUsed += sliceBytes;
       }
     }
@@ -1512,7 +1530,7 @@ function renderRescuePlanner() {
   const sliceCount = picked.filter((p) => p.mode === "slice").length;
   const summaryEl = $("#planner-summary");
   if (summaryEl) {
-    summaryEl.innerHTML = `Your <strong>${escapeHTML(budgetLabel)}</strong> pledge immediately seeds <strong>${fullCount} verified ${fullCount === 1 ? "archive" : "archives"}${sliceCount ? ` + ${sliceCount} partial-slice` : ""}</strong> (${formatBytes(activeUsed)} active now).`;
+    summaryEl.innerHTML = `Your <strong>${escapeHTML(budgetLabel)}</strong> pledge immediately seeds <strong>${fullCount} endangered/vulnerable ${fullCount === 1 ? "archive" : "archives"}${sliceCount ? ` + ${sliceCount} partial-slice` : ""}</strong> (${formatBytes(activeUsed)} active now).`;
   }
   if ($("#planner-utilization")) $("#planner-utilization").textContent = `${formatBytes(activeUsed)} / ${budgetLabel} cap`;
 
@@ -1522,13 +1540,14 @@ function renderRescuePlanner() {
     listEl.innerHTML = `<div class="muted" style="padding:18px 0;">Increase storage budget to adopt full archives (Docker/Native modes also adopt piece-aligned slices).</div>`;
     return;
   }
-  listEl.innerHTML = picked.map(({ entry: e, mode, bytes, sliceCount: sc, totalSlices }) => {
+  listEl.innerHTML = picked.map(({ entry: e, mode, bytes, totalBytes, sliceCount: sc, totalSlices }) => {
     const label = e.manifest.subset ? `${e.manifest.repo_id} [${e.manifest.subset}]` : e.manifest.repo_id;
+    const sizeText = mode === "slice" ? `${formatBytes(bytes)} of ${formatBytes(totalBytes)}` : formatBytes(bytes);
     const statusTxt = mode === "slice" ? `${sc}/${totalSlices} slices` : seederLabel(e.seeder_count || 0);
     return `
       <div class="rescue-row">
         <span class="mono-sm" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"><i class="dot ${healthDotClass(e)}"></i> ${escapeHTML(label)}</span>
-        <span class="mono-sm muted" style="flex-shrink:0;">${formatBytes(bytes)} · ${escapeHTML(statusTxt)}</span>
+        <span class="mono-sm muted" style="flex-shrink:0;">${escapeHTML(sizeText)} · ${escapeHTML(statusTxt)}</span>
       </div>
     `;
   }).join("");
@@ -1612,21 +1631,39 @@ function renderNodeRole() {
       <div class="code-box"><div class="code-box-head"><span>${lbl}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(cmd)}">Copy</button></div><pre>${escapeHTML(cmd)}</pre></div>
     `;
   } else if (r === "cli") {
+    const ghRepo = state.siteConfig.github_repo || "openface-ai/openface";
+    const releasesURL = `https://github.com/${ghRepo}/releases/latest`;
+    const sumsURL = `https://github.com/${ghRepo}/releases/latest/download/SHA256SUMS.txt`;
+    const scriptFile = state.installMode === "windows" ? "install.ps1" : "install.sh";
+    const scriptSrcURL = `https://github.com/${ghRepo}/blob/main/web/${scriptFile}`;
+
     let cmd = `curl -fsSL ${origin}/install.sh | sh`;
-    let lbl = "macOS / Linux (SHA-256 Verified Script)";
+    let lbl = "Quick Install — macOS / Linux (verifies binary against SHA256SUMS.txt)";
+    let auditLbl = "Download, Inspect & Pin Version (Recommended — zero curl|sh)";
+    let auditCmd = `curl -fsSL https://raw.githubusercontent.com/${ghRepo}/v0.4.0/web/install.sh -o install.sh\nless install.sh   # review before running\nOPENFACE_VERSION=v0.4.0 sh install.sh`;
+
     if (state.installMode === "windows") {
-      lbl = "Windows PowerShell (SHA-256 Verified, Auto-PATH)";
+      lbl = "Quick Install — Windows PowerShell (verifies binary against SHA256SUMS.txt)";
       cmd = `irm ${origin}/install.ps1 | iex`;
+      auditLbl = "Download, Inspect & Pin Version (PowerShell — zero irm|iex)";
+      auditCmd = `irm https://raw.githubusercontent.com/${ghRepo}/v0.4.0/web/install.ps1 -OutFile install.ps1\nnotepad install.ps1   # review before running\n$env:OPENFACE_VERSION="v0.4.0"; .\\install.ps1`;
     } else if (state.installMode === "python") {
       lbl = "Python / PyPI (Bundled Static Binary + Zero-Config huggingface_hub Hook)";
       cmd = `pip install openface-ai\n# Or run without installing:\nuvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8`;
+      auditLbl = "";
+      auditCmd = "";
     } else if (state.installMode === "all") {
-      lbl = "Full Suite (CLI + Seeder + API — macOS / Linux)";
+      lbl = "Quick Install — Full Suite (CLI + Seeder + API — macOS / Linux)";
       cmd = `curl -fsSL ${origin}/install.sh | OPENFACE_INSTALL_ALL=1 sh`;
+      auditLbl = "Download, Inspect & Pin Full Suite (Recommended)";
+      auditCmd = `curl -fsSL https://raw.githubusercontent.com/${ghRepo}/v0.4.0/web/install.sh -o install.sh\nless install.sh   # review before running\nOPENFACE_VERSION=v0.4.0 OPENFACE_INSTALL_ALL=1 sh install.sh`;
     }
+    const auditBox = auditCmd
+      ? `<div class="code-box" style="margin-top:12px;"><div class="code-box-head"><span>${auditLbl}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(auditCmd)}">Copy</button></div><pre>${escapeHTML(auditCmd)}</pre></div>`
+      : "";
     panel.innerHTML = `
       <h2>Install the OpenFace CLI</h2>
-      <p class="muted">SHA-256 verified static binaries for macOS, Linux, and Windows (plus PyPI <code>openface-ai</code> with zero-config <code>huggingface_hub</code> P2P hook): multi-source pulls, Ed25519 witness pinning, <code>openface status</code> analytics, and raw magnet/infohash downloads.</p>
+      <p class="muted">Static Go binaries for macOS, Linux, and Windows (plus PyPI <code>openface-ai</code> with zero-config <code>huggingface_hub</code> P2P hook and Homebrew <code>openface.rb</code>): multi-source pulls, Ed25519 witness pinning, <code>openface status</code> analytics, and raw magnet/infohash downloads.</p>
       <div class="segmented" style="margin-top:12px;">
         <button type="button" class="seg${state.installMode === "cli" ? " active" : ""}" data-install-mode="cli">macOS / Linux</button>
         <button type="button" class="seg${state.installMode === "windows" ? " active" : ""}" data-install-mode="windows">Windows</button>
@@ -1634,6 +1671,12 @@ function renderNodeRole() {
         <button type="button" class="seg${state.installMode === "all" ? " active" : ""}" data-install-mode="all">Full Suite</button>
       </div>
       <div class="code-box"><div class="code-box-head"><span>${lbl}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(cmd)}">Copy</button></div><pre>${escapeHTML(cmd)}</pre></div>
+      ${auditBox}
+      <p class="muted" style="font-size:0.8rem;margin:12px 0 0;display:flex;gap:14px;flex-wrap:wrap;">
+        <a class="text-link-sm" href="${escapeHTML(releasesURL)}" target="_blank" rel="noopener">Direct Binaries &amp; SLSA Provenance (GitHub Releases) →</a>
+        <a class="text-link-sm" href="${escapeHTML(sumsURL)}" target="_blank" rel="noopener">SHA256SUMS.txt →</a>
+        <a class="text-link-sm" href="${escapeHTML(scriptSrcURL)}" target="_blank" rel="noopener">Inspect ${escapeHTML(scriptFile)} on GitHub →</a>
+      </p>
     `;
   } else if (r === "mirror") {
     const cmd = state.mirrorMode === "native"
@@ -1810,6 +1853,7 @@ function wireEvents() {
     if (!b) return;
     if (b.id === "sidebar-reset-btn") return resetExploreFilters();
     if (b.dataset.status !== undefined) state.status = b.dataset.status;
+    else if (b.dataset.official !== undefined) state.official = b.dataset.official;
     else if (b.dataset.tier !== undefined) state.tier = b.dataset.tier;
     else if (b.dataset.health !== undefined) state.health = b.dataset.health;
     else if (b.dataset.format !== undefined) state.format = state.format === b.dataset.format ? "" : b.dataset.format;

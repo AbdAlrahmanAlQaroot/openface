@@ -1267,8 +1267,20 @@ func (s *Store) SearchPaginated(f QueryFilters) SearchPage {
 		if a.HasTorrentBlob != b.HasTorrentBlob {
 			return a.HasTorrentBlob
 		}
+		aOff, bOff := IsOfficialOrg(a.Manifest.RepoID), IsOfficialOrg(b.Manifest.RepoID)
+		if aOff != bOff {
+			return aOff
+		}
+		aSafe := manifest.EffectiveSecurity(a.Manifest).Status == "safe"
+		bSafe := manifest.EffectiveSecurity(b.Manifest).Status == "safe"
+		if aSafe != bSafe {
+			return aSafe
+		}
 		if a.Manifest.Tier != b.Manifest.Tier {
 			return a.Manifest.Tier < b.Manifest.Tier
+		}
+		if a.SeederCount != b.SeederCount {
+			return a.SeederCount > b.SeederCount
 		}
 		if !strings.EqualFold(a.Manifest.RepoID, b.Manifest.RepoID) {
 			return strings.ToLower(a.Manifest.RepoID) < strings.ToLower(b.Manifest.RepoID)
@@ -1553,6 +1565,7 @@ func entryMatchesFormat(e *Entry, format string) bool {
 
 func scoreSearchTokens(e *Entry, tokens []string) (int, bool) {
 	repoLower := strings.ToLower(e.Manifest.RepoID)
+	orgLower := strings.ToLower(repoOrgPrefix(e.Manifest.RepoID))
 	repoName := repoLower
 	if slash := strings.IndexByte(repoLower, '/'); slash >= 0 && slash+1 < len(repoLower) {
 		repoName = repoLower[slash+1:]
@@ -1577,6 +1590,9 @@ func scoreSearchTokens(e *Entry, tokens []string) (int, bool) {
 		case strings.HasPrefix(repoName, tok) || strings.HasPrefix(repoLower, tok):
 			tokScore += 100
 		case strings.Contains(repoLower, tok):
+			tokScore += 60
+		}
+		if orgLower != "" && orgLower == tok {
 			tokScore += 60
 		}
 		if subLower != "" {
@@ -1614,6 +1630,26 @@ func scoreSearchTokens(e *Entry, tokens []string) (int, bool) {
 	}
 	if e.HasTorrentBlob {
 		totalScore += 12
+	}
+	// Trust & safety ranking adjustments: boost official orgs and clean SafeTensors/Parquet
+	// archives above unverified orgs, custom .py code, and pickle weight forks by default.
+	if IsOfficialOrg(e.Manifest.RepoID) {
+		totalScore += 45
+	} else if e.Manifest.Tier > 0 {
+		totalScore -= 15
+	}
+	sec := manifest.EffectiveSecurity(e.Manifest)
+	if sec.Status == "safe" {
+		totalScore += 15
+	}
+	if sec.HasPythonCode {
+		totalScore -= 20
+	}
+	if sec.HasPickleFiles {
+		totalScore -= 25
+	}
+	if totalScore < 1 {
+		totalScore = 1
 	}
 	return totalScore, true
 }

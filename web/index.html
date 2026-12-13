@@ -28,7 +28,7 @@
   <meta name="twitter:image" content="https://openface.co/og-card.png?v=3" />
   <meta name="twitter:image:alt" content="OpenFace — The permanent archive for open-source AI." />
   <script src="/theme-init.js?v=41"></script>
-  <link rel="stylesheet" href="/styles.css?v=42" />
+  <link rel="stylesheet" href="/styles.css?v=43" />
 </head>
 <body>
   <!-- Clean Top Navigation -->
@@ -102,7 +102,7 @@
       <div class="shell">
         <div class="stats-bar">
           <div class="stat-cell">
-            <span class="stat-lbl">Verified Archives</span>
+            <span class="stat-lbl">Hash-Indexed Archives</span>
             <strong class="stat-val text-safe" id="stat-verified">—</strong>
             <span class="stat-sub" id="stat-verified-bytes">Real .torrent &amp; SHA-256</span>
           </div>
@@ -209,11 +209,19 @@
           </div>
 
           <div class="filter-group">
-            <div class="filter-label">Status</div>
+            <div class="filter-label">Index Status</div>
             <div class="filter-options" id="filter-status">
               <button type="button" class="filter-opt active" data-status="">All</button>
-              <button type="button" class="filter-opt" data-status="verified"><span class="dot dot-safe"></span>Verified Ready</button>
+              <button type="button" class="filter-opt" data-status="verified"><span class="dot dot-safe"></span>Hash-Indexed (.torrent)</button>
               <button type="button" class="filter-opt" data-status="target"><span class="dot dot-warn"></span>Needs Index</button>
+            </div>
+          </div>
+
+          <div class="filter-group">
+            <div class="filter-label">Publisher</div>
+            <div class="filter-options" id="filter-official">
+              <button type="button" class="filter-opt active" data-official="">All Publishers</button>
+              <button type="button" class="filter-opt" data-official="1"><span class="dot dot-safe"></span>Official Orgs Only</button>
             </div>
           </div>
 
@@ -346,7 +354,7 @@
       <div class="shell page-narrow">
         <div class="page-header">
           <h1>Swarm Health</h1>
-          <p class="muted">Volunteer nodes monitor replication across the catalog and automatically seed the most endangered archives within their disk cap.</p>
+          <p class="muted">Volunteer nodes monitor P2P replication across the catalog and automatically seed the most endangered archives within their disk cap. <em>Endangered</em> means fewer than 3 independent P2P copies — HTTP WebSeeds still serve full-speed SHA-256 verified downloads on Day 1 while volunteer seeders replicate them.</p>
         </div>
 
         <!-- Live Swarm Activity Strip -->
@@ -558,6 +566,6 @@
   </div>
 
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
-  <script src="/app.js?v=42"></script>
+  <script src="/app.js?v=43"></script>
 </body>
 </html>
