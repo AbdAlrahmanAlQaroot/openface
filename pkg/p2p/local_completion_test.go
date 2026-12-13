@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	g "github.com/anacrolix/generics"
@@ -203,8 +204,10 @@ func TestOpenLocalCompletionAlwaysWrapsSharedDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if perm := fi.Mode().Perm(); perm != 0o700 {
-		t.Fatalf("completion dir mode %o, want 700", perm)
+	if runtime.GOOS != "windows" {
+		if perm := fi.Mode().Perm(); perm != 0o700 {
+			t.Fatalf("completion dir mode %o, want 700", perm)
+		}
 	}
 }
 

@@ -110,20 +110,24 @@ func TestNoSeekDataStorageDefeatsENOTTYPieceHashing(t *testing.T) {
 		tc.NoDefaultPortForwarding = true
 		cl, err := torrent.NewClient(tc)
 		if err != nil {
+			_ = raw.Close()
 			t.Fatal(err)
 		}
 		tor, err := cl.AddTorrent(mi)
 		if err != nil {
 			cl.Close()
+			_ = raw.Close()
 			t.Fatal(err)
 		}
 		<-tor.GotInfo()
 		tor.VerifyData()
 		if got := tor.BytesCompleted(); got != 0 {
 			cl.Close()
+			_ = raw.Close()
 			t.Fatalf("expected poisoned SEEK_DATA storage to fail piece hashing (0 bytes), got %d", got)
 		}
 		cl.Close()
+		_ = raw.Close()
 	}
 
 	// 2. Wrap the EXACT same poisoned storage with wrapNoSeekDataStorage: every piece must verify 100%,
@@ -140,6 +144,7 @@ func TestNoSeekDataStorageDefeatsENOTTYPieceHashing(t *testing.T) {
 			DisableMmap:   true,
 			UsePartFiles:  g.Some(false),
 		})
+		defer raw.Close()
 		tc := torrent.NewDefaultClientConfig()
 		tc.DataDir = dir
 		tc.DefaultStorage = wrapNoSeekDataStorage(&poisonSeekDataStorage{inner: raw})
@@ -247,6 +252,7 @@ func TestFallbackStorageSliceDownloadAndVerify(t *testing.T) {
 		SupportsSeekData:    true,  // keep raw non-mmap storage so we can wrap it with poison below
 		SupportsSparseFiles: false, // selects DisableMmap: true
 	})
+	defer dlBase.Close()
 	dlTC := torrent.NewDefaultClientConfig()
 	dlTC.DataDir = dlDir
 	dlTC.DefaultStorage = wrapNoSeekDataStorage(&poisonSeekDataStorage{inner: dlBase})

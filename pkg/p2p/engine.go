@@ -79,6 +79,12 @@ type Engine struct {
 	localCompletionMu  sync.Mutex
 	localCompletion    storage.PieceCompletion
 	localCompletionErr error
+
+	// ownedStorages tracks storage.ClientImplCloser instances explicitly passed to
+	// anacrolix/torrent (DefaultStorage and per-torrent SeedExistingLocal storage) so
+	// Close() releases their BoltDB (.torrent.db) handles cleanly on Windows and Unix.
+	storageMu     sync.Mutex
+	ownedStorages []storage.ClientImplCloser
 }
 
 // localCompletionDirName is the directory under DataDir holding the persistent piece
@@ -111,7 +117,8 @@ func NewEngine(cfg Config) (*Engine, error) {
 
 	tc := torrent.NewDefaultClientConfig()
 	tc.DataDir = cfg.DataDir
-	tc.DefaultStorage = newDefaultFileStorage(cfg.DataDir, fsProbe)
+	defaultStorage := newDefaultFileStorage(cfg.DataDir, fsProbe)
+	tc.DefaultStorage = defaultStorage
 	tc.Seed = cfg.Seed
 	tc.NoDHT = cfg.DisableDHT
 	tc.DisableWebseeds = cfg.DisableWebSeeds
@@ -182,14 +189,18 @@ func NewEngine(cfg Config) (*Engine, error) {
 
 	cl, err := torrent.NewClient(tc)
 	if err != nil {
+		if defaultStorage != nil {
+			_ = defaultStorage.Close()
+		}
 		return nil, fmt.Errorf("p2p: start client: %w", err)
 	}
 
 	eng := &Engine{
-		client:     cl,
-		dataDir:    cfg.DataDir,
-		fsProbe:    fsProbe,
-		noSeekData: !fsProbe.SupportsSeekData,
+		client:        cl,
+		dataDir:       cfg.DataDir,
+		fsProbe:       fsProbe,
+		noSeekData:    !fsProbe.SupportsSeekData,
+		ownedStorages: []storage.ClientImplCloser{defaultStorage},
 	}
 	if padEnabled {
 		// Outgoing latency-padded TCP dialers (IPv4 + IPv6).
@@ -229,12 +240,30 @@ func (e *Engine) Close() {
 	if e.client != nil {
 		e.client.Close()
 	}
+	e.storageMu.Lock()
+	storages := e.ownedStorages
+	e.ownedStorages = nil
+	e.storageMu.Unlock()
+	for _, st := range storages {
+		if st != nil {
+			_ = st.Close()
+		}
+	}
 	e.localCompletionMu.Lock()
 	if e.localCompletion != nil {
 		_ = e.localCompletion.Close()
 		e.localCompletion = nil
 	}
 	e.localCompletionMu.Unlock()
+}
+
+func (e *Engine) trackStorage(st storage.ClientImplCloser) {
+	if e == nil || st == nil {
+		return
+	}
+	e.storageMu.Lock()
+	e.ownedStorages = append(e.ownedStorages, st)
+	e.storageMu.Unlock()
 }
 
 // RepublishDHTRecord refreshes a pre-signed BEP-44 mutable DHT record through the
@@ -420,8 +449,10 @@ func (e *Engine) SeedExistingLocalWith(torrentBytes []byte, opts SeedLocalOption
 	spec.Storage = localStorage
 	t, _, err := e.client.AddTorrentSpec(spec)
 	if err != nil {
+		_ = localStorage.Close()
 		return nil, err
 	}
+	e.trackStorage(localStorage)
 	t.AddTrackers(defaultTrackerTiers())
 	<-t.GotInfo()
 	// Ensure zero files are queued for download (pure verification & seeding).

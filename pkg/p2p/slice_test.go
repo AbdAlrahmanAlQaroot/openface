@@ -43,16 +43,18 @@ func TestSeedArchiveSliceAppliesExactFilePriorities(t *testing.T) {
 	dir := t.TempDir()
 	tc := torrent.NewDefaultClientConfig()
 	tc.DataDir = dir
-	tc.DefaultStorage = storage.NewFile(dir)
+	st := storage.NewFile(dir)
+	tc.DefaultStorage = st
 	tc.NoDHT = true
 	tc.DisableTCP = true
 	tc.DisableUTP = true
 	tc.NoDefaultPortForwarding = true
 	cl, err := torrent.NewClient(tc)
 	if err != nil {
+		_ = st.Close()
 		t.Fatalf("torrent.NewClient failed: %v", err)
 	}
-	eng := &Engine{client: cl, dataDir: dir}
+	eng := &Engine{client: cl, dataDir: dir, ownedStorages: []storage.ClientImplCloser{st}}
 	defer eng.Close()
 
 	// Select ONLY data/001.parquet (middle slice!).
@@ -138,7 +140,8 @@ func TestSeedExistingLocalZeroCopySymlinkTree(t *testing.T) {
 
 	tc := torrent.NewDefaultClientConfig()
 	tc.DataDir = seedRoot
-	tc.DefaultStorage = storage.NewFile(seedRoot)
+	st := storage.NewFile(seedRoot)
+	tc.DefaultStorage = st
 	tc.Seed = true
 	tc.NoDHT = true
 	tc.DisableTCP = true
@@ -146,9 +149,10 @@ func TestSeedExistingLocalZeroCopySymlinkTree(t *testing.T) {
 	tc.NoDefaultPortForwarding = true
 	cl, err := torrent.NewClient(tc)
 	if err != nil {
+		_ = st.Close()
 		t.Fatal(err)
 	}
-	eng := &Engine{client: cl, dataDir: seedRoot}
+	eng := &Engine{client: cl, dataDir: seedRoot, ownedStorages: []storage.ClientImplCloser{st}}
 	defer eng.Close()
 
 	tor, err := eng.SeedExistingLocal(res.TorrentBytes)
@@ -214,7 +218,8 @@ func TestSeedExistingLocalPartialFromPretrainedCache(t *testing.T) {
 
 	tc := torrent.NewDefaultClientConfig()
 	tc.DataDir = seedRoot
-	tc.DefaultStorage = storage.NewFile(seedRoot)
+	st := storage.NewFile(seedRoot)
+	tc.DefaultStorage = st
 	tc.Seed = true
 	tc.NoDHT = true
 	tc.DisableTCP = true
@@ -222,9 +227,10 @@ func TestSeedExistingLocalPartialFromPretrainedCache(t *testing.T) {
 	tc.NoDefaultPortForwarding = true
 	cl, err := torrent.NewClient(tc)
 	if err != nil {
+		_ = st.Close()
 		t.Fatal(err)
 	}
-	eng := &Engine{client: cl, dataDir: seedRoot}
+	eng := &Engine{client: cl, dataDir: seedRoot, ownedStorages: []storage.ClientImplCloser{st}}
 	defer eng.Close()
 
 	tor, err := eng.SeedExistingLocal(canonicalPack.TorrentBytes)
