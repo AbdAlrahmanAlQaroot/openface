@@ -373,19 +373,25 @@ class TestHFHook(unittest.TestCase):
                 hf_hook.uninstall(fake_mod)
 
     def test_stall_timeout_progress_reset_hard_ceiling_and_tty_streaming(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        real_popen = hf_hook.subprocess.Popen
+
+        def py_popen(cmd, *args, **kwargs):
+            if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]).endswith(".py"):
+                cmd = [sys.executable, str(cmd[0]), *cmd[1:]]
+            return real_popen(cmd, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(hf_hook.subprocess, "Popen", side_effect=py_popen):
             # 1. Active progress ticks reset the stall timer so total runtime (>1.2s) > stall timeout (0.8s) succeeds!
-            prog_script = pathlib.Path(tmp) / "fake_progress.sh"
+            prog_script = pathlib.Path(tmp) / "fake_progress.py"
             prog_script.write_text(
-                "#!/bin/sh\n"
-                "for pct in 15 30 50 70 85 100; do\n"
-                "  printf 'progress %s%%\\n' \"$pct\" >&2\n"
-                "  sleep 0.2\n"
-                "done\n"
-                "exit 0\n",
+                "import sys, time\n"
+                "for pct in (15, 30, 50, 70, 85, 100):\n"
+                "    sys.stderr.write(f'progress {pct}%\\n')\n"
+                "    sys.stderr.flush()\n"
+                "    time.sleep(0.2)\n"
+                "sys.exit(0)\n",
                 encoding="utf-8",
             )
-            prog_script.chmod(0o755)
             os.environ["OPENFACE_BIN"] = str(prog_script)
             os.environ["OPENFACE_STALL_TIMEOUT"] = "0.8"
             os.environ["OPENFACE_PULL_TIMEOUT"] = "0"
@@ -417,13 +423,12 @@ class TestHFHook(unittest.TestCase):
             self.assertIsNone(res_hard)
 
             # 3. Silent hang aborts cleanly on OPENFACE_STALL_TIMEOUT and returns None (no repo blacklist).
-            hang_script = pathlib.Path(tmp) / "fake_hang.sh"
+            hang_script = pathlib.Path(tmp) / "fake_hang.py"
             hang_script.write_text(
-                "#!/bin/sh\n"
-                "exec sleep 10\n",
+                "import time\n"
+                "time.sleep(10)\n",
                 encoding="utf-8",
             )
-            hang_script.chmod(0o755)
             os.environ["OPENFACE_BIN"] = str(hang_script)
             os.environ["OPENFACE_STALL_TIMEOUT"] = "0.3"
             os.environ["OPENFACE_PULL_TIMEOUT"] = "0"
