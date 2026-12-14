@@ -1,6 +1,6 @@
 # OpenFace
 
-[English](README.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | 日本語 | [한국어](README.ko.md) | [Français](README.fr.md) | [Deutsch](README.de.md) | [Русский](README.ru.md) | [Português](README.pt-BR.md)
+[English](README.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | 日本語 | [한국어](README.ko.md) | [Français](README.fr.md) | [Deutsch](README.de.md) | [Русский](README.ru.md) | [Português](README.pt-BR.md) | [العربية](README.ar.md)
 
 > 本ドキュメントは [English v0.4.1](README.md) を正本（正規版）とする日本語訳です。差異がある場合は英語版を参照してください。
 

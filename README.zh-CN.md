@@ -1,6 +1,6 @@
 # OpenFace
 
-[English](README.md) | 简体中文 | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Français](README.fr.md) | [Deutsch](README.de.md) | [Русский](README.ru.md) | [Português](README.pt-BR.md)
+[English](README.md) | 简体中文 | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Français](README.fr.md) | [Deutsch](README.de.md) | [Русский](README.ru.md) | [Português](README.pt-BR.md) | [العربية](README.ar.md)
 
 > 同步自 [英文版 `v0.4.1`](README.md)。如有差异，以[英文原文](README.md)为准。
 

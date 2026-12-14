@@ -1,6 +1,6 @@
 # OpenFace
 
-[English](README.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Français](README.fr.md) | [Deutsch](README.de.md) | Русский | [Português](README.pt-BR.md)
+[English](README.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Français](README.fr.md) | [Deutsch](README.de.md) | Русский | [Português](README.pt-BR.md) | [العربية](README.ar.md)
 
 > Перевод синхронизирован с [English v0.4.1](README.md). В случае расхождений канонической считается [английская версия](README.md).
 

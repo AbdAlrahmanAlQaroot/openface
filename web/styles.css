@@ -1604,3 +1604,80 @@ html[data-theme="light"] .icon-btn .icon-moon { display: block; }
   .guide-pager { flex-direction: column; }
   .guide-pager .btn-outline { width: 100%; }
 }
+
+/* ==================== RTL SUPPORT (ARABIC) ==================== */
+html[dir="rtl"] .brand {
+  margin-right: 0;
+  margin-left: 10px;
+  direction: ltr;
+}
+html[dir="rtl"] .nav-search-trigger kbd {
+  margin-left: 0;
+  margin-right: auto;
+}
+html[dir="rtl"] .filter-sidebar {
+  padding-right: 0;
+  padding-left: 10px;
+}
+html[dir="rtl"] .filter-opt,
+html[dir="rtl"] .file-table th,
+html[dir="rtl"] .file-table td,
+html[dir="rtl"] .guide-pager .btn-outline {
+  text-align: right;
+}
+html[dir="rtl"] .kv-table td:last-child {
+  text-align: left;
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+html[dir="rtl"] .survival-legend i {
+  margin-right: 0;
+  margin-left: 6px;
+}
+html[dir="rtl"] code,
+html[dir="rtl"] pre,
+html[dir="rtl"] .mono,
+html[dir="rtl"] .mono-sm {
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+html[dir="rtl"] pre,
+html[dir="rtl"] .code-box,
+html[dir="rtl"] .mini-code,
+html[dir="rtl"] .guide-cmd,
+html[dir="rtl"] .guide-cmd-bar,
+html[dir="rtl"] .guide-cmd-bar pre {
+  direction: ltr;
+  text-align: left;
+}
+html[dir="rtl"] .guide-cmd-note {
+  direction: rtl;
+  text-align: right;
+}
+html[dir="rtl"] svg {
+  direction: ltr;
+}
+html[dir="rtl"] .kicker,
+html[dir="rtl"] .chip,
+html[dir="rtl"] .fpill,
+html[dir="rtl"] .count-badge,
+html[dir="rtl"] .pill-btn,
+html[dir="rtl"] .guide-time,
+html[dir="rtl"] .guide-cmd-note,
+html[dir="rtl"] .page-btn,
+html[dir="rtl"] .active-pill,
+html[dir="rtl"] .health-pill,
+html[dir="rtl"] .repo-meta {
+  font-family: var(--sans);
+  letter-spacing: 0;
+}
+html[dir="rtl"] .repo-id,
+html[dir="rtl"] .repo-head h1 {
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+html[dir="rtl"] .infra-row a,
+html[dir="rtl"] .infra-row code {
+  direction: ltr;
+  unicode-bidi: isolate;
+}

@@ -1,16 +1,17 @@
 // Lightweight zero-dependency, CSP-safe i18n engine for OpenFace Web UI & Guides.
 // Add a locale here and a matching /i18n/<code>.json file.
-const I18N_VERSION = "45";
+const I18N_VERSION = "46";
 const locales = [
-  { code: "en", label: "English" },
-  { code: "zh-CN", label: "简体中文" },
-  { code: "es", label: "Español" },
-  { code: "ja", label: "日本語" },
-  { code: "ko", label: "한국어" },
-  { code: "fr", label: "Français" },
-  { code: "de", label: "Deutsch" },
-  { code: "ru", label: "Русский" },
-  { code: "pt-BR", label: "Português" },
+  { code: "en", label: "English", dir: "ltr" },
+  { code: "zh-CN", label: "简体中文", dir: "ltr" },
+  { code: "es", label: "Español", dir: "ltr" },
+  { code: "ar", label: "العربية", dir: "rtl" },
+  { code: "ja", label: "日本語", dir: "ltr" },
+  { code: "ko", label: "한국어", dir: "ltr" },
+  { code: "fr", label: "Français", dir: "ltr" },
+  { code: "de", label: "Deutsch", dir: "ltr" },
+  { code: "ru", label: "Русский", dir: "ltr" },
+  { code: "pt-BR", label: "Português", dir: "ltr" },
 ];
 const dictionaries = new Map();
 
@@ -85,7 +86,9 @@ function richText(key, vars) {
 }
 
 function applyLanguage(code) {
+  const loc = locales.find((l) => l.code === code);
   document.documentElement.lang = code;
+  document.documentElement.dir = loc?.dir || "ltr";
   for (const attr of ["", "placeholder", "title", "aria-label", "alt"]) {
     const marker = attr ? `data-i18n-${attr}` : "data-i18n";
     for (const el of document.querySelectorAll(`[${marker}]`)) {

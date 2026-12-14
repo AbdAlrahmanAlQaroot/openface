@@ -26,11 +26,11 @@ for (const [, tag, text] of html.matchAll(/<([a-z][^>]*)>([^<>]+)/g)) {
 }
 
 const elements = { "#archive-queue-list": {}, "#queue-count": {}, "#results-summary": {}, "#active-filter-pills": {} };
-const document = { documentElement: { lang: "zh-CN" }, querySelector: (sel) => elements[sel], addEventListener() {} };
+const document = { documentElement: { lang: "zh-CN", dir: "ltr" }, querySelector: (sel) => elements[sel], querySelectorAll: () => [], addEventListener() {} };
 const navigator = { language: "zh-CN" };
 let saved;
-const { locales, dictionaries, preferredLanguage, t, richText, state, renderArchiveJobs, renderResultsMeta } = runInNewContext(
-  `${read("i18n.js")}\n${app}\n({ locales, dictionaries, preferredLanguage, t, richText, state, renderArchiveJobs, renderResultsMeta })`,
+const { locales, dictionaries, preferredLanguage, applyLanguage, t, richText, state, renderArchiveJobs, renderResultsMeta } = runInNewContext(
+  `${read("i18n.js")}\n${app}\n({ locales, dictionaries, preferredLanguage, applyLanguage, t, richText, state, renderArchiveJobs, renderResultsMeta })`,
   { document, navigator, window: { location: { origin: "https://openface.co" } }, localStorage: { getItem: () => saved } }
 );
 
@@ -67,7 +67,19 @@ navigator.language = "es-MX";
 assert.equal(preferredLanguage(), "es");
 navigator.language = "pt-PT";
 assert.equal(preferredLanguage(), "pt-BR");
+navigator.language = "ar-AE";
+assert.equal(preferredLanguage(), "ar");
+navigator.language = "ar-SA";
+assert.equal(preferredLanguage(), "ar");
 navigator.language = "zh-CN";
+
+// RTL direction switching checks
+applyLanguage("ar");
+assert.equal(document.documentElement.lang, "ar");
+assert.equal(document.documentElement.dir, "rtl");
+applyLanguage("zh-CN");
+assert.equal(document.documentElement.lang, "zh-CN");
+assert.equal(document.documentElement.dir, "ltr");
 
 // Runtime translation + escaping checks
 assert.equal(t("home.search"), "搜索");
