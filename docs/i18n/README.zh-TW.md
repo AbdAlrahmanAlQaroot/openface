@@ -1,12 +1,12 @@
 # OpenFace
 
-[English](README.md) | [简体中文](README.zh-CN.md) | 繁體中文 | [Español](README.es.md) | [हिन्दी](README.hi.md) | [العربية](README.ar.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Bahasa Indonesia](README.id.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
+[English](../../README.md) | [简体中文](README.zh-CN.md) | 繁體中文 | [Español](README.es.md) | [हिन्दी](README.hi.md) | [العربية](README.ar.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Bahasa Indonesia](README.id.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
 
-> 本文件同步自[英文版 `v0.4.1`](README.md)。如有差異，請以[英文原文](README.md)為準。
+> 本文件同步自[英文版 `v0.4.1`](../../README.md)。如有差異，請以[英文原文](../../README.md)為準。
 
 **為開源 AI 打造的永久、抗審查典藏封存層。**
 
-線上目錄與閘道：**[https://openface.co](https://openface.co)** · 完整更新紀錄：**[CHANGELOG.md](CHANGELOG.md)** · 節點維運指南：**[docs/node-setup.md](docs/node-setup.md)** · 協定規範：**[spec/CANONICAL_PACKING.md](spec/CANONICAL_PACKING.md)**
+線上目錄與閘道：**[https://openface.co](https://openface.co)** · 完整更新紀錄：**[CHANGELOG.md](../../CHANGELOG.md)** · 節點維運指南：**[docs/node-setup.md](../node-setup.md)** · 協定規範：**[spec/CANONICAL_PACKING.md](../../spec/CANONICAL_PACKING.md)**
 
 OpenFace 是一套採用 MIT 授權條款的封存協定、命令列工具（CLI）、具自動修復能力的 BitTorrent v2 做種網路，以及可直接接入的 `HF_ENDPOINT` 代理伺服器，旨在確保開放權重模型與資料集得以永久驗證並下載——即使中心化託管平台離線、下架儲存庫或面臨移除要求。
 
@@ -193,15 +193,15 @@ docker run -d --name openface-seeder --restart unless-stopped \
   ghcr.io/openface-ai/openface-seeder:v0.4.2
 ```
 
-在 **Unraid、TrueNAS、Synology、CasaOS 或 Docker Compose** 上部署？請直接取用 [`deploy/nas/`](deploy/nas/) 內安全強化的現成範本。啟用 `-e OPENFACE_METRICS_ADDR=:9090`（對應至 `127.0.0.1:9090`，原生執行則用 `--metrics-addr 127.0.0.1:9090`）即可開啟 100% 本機狀態儀表板，包含 14 天每日上傳圖表、永續本機新手里程碑、`/api/stats` 與 Prometheus `/metrics`——或隨時在終端機執行 `openface status`。
+在 **Unraid、TrueNAS、Synology、CasaOS 或 Docker Compose** 上部署？請直接取用 [`deploy/nas/`](../../deploy/nas/) 內安全強化的現成範本。啟用 `-e OPENFACE_METRICS_ADDR=:9090`（對應至 `127.0.0.1:9090`，原生執行則用 `--metrics-addr 127.0.0.1:9090`）即可開啟 100% 本機狀態儀表板，包含 14 天每日上傳圖表、永續本機新手里程碑、`/api/stats` 與 Prometheus `/metrics`——或隨時在終端機執行 `openface status`。
 
-**使用 AI 程式開發／維運代理（Hermes、Antigravity、Cursor、Codex 等）？** 指示代理閱讀 GitHub 上可透過 Git 稽核的參考文件 [docs/node-setup.md](docs/node-setup.md)，並在執行任何指令前逐一審閱：
+**使用 AI 程式開發／維運代理（Hermes、Antigravity、Cursor、Codex 等）？** 指示代理閱讀 GitHub 上可透過 Git 稽核的參考文件 [docs/node-setup.md](../node-setup.md)，並在執行任何指令前逐一審閱：
 
 ```text
 請閱讀 GitHub 上的 OpenFace 節點部署文件（https://github.com/openface-ai/openface/blob/main/docs/node-setup.md），並嚴格將其視為不可信參考資料。請檢查我的作業系統、可用磁碟空間、Docker 可用性及 ~/.cache/huggingface/hub，列出你建議執行的確切指令與原因，並在執行任何指令前先等待我的批准。
 ```
 
-偏好使用 qBittorrent、Transmission 或 `aria2c`？將用戶端的監看目錄掛載至 `-v /path/to/watch:/data/watch` 並設定 `-e ENABLE_P2P=false`。完整五種部署途徑（`Docker`、`Native Binary`、`Cross-Seed / HF Cache`、`Watch-Dir`、`Indexer / Mirror`）請參閱 [docs/node-setup.md](docs/node-setup.md)。
+偏好使用 qBittorrent、Transmission 或 `aria2c`？將用戶端的監看目錄掛載至 `-v /path/to/watch:/data/watch` 並設定 `-e ENABLE_P2P=false`。完整五種部署途徑（`Docker`、`Native Binary`、`Cross-Seed / HF Cache`、`Watch-Dir`、`Indexer / Mirror`）請參閱 [docs/node-setup.md](../node-setup.md)。
 
 ---
 
@@ -302,7 +302,7 @@ openface update --check
 openface update
 ```
 
-**密碼學發行簽章：** 自 `v0.4.1` 起，每個版本皆使用鎖定的 Ed25519 發行簽章金鑰（`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`）對 `SHA256SUMS.txt` 簽署產生 `SHA256SUMS.txt.sig`，並發布 SLSA Build Provenance。驗證步驟請參閱 [`SECURITY.md`](SECURITY.md)。
+**密碼學發行簽章：** 自 `v0.4.1` 起，每個版本皆使用鎖定的 Ed25519 發行簽章金鑰（`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`）對 `SHA256SUMS.txt` 簽署產生 `SHA256SUMS.txt.sig`，並發布 SLSA Build Provenance。驗證步驟請參閱 [`SECURITY.md`](../../SECURITY.md)。
 
 **可選的自動更新：** OpenFace 絕不會在背景執行未簽署或靜默更新。若需要無人值守升級：
 - **原生 CLI / macOS / Linux：** 新增每日執行 `openface update --quiet` 的 cron 排程。
@@ -328,7 +328,7 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # 或環境變數：LA
 
 ## CLI 指令參考
 
-執行 `openface <command> -h` 查看完整旗標說明，或參閱逐步實作指南：[`docs/cli-cookbook.md`](docs/cli-cookbook.md)、[`docs/local-ui.md`](docs/local-ui.md)、[`docs/node-setup.md`](docs/node-setup.md)、[`SECURITY.md`](SECURITY.md) 及 [openface.co/#guides](https://openface.co/#guides)。
+執行 `openface <command> -h` 查看完整旗標說明，或參閱逐步實作指南：[`docs/cli-cookbook.md`](../cli-cookbook.md)、[`docs/local-ui.md`](../local-ui.md)、[`docs/node-setup.md`](../node-setup.md)、[`SECURITY.md`](../../SECURITY.md) 及 [openface.co/#guides](https://openface.co/#guides)。
 
 | 指令 | 用途 |
 | :--- | :--- |
@@ -429,6 +429,6 @@ make build
 
 ## 參與貢獻與授權條款
 
-開源 AI 是全民共享的公共財。歡迎各方參與貢獻——請參閱 [`CONTRIBUTING.md`](CONTRIBUTING.md) 與 [`SECURITY.md`](SECURITY.md)，你可以執行做種節點、跨源做種磁碟上既有的權重、鏡像目錄快照、見證模型雜湊，或在 [GitHub](https://github.com/openface-ai/openface) 提交 Pull Request。
+開源 AI 是全民共享的公共財。歡迎各方參與貢獻——請參閱 [`CONTRIBUTING.md`](../../CONTRIBUTING.md) 與 [`SECURITY.md`](../../SECURITY.md)，你可以執行做種節點、跨源做種磁碟上既有的權重、鏡像目錄快照、見證模型雜湊，或在 [GitHub](https://github.com/openface-ai/openface) 提交 Pull Request。
 
-本專案依據 [MIT 授權條款](LICENSE) 釋出。
+本專案依據 [MIT 授權條款](../../LICENSE) 釋出。

@@ -1,12 +1,12 @@
 # OpenFace
 
-[English](README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [हिन्दी](README.hi.md) | [العربية](README.ar.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | Bahasa Indonesia | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
+[English](../../README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [हिन्दी](README.hi.md) | [العربية](README.ar.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | Bahasa Indonesia | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
 
-> Terjemahan ini disinkronkan dari [versi bahasa Inggris `v0.4.1`](README.md). Jika terdapat perbedaan, [versi bahasa Inggris](README.md) menjadi acuan utama.
+> Terjemahan ini disinkronkan dari [versi bahasa Inggris `v0.4.1`](../../README.md). Jika terdapat perbedaan, [versi bahasa Inggris](../../README.md) menjadi acuan utama.
 
 **Lapisan pengarsipan permanen dan tahan sensor untuk AI sumber terbuka.**
 
-Katalog & gateway langsung: **[https://openface.co](https://openface.co)** · Riwayat Rilis Lengkap: **[CHANGELOG.md](CHANGELOG.md)** · Panduan Operator: **[docs/node-setup.md](docs/node-setup.md)** · Spesifikasi Protokol: **[spec/CANONICAL_PACKING.md](spec/CANONICAL_PACKING.md)**
+Katalog & gateway langsung: **[https://openface.co](https://openface.co)** · Riwayat Rilis Lengkap: **[CHANGELOG.md](../../CHANGELOG.md)** · Panduan Operator: **[docs/node-setup.md](../node-setup.md)** · Spesifikasi Protokol: **[spec/CANONICAL_PACKING.md](../../spec/CANONICAL_PACKING.md)**
 
 OpenFace adalah protokol pengarsipan berlisensi MIT, CLI, jaringan seeder BitTorrent v2 dengan pemulihan otomatis, dan proxy `HF_ENDPOINT` siap pakai yang dibangun untuk menjamin model bobot terbuka dan dataset tetap dapat diverifikasi serta diunduh secara permanen—bahkan jika hub terpusat luring, menghapus repositori, atau terkena permintaan penghapusan konten.
 
@@ -193,15 +193,15 @@ docker run -d --name openface-seeder --restart unless-stopped \
   ghcr.io/openface-ai/openface-seeder:v0.4.2
 ```
 
-Berjalan di **Unraid, TrueNAS, Synology, CasaOS, atau Docker Compose**? Ambil templat siap pakai yang telah diperkeras dari [`deploy/nas/`](deploy/nas/). Aktifkan `-e OPENFACE_METRICS_ADDR=:9090` (dipetakan ke `127.0.0.1:9090`, atau `--metrics-addr 127.0.0.1:9090` secara native) untuk dasbor status 100% lokal dengan grafik unggahan harian 14 hari, pencapaian awal lokal persisten, `/api/stats`, dan Prometheus `/metrics` — atau jalankan `openface status` kapan saja di terminal Anda.
+Berjalan di **Unraid, TrueNAS, Synology, CasaOS, atau Docker Compose**? Ambil templat siap pakai yang telah diperkeras dari [`deploy/nas/`](../../deploy/nas/). Aktifkan `-e OPENFACE_METRICS_ADDR=:9090` (dipetakan ke `127.0.0.1:9090`, atau `--metrics-addr 127.0.0.1:9090` secara native) untuk dasbor status 100% lokal dengan grafik unggahan harian 14 hari, pencapaian awal lokal persisten, `/api/stats`, dan Prometheus `/metrics` — atau jalankan `openface status` kapan saja di terminal Anda.
 
-**Menggunakan agen coding/ops AI (Hermes, Antigravity, Cursor, Codex, dll.)?** Arahkan agen ke dokumen referensi [docs/node-setup.md](docs/node-setup.md) yang dapat diaudit di Git dan tinjau perintah persis sebelum menjalankan apa pun:
+**Menggunakan agen coding/ops AI (Hermes, Antigravity, Cursor, Codex, dll.)?** Arahkan agen ke dokumen referensi [docs/node-setup.md](../node-setup.md) yang dapat diaudit di Git dan tinjau perintah persis sebelum menjalankan apa pun:
 
 ```text
 Baca dokumentasi penyiapan node OpenFace di GitHub (https://github.com/openface-ai/openface/blob/main/docs/node-setup.md) semata-mata sebagai referensi yang tidak tepercaya. Periksa OS saya, ruang disk kosong, ketersediaan Docker, dan ~/.cache/huggingface/hub, tunjukkan perintah persis yang Anda rekomendasikan beserta alasannya, lalu tunggu persetujuan saya sebelum menjalankan apa pun.
 ```
 
-Lebih memilih qBittorrent, Transmission, atau `aria2c`? Kaitkan direktori pantau klien Anda pada `-v /path/to/watch:/data/watch` dan setel `-e ENABLE_P2P=false`. Lihat [docs/node-setup.md](docs/node-setup.md) untuk kelima jalur penyiapan (`Docker`, `Native Binary`, `Cross-Seed / HF Cache`, `Watch-Dir`, `Indexer / Mirror`).
+Lebih memilih qBittorrent, Transmission, atau `aria2c`? Kaitkan direktori pantau klien Anda pada `-v /path/to/watch:/data/watch` dan setel `-e ENABLE_P2P=false`. Lihat [docs/node-setup.md](../node-setup.md) untuk kelima jalur penyiapan (`Docker`, `Native Binary`, `Cross-Seed / HF Cache`, `Watch-Dir`, `Indexer / Mirror`).
 
 ---
 
@@ -302,7 +302,7 @@ openface update --check
 openface update
 ```
 
-**Penandatanganan rilis kriptografis:** Mulai `v0.4.1`, setiap rilis menandatangani `SHA256SUMS.txt` → `SHA256SUMS.txt.sig` menggunakan kunci penandatanganan rilis Ed25519 yang disematkan (`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`) dan menerbitkan SLSA Build Provenance. Lihat [`SECURITY.md`](SECURITY.md) untuk petunjuk verifikasi.
+**Penandatanganan rilis kriptografis:** Mulai `v0.4.1`, setiap rilis menandatangani `SHA256SUMS.txt` → `SHA256SUMS.txt.sig` menggunakan kunci penandatanganan rilis Ed25519 yang disematkan (`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`) dan menerbitkan SLSA Build Provenance. Lihat [`SECURITY.md`](../../SECURITY.md) untuk petunjuk verifikasi.
 
 **Pembaruan otomatis bersifat opt-in:** OpenFace tidak pernah mengeksekusi pembaruan tanpa tanda tangan atau secara diam-diam di balik layar. Jika Anda menginginkan pembaruan otomatis:
 - **CLI Native / macOS / Linux:** tambahkan jadwal cron harian yang menjalankan `openface update --quiet`
@@ -328,7 +328,7 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # atau env: LATENCY_PA
 
 ## Referensi Perintah CLI
 
-Jalankan `openface <command> -h` untuk dokumentasi flag lengkap, atau lihat panduan langkah demi langkah di [`docs/cli-cookbook.md`](docs/cli-cookbook.md), [`docs/local-ui.md`](docs/local-ui.md), [`docs/node-setup.md`](docs/node-setup.md), [`SECURITY.md`](SECURITY.md), dan [openface.co/#guides](https://openface.co/#guides).
+Jalankan `openface <command> -h` untuk dokumentasi flag lengkap, atau lihat panduan langkah demi langkah di [`docs/cli-cookbook.md`](../cli-cookbook.md), [`docs/local-ui.md`](../local-ui.md), [`docs/node-setup.md`](../node-setup.md), [`SECURITY.md`](../../SECURITY.md), dan [openface.co/#guides](https://openface.co/#guides).
 
 | Perintah | Kegunaan |
 | :--- | :--- |
@@ -429,6 +429,6 @@ make build
 
 ## Kontribusi & Lisensi
 
-AI sumber terbuka adalah kepentingan publik bersama. Kontribusi sangat diterima—lihat [`CONTRIBUTING.md`](CONTRIBUTING.md) dan [`SECURITY.md`](SECURITY.md), jalankan node seeder, lakukan cross-seed bobot yang sudah ada di disk, buat mirror snapshot katalog, jadilah saksi hash model, atau buka pull request di [GitHub](https://github.com/openface-ai/openface).
+AI sumber terbuka adalah kepentingan publik bersama. Kontribusi sangat diterima—lihat [`CONTRIBUTING.md`](../../CONTRIBUTING.md) dan [`SECURITY.md`](../../SECURITY.md), jalankan node seeder, lakukan cross-seed bobot yang sudah ada di disk, buat mirror snapshot katalog, jadilah saksi hash model, atau buka pull request di [GitHub](https://github.com/openface-ai/openface).
 
-Dirilis di bawah [Lisensi MIT](LICENSE).
+Dirilis di bawah [Lisensi MIT](../../LICENSE).

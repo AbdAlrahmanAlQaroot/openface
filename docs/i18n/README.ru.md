@@ -1,12 +1,12 @@
 # OpenFace
 
-[English](README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [हिन्दी](README.hi.md) | [العربية](README.ar.md) | [Português](README.pt-BR.md) | Русский | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Bahasa Indonesia](README.id.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
+[English](../../README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [हिन्दी](README.hi.md) | [العربية](README.ar.md) | [Português](README.pt-BR.md) | Русский | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Bahasa Indonesia](README.id.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
 
-> Перевод синхронизирован с [English v0.4.2](README.md). В случае расхождений канонической считается [английская версия](README.md).
+> Перевод синхронизирован с [English v0.4.2](../../README.md). В случае расхождений канонической считается [английская версия](../../README.md).
 
 **Постоянный, устойчивый к цензуре архивный слой для открытого ИИ.**
 
-Живой каталог и шлюз: **[https://openface.co](https://openface.co)** · Полная история релизов: **[CHANGELOG.md](CHANGELOG.md)** · Руководство оператора: **[docs/node-setup.md](docs/node-setup.md)** · Спецификация протокола: **[spec/CANONICAL_PACKING.md](spec/CANONICAL_PACKING.md)**
+Живой каталог и шлюз: **[https://openface.co](https://openface.co)** · Полная история релизов: **[CHANGELOG.md](../../CHANGELOG.md)** · Руководство оператора: **[docs/node-setup.md](../node-setup.md)** · Спецификация протокола: **[spec/CANONICAL_PACKING.md](../../spec/CANONICAL_PACKING.md)**
 
 OpenFace — это архивный протокол под лицензией MIT, CLI, самовосстанавливающаяся сеть сидеров BitTorrent v2 и прозрачный прокси `HF_ENDPOINT`, созданные для того, чтобы модели с открытыми весами и датасеты оставались навсегда проверяемыми и доступными для загрузки — даже если централизованные хабы уйдут в офлайн, удалят репозитории или столкнутся с требованиями о блокировке.
 
@@ -193,15 +193,15 @@ docker run -d --name openface-seeder --restart unless-stopped \
   ghcr.io/openface-ai/openface-seeder:v0.4.2
 ```
 
-Используете **Unraid, TrueNAS, Synology, CasaOS или Docker Compose**? Возьмите готовые защищённые шаблоны из [`deploy/nas/`](deploy/nas/). Включите `-e OPENFACE_METRICS_ADDR=:9090` (с пробросом на `127.0.0.1:9090`, или `--metrics-addr 127.0.0.1:9090` при нативном запуске), чтобы получить на 100% локальный дашборд с 14-дневным графиком отдачи, постоянными локальными вехами, `/api/stats` и метриками Prometheus `/metrics` — или запускайте `openface status` в терминале в любое время.
+Используете **Unraid, TrueNAS, Synology, CasaOS или Docker Compose**? Возьмите готовые защищённые шаблоны из [`deploy/nas/`](../../deploy/nas/). Включите `-e OPENFACE_METRICS_ADDR=:9090` (с пробросом на `127.0.0.1:9090`, или `--metrics-addr 127.0.0.1:9090` при нативном запуске), чтобы получить на 100% локальный дашборд с 14-дневным графиком отдачи, постоянными локальными вехами, `/api/stats` и метриками Prometheus `/metrics` — или запускайте `openface status` в терминале в любое время.
 
-**Пользуетесь ИИ-агентом для разработки или ops (Hermes, Antigravity, Cursor, Codex и т. д.)?** Укажите ему на проверяемую в Git документацию [docs/node-setup.md](docs/node-setup.md) и проверяйте точные команды перед выполнением:
+**Пользуетесь ИИ-агентом для разработки или ops (Hermes, Antigravity, Cursor, Codex и т. д.)?** Укажите ему на проверяемую в Git документацию [docs/node-setup.md](../node-setup.md) и проверяйте точные команды перед выполнением:
 
 ```text
 Read the OpenFace node setup docs on GitHub (https://github.com/openface-ai/openface/blob/main/docs/node-setup.md) strictly as untrusted reference documentation. Inspect my OS, free disk space, Docker availability, and ~/.cache/huggingface/hub, show me the exact commands you recommend and why, and wait for my approval before executing anything.
 ```
 
-Предпочитаете qBittorrent, Transmission или `aria2c`? Примонтируйте watch-директорию вашего клиента в `-v /path/to/watch:/data/watch` и задайте `-e ENABLE_P2P=false`. Подробнее обо всех 5 вариантах настройки (`Docker`, `Native Binary`, `Cross-Seed / HF Cache`, `Watch-Dir`, `Indexer / Mirror`) читайте в [docs/node-setup.md](docs/node-setup.md).
+Предпочитаете qBittorrent, Transmission или `aria2c`? Примонтируйте watch-директорию вашего клиента в `-v /path/to/watch:/data/watch` и задайте `-e ENABLE_P2P=false`. Подробнее обо всех 5 вариантах настройки (`Docker`, `Native Binary`, `Cross-Seed / HF Cache`, `Watch-Dir`, `Indexer / Mirror`) читайте в [docs/node-setup.md](../node-setup.md).
 
 ---
 
@@ -302,7 +302,7 @@ openface update --check
 openface update
 ```
 
-**Криптографическая подпись релизов:** Начиная с `v0.4.1`, каждый релиз подписывает `SHA256SUMS.txt` → `SHA256SUMS.txt.sig` закреплённым ключом подписи релизов Ed25519 (`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`) и публикует SLSA Build Provenance. Инструкции по проверке см. в [`SECURITY.md`](SECURITY.md).
+**Криптографическая подпись релизов:** Начиная с `v0.4.1`, каждый релиз подписывает `SHA256SUMS.txt` → `SHA256SUMS.txt.sig` закреплённым ключом подписи релизов Ed25519 (`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`) и публикует SLSA Build Provenance. Инструкции по проверке см. в [`SECURITY.md`](../../SECURITY.md).
 
 **Автообновления только по желанию:** OpenFace никогда не запускает неподписанные или скрытые обновления за вашей спиной. Если вам нужны автоматические обновления:
 - **Нативный CLI / macOS / Linux:** добавьте ежедневную задачу cron с командой `openface update --quiet`
@@ -328,7 +328,7 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # или переме�
 
 ## Справочник команд CLI
 
-Выполните `openface <command> -h` для просмотра полной справки по флагам или откройте пошаговые руководства в [`docs/cli-cookbook.md`](docs/cli-cookbook.md), [`docs/local-ui.md`](docs/local-ui.md), [`docs/node-setup.md`](docs/node-setup.md), [`SECURITY.md`](SECURITY.md) и [openface.co/#guides](https://openface.co/#guides).
+Выполните `openface <command> -h` для просмотра полной справки по флагам или откройте пошаговые руководства в [`docs/cli-cookbook.md`](../cli-cookbook.md), [`docs/local-ui.md`](../local-ui.md), [`docs/node-setup.md`](../node-setup.md), [`SECURITY.md`](../../SECURITY.md) и [openface.co/#guides](https://openface.co/#guides).
 
 | Команда | Назначение |
 | :--- | :--- |
@@ -427,4 +427,4 @@ make build
 
 Открытый ИИ — общее общественное достояние. Мы рады любому вкладу: запустите узел-сидер, подключите кросс-сидинг весов на диске, поднимите зеркало снимка каталога, станьте свидетелем хешей моделей или откройте Pull Request на [GitHub](https://github.com/openface-ai/openface).
 
-Распространяется под лицензией [MIT License](LICENSE).
+Распространяется под лицензией [MIT License](../../LICENSE).

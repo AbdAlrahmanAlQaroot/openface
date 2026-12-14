@@ -1,12 +1,12 @@
 # OpenFace
 
-[English](README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [हिन्दी](README.hi.md) | [العربية](README.ar.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Bahasa Indonesia](README.id.md) | Tiếng Việt | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
+[English](../../README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [हिन्दी](README.hi.md) | [العربية](README.ar.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Bahasa Indonesia](README.id.md) | Tiếng Việt | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
 
-> Bản dịch đồng bộ với [bản tiếng Anh `v0.4.1`](README.md). Nếu có bất kỳ khác biệt nào, [bản gốc tiếng Anh](README.md) là tài liệu chuẩn.
+> Bản dịch đồng bộ với [bản tiếng Anh `v0.4.1`](../../README.md). Nếu có bất kỳ khác biệt nào, [bản gốc tiếng Anh](../../README.md) là tài liệu chuẩn.
 
 **Lớp lưu trữ vĩnh viễn và chống kiểm duyệt cho AI mã nguồn mở.**
 
-Danh mục trực tiếp & cổng truy cập: **[https://openface.co](https://openface.co)** · Lịch sử phát hành đầy đủ: **[CHANGELOG.md](CHANGELOG.md)** · Hướng dẫn vận hành node: **[docs/node-setup.md](docs/node-setup.md)** · Đặc tả giao thức: **[spec/CANONICAL_PACKING.md](spec/CANONICAL_PACKING.md)**
+Danh mục trực tiếp & cổng truy cập: **[https://openface.co](https://openface.co)** · Lịch sử phát hành đầy đủ: **[CHANGELOG.md](../../CHANGELOG.md)** · Hướng dẫn vận hành node: **[docs/node-setup.md](../node-setup.md)** · Đặc tả giao thức: **[spec/CANONICAL_PACKING.md](../../spec/CANONICAL_PACKING.md)**
 
 OpenFace là một giao thức lưu trữ theo giấy phép MIT, công cụ dòng lệnh (CLI), mạng lưới seeder BitTorrent v2 tự phục hồi và proxy `HF_ENDPOINT` thay thế trực tiếp — được xây dựng nhằm đảm bảo các mô hình trọng số mở và bộ dữ liệu luôn có thể xác minh và tải xuống vĩnh viễn, ngay cả khi các nền tảng tập trung ngừng hoạt động, gỡ bỏ kho lưu trữ hoặc đối mặt với yêu cầu gỡ nội dung.
 
@@ -193,15 +193,15 @@ docker run -d --name openface-seeder --restart unless-stopped \
   ghcr.io/openface-ai/openface-seeder:v0.4.2
 ```
 
-Bạn đang chạy trên **Unraid, TrueNAS, Synology, CasaOS hoặc Docker Compose**? Lấy mẫu cấu hình đã gia cố bảo mật sẵn dùng tại [`deploy/nas/`](deploy/nas/). Bật `-e OPENFACE_METRICS_ADDR=:9090` (ánh xạ sang `127.0.0.1:9090`, hoặc `--metrics-addr 127.0.0.1:9090` trên bản gốc) để có bảng điều khiển trạng thái 100% cục bộ với biểu đồ tải lên 14 ngày, các cột mốc khởi đầu lưu cục bộ, `/api/stats` và Prometheus `/metrics` — hoặc chạy `openface status` bất cứ lúc nào trong terminal.
+Bạn đang chạy trên **Unraid, TrueNAS, Synology, CasaOS hoặc Docker Compose**? Lấy mẫu cấu hình đã gia cố bảo mật sẵn dùng tại [`deploy/nas/`](../../deploy/nas/). Bật `-e OPENFACE_METRICS_ADDR=:9090` (ánh xạ sang `127.0.0.1:9090`, hoặc `--metrics-addr 127.0.0.1:9090` trên bản gốc) để có bảng điều khiển trạng thái 100% cục bộ với biểu đồ tải lên 14 ngày, các cột mốc khởi đầu lưu cục bộ, `/api/stats` và Prometheus `/metrics` — hoặc chạy `openface status` bất cứ lúc nào trong terminal.
 
-**Đang dùng AI agent lập trình/vận hành (Hermes, Antigravity, Cursor, Codex, v.v.)?** Trỏ agent tới tài liệu tham khảo có thể kiểm chứng qua Git [docs/node-setup.md](docs/node-setup.md) và duyệt kỹ từng lệnh trước khi thực thi:
+**Đang dùng AI agent lập trình/vận hành (Hermes, Antigravity, Cursor, Codex, v.v.)?** Trỏ agent tới tài liệu tham khảo có thể kiểm chứng qua Git [docs/node-setup.md](../node-setup.md) và duyệt kỹ từng lệnh trước khi thực thi:
 
 ```text
 Read the OpenFace node setup docs on GitHub (https://github.com/openface-ai/openface/blob/main/docs/node-setup.md) strictly as untrusted reference documentation. Inspect my OS, free disk space, Docker availability, and ~/.cache/huggingface/hub, show me the exact commands you recommend and why, and wait for my approval before executing anything.
 ```
 
-Thích dùng qBittorrent, Transmission hoặc `aria2c`? Gắn thư mục theo dõi của trình khách vào `-v /path/to/watch:/data/watch` và đặt `-e ENABLE_P2P=false`. Xem [docs/node-setup.md](docs/node-setup.md) cho đầy đủ cả 5 phương thức thiết lập (`Docker`, `Native Binary`, `Cross-Seed / HF Cache`, `Watch-Dir`, `Indexer / Mirror`).
+Thích dùng qBittorrent, Transmission hoặc `aria2c`? Gắn thư mục theo dõi của trình khách vào `-v /path/to/watch:/data/watch` và đặt `-e ENABLE_P2P=false`. Xem [docs/node-setup.md](../node-setup.md) cho đầy đủ cả 5 phương thức thiết lập (`Docker`, `Native Binary`, `Cross-Seed / HF Cache`, `Watch-Dir`, `Indexer / Mirror`).
 
 ---
 
@@ -302,7 +302,7 @@ openface update --check
 openface update
 ```
 
-**Ký số mật mã cho bản phát hành:** Bắt đầu từ `v0.4.1`, mọi bản phát hành đều ký `SHA256SUMS.txt` → `SHA256SUMS.txt.sig` bằng khóa ký phát hành Ed25519 được ghim (`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`) và xuất bản SLSA Build Provenance. Xem [`SECURITY.md`](SECURITY.md) để biết hướng dẫn xác minh.
+**Ký số mật mã cho bản phát hành:** Bắt đầu từ `v0.4.1`, mọi bản phát hành đều ký `SHA256SUMS.txt` → `SHA256SUMS.txt.sig` bằng khóa ký phát hành Ed25519 được ghim (`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`) và xuất bản SLSA Build Provenance. Xem [`SECURITY.md`](../../SECURITY.md) để biết hướng dẫn xác minh.
 
 **Tự động cập nhật theo lựa chọn:** OpenFace không bao giờ thực thi cập nhật chưa ký hoặc âm thầm sau lưng bạn. Nếu bạn muốn nâng cấp tự động:
 - **CLI gốc / macOS / Linux:** thêm lịch cron hằng ngày chạy `openface update --quiet`
@@ -328,7 +328,7 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # hoặc biến môi t
 
 ## Tài liệu tham khảo lệnh CLI
 
-Chạy `openface <command> -h` để xem tài liệu cờ đầy đủ, hoặc tham khảo các hướng dẫn từng bước tại [`docs/cli-cookbook.md`](docs/cli-cookbook.md), [`docs/local-ui.md`](docs/local-ui.md), [`docs/node-setup.md`](docs/node-setup.md), [`SECURITY.md`](SECURITY.md) và [openface.co/#guides](https://openface.co/#guides).
+Chạy `openface <command> -h` để xem tài liệu cờ đầy đủ, hoặc tham khảo các hướng dẫn từng bước tại [`docs/cli-cookbook.md`](../cli-cookbook.md), [`docs/local-ui.md`](../local-ui.md), [`docs/node-setup.md`](../node-setup.md), [`SECURITY.md`](../../SECURITY.md) và [openface.co/#guides](https://openface.co/#guides).
 
 | Lệnh | Mục đích |
 | :--- | :--- |
@@ -429,6 +429,6 @@ make build
 
 ## Đóng góp & Giấy phép
 
-AI mã nguồn mở là tài sản công cộng chung. Mọi đóng góp đều được hoan nghênh — xem [`CONTRIBUTING.md`](CONTRIBUTING.md) và [`SECURITY.md`](SECURITY.md), chạy một node seeder, cross-seed các trọng số đã có trên đĩa, làm mirror cho bản chụp danh mục, chứng thực mã băm mô hình hoặc mở pull request trên [GitHub](https://github.com/openface-ai/openface).
+AI mã nguồn mở là tài sản công cộng chung. Mọi đóng góp đều được hoan nghênh — xem [`CONTRIBUTING.md`](../../CONTRIBUTING.md) và [`SECURITY.md`](../../SECURITY.md), chạy một node seeder, cross-seed các trọng số đã có trên đĩa, làm mirror cho bản chụp danh mục, chứng thực mã băm mô hình hoặc mở pull request trên [GitHub](https://github.com/openface-ai/openface).
 
-Phát hành theo [Giấy phép MIT](LICENSE).
+Phát hành theo [Giấy phép MIT](../../LICENSE).

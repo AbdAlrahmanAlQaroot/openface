@@ -34,10 +34,10 @@ OpenFace ships a zero-dependency, CSP-safe i18n engine covering the full Web UI 
 1. Copy [`web/i18n/en.json`](web/i18n/en.json) to `web/i18n/<code>.json` and translate every value.
    - Keep all `{placeholder}` names identical to `en.json`.
    - Preserve technical tokens verbatim (`BEP-*`, `Ed25519`, `SHA-256`, CLI flags like `--p2p`, env vars like `HF_ENDPOINT`, `BitTorrent`, `WebSeed`, `MIT`, and backticked code spans).
-   - For RTL scripts (such as Arabic `ar`), isolate leading-punctuation LTR tokens (`--flags`, `~/.paths`, `.torrent`) with Unicode LRI/PDI (`\u2066...\u2069`) and set `dir: "rtl"` in `web/i18n.js`.
+   - For RTL scripts (such as Arabic `ar` or Persian `fa`), isolate leading-punctuation LTR tokens (`--flags`, `~/.paths`, `.torrent`) with Unicode LRI/PDI (`\u2066...\u2069`) and set `dir: "rtl"` in `web/i18n.js`.
 2. Register the locale in [`web/i18n.js`](web/i18n.js) (`locales` array) and bump `I18N_VERSION` + the `?v=` query parameter in [`web/index.html`](web/index.html).
-3. Add a matching `README.<code>.md` and update the language switcher bar at the top of all `README*.md` files.
-4. Run `node scripts/check-i18n.js` — CI requires 100% key, placeholder, and technical token parity across every locale.
+3. Add a matching `docs/i18n/README.<code>.md` and update the language switcher bar at the top of `README.md` and all `docs/i18n/README.*.md` files.
+4. Run `node scripts/check-i18n.js` — CI requires 100% key, placeholder, technical token, and relative documentation link parity across every locale.
 
 ## Packing Spec & Compatibility Rules
 

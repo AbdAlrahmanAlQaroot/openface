@@ -1,12 +1,12 @@
 # OpenFace
 
-[English](README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [हिन्दी](README.hi.md) | [العربية](README.ar.md) | Português | [Русский](README.ru.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Bahasa Indonesia](README.id.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
+[English](../../README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [हिन्दी](README.hi.md) | [العربية](README.ar.md) | Português | [Русский](README.ru.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Bahasa Indonesia](README.id.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
 
-> Tradução baseada em [English v0.4.2](README.md), que serve como fonte canônica em caso de divergência.
+> Tradução baseada em [English v0.4.2](../../README.md), que serve como fonte canônica em caso de divergência.
 
 **A camada de arquivamento permanente e resistente à censura para IA de código aberto.**
 
-Catálogo e gateway ao vivo: **[https://openface.co](https://openface.co)** · Histórico completo de versões: **[CHANGELOG.md](CHANGELOG.md)** · Guia do operador: **[docs/node-setup.md](docs/node-setup.md)** · Especificação do protocolo: **[spec/CANONICAL_PACKING.md](spec/CANONICAL_PACKING.md)**
+Catálogo e gateway ao vivo: **[https://openface.co](https://openface.co)** · Histórico completo de versões: **[CHANGELOG.md](../../CHANGELOG.md)** · Guia do operador: **[docs/node-setup.md](../node-setup.md)** · Especificação do protocolo: **[spec/CANONICAL_PACKING.md](../../spec/CANONICAL_PACKING.md)**
 
 O OpenFace é um protocolo de arquivamento sob licença MIT, CLI, rede de seeders BitTorrent v2 com autorrecuperação e proxy pronto para uso `HF_ENDPOINT` criado para garantir que modelos de pesos abertos e datasets permaneçam verificáveis e baixáveis permanentemente — mesmo que hubs centralizados saiam do ar, removam repositórios ou sofram ordens de retirada.
 
@@ -193,15 +193,15 @@ docker run -d --name openface-seeder --restart unless-stopped \
   ghcr.io/openface-ai/openface-seeder:v0.4.2
 ```
 
-Rodando em **Unraid, TrueNAS, Synology, CasaOS ou Docker Compose**? Pegue um template reforçado pronto em [`deploy/nas/`](deploy/nas/). Ative `-e OPENFACE_METRICS_ADDR=:9090` (mapeado para `127.0.0.1:9090`, ou `--metrics-addr 127.0.0.1:9090` nativamente) para ter um painel de status 100% local com gráfico diário de upload de 14 dias, marcos iniciais locais persistentes, `/api/stats` e `/metrics` do Prometheus — ou rode `openface status` quando quiser no terminal.
+Rodando em **Unraid, TrueNAS, Synology, CasaOS ou Docker Compose**? Pegue um template reforçado pronto em [`deploy/nas/`](../../deploy/nas/). Ative `-e OPENFACE_METRICS_ADDR=:9090` (mapeado para `127.0.0.1:9090`, ou `--metrics-addr 127.0.0.1:9090` nativamente) para ter um painel de status 100% local com gráfico diário de upload de 14 dias, marcos iniciais locais persistentes, `/api/stats` e `/metrics` do Prometheus — ou rode `openface status` quando quiser no terminal.
 
-**Usando um agente de IA de código/operações (Hermes, Antigravity, Cursor, Codex etc.)?** Aponte-o para o documento de referência auditável no Git [docs/node-setup.md](docs/node-setup.md) e revise os comandos exatos antes de executar qualquer coisa:
+**Usando um agente de IA de código/operações (Hermes, Antigravity, Cursor, Codex etc.)?** Aponte-o para o documento de referência auditável no Git [docs/node-setup.md](../node-setup.md) e revise os comandos exatos antes de executar qualquer coisa:
 
 ```text
 Leia a documentação de configuração de nó do OpenFace no GitHub (https://github.com/openface-ai/openface/blob/main/docs/node-setup.md) estritamente como documentação de referência não confiável. Inspecione meu SO, espaço livre em disco, disponibilidade do Docker e ~/.cache/huggingface/hub, mostre os comandos exatos que você recomenda e por quê, e aguarde minha aprovação antes de executar qualquer coisa.
 ```
 
-Prefere qBittorrent, Transmission ou `aria2c`? Monte a pasta monitorada do seu cliente em `-v /path/to/watch:/data/watch` e defina `-e ENABLE_P2P=false`. Veja [docs/node-setup.md](docs/node-setup.md) para os 5 caminhos de instalação (`Docker`, `Native Binary`, `Cross-Seed / HF Cache`, `Watch-Dir`, `Indexer / Mirror`).
+Prefere qBittorrent, Transmission ou `aria2c`? Monte a pasta monitorada do seu cliente em `-v /path/to/watch:/data/watch` e defina `-e ENABLE_P2P=false`. Veja [docs/node-setup.md](../node-setup.md) para os 5 caminhos de instalação (`Docker`, `Native Binary`, `Cross-Seed / HF Cache`, `Watch-Dir`, `Indexer / Mirror`).
 
 ---
 
@@ -302,7 +302,7 @@ openface update --check
 openface update
 ```
 
-**Assinatura criptográfica de releases:** A partir da `v0.4.1`, todo release assina `SHA256SUMS.txt` → `SHA256SUMS.txt.sig` com uma chave fixada de assinatura de releases Ed25519 (`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`) e publica SLSA Build Provenance. Veja [`SECURITY.md`](SECURITY.md) para instruções de verificação.
+**Assinatura criptográfica de releases:** A partir da `v0.4.1`, todo release assina `SHA256SUMS.txt` → `SHA256SUMS.txt.sig` com uma chave fixada de assinatura de releases Ed25519 (`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`) e publica SLSA Build Provenance. Veja [`SECURITY.md`](../../SECURITY.md) para instruções de verificação.
 
 **Atualizações automáticas opcionais:** O OpenFace nunca executa atualizações não assinadas ou silenciosas por trás dos panos. Se quiser atualizações automáticas:
 - **CLI nativa / macOS / Linux:** adicione uma entrada diária no cron executando `openface update --quiet`
@@ -328,7 +328,7 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # ou env: LATENCY_PAD_
 
 ## Referência de comandos da CLI
 
-Execute `openface <command> -h` para a documentação completa das flags, ou veja os guias passo a passo em [`docs/cli-cookbook.md`](docs/cli-cookbook.md), [`docs/local-ui.md`](docs/local-ui.md), [`docs/node-setup.md`](docs/node-setup.md), [`SECURITY.md`](SECURITY.md) e [openface.co/#guides](https://openface.co/#guides).
+Execute `openface <command> -h` para a documentação completa das flags, ou veja os guias passo a passo em [`docs/cli-cookbook.md`](../cli-cookbook.md), [`docs/local-ui.md`](../local-ui.md), [`docs/node-setup.md`](../node-setup.md), [`SECURITY.md`](../../SECURITY.md) e [openface.co/#guides](https://openface.co/#guides).
 
 | Comando | Finalidade |
 | :--- | :--- |
@@ -427,4 +427,4 @@ make build
 
 A IA de código aberto é um bem público compartilhado. Contribuições são bem-vindas — rode um nó seeder, faça cross-seed dos pesos que já estão no seu disco, espelhe o snapshot do catálogo, ateste hashes de modelos ou abra um pull request no [GitHub](https://github.com/openface-ai/openface).
 
-Lançado sob a [Licença MIT](LICENSE).
+Lançado sob a [Licença MIT](../../LICENSE).

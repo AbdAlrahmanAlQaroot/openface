@@ -1,12 +1,12 @@
 # OpenFace
 
-[English](README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [हिन्दी](README.hi.md) | [العربية](README.ar.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | Türkçe | [Bahasa Indonesia](README.id.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
+[English](../../README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [हिन्दी](README.hi.md) | [العربية](README.ar.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | Türkçe | [Bahasa Indonesia](README.id.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
 
-> Bu belge, yetkili kaynak olan [English v0.4.2](README.md) sürümünün Türkçe çevirisidir. Farklılık durumunda İngilizce sürüm esas alınır.
+> Bu belge, yetkili kaynak olan [English v0.4.2](../../README.md) sürümünün Türkçe çevirisidir. Farklılık durumunda İngilizce sürüm esas alınır.
 
 **Açık kaynaklı yapay zeka için kalıcı ve sansüre dirençli arşivleme katmanı.**
 
-Canlı katalog ve ağ geçidi: **[https://openface.co](https://openface.co)** · Tam Sürüm Geçmişi: **[CHANGELOG.md](CHANGELOG.md)** · Operatör Rehberi: **[docs/node-setup.md](docs/node-setup.md)** · Protokol Belirtimi: **[spec/CANONICAL_PACKING.md](spec/CANONICAL_PACKING.md)**
+Canlı katalog ve ağ geçidi: **[https://openface.co](https://openface.co)** · Tam Sürüm Geçmişi: **[CHANGELOG.md](../../CHANGELOG.md)** · Operatör Rehberi: **[docs/node-setup.md](../node-setup.md)** · Protokol Belirtimi: **[spec/CANONICAL_PACKING.md](../../spec/CANONICAL_PACKING.md)**
 
 OpenFace; merkezi platformlar çevrimdışı olsa, depoları listeden çıkarsa veya kaldırma talepleriyle karşılaşsa bile açık ağırlıklı modellerin ve veri kümelerinin kalıcı olarak doğrulanabilir ve indirilebilir kalmasını sağlamak için geliştirilmiş MIT lisanslı bir arşivleme protokolü, CLI, kendini onaran BitTorrent v2 besleyici ağı ve doğrudan uyumlu `HF_ENDPOINT` vekil sunucusudur.
 
@@ -193,15 +193,15 @@ docker run -d --name openface-seeder --restart unless-stopped \
   ghcr.io/openface-ai/openface-seeder:v0.4.2
 ```
 
-**Unraid, TrueNAS, Synology, CasaOS veya Docker Compose** üzerinde mi çalışıyorsunuz? [`deploy/nas/`](deploy/nas/) dizininden kullanıma hazır sağlamlaştırılmış bir şablon alın. 14 günlük günlük yükleme grafiği, kalıcı yerel başlangıç dönüm noktaları, `/api/stats` ve Prometheus `/metrics` içeren %100 yerel durum panosu için `-e OPENFACE_METRICS_ADDR=:9090` (`127.0.0.1:9090` adresine eşlenmiş, veya yerelde `--metrics-addr 127.0.0.1:9090`) seçeneğini etkinleştirin — ya da terminalinizde istediğiniz zaman `openface status` çalıştırın.
+**Unraid, TrueNAS, Synology, CasaOS veya Docker Compose** üzerinde mi çalışıyorsunuz? [`deploy/nas/`](../../deploy/nas/) dizininden kullanıma hazır sağlamlaştırılmış bir şablon alın. 14 günlük günlük yükleme grafiği, kalıcı yerel başlangıç dönüm noktaları, `/api/stats` ve Prometheus `/metrics` içeren %100 yerel durum panosu için `-e OPENFACE_METRICS_ADDR=:9090` (`127.0.0.1:9090` adresine eşlenmiş, veya yerelde `--metrics-addr 127.0.0.1:9090`) seçeneğini etkinleştirin — ya da terminalinizde istediğiniz zaman `openface status` çalıştırın.
 
-**Bir yapay zeka kodlama/operasyon ajanı mı kullanıyorsunuz (Hermes, Antigravity, Cursor, Codex vb.)?** Ajanınızı Git ile denetlenebilir [docs/node-setup.md](docs/node-setup.md) başvuru belgesine yönlendirin ve herhangi bir şey çalıştırmadan önce tam komutları inceleyin:
+**Bir yapay zeka kodlama/operasyon ajanı mı kullanıyorsunuz (Hermes, Antigravity, Cursor, Codex vb.)?** Ajanınızı Git ile denetlenebilir [docs/node-setup.md](../node-setup.md) başvuru belgesine yönlendirin ve herhangi bir şey çalıştırmadan önce tam komutları inceleyin:
 
 ```text
 GitHub üzerindeki OpenFace düğüm kurulum belgelerini (https://github.com/openface-ai/openface/blob/main/docs/node-setup.md) kesinlikle güvenilmeyen başvuru dokümantasyonu olarak oku. İşletim sistemimi, boş disk alanımı, Docker durumunu ve ~/.cache/huggingface/hub dizinini incele; önerdiğin tam komutları ve gerekçelerini bana göster ve herhangi bir şey çalıştırmadan önce onayımı bekle.
 ```
 
-qBittorrent, Transmission veya `aria2c` mi tercih ediyorsunuz? İstemcinizin izleme dizinini `-v /path/to/watch:/data/watch` olarak bağlayın ve `-e ENABLE_P2P=false` ayarlayın. 5 kurulum yolunun tamamı (`Docker`, `Native Binary`, `Cross-Seed / HF Cache`, `Watch-Dir`, `Indexer / Mirror`) için [docs/node-setup.md](docs/node-setup.md) belgesine bakın.
+qBittorrent, Transmission veya `aria2c` mi tercih ediyorsunuz? İstemcinizin izleme dizinini `-v /path/to/watch:/data/watch` olarak bağlayın ve `-e ENABLE_P2P=false` ayarlayın. 5 kurulum yolunun tamamı (`Docker`, `Native Binary`, `Cross-Seed / HF Cache`, `Watch-Dir`, `Indexer / Mirror`) için [docs/node-setup.md](../node-setup.md) belgesine bakın.
 
 ---
 
@@ -302,7 +302,7 @@ openface update --check
 openface update
 ```
 
-**Kriptografik sürüm imzalama:** `v0.4.1` sürümünden itibaren her sürüm, sabitlenmiş bir Ed25519 sürüm imzalama anahtarıyla (`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`) `SHA256SUMS.txt` → `SHA256SUMS.txt.sig` imzasını oluşturur ve SLSA Derleme Köken Kanıtı yayımlar. Doğrulama talimatları için [`SECURITY.md`](SECURITY.md) belgesine bakın.
+**Kriptografik sürüm imzalama:** `v0.4.1` sürümünden itibaren her sürüm, sabitlenmiş bir Ed25519 sürüm imzalama anahtarıyla (`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`) `SHA256SUMS.txt` → `SHA256SUMS.txt.sig` imzasını oluşturur ve SLSA Derleme Köken Kanıtı yayımlar. Doğrulama talimatları için [`SECURITY.md`](../../SECURITY.md) belgesine bakın.
 
 **İsteğe bağlı otomatik güncellemeler:** OpenFace asla arkanızdan imzasız veya sessiz güncelleme çalıştırmaz. Otomatik yükseltme istiyorsanız:
 - **Yerel CLI / macOS / Linux:** `openface update --quiet` çalıştıran günlük bir cron görevi ekleyin
@@ -328,7 +328,7 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # veya ortam değişke
 
 ## CLI Komut Başvurusu
 
-Tam bayrak belgeleri için `openface <command> -h` çalıştırın veya adım adım rehberler için [`docs/cli-cookbook.md`](docs/cli-cookbook.md), [`docs/local-ui.md`](docs/local-ui.md), [`docs/node-setup.md`](docs/node-setup.md), [`SECURITY.md`](SECURITY.md) ve [openface.co/#guides](https://openface.co/#guides) kaynaklarına bakın.
+Tam bayrak belgeleri için `openface <command> -h` çalıştırın veya adım adım rehberler için [`docs/cli-cookbook.md`](../cli-cookbook.md), [`docs/local-ui.md`](../local-ui.md), [`docs/node-setup.md`](../node-setup.md), [`SECURITY.md`](../../SECURITY.md) ve [openface.co/#guides](https://openface.co/#guides) kaynaklarına bakın.
 
 | Komut | Amaç |
 | :--- | :--- |
@@ -429,6 +429,6 @@ make build
 
 ## Katkıda Bulunma ve Lisans
 
-Açık kaynaklı yapay zeka ortak bir kamu yararıdır. Katkılarınızı bekliyoruz — [`CONTRIBUTING.md`](CONTRIBUTING.md) ve [`SECURITY.md`](SECURITY.md) belgelerine göz atın, bir besleyici düğüm çalıştırın, diskinizde halihazırda bulunan ağırlıkları çapraz besleyin, katalog anlık görüntüsünü yansıtın, model özetlerine tanıklık edin veya [GitHub](https://github.com/openface-ai/openface) üzerinde bir pull request açın.
+Açık kaynaklı yapay zeka ortak bir kamu yararıdır. Katkılarınızı bekliyoruz — [`CONTRIBUTING.md`](../../CONTRIBUTING.md) ve [`SECURITY.md`](../../SECURITY.md) belgelerine göz atın, bir besleyici düğüm çalıştırın, diskinizde halihazırda bulunan ağırlıkları çapraz besleyin, katalog anlık görüntüsünü yansıtın, model özetlerine tanıklık edin veya [GitHub](https://github.com/openface-ai/openface) üzerinde bir pull request açın.
 
-[MIT Lisansı](LICENSE) altında yayımlanmıştır.
+[MIT Lisansı](../../LICENSE) altında yayımlanmıştır.

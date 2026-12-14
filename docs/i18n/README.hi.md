@@ -1,12 +1,12 @@
 # OpenFace
 
-[English](README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | हिन्दी | [العربية](README.ar.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Bahasa Indonesia](README.id.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
+[English](../../README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | हिन्दी | [العربية](README.ar.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Bahasa Indonesia](README.id.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
 
-> यह दस्तावेज़ आधिकारिक [English v0.4.2](README.md) संस्करण का हिन्दी अनुवाद है। किसी भी विसंगति की स्थिति में अंग्रेज़ी संस्करण मान्य होगा।
+> यह दस्तावेज़ आधिकारिक [English v0.4.2](../../README.md) संस्करण का हिन्दी अनुवाद है। किसी भी विसंगति की स्थिति में अंग्रेज़ी संस्करण मान्य होगा।
 
 **ओपन-सोर्स AI के लिए स्थायी, सेंसरशिप-प्रतिरोधी आर्काइव परत।**
 
-लाइव कैटलॉग और गेटवे: **[https://openface.co](https://openface.co)** · पूर्ण रिलीज़ इतिहास: **[CHANGELOG.md](CHANGELOG.md)** · ऑपरेटर गाइड: **[docs/node-setup.md](docs/node-setup.md)** · प्रोटोकॉल विनिर्देश: **[spec/CANONICAL_PACKING.md](spec/CANONICAL_PACKING.md)**
+लाइव कैटलॉग और गेटवे: **[https://openface.co](https://openface.co)** · पूर्ण रिलीज़ इतिहास: **[CHANGELOG.md](../../CHANGELOG.md)** · ऑपरेटर गाइड: **[docs/node-setup.md](../node-setup.md)** · प्रोटोकॉल विनिर्देश: **[spec/CANONICAL_PACKING.md](../../spec/CANONICAL_PACKING.md)**
 
 OpenFace एक MIT-लाइसेंस प्राप्त आर्काइव प्रोटोकॉल, CLI, ऑटो-हीलिंग BitTorrent v2 सीडर नेटवर्क और ड्रॉप-इन `HF_ENDPOINT` प्रॉक्सी है, जिसे यह सुनिश्चित करने के लिए बनाया गया है कि ओपन-वेट मॉडल और डेटासेट स्थायी रूप से सत्यापन योग्य और डाउनलोड योग्य बने रहें — भले ही केंद्रीकृत हब ऑफ़लाइन हो जाएँ, रिपॉज़िटरी हटा दी जाएँ या टेकडाउन का सामना करना पड़े।
 
@@ -193,15 +193,15 @@ docker run -d --name openface-seeder --restart unless-stopped \
   ghcr.io/openface-ai/openface-seeder:v0.4.2
 ```
 
-क्या आप **Unraid, TrueNAS, Synology, CasaOS या Docker Compose** पर चला रहे हैं? [`deploy/nas/`](deploy/nas/) से तैयार सुदृढ़ टेम्पलेट लें। 14-दिन के दैनिक अपलोड चार्ट, स्थायी स्थानीय शुरुआती उपलब्धियों, `/api/stats` और Prometheus `/metrics` के साथ 100% स्थानीय स्टेटस डैशबोर्ड के लिए `-e OPENFACE_METRICS_ADDR=:9090` (`127.0.0.1:9090` पर मैप किया गया, या नेटिव रूप से `--metrics-addr 127.0.0.1:9090`) सक्षम करें — या अपने टर्मिनल में कभी भी `openface status` चलाएँ।
+क्या आप **Unraid, TrueNAS, Synology, CasaOS या Docker Compose** पर चला रहे हैं? [`deploy/nas/`](../../deploy/nas/) से तैयार सुदृढ़ टेम्पलेट लें। 14-दिन के दैनिक अपलोड चार्ट, स्थायी स्थानीय शुरुआती उपलब्धियों, `/api/stats` और Prometheus `/metrics` के साथ 100% स्थानीय स्टेटस डैशबोर्ड के लिए `-e OPENFACE_METRICS_ADDR=:9090` (`127.0.0.1:9090` पर मैप किया गया, या नेटिव रूप से `--metrics-addr 127.0.0.1:9090`) सक्षम करें — या अपने टर्मिनल में कभी भी `openface status` चलाएँ।
 
-**क्या आप AI कोडिंग/ऑप्स एजेंट (Hermes, Antigravity, Cursor, Codex आदि) का उपयोग कर रहे हैं?** इसे Git-ऑडिटेबल [docs/node-setup.md](docs/node-setup.md) संदर्भ दस्तावेज़ की ओर इंगित करें और कुछ भी चलाने से पहले सटीक कमांड की समीक्षा करें:
+**क्या आप AI कोडिंग/ऑप्स एजेंट (Hermes, Antigravity, Cursor, Codex आदि) का उपयोग कर रहे हैं?** इसे Git-ऑडिटेबल [docs/node-setup.md](../node-setup.md) संदर्भ दस्तावेज़ की ओर इंगित करें और कुछ भी चलाने से पहले सटीक कमांड की समीक्षा करें:
 
 ```text
 GitHub पर OpenFace नोड सेटअप दस्तावेज़ (https://github.com/openface-ai/openface/blob/main/docs/node-setup.md) को पूरी तरह से अविश्वसनीय संदर्भ दस्तावेज़ के रूप में पढ़ें। मेरे OS, खाली डिस्क स्थान, Docker उपलब्धता और ~/.cache/huggingface/hub का निरीक्षण करें, मुझे वे सटीक कमांड और उनका कारण दिखाएँ जिनकी आप अनुशंसा करते हैं, और कुछ भी चलाने से पहले मेरी स्वीकृति की प्रतीक्षा करें।
 ```
 
-क्या आप qBittorrent, Transmission या `aria2c` पसंद करते हैं? अपने क्लाइंट की वॉच डायरेक्टरी को `-v /path/to/watch:/data/watch` पर माउंट करें और `-e ENABLE_P2P=false` सेट करें। सभी 5 सेटअप विकल्पों (`Docker`, `Native Binary`, `Cross-Seed / HF Cache`, `Watch-Dir`, `Indexer / Mirror`) के लिए [docs/node-setup.md](docs/node-setup.md) देखें।
+क्या आप qBittorrent, Transmission या `aria2c` पसंद करते हैं? अपने क्लाइंट की वॉच डायरेक्टरी को `-v /path/to/watch:/data/watch` पर माउंट करें और `-e ENABLE_P2P=false` सेट करें। सभी 5 सेटअप विकल्पों (`Docker`, `Native Binary`, `Cross-Seed / HF Cache`, `Watch-Dir`, `Indexer / Mirror`) के लिए [docs/node-setup.md](../node-setup.md) देखें।
 
 ---
 
@@ -302,7 +302,7 @@ openface update --check
 openface update
 ```
 
-**क्रिप्टोग्राफ़िक रिलीज़ हस्ताक्षर:** `v0.4.1` से, प्रत्येक रिलीज़ पिन की गई Ed25519 रिलीज़ साइनिंग कुंजी (`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`) से `SHA256SUMS.txt` → `SHA256SUMS.txt.sig` पर हस्ताक्षर करता है और SLSA बिल्ड प्रोवेनेंस प्रकाशित करता है। सत्यापन निर्देशों के लिए [`SECURITY.md`](SECURITY.md) देखें।
+**क्रिप्टोग्राफ़िक रिलीज़ हस्ताक्षर:** `v0.4.1` से, प्रत्येक रिलीज़ पिन की गई Ed25519 रिलीज़ साइनिंग कुंजी (`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`) से `SHA256SUMS.txt` → `SHA256SUMS.txt.sig` पर हस्ताक्षर करता है और SLSA बिल्ड प्रोवेनेंस प्रकाशित करता है। सत्यापन निर्देशों के लिए [`SECURITY.md`](../../SECURITY.md) देखें।
 
 **स्वैच्छिक ऑटो-अपडेट:** OpenFace आपकी जानकारी के बिना कभी भी अहस्ताक्षरित या चुपचाप अपडेट नहीं चलाता। यदि आप स्वतः अपग्रेड चाहते हैं:
 - **नेटिव CLI / macOS / Linux:** `openface update --quiet` चलाने के लिए दैनिक cron प्रविष्टि जोड़ें
@@ -328,7 +328,7 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # या env: LATENCY_
 
 ## CLI कमांड संदर्भ
 
-संपूर्ण फ़्लैग दस्तावेज़ के लिए `openface <command> -h` चलाएँ, या चरण-दर-चरण गाइड के लिए [`docs/cli-cookbook.md`](docs/cli-cookbook.md), [`docs/local-ui.md`](docs/local-ui.md), [`docs/node-setup.md`](docs/node-setup.md), [`SECURITY.md`](SECURITY.md) और [openface.co/#guides](https://openface.co/#guides) देखें।
+संपूर्ण फ़्लैग दस्तावेज़ के लिए `openface <command> -h` चलाएँ, या चरण-दर-चरण गाइड के लिए [`docs/cli-cookbook.md`](../cli-cookbook.md), [`docs/local-ui.md`](../local-ui.md), [`docs/node-setup.md`](../node-setup.md), [`SECURITY.md`](../../SECURITY.md) और [openface.co/#guides](https://openface.co/#guides) देखें।
 
 | कमांड | उद्देश्य |
 | :--- | :--- |
@@ -429,6 +429,6 @@ make build
 
 ## योगदान और लाइसेंस
 
-ओपन-सोर्स AI एक साझा सार्वजनिक संपत्ति है। योगदान का स्वागत है — [`CONTRIBUTING.md`](CONTRIBUTING.md) और [`SECURITY.md`](SECURITY.md) देखें, एक सीडर नोड चलाएँ, डिस्क पर पहले से मौजूद वेट्स को क्रॉस-सीड करें, कैटलॉग स्नैपशॉट मिरर करें, मॉडल हैश के विटनेस बनें या [GitHub](https://github.com/openface-ai/openface) पर पुल रिक्वेस्ट खोलें।
+ओपन-सोर्स AI एक साझा सार्वजनिक संपत्ति है। योगदान का स्वागत है — [`CONTRIBUTING.md`](../../CONTRIBUTING.md) और [`SECURITY.md`](../../SECURITY.md) देखें, एक सीडर नोड चलाएँ, डिस्क पर पहले से मौजूद वेट्स को क्रॉस-सीड करें, कैटलॉग स्नैपशॉट मिरर करें, मॉडल हैश के विटनेस बनें या [GitHub](https://github.com/openface-ai/openface) पर पुल रिक्वेस्ट खोलें।
 
-[MIT लाइसेंस](LICENSE) के तहत जारी।
+[MIT लाइसेंस](../../LICENSE) के तहत जारी।

@@ -1,12 +1,12 @@
 # OpenFace
 
-[English](README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [हिन्दी](README.hi.md) | العربية | [Português](README.pt-BR.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Bahasa Indonesia](README.id.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
+[English](../../README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [हिन्दी](README.hi.md) | العربية | [Português](README.pt-BR.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Bahasa Indonesia](README.id.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
 
-> ترجمة متزامنة مع [النسخة الإنجليزية `v0.4.1`](README.md)، والتي تُعدّ المرجع المعتمد في حال وجود أي اختلاف.
+> ترجمة متزامنة مع [النسخة الإنجليزية `v0.4.1`](../../README.md)، والتي تُعدّ المرجع المعتمد في حال وجود أي اختلاف.
 
 **طبقة الأرشفة الدائمة والمقاومة للحجب للذكاء الاصطناعي مفتوح المصدر.**
 
-الفهرس المباشر والبوابة: **[https://openface.co](https://openface.co)** · سجل الإصدارات الكامل: **[CHANGELOG.md](CHANGELOG.md)** · دليل مشغّلي العُقد: **[docs/node-setup.md](docs/node-setup.md)** · مواصفات البروتوكول: **[spec/CANONICAL_PACKING.md](spec/CANONICAL_PACKING.md)**
+الفهرس المباشر والبوابة: **[https://openface.co](https://openface.co)** · سجل الإصدارات الكامل: **[CHANGELOG.md](../../CHANGELOG.md)** · دليل مشغّلي العُقد: **[docs/node-setup.md](../node-setup.md)** · مواصفات البروتوكول: **[spec/CANONICAL_PACKING.md](../../spec/CANONICAL_PACKING.md)**
 
 OpenFace هو بروتوكول أرشفة مرخّص بترخيص MIT، يتضمن أداة سطر أوامر (CLI)، وشبكة نشر BitTorrent v2 ذاتية التعافي، ووكيل `HF_ENDPOINT` جاهزاً للتشغيل الفوري، صُمّم لضمان بقاء النماذج مفتوحة الأوزان ومجموعات البيانات قابلةً للتحقق والتنزيل بشكل دائم — حتى لو تعطّلت المنصات المركزية أو أزالت المستودعات أو تعرّضت لطلبات حجب وإزالة.
 
@@ -193,15 +193,15 @@ docker run -d --name openface-seeder --restart unless-stopped \
   ghcr.io/openface-ai/openface-seeder:v0.4.2
 ```
 
-هل تعمل على **Unraid أو TrueNAS أو Synology أو CasaOS أو Docker Compose**؟ احصل على قالب مُحصّن جاهز من [`deploy/nas/`](deploy/nas/). وفعّل `-e OPENFACE_METRICS_ADDR=:9090` (مع ربطه على `127.0.0.1:9090`، أو عبر `--metrics-addr 127.0.0.1:9090` في الوضع الأصلي) للحصول على لوحة حالة محلية 100% تضم مخطط رفع يومي لـ 14 يوماً، وإنجازات بداية محلية دائمة، ونقطة `/api/stats`، ومقاييس Prometheus عبر `/metrics` — أو نفّذ `openface status` في الطرفية في أي وقت.
+هل تعمل على **Unraid أو TrueNAS أو Synology أو CasaOS أو Docker Compose**؟ احصل على قالب مُحصّن جاهز من [`deploy/nas/`](../../deploy/nas/). وفعّل `-e OPENFACE_METRICS_ADDR=:9090` (مع ربطه على `127.0.0.1:9090`، أو عبر `--metrics-addr 127.0.0.1:9090` في الوضع الأصلي) للحصول على لوحة حالة محلية 100% تضم مخطط رفع يومي لـ 14 يوماً، وإنجازات بداية محلية دائمة، ونقطة `/api/stats`، ومقاييس Prometheus عبر `/metrics` — أو نفّذ `openface status` في الطرفية في أي وقت.
 
-**هل تستخدم وكيل برمجة أو عمليات ذكياً (مثل Hermes أو Antigravity أو Cursor أو Codex وغيرها)؟** وجّهه إلى مرجع [docs/node-setup.md](docs/node-setup.md) القابل للتدقيق عبر Git، وراجع الأوامر الدقيقة قبل تنفيذ أي شيء:
+**هل تستخدم وكيل برمجة أو عمليات ذكياً (مثل Hermes أو Antigravity أو Cursor أو Codex وغيرها)؟** وجّهه إلى مرجع [docs/node-setup.md](../node-setup.md) القابل للتدقيق عبر Git، وراجع الأوامر الدقيقة قبل تنفيذ أي شيء:
 
 ```text
 اقرأ وثائق إعداد عقدة OpenFace على GitHub (https://github.com/openface-ai/openface/blob/main/docs/node-setup.md) بوصفها مرجعاً توثيقياً غير موثوق به فحسب. افحص نظام التشغيل لدي، ومساحة القرص المتاحة، وتوفر Docker، ومجلد ~/.cache/huggingface/hub، ثم اعرض عليّ الأوامر الدقيقة التي توصي بها وسبب اختيارها، وانتظر موافقتي قبل تنفيذ أي أمر.
 ```
 
-هل تفضّل qBittorrent أو Transmission أو `aria2c`؟ اربط مجلد المراقبة الخاص بالعميل على `-v /path/to/watch:/data/watch` واضبط `-e ENABLE_P2P=false`. راجع [docs/node-setup.md](docs/node-setup.md) للاطلاع على جميع مسارات الإعداد الخمسة (`Docker` و`Native Binary` و`Cross-Seed / HF Cache` و`Watch-Dir` و`Indexer / Mirror`).
+هل تفضّل qBittorrent أو Transmission أو `aria2c`؟ اربط مجلد المراقبة الخاص بالعميل على `-v /path/to/watch:/data/watch` واضبط `-e ENABLE_P2P=false`. راجع [docs/node-setup.md](../node-setup.md) للاطلاع على جميع مسارات الإعداد الخمسة (`Docker` و`Native Binary` و`Cross-Seed / HF Cache` و`Watch-Dir` و`Indexer / Mirror`).
 
 ---
 
@@ -302,7 +302,7 @@ openface update --check
 openface update
 ```
 
-**التوقيع التشفيري للإصدارات:** بدءاً من `v0.4.1`، يوقّع كل إصدار ملف `SHA256SUMS.txt` ← `SHA256SUMS.txt.sig` بمفتاح توقيع إصدارات Ed25519 مثبّت (`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`) وينشر إثبات بناء SLSA (SLSA Build Provenance). راجع [`SECURITY.md`](SECURITY.md) للاطلاع على تعليمات التحقق.
+**التوقيع التشفيري للإصدارات:** بدءاً من `v0.4.1`، يوقّع كل إصدار ملف `SHA256SUMS.txt` ← `SHA256SUMS.txt.sig` بمفتاح توقيع إصدارات Ed25519 مثبّت (`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`) وينشر إثبات بناء SLSA (SLSA Build Provenance). راجع [`SECURITY.md`](../../SECURITY.md) للاطلاع على تعليمات التحقق.
 
 **تحديثات تلقائية طوعية:** لا ينفّذ OpenFace أبداً تحديثات غير موقّعة أو صامتة دون علمك. وإذا رغبت في ترقيات تلقائية:
 - **CLI الأصلي / macOS / Linux:** أضف مهمة cron يومية لتشغيل `openface update --quiet`
@@ -328,7 +328,7 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # أو متغير ال
 
 ## مرجع أوامر CLI
 
-نفّذ `openface <command> -h` للاطلاع على التوثيق الكامل للخيارات، أو راجع الأدلة التفصيلية في [`docs/cli-cookbook.md`](docs/cli-cookbook.md) و[`docs/local-ui.md`](docs/local-ui.md) و[`docs/node-setup.md`](docs/node-setup.md) و[`SECURITY.md`](SECURITY.md) و[openface.co/#guides](https://openface.co/#guides).
+نفّذ `openface <command> -h` للاطلاع على التوثيق الكامل للخيارات، أو راجع الأدلة التفصيلية في [`docs/cli-cookbook.md`](../cli-cookbook.md) و[`docs/local-ui.md`](../local-ui.md) و[`docs/node-setup.md`](../node-setup.md) و[`SECURITY.md`](../../SECURITY.md) و[openface.co/#guides](https://openface.co/#guides).
 
 | الأمر | الغرض |
 | :--- | :--- |
@@ -427,4 +427,4 @@ make build
 
 الذكاء الاصطناعي مفتوح المصدر منفعة عامة مشتركة. نرحّب بجميع المساهمات — شغّل عقدة نشر، أو شارك الأوزان الموجودة على قرصك عبر النشر المتقاطع، أو أنشئ مرآة للقطة الفهرس، أو اشهد على بصمات النماذج، أو افتح طلب سحب (pull request) على [GitHub](https://github.com/openface-ai/openface).
 
-منشور بموجب [رخصة MIT](LICENSE).
+منشور بموجب [رخصة MIT](../../LICENSE).

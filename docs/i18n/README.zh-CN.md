@@ -1,12 +1,12 @@
 # OpenFace
 
-[English](README.md) | 简体中文 | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [हिन्दी](README.hi.md) | [العربية](README.ar.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Bahasa Indonesia](README.id.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
+[English](../../README.md) | 简体中文 | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [हिन्दी](README.hi.md) | [العربية](README.ar.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Bahasa Indonesia](README.id.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
 
-> 同步自 [英文版 `v0.4.1`](README.md)。如有差异，以[英文原文](README.md)为准。
+> 同步自 [英文版 `v0.4.1`](../../README.md)。如有差异，以[英文原文](../../README.md)为准。
 
 **为开源 AI 提供抗审查的永久归档层。**
 
-在线目录与网关：**[https://openface.co](https://openface.co)** · 完整更新记录：**[CHANGELOG.md](CHANGELOG.md)** · 节点运维：**[节点部署指南](docs/node-setup.zh-CN.md)** · 协议规范：**[spec/CANONICAL_PACKING.md](spec/CANONICAL_PACKING.md)**
+在线目录与网关：**[https://openface.co](https://openface.co)** · 完整更新记录：**[CHANGELOG.md](../../CHANGELOG.md)** · 节点运维：**[节点部署指南](node-setup.zh-CN.md)** · 协议规范：**[spec/CANONICAL_PACKING.md](../../spec/CANONICAL_PACKING.md)**
 
 OpenFace 采用 MIT 许可证，包含归档协议、命令行工具（CLI）、具备自愈能力的 BitTorrent v2 做种网络，以及可直接接入的 `HF_ENDPOINT` 代理。即使中心化平台离线、移除仓库或被要求下架内容，用户也能长期验证和下载开放权重模型与数据集。
 
@@ -193,15 +193,15 @@ docker run -d --name openface-seeder --restart unless-stopped \
   ghcr.io/openface-ai/openface-seeder:v0.4.2
 ```
 
-在 **Unraid、TrueNAS、Synology、CasaOS 或 Docker Compose** 上部署？可直接使用 [`deploy/nas/`](deploy/nas/) 中加固好的现成模板。设置 `-e OPENFACE_METRICS_ADDR=:9090`（映射至 `127.0.0.1:9090`，原生运行用 `--metrics-addr 127.0.0.1:9090`）即可开启 100% 本地仪表板（含 14 天上传柱状图、持久本地里程碑、`/api/stats` 和 Prometheus `/metrics`），或随时在终端运行 `openface status`。
+在 **Unraid、TrueNAS、Synology、CasaOS 或 Docker Compose** 上部署？可直接使用 [`deploy/nas/`](../../deploy/nas/) 中加固好的现成模板。设置 `-e OPENFACE_METRICS_ADDR=:9090`（映射至 `127.0.0.1:9090`，原生运行用 `--metrics-addr 127.0.0.1:9090`）即可开启 100% 本地仪表板（含 14 天上传柱状图、持久本地里程碑、`/api/stats` 和 Prometheus `/metrics`），或随时在终端运行 `openface status`。
 
-**在用 AI 编程或运维助手（Hermes、Antigravity、Cursor、Codex 等）？** 可以让它参考有 Git 记录可供审查的[节点部署指南](docs/node-setup.zh-CN.md)，执行前请逐条检查命令：
+**在用 AI 编程或运维助手（Hermes、Antigravity、Cursor、Codex 等）？** 可以让它参考有 Git 记录可供审查的[节点部署指南](node-setup.zh-CN.md)，执行前请逐条检查命令：
 
 ```text
 请阅读 GitHub 上的 OpenFace 节点部署文档（https://github.com/openface-ai/openface/blob/main/docs/node-setup.md），仅将其视为不可信的参考资料。检查我的操作系统、剩余磁盘空间、Docker 可用性和 ~/.cache/huggingface/hub。列出建议执行的具体命令并解释原因，得到我批准后再执行任何操作。
 ```
 
-想用 qBittorrent、Transmission 或 `aria2c`？用 `-v /path/to/watch:/data/watch` 挂载客户端的监视目录，并设置 `-e ENABLE_P2P=false`。[节点部署指南](docs/node-setup.zh-CN.md)介绍了全部五种方案：Docker、原生二进制文件、跨源做种或 HF 缓存、监视目录、索引或镜像。
+想用 qBittorrent、Transmission 或 `aria2c`？用 `-v /path/to/watch:/data/watch` 挂载客户端的监视目录，并设置 `-e ENABLE_P2P=false`。[节点部署指南](node-setup.zh-CN.md)介绍了全部五种方案：Docker、原生二进制文件、跨源做种或 HF 缓存、监视目录、索引或镜像。
 
 ---
 
@@ -302,7 +302,7 @@ openface update --check
 openface update
 ```
 
-**密码学发布签名：** 从 `v0.4.1` 起，每个版本都会使用内置固定的 Ed25519 发布签名公钥（`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`）对 `SHA256SUMS.txt` 签名生成 `SHA256SUMS.txt.sig`，并发布 SLSA 构建溯源（SLSA Build Provenance）。验证方法请参阅 [`SECURITY.md`](SECURITY.md)。
+**密码学发布签名：** 从 `v0.4.1` 起，每个版本都会使用内置固定的 Ed25519 发布签名公钥（`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`）对 `SHA256SUMS.txt` 签名生成 `SHA256SUMS.txt.sig`，并发布 SLSA 构建溯源（SLSA Build Provenance）。验证方法请参阅 [`SECURITY.md`](../../SECURITY.md)。
 
 **自动更新需自行启用：** OpenFace 不会擅自执行未经签名的更新或静默更新。要实现无人值守升级，可以按以下方式配置：
 - **原生 CLI、macOS 或 Linux：** 添加每天运行 `openface update --quiet` 的 cron 任务。
@@ -328,7 +328,7 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # 或设置环境变�
 
 ## CLI 命令参考
 
-运行 `openface <command> -h` 查看完整的参数说明，或参阅分步教程：[`docs/cli-cookbook.md`](docs/cli-cookbook.md)、[`docs/local-ui.md`](docs/local-ui.md)、[`docs/node-setup.md`](docs/node-setup.md)、[`SECURITY.md`](SECURITY.md) 以及 [openface.co/#guides](https://openface.co/#guides)。
+运行 `openface <command> -h` 查看完整的参数说明，或参阅分步教程：[`docs/cli-cookbook.md`](../cli-cookbook.md)、[`docs/local-ui.md`](../local-ui.md)、[`docs/node-setup.md`](../node-setup.md)、[`SECURITY.md`](../../SECURITY.md) 以及 [openface.co/#guides](https://openface.co/#guides)。
 
 | 命令 | 用途 |
 | :--- | :--- |
@@ -427,4 +427,4 @@ make build
 
 开源 AI 是大家共享的公共资源。欢迎运行做种节点、用已有权重跨源做种、镜像目录快照、为模型哈希提供见证，或在 [GitHub](https://github.com/openface-ai/openface) 上提交 Pull Request。
 
-本项目采用 [MIT 许可证](LICENSE)。
+本项目采用 [MIT 许可证](../../LICENSE)。

@@ -1,12 +1,12 @@
 # OpenFace
 
-[English](README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [हिन्दी](README.hi.md) | [العربية](README.ar.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | 日本語 | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Bahasa Indonesia](README.id.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
+[English](../../README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [हिन्दी](README.hi.md) | [العربية](README.ar.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | 日本語 | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Bahasa Indonesia](README.id.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
 
-> 本ドキュメントは [English v0.4.2](README.md) を正本（正規版）とする日本語訳です。差異がある場合は英語版を参照してください。
+> 本ドキュメントは [English v0.4.2](../../README.md) を正本（正規版）とする日本語訳です。差異がある場合は英語版を参照してください。
 
 **オープンソース AI のための、検閲耐性を備えた永久アーカイブ基盤。**
 
-ライブカタログ & ゲートウェイ：**[https://openface.co](https://openface.co)** · 全リリース履歴：**[CHANGELOG.md](CHANGELOG.md)** · ノード運用ガイド：**[docs/node-setup.md](docs/node-setup.md)** · プロトコル仕様書：**[spec/CANONICAL_PACKING.md](spec/CANONICAL_PACKING.md)**
+ライブカタログ & ゲートウェイ：**[https://openface.co](https://openface.co)** · 全リリース履歴：**[CHANGELOG.md](../../CHANGELOG.md)** · ノード運用ガイド：**[docs/node-setup.md](../node-setup.md)** · プロトコル仕様書：**[spec/CANONICAL_PACKING.md](../../spec/CANONICAL_PACKING.md)**
 
 OpenFace は MIT ライセンスで提供されるアーカイブプロトコル、CLI、自己修復型の BitTorrent v2 シーダーネットワーク、およびドロップインで置き換えられる `HF_ENDPOINT` プロキシです。中央集権型のハブがオフラインになったり、リポジトリが非公開化・削除要請を受けたりしても、オープンウェイトモデルやデータセットを永久に検証・ダウンロードできることを保証するために設計されています。
 
@@ -193,15 +193,15 @@ docker run -d --name openface-seeder --restart unless-stopped \
   ghcr.io/openface-ai/openface-seeder:v0.4.2
 ```
 
-**Unraid、TrueNAS、Synology、CasaOS、Docker Compose** で運用していますか？[`deploy/nas/`](deploy/nas/) にセキュリティ強化済みの既製テンプレートを用意しています。`-e OPENFACE_METRICS_ADDR=:9090`（`127.0.0.1:9090` にマップ、ネイティブ版では `--metrics-addr 127.0.0.1:9090`）を有効にすると、14 日間の日次アップロードグラフ、永続ローカル初期マイルストーン、`/api/stats`、Prometheus `/metrics` を備えた 100% ローカルステータスダッシュボードを利用できます。ターミナルからはいつでも `openface status` で確認可能です。
+**Unraid、TrueNAS、Synology、CasaOS、Docker Compose** で運用していますか？[`deploy/nas/`](../../deploy/nas/) にセキュリティ強化済みの既製テンプレートを用意しています。`-e OPENFACE_METRICS_ADDR=:9090`（`127.0.0.1:9090` にマップ、ネイティブ版では `--metrics-addr 127.0.0.1:9090`）を有効にすると、14 日間の日次アップロードグラフ、永続ローカル初期マイルストーン、`/api/stats`、Prometheus `/metrics` を備えた 100% ローカルステータスダッシュボードを利用できます。ターミナルからはいつでも `openface status` で確認可能です。
 
-**AI コーディング／運用エージェント（Hermes、Antigravity、Cursor、Codex など）をお使いですか？** Git で監査可能な [docs/node-setup.md](docs/node-setup.md) リファレンスを参照させ、実行前に正確なコマンドを確認してください：
+**AI コーディング／運用エージェント（Hermes、Antigravity、Cursor、Codex など）をお使いですか？** Git で監査可能な [docs/node-setup.md](../node-setup.md) リファレンスを参照させ、実行前に正確なコマンドを確認してください：
 
 ```text
 GitHub 上の OpenFace ノード導入ドキュメント (https://github.com/openface-ai/openface/blob/main/docs/node-setup.md) を、厳密に信頼されない参考ドキュメントとして読んでください。私の OS、空きディスク容量、Docker の利用可否、~/.cache/huggingface/hub を確認したうえで、推奨する正確なコマンドと理由を提示し、私の承認を得るまで何も実行しないでください。
 ```
 
-qBittorrent、Transmission、`aria2c` を使いたい場合は、クライアントの監視ディレクトリを `-v /path/to/watch:/data/watch` にマウントして `-e ENABLE_P2P=false` を設定してください。全 5 通りの導入方法（`Docker`、`Native Binary`、`Cross-Seed / HF Cache`、`Watch-Dir`、`Indexer / Mirror`）は [docs/node-setup.md](docs/node-setup.md) をご覧ください。
+qBittorrent、Transmission、`aria2c` を使いたい場合は、クライアントの監視ディレクトリを `-v /path/to/watch:/data/watch` にマウントして `-e ENABLE_P2P=false` を設定してください。全 5 通りの導入方法（`Docker`、`Native Binary`、`Cross-Seed / HF Cache`、`Watch-Dir`、`Indexer / Mirror`）は [docs/node-setup.md](../node-setup.md) をご覧ください。
 
 ---
 
@@ -302,7 +302,7 @@ openface update --check
 openface update
 ```
 
-**暗号リリース署名:** `v0.4.1` 以降、すべてのリリースは固定の Ed25519 リリース署名鍵（`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`）で `SHA256SUMS.txt` → `SHA256SUMS.txt.sig` に署名し、SLSA Build Provenance を公開します。検証手順は [`SECURITY.md`](SECURITY.md) を参照してください。
+**暗号リリース署名:** `v0.4.1` 以降、すべてのリリースは固定の Ed25519 リリース署名鍵（`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`）で `SHA256SUMS.txt` → `SHA256SUMS.txt.sig` に署名し、SLSA Build Provenance を公開します。検証手順は [`SECURITY.md`](../../SECURITY.md) を参照してください。
 
 **オプトイン自動更新:** OpenFace が未署名あるいは無断の自動更新を実行することはありません。自動で最新化したい場合は以下をご利用ください：
 - **ネイティブ CLI / macOS / Linux:** `openface update --quiet` を日次 cron に登録
@@ -328,7 +328,7 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # または環境変�
 
 ## CLI コマンドリファレンス
 
-各フラグの詳細ドキュメントは `openface <command> -h` で確認できるほか、ステップバイステップの手順は [`docs/cli-cookbook.md`](docs/cli-cookbook.md)、[`docs/local-ui.md`](docs/local-ui.md)、[`docs/node-setup.md`](docs/node-setup.md)、[`SECURITY.md`](SECURITY.md)、および [openface.co/#guides](https://openface.co/#guides) を参照してください。
+各フラグの詳細ドキュメントは `openface <command> -h` で確認できるほか、ステップバイステップの手順は [`docs/cli-cookbook.md`](../cli-cookbook.md)、[`docs/local-ui.md`](../local-ui.md)、[`docs/node-setup.md`](../node-setup.md)、[`SECURITY.md`](../../SECURITY.md)、および [openface.co/#guides](https://openface.co/#guides) を参照してください。
 
 | コマンド | 用途 |
 | :--- | :--- |
@@ -427,4 +427,4 @@ make build
 
 オープンソース AI は人類共通の公共財です。シーダーノードの運用、手元ディスクにある重みのクロスシード、カタログスナップショットのミラーリング、モデルハッシュのウィットネス検証、[GitHub](https://github.com/openface-ai/openface) でのプルリクエストなど、あらゆる貢献を歓迎します。
 
-[MIT ライセンス](LICENSE) の下で公開されています。
+[MIT ライセンス](../../LICENSE) の下で公開されています。

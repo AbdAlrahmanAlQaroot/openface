@@ -1,7 +1,7 @@
 // Run with: node scripts/check-i18n.js (zero dependencies or build step required).
 const assert = require("node:assert/strict");
-const { readFileSync } = require("node:fs");
-const { join } = require("node:path");
+const { existsSync, readdirSync, readFileSync } = require("node:fs");
+const { dirname, join, resolve } = require("node:path");
 const { runInNewContext } = require("node:vm");
 
 const read = (file) => readFileSync(join(__dirname, "../web", file), "utf8");
@@ -136,4 +136,40 @@ assert.equal(elements["#queue-count"].textContent, "1 job");
 assert.match(elements["#archive-queue-list"].innerHTML, /dataset @ main[\s\S]*indexing/);
 assert.equal(t("home.search"), "Search");
 
-console.log(`OK: verified ${locales.length} locales x ${keys.size} keys (${locales.map((l) => l.code).join(", ")})`);
+// Multilingual docs layout & relative link integrity checks
+const repoRoot = resolve(__dirname, "..");
+const strayRootReadmes = readdirSync(repoRoot).filter((name) => /^README\..+\.md$/.test(name));
+assert.deepEqual(strayRootReadmes, [], `Translated READMEs belong in docs/i18n/, not repo root: ${strayRootReadmes.join(", ")}`);
+
+for (const { code } of locales) {
+  if (code === "en") continue;
+  const translatedReadme = join(repoRoot, "docs", "i18n", `README.${code}.md`);
+  assert.ok(existsSync(translatedReadme), `Missing translated README: docs/i18n/README.${code}.md`);
+}
+
+const docFiles = [
+  join(repoRoot, "README.md"),
+  join(repoRoot, "CONTRIBUTING.md"),
+  join(repoRoot, "SECURITY.md"),
+  ...readdirSync(join(repoRoot, "docs"))
+    .filter((n) => n.endsWith(".md"))
+    .map((n) => join(repoRoot, "docs", n)),
+  ...readdirSync(join(repoRoot, "docs", "i18n"))
+    .filter((n) => n.endsWith(".md"))
+    .map((n) => join(repoRoot, "docs", "i18n", n)),
+];
+
+let checkedLinks = 0;
+for (const file of docFiles) {
+  const md = readFileSync(file, "utf8");
+  for (const [, rawTarget] of md.matchAll(/\]\(([^)\s]+)\)/g)) {
+    if (/^(?:https?:|mailto:|#)/.test(rawTarget)) continue;
+    const targetPath = rawTarget.split("#")[0];
+    if (!targetPath) continue;
+    const resolved = resolve(dirname(file), targetPath);
+    assert.ok(existsSync(resolved), `Broken relative link in ${file.slice(repoRoot.length + 1)}: ${rawTarget}`);
+    checkedLinks++;
+  }
+}
+
+console.log(`OK: verified ${locales.length} locales x ${keys.size} keys (${locales.map((l) => l.code).join(", ")}) + ${checkedLinks} doc links`);

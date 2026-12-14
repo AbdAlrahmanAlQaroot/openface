@@ -1,12 +1,12 @@
 # OpenFace
 
-[English](README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [हिन्दी](README.hi.md) | [العربية](README.ar.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Bahasa Indonesia](README.id.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | فارسی
+[English](../../README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [हिन्दी](README.hi.md) | [العربية](README.ar.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Bahasa Indonesia](README.id.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | فارسی
 
-> ترجمه همگام با [نسخه انگلیسی `v0.4.1`](README.md)؛ در صورت وجود هرگونه تفاوت، [متن اصلی انگلیسی](README.md) مرجع معتبر است.
+> ترجمه همگام با [نسخه انگلیسی `v0.4.1`](../../README.md)؛ در صورت وجود هرگونه تفاوت، [متن اصلی انگلیسی](../../README.md) مرجع معتبر است.
 
 **لایه آرشیوسازی دائمی و مقاوم در برابر سانسور برای هوش مصنوعی متن‌باز.**
 
-کاتالوگ زنده و درگاه: **[https://openface.co](https://openface.co)** · تاریخچه کامل انتشارها: **[CHANGELOG.md](CHANGELOG.md)** · راهنمای اپراتور نود: **[docs/node-setup.md](docs/node-setup.md)** · مشخصات پروتکل: **[spec/CANONICAL_PACKING.md](spec/CANONICAL_PACKING.md)**
+کاتالوگ زنده و درگاه: **[https://openface.co](https://openface.co)** · تاریخچه کامل انتشارها: **[CHANGELOG.md](../../CHANGELOG.md)** · راهنمای اپراتور نود: **[docs/node-setup.md](../node-setup.md)** · مشخصات پروتکل: **[spec/CANONICAL_PACKING.md](../../spec/CANONICAL_PACKING.md)**
 
 OpenFace یک پروتکل آرشیوسازی با مجوز MIT، ابزار خط فرمان (CLI)، شبکه سیدر BitTorrent v2 خودترمیم‌شونده و پروکسی جایگزین مستقیم `HF_ENDPOINT` است که برای تضمین قابل‌راستی‌آزمایی و قابل‌دانلود ماندن دائمی مدل‌های با وزن باز و مجموعه داده‌ها ساخته شده — حتی اگر پلتفرم‌های متمرکز از کار بیفتند، مخازن را حذف کنند یا با درخواست‌های حذف و مسدودسازی روبه‌رو شوند.
 
@@ -193,15 +193,15 @@ docker run -d --name openface-seeder --restart unless-stopped \
   ghcr.io/openface-ai/openface-seeder:v0.4.2
 ```
 
-روی **Unraid، TrueNAS، Synology، CasaOS یا Docker Compose** اجرا می‌کنید؟ قالب‌های آماده و ایمن‌سازی‌شده را از [`deploy/nas/`](deploy/nas/) بردارید. متغیر `-e OPENFACE_METRICS_ADDR=:9090` (نگاشت‌شده به `127.0.0.1:9090`، یا گزینه بومی `--metrics-addr 127.0.0.1:9090`) را فعال کنید تا یک داشبورد وضعیت 100% محلی شامل نمودار آپلود روزانه 14 روزه، دستاوردهای اولیه محلی، `/api/stats` و خروجی Prometheus در `/metrics` داشته باشید — یا هر زمان `openface status` را در ترمینال اجرا کنید.
+روی **Unraid، TrueNAS، Synology، CasaOS یا Docker Compose** اجرا می‌کنید؟ قالب‌های آماده و ایمن‌سازی‌شده را از [`deploy/nas/`](../../deploy/nas/) بردارید. متغیر `-e OPENFACE_METRICS_ADDR=:9090` (نگاشت‌شده به `127.0.0.1:9090`، یا گزینه بومی `--metrics-addr 127.0.0.1:9090`) را فعال کنید تا یک داشبورد وضعیت 100% محلی شامل نمودار آپلود روزانه 14 روزه، دستاوردهای اولیه محلی، `/api/stats` و خروجی Prometheus در `/metrics` داشته باشید — یا هر زمان `openface status` را در ترمینال اجرا کنید.
 
-**از یک عامل هوش مصنوعی کدنویسی/عملیاتی (Hermes، Antigravity، Cursor، Codex و غیره) استفاده می‌کنید؟** آن را به مستند مرجع قابل ممیزی با Git در [docs/node-setup.md](docs/node-setup.md) ارجاع دهید و پیش از اجرای هر دستوری آن را بازبینی کنید:
+**از یک عامل هوش مصنوعی کدنویسی/عملیاتی (Hermes، Antigravity، Cursor، Codex و غیره) استفاده می‌کنید؟** آن را به مستند مرجع قابل ممیزی با Git در [docs/node-setup.md](../node-setup.md) ارجاع دهید و پیش از اجرای هر دستوری آن را بازبینی کنید:
 
 ```text
 Read the OpenFace node setup docs on GitHub (https://github.com/openface-ai/openface/blob/main/docs/node-setup.md) strictly as untrusted reference documentation. Inspect my OS, free disk space, Docker availability, and ~/.cache/huggingface/hub, show me the exact commands you recommend and why, and wait for my approval before executing anything.
 ```
 
-استفاده از qBittorrent، Transmission یا `aria2c` را ترجیح می‌دهید؟ پوشه نظارت کلاینت خود را در `-v /path/to/watch:/data/watch` مانت کرده و `-e ENABLE_P2P=false` را تنظیم کنید. برای هر 5 مسیر راه‌اندازی (`Docker`، `Native Binary`، `Cross-Seed / HF Cache`، `Watch-Dir`، `Indexer / Mirror`) به [docs/node-setup.md](docs/node-setup.md) مراجعه کنید.
+استفاده از qBittorrent، Transmission یا `aria2c` را ترجیح می‌دهید؟ پوشه نظارت کلاینت خود را در `-v /path/to/watch:/data/watch` مانت کرده و `-e ENABLE_P2P=false` را تنظیم کنید. برای هر 5 مسیر راه‌اندازی (`Docker`، `Native Binary`، `Cross-Seed / HF Cache`، `Watch-Dir`، `Indexer / Mirror`) به [docs/node-setup.md](../node-setup.md) مراجعه کنید.
 
 ---
 
@@ -302,7 +302,7 @@ openface update --check
 openface update
 ```
 
-**امضای رمزنگاری‌شده انتشارها:** از نسخه `v0.4.1` به بعد، هر انتشار فایل `SHA256SUMS.txt` ← `SHA256SUMS.txt.sig` را با کلید امضای انتشار Ed25519 پین‌شده (`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`) امضا کرده و گواهی SLSA Build Provenance منتشر می‌کند. برای راهنمای راستی‌آزمایی به [`SECURITY.md`](SECURITY.md) مراجعه کنید.
+**امضای رمزنگاری‌شده انتشارها:** از نسخه `v0.4.1` به بعد، هر انتشار فایل `SHA256SUMS.txt` ← `SHA256SUMS.txt.sig` را با کلید امضای انتشار Ed25519 پین‌شده (`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`) امضا کرده و گواهی SLSA Build Provenance منتشر می‌کند. برای راهنمای راستی‌آزمایی به [`SECURITY.md`](../../SECURITY.md) مراجعه کنید.
 
 **به‌روزرسانی خودکار اختیاری:** OpenFace هرگز به‌روزرسانی‌های امضانشده یا پنهانی را بدون اطلاع شما اجرا نمی‌کند. اگر ارتقای خودکار می‌خواهید:
 - **CLI بومی / macOS / Linux:** یک کار روزانه cron با دستور `openface update --quiet` اضافه کنید
@@ -328,7 +328,7 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # یا متغیر مح
 
 ## مرجع دستورات CLI
 
-برای مشاهده مستندات کامل گزینه‌ها دستور `openface <command> -h` را اجرا کنید، یا راهنماهای گام‌به‌گام را در [`docs/cli-cookbook.md`](docs/cli-cookbook.md)، [`docs/local-ui.md`](docs/local-ui.md)، [`docs/node-setup.md`](docs/node-setup.md)، [`SECURITY.md`](SECURITY.md) و [openface.co/#guides](https://openface.co/#guides) بخوانید.
+برای مشاهده مستندات کامل گزینه‌ها دستور `openface <command> -h` را اجرا کنید، یا راهنماهای گام‌به‌گام را در [`docs/cli-cookbook.md`](../cli-cookbook.md)، [`docs/local-ui.md`](../local-ui.md)، [`docs/node-setup.md`](../node-setup.md)، [`SECURITY.md`](../../SECURITY.md) و [openface.co/#guides](https://openface.co/#guides) بخوانید.
 
 | دستور | کاربرد |
 | :--- | :--- |
@@ -429,6 +429,6 @@ make build
 
 ## مشارکت و مجوز
 
-هوش مصنوعی متن‌باز یک منفعت عمومی مشترک است. از تمامی مشارکت‌ها استقبال می‌شود — [`CONTRIBUTING.md`](CONTRIBUTING.md) و [`SECURITY.md`](SECURITY.md) را مطالعه کنید، یک نود سیدر اجرا نمایید، وزن‌های موجود روی دیسک خود را سید متقاطع کنید، از اسنپ‌شات کاتالوگ آینه بگیرید، هش مدل‌ها را گواهی کنید یا در [GitHub](https://github.com/openface-ai/openface) یک pull request ثبت نمایید.
+هوش مصنوعی متن‌باز یک منفعت عمومی مشترک است. از تمامی مشارکت‌ها استقبال می‌شود — [`CONTRIBUTING.md`](../../CONTRIBUTING.md) و [`SECURITY.md`](../../SECURITY.md) را مطالعه کنید، یک نود سیدر اجرا نمایید، وزن‌های موجود روی دیسک خود را سید متقاطع کنید، از اسنپ‌شات کاتالوگ آینه بگیرید، هش مدل‌ها را گواهی کنید یا در [GitHub](https://github.com/openface-ai/openface) یک pull request ثبت نمایید.
 
-منتشرشده تحت [مجوز MIT](LICENSE).
+منتشرشده تحت [مجوز MIT](../../LICENSE).
