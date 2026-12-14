@@ -4,10 +4,13 @@ services:
     image: ghcr.io/openface-ai/openface-seeder:latest
     container_name: openface-seeder
     restart: unless-stopped
+    read_only: true
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
     environment:
       OPENFACE_API: "https://openface.co"
       STORAGE_BUDGET: "500GB"

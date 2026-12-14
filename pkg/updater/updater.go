@@ -106,38 +106,126 @@ func Disabled() bool {
 	return v == "1" || v == "true" || v == "yes"
 }
 
-// NormalizeVersion strips a leading "v" and surrounding whitespace.
+// NormalizeVersion strips a leading "v" or "V" and surrounding whitespace.
 func NormalizeVersion(v string) string {
-	return strings.TrimPrefix(strings.TrimSpace(v), "v")
+	s := strings.TrimSpace(v)
+	if strings.HasPrefix(s, "v") || strings.HasPrefix(s, "V") {
+		s = s[1:]
+	}
+	return s
 }
 
-// CompareSemver returns -1 if a < b, 0 if a == b, or +1 if a > b.
+type parsedSemver struct {
+	core [3]int
+	pre  []string
+}
+
+// CompareSemver returns -1 if a < b, 0 if a == b, or +1 if a > b,
+// implementing SemVer 2.0.0 precedence (including pre-release identifier
+// ordering and ignoring +build metadata).
 func CompareSemver(a, b string) int {
 	pa := parseSemver(a)
 	pb := parseSemver(b)
 	for i := 0; i < 3; i++ {
-		if pa[i] < pb[i] {
+		if pa.core[i] < pb.core[i] {
 			return -1
 		}
-		if pa[i] > pb[i] {
+		if pa.core[i] > pb.core[i] {
 			return 1
 		}
+	}
+	if len(pa.pre) == 0 && len(pb.pre) == 0 {
+		return 0
+	}
+	if len(pa.pre) == 0 {
+		return 1
+	}
+	if len(pb.pre) == 0 {
+		return -1
+	}
+	for i := 0; i < len(pa.pre) && i < len(pb.pre); i++ {
+		ia, ib := pa.pre[i], pb.pre[i]
+		if ia == ib {
+			continue
+		}
+		numA := isASCIIAllDigits(ia)
+		numB := isASCIIAllDigits(ib)
+		switch {
+		case numA && numB:
+			if c := compareNumericIdent(ia, ib); c != 0 {
+				return c
+			}
+		case numA && !numB:
+			return -1
+		case !numA && numB:
+			return 1
+		default:
+			if ia < ib {
+				return -1
+			}
+			return 1
+		}
+	}
+	if len(pa.pre) < len(pb.pre) {
+		return -1
+	}
+	if len(pa.pre) > len(pb.pre) {
+		return 1
 	}
 	return 0
 }
 
-func parseSemver(raw string) [3]int {
+func parseSemver(raw string) parsedSemver {
 	s := NormalizeVersion(raw)
-	if idx := strings.IndexAny(s, "-+"); idx >= 0 {
+	// Per SemVer 2.0.0, build metadata (+...) does not affect precedence.
+	if idx := strings.IndexByte(s, '+'); idx >= 0 {
 		s = s[:idx]
 	}
+	var pre []string
+	if idx := strings.IndexByte(s, '-'); idx >= 0 {
+		preStr := s[idx+1:]
+		s = s[:idx]
+		if preStr != "" {
+			pre = strings.Split(preStr, ".")
+		}
+	}
 	parts := strings.Split(s, ".")
-	var out [3]int
+	var core [3]int
 	for i := 0; i < 3 && i < len(parts); i++ {
 		n, _ := strconv.Atoi(parts[i])
-		out[i] = n
+		core[i] = n
 	}
-	return out
+	return parsedSemver{core: core, pre: pre}
+}
+
+func isASCIIAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func compareNumericIdent(a, b string) int {
+	a = strings.TrimLeft(a, "0")
+	b = strings.TrimLeft(b, "0")
+	if len(a) < len(b) {
+		return -1
+	}
+	if len(a) > len(b) {
+		return 1
+	}
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
 }
 
 // IsSafeReleaseTag validates a tag like "v0.2.6" or "0.2.6-rc1" before interpolating into URLs.

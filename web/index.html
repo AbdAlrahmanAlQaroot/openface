@@ -28,7 +28,7 @@
   <meta name="twitter:image" content="https://openface.co/og-card.png?v=3" />
   <meta name="twitter:image:alt" content="OpenFace — The permanent archive for open-source AI." />
   <script src="/theme-init.js?v=41"></script>
-  <link rel="stylesheet" href="/styles.css?v=49" />
+  <link rel="stylesheet" href="/styles.css?v=51" />
 </head>
 <body>
   <!-- Clean Top Navigation -->
@@ -194,6 +194,9 @@
             </div>
           </div>
         </div>
+
+        <!-- Open Discovery Protocols & Verified Witnesses (populated by app.js) -->
+        <div class="shelf-section" id="home-protocols-section"></div>
       </div>
     </section>
 
@@ -545,6 +548,9 @@
             <div class="infra-list" id="fund-channels-list"></div>
           </div>
         </div>
+
+        <!-- Open Discovery Protocols & Verified Witnesses (populated by app.js) -->
+        <div id="node-protocols-section" style="margin-top:24px;"></div>
       </div>
     </section>
 
@@ -587,9 +593,24 @@
     <div class="modal-body" id="crypto-modal-body"></div>
   </div>
 
+  <!-- SHA-256-Verified In-Browser File Preview & .py Audit Modal -->
+  <div class="modal-backdrop hidden" id="preview-backdrop" aria-hidden="true"></div>
+  <div class="modal modal-preview hidden" id="preview-modal" role="dialog" aria-modal="true" aria-labelledby="preview-modal-title">
+    <div class="modal-head preview-modal-head">
+      <div class="preview-head-meta">
+        <strong id="preview-modal-title" class="mono-sm"></strong>
+        <span id="preview-modal-sub" class="mono-sm muted"></span>
+      </div>
+      <button type="button" class="icon-btn" id="preview-close-btn" data-i18n-aria-label="preview.close" aria-label="Close preview">×</button>
+    </div>
+    <div id="preview-switcher" class="preview-switcher hidden"></div>
+    <div id="preview-status-bar" class="preview-status-bar"></div>
+    <div id="preview-modal-body" class="preview-modal-body"></div>
+  </div>
+
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
-  <script src="/i18n.js?v=49"></script>
-  <script src="/guides.js?v=50"></script>
-  <script src="/app.js?v=50"></script>
+  <script src="/i18n.js?v=51"></script>
+  <script src="/guides.js?v=51"></script>
+  <script src="/app.js?v=51"></script>
 </body>
 </html>

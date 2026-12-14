@@ -2,12 +2,15 @@ package catalog
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/openface-ai/openface/pkg/manifest"
 	"github.com/openface-ai/openface/pkg/torrentpack"
@@ -155,9 +158,9 @@ func TestHeartbeatPeerIDBoundToOriginatingSource(t *testing.T) {
 
 	// Attacker from 198.51.100.99 tries to overwrite peer-alpha's SourceKey in heartbeats.
 	store.RecordHeartbeatV3("peer-alpha", "us", "198.51.100.99", []string{ih}, nil, nil)
-	store.mu.RLock()
+	store.hbMu.Lock()
 	rec := store.heartbeats[ih]["peer-alpha"]
-	store.mu.RUnlock()
+	store.hbMu.Unlock()
 	if rec.Region != "eu" {
 		t.Fatalf("SECURITY: foreign subnet overwrote active peer-alpha record (region=%q)", rec.Region)
 	}
@@ -247,5 +250,234 @@ func TestExportSnapshotJSONLCacheInvalidatesOnMutation(t *testing.T) {
 	d3, etag3, err := store.ExportSnapshotJSONLWithETag()
 	if err != nil || etag3 == etag1 || len(d3) <= len(d1) {
 		t.Fatalf("expected snapshot cache invalidation after upsert, got etag1=%q etag3=%q", etag1, etag3)
+	}
+}
+
+// M-10: Unauthenticated heartbeats must not bust the /api/v1/snapshot/catalog.jsonl cache
+// within snapHeartbeatCooldown, while authenticated content mutations (UpsertManifest, CoSignEntry)
+// still invalidate and rebuild immediately.
+func TestHeartbeatDoesNotBustSnapshotCacheWithinCooldown(t *testing.T) {
+	_, priv1, _ := manifest.GenerateKeypair()
+	pub2, priv2, _ := manifest.GenerateKeypair()
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Flush() }()
+
+	e1 := signedTestEntry(t, store, "Qwen/SnapHB", 'a', priv1)
+	verBefore := store.CatalogVersion()
+
+	d1, etag1, err := store.ExportSnapshotJSONLWithETag()
+	if err != nil || len(d1) == 0 || etag1 == "" {
+		t.Fatalf("initial snapshot export failed: len=%d etag=%q err=%v", len(d1), etag1, err)
+	}
+	store.snapMu.RLock()
+	builds1 := store.snapBuildCount
+	store.snapMu.RUnlock()
+	if builds1 != 1 {
+		t.Fatalf("expected 1 initial snapshot build, got %d", builds1)
+	}
+
+	// Send 10 distinct heartbeats and call ExportSnapshotJSONLWithETag() after each:
+	// MUST return the exact cached snapshot/ETag with ZERO rebuilds inside the cooldown window!
+	for i := 0; i < 10; i++ {
+		store.RecordHeartbeatV3(
+			fmt.Sprintf("peer-%d", i),
+			"eu",
+			fmt.Sprintf("198.51.%d.10", i+1),
+			[]string{e1.Manifest.InfoHashV2},
+			nil,
+			nil,
+		)
+		d, etag, err := store.ExportSnapshotJSONLWithETag()
+		if err != nil {
+			t.Fatalf("ExportSnapshotJSONLWithETag after heartbeat %d failed: %v", i, err)
+		}
+		if etag != etag1 || !bytes.Equal(d, d1) {
+			t.Fatalf("SECURITY (M-10): heartbeat %d busted snapshot cache inside cooldown window (etag=%q want %q)", i, etag, etag1)
+		}
+	}
+	store.snapMu.RLock()
+	buildsAfterHB := store.snapBuildCount
+	store.snapMu.RUnlock()
+	if buildsAfterHB != 1 {
+		t.Fatalf("SECURITY (M-10): expected 0 snapshot rebuilds during 10 heartbeats, got %d total builds", buildsAfterHB)
+	}
+	if store.CatalogVersion() != verBefore {
+		t.Fatalf("SECURITY (M-10): heartbeats bumped content snapVersion (%d -> %d)", verBefore, store.CatalogVersion())
+	}
+
+	// Authenticated content mutation #1: CoSignEntry MUST invalidate and rebuild immediately.
+	mCopy := e1.Manifest
+	mCopy.Attestations = nil
+	if err := mCopy.Sign("witness-2", priv2); err != nil {
+		t.Fatalf("sign witness-2: %v", err)
+	}
+	allowed := map[string]bool{hex.EncodeToString(pub2): true}
+	if _, added, err := store.CoSignEntry("model", "Qwen/SnapHB", "", e1.Manifest.InfoHashV2, mCopy.Attestations[0], allowed); err != nil || !added {
+		t.Fatalf("CoSignEntry failed: added=%v err=%v", added, err)
+	}
+	dAfterCosign, etagAfterCosign, err := store.ExportSnapshotJSONLWithETag()
+	if err != nil || etagAfterCosign == etag1 || bytes.Equal(dAfterCosign, d1) {
+		t.Fatalf("CoSignEntry must immediately invalidate snapshot cache: etag1=%q etagAfterCosign=%q err=%v", etag1, etagAfterCosign, err)
+	}
+	store.snapMu.RLock()
+	buildsAfterCosign := store.snapBuildCount
+	store.snapMu.RUnlock()
+	if buildsAfterCosign != 2 {
+		t.Fatalf("expected 2 builds after CoSignEntry, got %d", buildsAfterCosign)
+	}
+
+	// Authenticated content mutation #2: UpsertManifest MUST invalidate and rebuild immediately.
+	signedTestEntry(t, store, "Qwen/SnapHB2", 'b', priv1)
+	dAfterUpsert, etagAfterUpsert, err := store.ExportSnapshotJSONLWithETag()
+	if err != nil || etagAfterUpsert == etagAfterCosign || len(dAfterUpsert) <= len(dAfterCosign) {
+		t.Fatalf("UpsertManifest must immediately invalidate snapshot cache: etagBefore=%q etagAfter=%q", etagAfterCosign, etagAfterUpsert)
+	}
+
+	// After cooldown elapses, a heartbeat change DOES trigger a single rebuild.
+	store.mu.Lock()
+	store.snapHeartbeatCooldown = 15 * time.Millisecond
+	store.mu.Unlock()
+	store.RecordHeartbeatV3("peer-cooldown", "us", "203.0.113.50", []string{e1.Manifest.InfoHashV2}, nil, nil)
+	time.Sleep(25 * time.Millisecond)
+	dAfterCooldown, etagAfterCooldown, err := store.ExportSnapshotJSONLWithETag()
+	if err != nil || etagAfterCooldown == etagAfterUpsert || bytes.Equal(dAfterCooldown, dAfterUpsert) {
+		t.Fatalf("expected heartbeat telemetry refresh after cooldown elapsed: etagBefore=%q etagAfter=%q err=%v", etagAfterUpsert, etagAfterCooldown, err)
+	}
+}
+
+// M-9: Steady-state heartbeat processing must not block SearchPaginated readers on s.mu.Lock(),
+// and concurrent SearchPaginated + RecordHeartbeatV3 + Stats + Flush + ExportSnapshot must be race-free.
+func TestHeartbeatDoesNotBlockSearchReadersAndIsRaceFree(t *testing.T) {
+	_, priv, _ := manifest.GenerateKeypair()
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.sliceTargetBytes = 8
+	defer func() { _ = store.Flush() }()
+
+	entries := make([]*Entry, 0, 4)
+	for i := 0; i < 4; i++ {
+		repoID := fmt.Sprintf("Qwen/Concurrent-%d", i)
+		pack, err := torrentpack.PackStream([]torrentpack.FileSpec{
+			{RelPath: "a.safetensors", Size: 8, Open: func() (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte{byte('a' + i)}, 8))), nil
+			}},
+			{RelPath: "b.safetensors", Size: 8, Open: func() (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte{byte('A' + i)}, 8))), nil
+			}},
+		}, torrentpack.PackOptions{Name: fmt.Sprintf("Qwen--Concurrent-%d@rev1", i)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := manifest.Manifest{
+			SchemaVersion:  manifest.SchemaVersion,
+			RepoID:         repoID,
+			RepoType:       "model",
+			Revision:       "rev1",
+			TotalSizeBytes: pack.TotalBytes,
+			PieceLength:    pack.PieceLength,
+			InfoHashV1:     pack.InfoHashV1,
+			InfoHashV2:     pack.InfoHashV2,
+			MagnetURI:      pack.MagnetURI,
+			Files: []manifest.FileEntry{
+				{Path: "a.safetensors", SizeBytes: 8},
+				{Path: "b.safetensors", SizeBytes: 8},
+			},
+		}
+		if err := m.Sign("witness-1", priv); err != nil {
+			t.Fatal(err)
+		}
+		e, err := store.UpsertManifest(m, pack.TorrentBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries = append(entries, e)
+	}
+
+	// 1. Direct lock-independence proof: prime a steady-state peer (arming dirty=true), then hold
+	//    s.mu.RLock() (simulating a long SearchPaginated read) and verify a steady-state
+	//    RecordHeartbeatV3 completes without ever blocking on s.mu.Lock()!
+	ih0 := entries[0].Manifest.InfoHashV2
+	if n := store.RecordHeartbeatV3("steady-peer", "eu", "198.51.100.1", []string{ih0}, nil, nil); n != 1 {
+		t.Fatalf("expected 1 updated archive on prime heartbeat, got %d", n)
+	}
+	store.mu.RLock()
+	doneCh := make(chan int, 1)
+	go func() {
+		doneCh <- store.RecordHeartbeatV3("steady-peer", "eu", "198.51.100.1", []string{ih0}, nil, nil)
+	}()
+	select {
+	case got := <-doneCh:
+		if got != 1 {
+			store.mu.RUnlock()
+			t.Fatalf("expected steady-state heartbeat updated=1, got %d", got)
+		}
+	case <-time.After(500 * time.Millisecond):
+		store.mu.RUnlock()
+		t.Fatal("M-9 REGRESSION: steady-state RecordHeartbeatV3 blocked while a reader held s.mu.RLock()")
+	}
+	store.mu.RUnlock()
+
+	// 2. High-concurrency stress test under -race: SearchPaginated + RecordHeartbeatV3 + Stats + Flush + Snapshot + TrackerScrape.
+	var wg sync.WaitGroup
+	for r := 0; r < 6; r++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 60; i++ {
+				page := store.SearchPaginated(QueryFilters{Query: "Concurrent", Tier: -1, Slim: true, Limit: 10})
+				if page.Total < 4 {
+					t.Errorf("reader %d saw truncated total %d", id, page.Total)
+					return
+				}
+				_ = store.Stats()
+				if i%10 == 0 {
+					_, _, _ = store.ExportSnapshotJSONLWithETag()
+				}
+			}
+		}(r)
+	}
+	for w := 0; w < 6; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 60; i++ {
+				ihFull := entries[i%len(entries)].Manifest.InfoHashV2
+				ihSync := entries[(i+1)%len(entries)].Manifest.InfoHashV2
+				ihSlice := entries[(i+2)%len(entries)].Manifest.InfoHashV2
+				peer := fmt.Sprintf("stress-peer-%d-%d", id, i%5)
+				ip := fmt.Sprintf("198.51.%d.%d", (id*10)+(i%5)+1, (i%200)+1)
+				store.RecordHeartbeatV3(
+					peer,
+					"eu",
+					ip,
+					[]string{ihFull},
+					[]SliceReport{{InfoHash: ihSlice, SliceIDs: []string{"s00"}}},
+					[]string{ihSync},
+				)
+			}
+		}(w)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 12; i++ {
+			_ = store.UpdateTrackerScrapeBatch(map[string]TrackerCounts{
+				entries[i%len(entries)].Manifest.InfoHashV1: {Seeders: (i % 5) + 1, Leechers: i % 3},
+			})
+			_ = store.Flush()
+		}
+	}()
+	wg.Wait()
+	if err := store.Flush(); err != nil {
+		t.Fatalf("final Flush failed: %v", err)
+	}
+	st := store.Stats()
+	if st.ActiveSeedNodes == 0 {
+		t.Fatalf("expected active seed nodes > 0 after concurrent heartbeat stress, got %+v", st)
 	}
 }

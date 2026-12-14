@@ -33,24 +33,34 @@ import (
 
 	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/dhtkeep"
+	"github.com/openface-ai/openface/pkg/fastfetch"
 	"github.com/openface-ai/openface/pkg/manifest"
 	"github.com/openface-ai/openface/pkg/mirror"
+	"github.com/openface-ai/openface/pkg/syndicate"
 	"github.com/openface-ai/openface/pkg/torrentpack"
 	"github.com/openface-ai/openface/pkg/tracker"
 )
 
-var version = "0.4.2"
+var version = "0.4.3"
+
+const defaultTrustedProxyCIDRs = "127.0.0.0/8,::1/128"
 
 type apiConfig struct {
-	trustedWitnesses  map[string]bool
-	cosignWitnesses   map[string]bool
-	publishToken      string
-	adminToken        string
-	readOnly          bool
-	trustProxy        bool
-	trustedProxyCIDRs []*net.IPNet
-	trustCloudflare   bool
-	upstreamHF        string
+	dataDir            string
+	trustedWitnesses   map[string]bool
+	cosignWitnesses    map[string]bool
+	publishToken       string
+	adminToken         string
+	readOnly           bool
+	trustProxy         bool
+	trustedProxyCIDRs  []*net.IPNet
+	trustCloudflare    bool
+	upstreamHF         string
+	previewOfflineOnly bool
+	previewHTTPClient  *http.Client // optional override for unit tests; nil uses fastfetch.NewSafeTransport + SafeCheckRedirect
+	nostrPubKey        string
+	nostrRelays        []string
+	nostrStore         *nostrEventStore
 }
 
 func main() {
@@ -70,8 +80,12 @@ func main() {
 	readOnly := flag.Bool("read-only", envOr("OPENFACE_READ_ONLY", "false") == "true", "Disable write endpoints (auto-enabled when --upstream-mirror is set)")
 	insecureDev := flag.Bool("insecure-dev-mode", envOr("OPENFACE_INSECURE_DEV_MODE", "false") == "true", "Allow unauthenticated publish/worker endpoints for local development only")
 	trustProxy := flag.Bool("trust-proxy", envOr("OPENFACE_TRUST_PROXY", "false") == "true", "Trust reverse-proxy forwarded IP headers from Caddy/nginx (enable behind reverse proxy)")
-	trustedProxyCSV := flag.String("trusted-proxy-cidrs", envOr("OPENFACE_TRUSTED_PROXY_CIDRS", "127.0.0.0/8,::1/128,172.16.0.0/12"), "Comma-separated CIDRs permitted to supply X-Real-IP/X-Forwarded-For when --trust-proxy is enabled")
+	trustedProxyCSV := flag.String("trusted-proxy-cidrs", envOr("OPENFACE_TRUSTED_PROXY_CIDRS", defaultTrustedProxyCIDRs), "Comma-separated CIDRs permitted to supply X-Real-IP/X-Forwarded-For when --trust-proxy is enabled (defaults to loopback only)")
 	trustCloudflare := flag.Bool("trust-cloudflare", envOr("OPENFACE_TRUST_CLOUDFLARE", "false") == "true", "Trust CF-Connecting-IP header (enable ONLY when behind Cloudflare orange-cloud proxy)")
+	previewOfflineOnly := flag.Bool("preview-offline-only", envOr("OPENFACE_PREVIEW_OFFLINE_ONLY", "false") == "true", "Disable outbound upstream fetches for /api/v1/preview (serve local cache only; auto-enabled on .onion requests)")
+	nostrPubKeyRaw := flag.String("nostr-pubkey", envOr("OPENFACE_NOSTR_PUBKEY", ""), "Hex 64-char x-only Nostr public key (or npub1...) for NIP-05 /.well-known/nostr.json and event allowlisting")
+	nostrRepublish := flag.Bool("nostr-republish", envOr("OPENFACE_NOSTR_REPUBLISH", "false") == "true", "Periodically republish verified pre-signed NIP-35 events to --nostr-relays (keyless; opt-in so Tor .onion mirrors never touch clearnet)")
+	nostrRelaysCSV := flag.String("nostr-relays", envOr("OPENFACE_NOSTR_RELAYS", ""), "Comma-separated wss:// Nostr relay URLs for NIP-05 advertisement and optional keyless republishing")
 	flag.Parse()
 
 	store, err := catalog.NewStore(*dataDir)
@@ -115,16 +129,43 @@ func main() {
 		proxyCIDRs = parseCIDRs(strings.Split(*trustedProxyCSV, ","))
 	}
 
+	var parsedNostrPubKey string
+	if strings.TrimSpace(*nostrPubKeyRaw) != "" {
+		pk, err := syndicate.ParsePublicKey(*nostrPubKeyRaw)
+		if err != nil {
+			log.Fatalf("invalid --nostr-pubkey configuration: %v", err)
+		}
+		parsedNostrPubKey = pk
+	}
+	parsedNostrRelays, relayErr := parseNostrRelaysCSV(*nostrRelaysCSV, false)
+	if relayErr != nil {
+		log.Fatalf("invalid --nostr-relays configuration: %v", relayErr)
+	}
+
+	nostrWitnesses := parsedWitnesses
+	if isMirror && len(nostrWitnesses) == 0 && !*insecureDev {
+		nostrWitnesses, _ = manifest.ResolveTrustedWitnessKeys(*upstreamMirror, "")
+	}
+	nostrStore, nostrErr := newNostrEventStore(*dataDir, parsedNostrPubKey, nostrWitnesses)
+	if nostrErr != nil {
+		log.Fatalf("failed to open Nostr event store: %v", nostrErr)
+	}
+
 	cfg := apiConfig{
-		trustedWitnesses:  parsedWitnesses,
-		cosignWitnesses:   parsedCosignWitnesses,
-		publishToken:      strings.TrimSpace(*publishToken),
-		adminToken:        strings.TrimSpace(*adminToken),
-		readOnly:          effectiveReadOnly,
-		trustProxy:        *trustProxy,
-		trustedProxyCIDRs: proxyCIDRs,
-		trustCloudflare:   *trustCloudflare,
-		upstreamHF:        "https://huggingface.co",
+		dataDir:            *dataDir,
+		trustedWitnesses:   parsedWitnesses,
+		cosignWitnesses:    parsedCosignWitnesses,
+		publishToken:       strings.TrimSpace(*publishToken),
+		adminToken:         strings.TrimSpace(*adminToken),
+		readOnly:           effectiveReadOnly,
+		trustProxy:         *trustProxy,
+		trustedProxyCIDRs:  proxyCIDRs,
+		trustCloudflare:    *trustCloudflare,
+		upstreamHF:         "https://huggingface.co",
+		previewOfflineOnly: *previewOfflineOnly,
+		nostrPubKey:        parsedNostrPubKey,
+		nostrRelays:        parsedNostrRelays,
+		nostrStore:         nostrStore,
 	}
 	if len(cfg.trustedWitnesses) > 0 || cfg.publishToken != "" || cfg.readOnly {
 		log.Printf("[openface-api] publish protection ACTIVE (trusted_witnesses=%d token_set=%v admin_split=%v read_only=%v)",
@@ -151,7 +192,7 @@ func main() {
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
-			runMirrorSyncLoop(ctx, store, strings.TrimRight(*upstreamMirror, "/"), mirrorWitnesses, enforceMirrorWitness)
+			runMirrorSyncLoop(ctx, store, nostrStore, strings.TrimRight(*upstreamMirror, "/"), mirrorWitnesses, enforceMirrorWitness)
 		}()
 	}
 	if *scrapeTrackers {
@@ -166,6 +207,13 @@ func main() {
 		go func() {
 			defer bgWG.Done()
 			runDHTRepublishLoop(ctx, store)
+		}()
+	}
+	if *nostrRepublish && len(parsedNostrRelays) > 0 {
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			runNostrRepublishLoop(ctx, nostrStore, *dataDir, strings.TrimRight(*upstreamMirror, "/"), parsedNostrRelays, syndicate.RelayClientOptions{})
 		}()
 	}
 	if *upstreamCanary {
@@ -389,13 +437,20 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 					limit = v
 				}
 			}
+			const maxQueryPagination = 1_000_000
 			offset := 0
 			if osStr := q.Get("offset"); osStr != "" {
 				if v, err := strconv.Atoi(osStr); err == nil && v >= 0 {
+					if v > maxQueryPagination {
+						v = maxQueryPagination
+					}
 					offset = v
 				}
 			} else if ps := q.Get("page"); ps != "" {
 				if v, err := strconv.Atoi(ps); err == nil && v >= 1 {
+					if v > maxQueryPagination {
+						v = maxQueryPagination
+					}
 					offset = (v - 1) * limit
 				}
 			}
@@ -586,6 +641,43 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 		repoType, repoID := parts[0], parts[1]
 		subset := strings.TrimSpace(r.URL.Query().Get("subset"))
 
+		// Direct per-repo torrent download alias used by RSS/Torznab <enclosure> URLs:
+		//   GET /api/v1/repos/{model|dataset}/{org}/{repo}/torrent[?subset=...]
+		if strings.HasSuffix(repoID, "/torrent") && strings.Count(strings.TrimSuffix(repoID, "/torrent"), "/") == 1 &&
+			(r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			if !torrentLimiter.allow(clientIP(r, cfg)) {
+				writeError(w, http.StatusTooManyRequests, "torrent download rate limit exceeded")
+				return
+			}
+			actualRepoID := strings.TrimSuffix(repoID, "/torrent")
+			entry, ok := store.GetSubset(repoType, actualRepoID, subset)
+			if !ok || !entry.HasTorrentBlob {
+				writeError(w, http.StatusNotFound, "verified torrent not found for this repository")
+				return
+			}
+			hash := strings.ToLower(strings.TrimSpace(entry.Manifest.InfoHashV2))
+			data, err := store.ReadTorrentBytes(hash)
+			if err != nil {
+				writeError(w, http.StatusNotFound, "torrent blob not yet uploaded for this infohash")
+				return
+			}
+			etag := fmt.Sprintf(`"%s"`, hash)
+			w.Header().Set("Content-Type", "application/x-bittorrent")
+			w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.torrent"`, hash))
+			w.Header().Set("Cache-Control", "public, max-age=86400")
+			w.Header().Set("ETag", etag)
+			if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" && etagMatches(inm, etag) {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(data)
+			}
+			return
+		}
+
 		switch r.Method {
 		case http.MethodGet:
 			if !repoDetailLimiter.allow(clientIP(r, cfg)) {
@@ -674,6 +766,10 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 	})
 
 	mux.HandleFunc("/api/v1/torrents/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
 		if !torrentLimiter.allow(clientIP(r, cfg)) {
 			writeError(w, http.StatusTooManyRequests, "torrent download rate limit exceeded")
 			return
@@ -689,10 +785,16 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 			writeError(w, http.StatusNotFound, "torrent blob not yet uploaded for this infohash")
 			return
 		}
+		etag := fmt.Sprintf(`"%s"`, hash)
 		w.Header().Set("Content-Type", "application/x-bittorrent")
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.torrent"`, hash))
 		w.Header().Set("Cache-Control", "public, max-age=86400, immutable")
-		w.Header().Set("ETag", fmt.Sprintf(`"%s"`, hash))
+		w.Header().Set("ETag", etag)
+		if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" && etagMatches(inm, etag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 		w.WriteHeader(http.StatusOK)
 		if r.Method != http.MethodHead {
 			_, _ = w.Write(data)
@@ -846,8 +948,10 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 				writeError(w, http.StatusForbidden, err.Error())
 			case errors.Is(err, catalog.ErrArchiveJobNotIndexing):
 				writeError(w, http.StatusConflict, err.Error())
-			default:
+			case errors.Is(err, catalog.ErrArchiveJobNotFound):
 				writeError(w, http.StatusNotFound, err.Error())
+			default:
+				writeError(w, http.StatusInternalServerError, err.Error())
 			}
 			return
 		}
@@ -933,6 +1037,19 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(data)
 	})
+
+	previewSvc := newPreviewService(store, cfg)
+	mux.Handle("/api/v1/preview/", previewSvc)
+
+	feedSvc := newFeedService(store, cfg)
+	mux.HandleFunc("/api/v1/rss", feedSvc.handleRSS)
+	mux.HandleFunc("/api/v1/feed.xml", feedSvc.handleRSS)
+	mux.HandleFunc("/feed.xml", feedSvc.handleRSS)
+	mux.HandleFunc("/api/v1/torznab", feedSvc.handleTorznab)
+
+	nostrSvc := newNostrService(cfg, pubLimiter)
+	mux.HandleFunc("/.well-known/nostr.json", nostrSvc.handleWellKnownNostr)
+	mux.HandleFunc("/api/v1/nostr/events", nostrSvc.handleEvents)
 
 	if webDir != "" {
 		if fi, err := os.Stat(webDir); err == nil && fi.IsDir() {
@@ -1560,7 +1677,7 @@ func syncMirrorOnceVerified(ctx context.Context, client *http.Client, store *cat
 	return imported, mirroredTorrents, nil
 }
 
-func runMirrorSyncLoop(ctx context.Context, store *catalog.Store, upstream string, trustedWitnesses map[string]bool, enforceWitness bool) {
+func runMirrorSyncLoop(ctx context.Context, store *catalog.Store, nostrStore *nostrEventStore, upstream string, trustedWitnesses map[string]bool, enforceWitness bool) {
 	client := &http.Client{
 		Timeout: 60 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -1574,12 +1691,8 @@ func runMirrorSyncLoop(ctx context.Context, store *catalog.Store, upstream strin
 			if h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") {
 				return fmt.Errorf("refusing redirect to local host %q", h)
 			}
-			if ip := net.ParseIP(h); ip != nil {
-				ip4 := ip.To4()
-				isCGNAT := ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127
-				if ip.IsLoopback() || ip.IsPrivate() || isCGNAT || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
-					return fmt.Errorf("refusing redirect to private IP %q", h)
-				}
+			if ip := net.ParseIP(h); ip != nil && fastfetch.IsBlockedIP(ip, false) {
+				return fmt.Errorf("refusing redirect to private/reserved IP %q", h)
 			}
 			return nil
 		},
@@ -1592,6 +1705,14 @@ func runMirrorSyncLoop(ctx context.Context, store *catalog.Store, upstream strin
 		}
 		log.Printf("[mirror-sync] synced %d catalog entries (%d new verified .torrent blobs, witness_enforced=%v) from %s",
 			n, tCount, enforceWitness, upstream)
+		if nostrStore != nil {
+			nSynced, nErr := syncUpstreamNostrEventsOnce(ctx, client, nostrStore, upstream)
+			if nErr != nil {
+				log.Printf("[mirror-sync] upstream nostr event sync from %s failed: %v", upstream, nErr)
+			} else if nSynced > 0 {
+				log.Printf("[mirror-sync] synced %d verified NIP-35 Nostr event(s) from %s", nSynced, upstream)
+			}
+		}
 	}
 
 	syncOnce()

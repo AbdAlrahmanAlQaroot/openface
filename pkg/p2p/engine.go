@@ -28,6 +28,7 @@ import (
 	"github.com/anacrolix/torrent/storage"
 	"golang.org/x/time/rate"
 
+	"github.com/openface-ai/openface/pkg/bencode"
 	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/dhtkeep"
 	"github.com/openface-ai/openface/pkg/fastfetch"
@@ -148,6 +149,9 @@ func NewEngine(cfg Config) (*Engine, error) {
 		DisableCompression:    true,
 	}
 	tc.WebTransport = safeWebSeedRoundTripper{inner: baseWebTransport}
+	// Guard HTTP/HTTPS and UDP tracker resolution/dialing against DNS-rebinding & private IP SSRF.
+	tc.TrackerDialContext = fastfetch.SafeDialContext(false)
+	tc.LookupTrackerIp = lookupSafeTrackerIP
 
 	hashers := runtime.NumCPU()
 	if hashers < 2 {
@@ -346,15 +350,16 @@ func TorrentName(raw []byte) (string, error) {
 func defaultTrackerTiers() [][]string {
 	tiers := make([][]string, 0, len(torrentpack.DefaultTrackers))
 	for _, tr := range torrentpack.DefaultTrackers {
-		if strings.TrimSpace(tr) != "" {
+		tr = strings.TrimSpace(tr)
+		if isSafePublicTracker(tr) {
 			tiers = append(tiers, []string{tr})
 		}
 	}
 	return tiers
 }
 
-// sanitizeMetaInfo strips untrusted root announce/announce-list trackers (which lie outside
-// the infohash-verified info dict) and filters url-list WebSeeds to public HTTPS URLs only,
+// sanitizeMetaInfo strips untrusted root announce/announce-list trackers and DHT nodes (which lie
+// outside the infohash-verified info dict) and filters url-list WebSeeds to public HTTPS URLs only,
 // preventing a hostile catalog or mirror from injecting SSRF targets or rogue tracker IP leaks.
 func sanitizeMetaInfo(mi *metainfo.MetaInfo) {
 	if mi == nil {
@@ -362,6 +367,7 @@ func sanitizeMetaInfo(mi *metainfo.MetaInfo) {
 	}
 	mi.Announce = ""
 	mi.AnnounceList = nil
+	mi.Nodes = nil
 	if len(mi.UrlList) > 0 {
 		safe := make(metainfo.UrlList, 0, len(mi.UrlList))
 		for _, raw := range mi.UrlList {
@@ -369,7 +375,11 @@ func sanitizeMetaInfo(mi *metainfo.MetaInfo) {
 				safe = append(safe, raw)
 			}
 		}
-		mi.UrlList = safe
+		if len(safe) == 0 {
+			mi.UrlList = nil
+		} else {
+			mi.UrlList = safe
+		}
 	}
 }
 
@@ -390,15 +400,94 @@ func (rt safeWebSeedRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 }
 
 func isPrivateOrReservedIP(ip net.IP) bool {
-	if ip == nil {
+	return fastfetch.IsBlockedIP(ip, false)
+}
+
+func isInetAtonPart(s string) bool {
+	if s == "" {
+		return false
+	}
+	if len(s) > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
+		for i := 2; i < len(s); i++ {
+			c := s[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
 		return true
 	}
-	// Block RFC 6598 CGNAT (100.64.0.0/10) alongside private/loopback/link-local/multicast/unspecified.
-	if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
-		return true
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
 	}
-	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified()
+	return true
+}
+
+func isNonCanonicalIPv4Literal(host string) bool {
+	if net.ParseIP(host) != nil {
+		return false
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) == 0 || len(parts) > 4 {
+		return false
+	}
+	for _, p := range parts {
+		if !isInetAtonPart(p) {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafePublicHost(rawHost string) bool {
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(rawHost)), ".")
+	if host == "" || strings.Contains(host, "%") ||
+		host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+		host == "local" || strings.HasSuffix(host, ".local") ||
+		host == "internal" || strings.HasSuffix(host, ".internal") ||
+		host == "home.arpa" || strings.HasSuffix(host, ".home.arpa") {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return !isPrivateOrReservedIP(ip)
+	}
+	if isNonCanonicalIPv4Literal(host) {
+		return false
+	}
+	return true
+}
+
+func lookupSafeTrackerIP(u *url.URL) ([]net.IP, error) {
+	if u == nil {
+		return nil, fmt.Errorf("p2p: nil tracker URL")
+	}
+	if !isSafePublicTracker(u.String()) {
+		return nil, fmt.Errorf("p2p: blocked unsafe tracker URL %q", u.String())
+	}
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	if ip := net.ParseIP(host); ip != nil {
+		if isPrivateOrReservedIP(ip) {
+			return nil, fmt.Errorf("p2p: blocked private/reserved tracker IP %s", ip)
+		}
+		return []net.IP{ip}, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+	if err != nil {
+		return nil, err
+	}
+	safe := make([]net.IP, 0, len(ips))
+	for _, ip := range ips {
+		if !isPrivateOrReservedIP(ip) {
+			safe = append(safe, ip)
+		}
+	}
+	if len(safe) == 0 {
+		return nil, fmt.Errorf("p2p: tracker host %q resolved only to private/reserved IPs", host)
+	}
+	return safe, nil
 }
 
 func isSafePublicWebSeed(raw string) bool {
@@ -406,15 +495,7 @@ func isSafePublicWebSeed(raw string) bool {
 	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.User != nil {
 		return false
 	}
-	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
-	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") ||
-		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
-		return false
-	}
-	if ip := net.ParseIP(host); ip != nil && isPrivateOrReservedIP(ip) {
-		return false
-	}
-	return true
+	return isSafePublicHost(u.Hostname())
 }
 
 func isSafePublicTracker(raw string) bool {
@@ -426,19 +507,87 @@ func isSafePublicTracker(raw string) bool {
 	if scheme != "udp" && scheme != "https" {
 		return false
 	}
-	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
-	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") ||
-		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
-		return false
-	}
-	if ip := net.ParseIP(host); ip != nil && isPrivateOrReservedIP(ip) {
-		return false
-	}
-	return true
+	return isSafePublicHost(u.Hostname())
 }
 
-// SanitizeTorrentBytes strips untrusted root trackers and unsafe WebSeeds from a raw .torrent
-// blob while preserving InfoBytes (and infohash_v1/infohash_v2) bit-for-bit, attaching
+// ValidateTorrentOuterDict inspects outer .torrent metadata (url-list, httpseeds, announce,
+// announce-list, nodes) using isSafePublicWebSeed and isSafePublicTracker so cleartext http://
+// trackers, untrusted DHT nodes, .localhost/.local/.internal/.home.arpa hosts, zone IDs,
+// shorthand IPv4 literals, and private/loopback/CGNAT/metadata IPs are rejected everywhere.
+func ValidateTorrentOuterDict(raw []byte) error {
+	return validateTorrentOuterDict(raw)
+}
+
+func validateTorrentOuterDict(raw []byte) error {
+	val, err := bencode.Unmarshal(raw)
+	if err != nil {
+		return fmt.Errorf("p2p: invalid torrent bencode: %w", err)
+	}
+	root, ok := val.(map[string]any)
+	if !ok {
+		return fmt.Errorf("p2p: torrent root must be a dictionary")
+	}
+	if _, hasNodes := root["nodes"]; hasNodes {
+		return fmt.Errorf("p2p: torrent outer dict must not contain untrusted DHT nodes")
+	}
+	checkWebSeedVal := func(v any) error {
+		switch tv := v.(type) {
+		case []byte:
+			if len(tv) > 0 && !isSafePublicWebSeed(string(tv)) {
+				return fmt.Errorf("p2p: unsafe torrent url-list entry %q", string(tv))
+			}
+		case []any:
+			if len(tv) > 32 {
+				return fmt.Errorf("p2p: torrent url-list exceeds 32 entries")
+			}
+			for _, item := range tv {
+				if b, ok := item.([]byte); ok && len(b) > 0 && !isSafePublicWebSeed(string(b)) {
+					return fmt.Errorf("p2p: unsafe torrent url-list entry %q", string(b))
+				}
+			}
+		}
+		return nil
+	}
+	if err := checkWebSeedVal(root["url-list"]); err != nil {
+		return err
+	}
+	if err := checkWebSeedVal(root["httpseeds"]); err != nil {
+		return err
+	}
+	if ann, ok := root["announce"].([]byte); ok && len(ann) > 0 {
+		if !isSafePublicTracker(string(ann)) {
+			return fmt.Errorf("p2p: unsafe torrent tracker URL %q", string(ann))
+		}
+	}
+	const maxAnnounceListURLs = 64
+	if tiers, ok := root["announce-list"].([]any); ok {
+		if len(tiers) > maxAnnounceListURLs {
+			return fmt.Errorf("p2p: torrent announce-list exceeds %d tiers", maxAnnounceListURLs)
+		}
+		totalTrackers := 0
+		for _, tier := range tiers {
+			list, ok := tier.([]any)
+			if !ok {
+				continue
+			}
+			for _, item := range list {
+				if b, ok := item.([]byte); ok && len(b) > 0 {
+					totalTrackers++
+					if totalTrackers > maxAnnounceListURLs {
+						return fmt.Errorf("p2p: torrent announce-list exceeds %d tracker URLs", maxAnnounceListURLs)
+					}
+					if !isSafePublicTracker(string(b)) {
+						return fmt.Errorf("p2p: unsafe torrent tracker URL %q", string(b))
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// SanitizeTorrentBytes strips untrusted root trackers, DHT nodes, and unsafe WebSeeds from a raw
+// .torrent blob while preserving InfoBytes (and infohash_v1/infohash_v2) bit-for-bit, attaching
 // OpenFace's default tracker roster for external BitTorrent clients and watch directories.
 func SanitizeTorrentBytes(raw []byte) ([]byte, error) {
 	mi, err := metainfo.Load(bytes.NewReader(raw))
@@ -458,57 +607,53 @@ func SanitizeTorrentBytes(raw []byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// sanitizeMagnetURI removes unsafe ws=/as= WebSeed parameters and non-public tr= trackers
-// from a magnet URI before handing it to the embedded BitTorrent client.
+// sanitizeMagnetURI parses a magnet URI strictly (failing closed to "" on malformed syntax,
+// non-empty opaque/host/path/userinfo, wrong scheme, or missing xt) and allowlists ONLY
+// xt, dn, and validated tr, ws, as parameters (stripping x.pe, xs, and arbitrary unknown params).
 func sanitizeMagnetURI(magnetURI string) string {
 	trimmed := strings.TrimSpace(magnetURI)
-	if !strings.HasPrefix(strings.ToLower(trimmed), "magnet:?") {
-		return trimmed
+	if trimmed == "" {
+		return ""
 	}
-	q, err := url.ParseQuery(trimmed[len("magnet:?"):])
+	u, err := url.Parse(trimmed)
+	if err != nil || !strings.EqualFold(u.Scheme, "magnet") ||
+		u.Opaque != "" || u.Host != "" || u.Path != "" || u.User != nil || u.RawQuery == "" {
+		return ""
+	}
+	q, err := url.ParseQuery(u.RawQuery)
 	if err != nil {
-		return trimmed
+		return ""
 	}
-	if ws := q["ws"]; len(ws) > 0 {
-		var safe []string
-		for _, v := range ws {
-			if isSafePublicWebSeed(v) {
-				safe = append(safe, v)
-			}
-		}
-		if len(safe) > 0 {
-			q["ws"] = safe
-		} else {
-			delete(q, "ws")
+	safeQ := make(url.Values)
+	for _, v := range q["xt"] {
+		if s := strings.TrimSpace(v); s != "" {
+			safeQ.Add("xt", s)
 		}
 	}
-	if as := q["as"]; len(as) > 0 {
-		var safe []string
-		for _, v := range as {
-			if isSafePublicWebSeed(v) {
-				safe = append(safe, v)
-			}
-		}
-		if len(safe) > 0 {
-			q["as"] = safe
-		} else {
-			delete(q, "as")
+	if len(safeQ["xt"]) == 0 {
+		return ""
+	}
+	for _, v := range q["dn"] {
+		if v != "" {
+			safeQ.Add("dn", v)
 		}
 	}
-	if tr := q["tr"]; len(tr) > 0 {
-		var safe []string
-		for _, v := range tr {
-			if isSafePublicTracker(v) {
-				safe = append(safe, v)
-			}
-		}
-		if len(safe) > 0 {
-			q["tr"] = safe
-		} else {
-			delete(q, "tr")
+	for _, v := range q["ws"] {
+		if isSafePublicWebSeed(v) {
+			safeQ.Add("ws", v)
 		}
 	}
-	return "magnet:?" + q.Encode()
+	for _, v := range q["as"] {
+		if isSafePublicWebSeed(v) {
+			safeQ.Add("as", v)
+		}
+	}
+	for _, v := range q["tr"] {
+		if isSafePublicTracker(v) {
+			safeQ.Add("tr", v)
+		}
+	}
+	return "magnet:?" + safeQ.Encode()
 }
 
 // AddTorrentBytes loads a canonical .torrent blob immediately (zero magnet metadata delay),
@@ -527,10 +672,14 @@ func (e *Engine) AddTorrentBytes(raw []byte) (*torrent.Torrent, error) {
 	return t, nil
 }
 
-// AddMagnet joins a swarm by hybrid Magnet URI (stripping unsafe ws=/as=/tr= params)
-// and merges OpenFace's default tracker roster at runtime.
+// AddMagnet joins a swarm by hybrid Magnet URI (strictly allowlisting xt/dn and safe tr/ws/as,
+// failing closed on malformed magnets) and merges OpenFace's default tracker roster at runtime.
 func (e *Engine) AddMagnet(magnetURI string) (*torrent.Torrent, error) {
-	t, err := e.client.AddMagnet(sanitizeMagnetURI(magnetURI))
+	clean := sanitizeMagnetURI(magnetURI)
+	if clean == "" {
+		return nil, fmt.Errorf("p2p: invalid or malformed magnet URI")
+	}
+	t, err := e.client.AddMagnet(clean)
 	if err != nil {
 		return nil, err
 	}
@@ -687,11 +836,28 @@ func (e *Engine) SeedExistingLocalWith(torrentBytes []byte, opts SeedLocalOption
 	for _, f := range t.Files() {
 		f.SetPriority(torrent.PiecePriorityNone)
 	}
+	ih, ihErr := torrentStorageInfoHash(spec)
+	checkpointAllDirty := func() {
+		if fileOpts.PieceCompletion == nil || ihErr != nil {
+			return
+		}
+		n := t.NumPieces()
+		if n <= 0 {
+			return
+		}
+		keys := make([]metainfo.PieceKey, n)
+		for i := range keys {
+			keys[i] = metainfo.PieceKey{InfoHash: ih, Index: i}
+		}
+		_ = checkpointPieceKeys(fileOpts.PieceCompletion, keys)
+	}
 	if !trusted {
 		t.VerifyData()
+		checkpointAllDirty()
 		return t, nil
 	}
-	// Verify only what the database does not record as complete.
+	// Verify only what the database does not record as complete, then flush all dirty
+	// verified pieces (including any verified during AddTorrentSpec) to BoltDB in ONE batch.
 	for i := 0; i < t.NumPieces(); i++ {
 		if t.PieceState(i).Complete {
 			continue
@@ -700,6 +866,7 @@ func (e *Engine) SeedExistingLocalWith(torrentBytes []byte, opts SeedLocalOption
 			break // torrent closed
 		}
 	}
+	checkpointAllDirty()
 	return t, nil
 }
 
@@ -774,17 +941,27 @@ func (e *Engine) openLocalCompletion() (storage.PieceCompletion, error) {
 
 // readOnlyDataCompletion is how torrent storage sees the shared completion database.
 //
-// Persistent reports false, which in anacrolix/torrent only means "don't fsync the data files
-// when a piece completes": local seeding never writes those files. On Unix that flush is a
-// wasted fsync per verified piece; on Windows it opens each file for writing, which fails on
-// read-only data (a read-only bind mount, a shared model archive) and logs a warning per
-// piece. The state itself is still saved.
+// Persistent reports false AND readOnlyDataCompletion intentionally does NOT implement
+// storage.PieceCompletionCheckpointer, so anacrolix/torrent never calls fsync / O_WRONLY on
+// read-only local data files (e.g. Windows or read-only mounts). Instead, OpenFace explicitly
+// flushes verified piece batches through the unexported checkpointCompletion method.
 //
 // Close is a no-op because the database is shared by every staged torrent; Engine.Close
 // closes it.
 type readOnlyDataCompletion struct {
 	storage.PieceCompletion
 }
+
+type completionCheckpointer interface {
+	checkpointCompletion(keys []metainfo.PieceKey) error
+}
+
+var (
+	_ storage.PieceCompletion               = readOnlyDataCompletion{}
+	_ storage.PieceCompletionPersistenter   = readOnlyDataCompletion{}
+	_ storage.PieceCompletionTorrentDeleter = readOnlyDataCompletion{}
+	_ completionCheckpointer                = readOnlyDataCompletion{}
+)
 
 func (readOnlyDataCompletion) Persistent() bool { return false }
 
@@ -793,6 +970,26 @@ func (readOnlyDataCompletion) Close() error { return nil }
 func (r readOnlyDataCompletion) DeleteTorrent(ih metainfo.Hash) error {
 	if d, ok := r.PieceCompletion.(storage.PieceCompletionTorrentDeleter); ok {
 		return d.DeleteTorrent(ih)
+	}
+	return nil
+}
+
+func (r readOnlyDataCompletion) checkpointCompletion(keys []metainfo.PieceKey) error {
+	if cp, ok := r.PieceCompletion.(storage.PieceCompletionCheckpointer); ok {
+		return cp.Checkpoint(keys)
+	}
+	return nil
+}
+
+func checkpointPieceKeys(pc storage.PieceCompletion, keys []metainfo.PieceKey) error {
+	if pc == nil || len(keys) == 0 {
+		return nil
+	}
+	if cp, ok := pc.(completionCheckpointer); ok {
+		return cp.checkpointCompletion(keys)
+	}
+	if cp, ok := pc.(storage.PieceCompletionCheckpointer); ok {
+		return cp.Checkpoint(keys)
 	}
 	return nil
 }
@@ -813,7 +1010,11 @@ func clearTorrentCompletion(pc storage.PieceCompletion, mi *metainfo.MetaInfo, s
 	if err != nil {
 		return err
 	}
-	if d, ok := pc.(storage.PieceCompletionTorrentDeleter); ok {
+	target := pc
+	if wrapped, ok := pc.(readOnlyDataCompletion); ok {
+		target = wrapped.PieceCompletion
+	}
+	if d, ok := target.(storage.PieceCompletionTorrentDeleter); ok {
 		if err := d.DeleteTorrent(ih); err != nil {
 			return fmt.Errorf("p2p: clear local piece completion: %w", err)
 		}
@@ -872,7 +1073,9 @@ func clearCompletionByHashes(pc storage.PieceCompletion, infoHashV2, infoHashV1 
 }
 
 // markAllPiecesComplete records every piece of the torrent as complete in pc, under the
-// infohash anacrolix/torrent keys storage by (the v1 infohash when present).
+// infohash anacrolix/torrent keys storage by (the v1 infohash when present), and flushes
+// all recorded keys in one batched transaction via checkpointPieceKeys. On any error,
+// all tentative keys for this torrent are rolled back via clearTorrentCompletion.
 func markAllPiecesComplete(pc storage.PieceCompletion, mi *metainfo.MetaInfo, spec *torrent.TorrentSpec) error {
 	info, err := mi.UnmarshalInfo()
 	if err != nil {
@@ -882,9 +1085,20 @@ func markAllPiecesComplete(pc storage.PieceCompletion, mi *metainfo.MetaInfo, sp
 	if err != nil {
 		return err
 	}
-	for i := 0; i < info.NumPieces(); i++ {
-		if err := pc.Set(metainfo.PieceKey{InfoHash: ih, Index: i}, g.Some(true)); err != nil {
+	numPieces := info.NumPieces()
+	keys := make([]metainfo.PieceKey, 0, numPieces)
+	for i := 0; i < numPieces; i++ {
+		pk := metainfo.PieceKey{InfoHash: ih, Index: i}
+		if err := pc.Set(pk, g.Some(true)); err != nil {
+			_ = clearTorrentCompletion(pc, mi, spec)
 			return fmt.Errorf("p2p: record piece %d complete: %w", i, err)
+		}
+		keys = append(keys, pk)
+	}
+	if len(keys) > 0 {
+		if err := checkpointPieceKeys(pc, keys); err != nil {
+			_ = clearTorrentCompletion(pc, mi, spec)
+			return fmt.Errorf("p2p: checkpoint %d pieces complete: %w", len(keys), err)
 		}
 	}
 	return nil
@@ -1056,6 +1270,32 @@ func MatchFileGlobs(relPath string, globs []string) bool {
 	base := path.Base(norm)
 	for _, raw := range globs {
 		pat := strings.ToLower(strings.TrimSpace(raw))
+		if pat == "" {
+			continue
+		}
+		if norm == pat || base == pat {
+			return true
+		}
+		if ok, _ := path.Match(pat, norm); ok {
+			return true
+		}
+		if ok, _ := path.Match(pat, base); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// MatchFileGlobsCaseSensitive reports whether relPath matches any case-sensitive glob pattern
+// (checked against both the full repo-relative path and its base filename).
+func MatchFileGlobsCaseSensitive(relPath string, patterns []string) bool {
+	if len(patterns) == 0 {
+		return true
+	}
+	norm := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(relPath)), "/")
+	base := path.Base(norm)
+	for _, raw := range patterns {
+		pat := strings.TrimSpace(raw)
 		if pat == "" {
 			continue
 		}

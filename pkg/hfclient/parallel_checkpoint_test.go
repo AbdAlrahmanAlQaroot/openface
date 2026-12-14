@@ -257,3 +257,28 @@ func TestCheckpointNeverPoisonsOnCorruptedLFSBytes(t *testing.T) {
 		t.Fatalf("unexpected verified file after retry: %+v", res.Manifest.Files)
 	}
 }
+
+func TestNewClientWithBaseURLLoopbackConnectsSafely(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/models/org/loopback-ok" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":  "org/loopback-ok",
+				"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	// Do NOT replace HTTPClient with srv.Client() — verify NewClientWithBaseURL's wired
+	// fastfetch.NewSafeTransport allows explicit loopback baseURL while blocking private/metadata IPs.
+	c := NewClientWithBaseURL(srv.URL, "")
+	meta, err := c.FetchRepoMeta(context.Background(), "model", "org/loopback-ok")
+	if err != nil {
+		t.Fatalf("NewClientWithBaseURL loopback FetchRepoMeta failed: %v", err)
+	}
+	if meta.ID != "org/loopback-ok" || meta.SHA != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+		t.Fatalf("unexpected loopback meta: %+v", meta)
+	}
+}

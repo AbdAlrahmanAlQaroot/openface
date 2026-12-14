@@ -12,9 +12,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/openface-ai/openface/pkg/bencode"
 	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/dhtkeep"
 	"github.com/openface-ai/openface/pkg/manifest"
+	"github.com/openface-ai/openface/pkg/p2p"
+	"github.com/openface-ai/openface/pkg/torrentpack"
 )
 
 func TestSeederRebalanceBeyond500ViaHeartbeatHeldMeta(t *testing.T) {
@@ -394,4 +397,92 @@ func TestSeederFilenameCollisionAvoidanceAndMilestonesBadges(t *testing.T) {
 	}
 
 	_ = hex.EncodeToString // keep import clean if needed
+}
+
+func TestSeederSelfHealsUnsanitizableLocalTorrentCache(t *testing.T) {
+	pack := makeTestTorrent(t, "org--self-heal@rev1", []byte("clean-weights"))
+	infoRaw, err := bencode.ExtractInfoRaw(pack.TorrentBytes)
+	if err != nil {
+		t.Fatalf("ExtractInfoRaw: %v", err)
+	}
+	// Construct a cached .torrent whose info dict hashes identically (VerifyTorrentInfoHashes passes!)
+	// yet has a wrong-typed outer key ("announce" as integer instead of string) so p2p.SanitizeTorrentBytes fails!
+	var unsanitizable []byte
+	unsanitizable = append(unsanitizable, "d8:announcei123e4:info"...)
+	unsanitizable = append(unsanitizable, infoRaw...)
+	unsanitizable = append(unsanitizable, 'e')
+
+	v1, v2, err := torrentpack.VerifyTorrentInfoHashes(unsanitizable)
+	if err != nil || v1 != pack.InfoHashV1 || v2 != pack.InfoHashV2 {
+		t.Fatalf("test setup error: expected malformed outer torrent to still pass VerifyTorrentInfoHashes, got v1=%s v2=%s err=%v", v1, v2, err)
+	}
+	if _, sErr := p2p.SanitizeTorrentBytes(unsanitizable); sErr == nil {
+		t.Fatal("test setup error: expected p2p.SanitizeTorrentBytes to reject malformed outer torrent")
+	}
+
+	dataDir := t.TempDir()
+	torrentDir := filepath.Join(dataDir, "torrents")
+	if err := os.MkdirAll(torrentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	localPath := filepath.Join(torrentDir, pack.InfoHashV2+".torrent")
+	if err := os.WriteFile(localPath, unsanitizable, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	d, err := NewDaemon(Config{
+		PeerID:          "peer-self-heal",
+		CatalogAPI:      "https://selfheal.example",
+		DataDir:         dataDir,
+		AllowUnverified: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	refetches := 0
+	d.httpClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			if r.URL.Path == "/api/v1/torrents/"+pack.InfoHashV2+".torrent" {
+				refetches++
+				_, _ = rec.Write(pack.TorrentBytes)
+			} else {
+				rec.WriteHeader(http.StatusNotFound)
+			}
+			return rec.Result(), nil
+		}),
+	}
+
+	entry := catalog.Entry{
+		HasTorrentBlob: true,
+		Manifest: manifest.Manifest{
+			RepoID:         "org/self-heal",
+			RepoType:       "model",
+			Revision:       "rev1",
+			InfoHashV1:     pack.InfoHashV1,
+			InfoHashV2:     pack.InfoHashV2,
+			TotalSizeBytes: pack.TotalBytes,
+		},
+	}
+
+	got, err := d.fetchAndVerifyTorrent(context.Background(), entry)
+	if err != nil {
+		t.Fatalf("expected fetchAndVerifyTorrent to self-heal unsanitizable local cache, got error: %v", err)
+	}
+	if refetches != 1 {
+		t.Fatalf("expected exactly 1 remote refetch after discarding unsanitizable local cache, got %d", refetches)
+	}
+	if _, sErr := p2p.SanitizeTorrentBytes(got); sErr != nil {
+		t.Fatalf("returned torrent failed sanitization: %v", sErr)
+	}
+	// Verify healed file on disk now passes SanitizeTorrentBytes without refetching!
+	diskBytes, err := os.ReadFile(localPath)
+	if err != nil {
+		t.Fatalf("read healed local torrent: %v", err)
+	}
+	if _, sErr := p2p.SanitizeTorrentBytes(diskBytes); sErr != nil {
+		t.Fatalf("healed local torrent on disk failed sanitization: %v", sErr)
+	}
 }

@@ -8,11 +8,11 @@ package crossseed
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path"
@@ -20,10 +20,13 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/anacrolix/torrent/metainfo"
+	sha256simd "github.com/minio/sha256-simd"
 
 	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/manifest"
@@ -137,7 +140,14 @@ func ScanContext(ctx context.Context, idx *snapshotcache.FileIndex, opts ScanOpt
 	seenPaths := make(map[string]bool)
 	visitedDirs := make(map[string]bool)
 
-	var matchedLocal []localFileRecord
+	type hashCandidate struct {
+		absPath string
+		size    int64
+		modUnix int64
+		sha256  string
+	}
+	var candidates []hashCandidate
+	var toHash []int
 
 	var walkRoot func(root string) error
 	walkRoot = func(root string) error {
@@ -237,39 +247,19 @@ func ScanContext(ctx context.Context, idx *snapshotcache.FileIndex, opts ScanOpt
 			seenPaths[dedupPath] = true
 
 			modUnix := info.ModTime().UnixNano()
-			var sha string
+			candIdx := len(candidates)
+			cand := hashCandidate{
+				absPath: absPath,
+				size:    info.Size(),
+				modUnix: modUnix,
+			}
 			if cached, ok := hashCache[absPath]; ok && cached.Size == info.Size() && cached.ModUnix == modUnix && len(cached.SHA256) == 64 {
-				sha = cached.SHA256
+				cand.sha256 = cached.SHA256
 				res.Stats.CacheHits++
 			} else {
-				if opts.OnProgress != nil {
-					opts.OnProgress(res.Stats.FilesHashed+1, res.Stats.BytesHashed, absPath)
-				}
-				h, herr := hashRegularFileContext(ctx, absPath)
-				if herr != nil {
-					if errors.Is(herr, context.Canceled) || errors.Is(herr, context.DeadlineExceeded) {
-						return herr
-					}
-					return nil
-				}
-				sha = h
-				res.Stats.FilesHashed++
-				res.Stats.BytesHashed += info.Size()
-				hashCache[absPath] = cachedFileHash{
-					Size:    info.Size(),
-					ModUnix: modUnix,
-					SHA256:  sha,
-				}
-				cacheDirty = true
+				toHash = append(toHash, candIdx)
 			}
-
-			if len(idx.BySHA256[sha]) > 0 {
-				matchedLocal = append(matchedLocal, localFileRecord{
-					absPath: absPath,
-					size:    info.Size(),
-					sha256:  sha,
-				})
-			}
+			candidates = append(candidates, cand)
 			return nil
 		})
 	}
@@ -288,7 +278,128 @@ func ScanContext(ctx context.Context, idx *snapshotcache.FileIndex, opts ScanOpt
 		}
 	}
 
+	// Hash uncached size-matched candidates in parallel across min(4, runtime.NumCPU()) workers
+	// using sha256-simd and reusable 512 KiB read buffers, while preserving deterministic order.
+	if len(toHash) > 0 {
+		workers := runtime.NumCPU()
+		if workers > 4 {
+			workers = 4
+		}
+		if workers < 1 {
+			workers = 1
+		}
+		if workers > len(toHash) {
+			workers = len(toHash)
+		}
+
+		hashCtx, hashCancel := context.WithCancel(ctx)
+		defer hashCancel()
+
+		var next atomic.Int64
+		var progMu sync.Mutex
+		var startedFiles int
+		var completedBytes int64
+		var cancelErr error
+		var cancelOnce sync.Once
+		recordCancel := func(err error) {
+			cancelOnce.Do(func() {
+				cancelErr = err
+				hashCancel()
+			})
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				h := sha256simd.New()
+				buf := make([]byte, 512<<10) // 512 KiB sequential read buffer
+				for {
+					if err := hashCtx.Err(); err != nil {
+						recordCancel(err)
+						return
+					}
+					pos := int(next.Add(1) - 1)
+					if pos >= len(toHash) {
+						return
+					}
+					ci := toHash[pos]
+					cand := &candidates[ci]
+
+					if opts.OnProgress != nil {
+						progMu.Lock()
+						if err := hashCtx.Err(); err != nil {
+							progMu.Unlock()
+							recordCancel(err)
+							return
+						}
+						startedFiles++
+						opts.OnProgress(startedFiles, completedBytes, cand.absPath)
+						progMu.Unlock()
+						if err := hashCtx.Err(); err != nil {
+							recordCancel(err)
+							return
+						}
+					}
+
+					sumHex, herr := hashRegularFileWithBuf(hashCtx, cand.absPath, h, buf)
+					if herr != nil {
+						if errors.Is(herr, context.Canceled) || errors.Is(herr, context.DeadlineExceeded) {
+							recordCancel(herr)
+							return
+						}
+						// Skip unreadable/vanished candidate gracefully.
+						continue
+					}
+					cand.sha256 = sumHex
+					progMu.Lock()
+					completedBytes += cand.size
+					progMu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+
+		// Persist any newly hashed candidates in deterministic order even on cancellation.
+		for _, ci := range toHash {
+			cand := candidates[ci]
+			if cand.sha256 == "" {
+				continue
+			}
+			res.Stats.FilesHashed++
+			res.Stats.BytesHashed += cand.size
+			hashCache[cand.absPath] = cachedFileHash{
+				Size:    cand.size,
+				ModUnix: cand.modUnix,
+				SHA256:  cand.sha256,
+			}
+			cacheDirty = true
+		}
+
+		if cancelErr != nil {
+			flushCache()
+			return nil, cancelErr
+		}
+		if err := ctx.Err(); err != nil {
+			flushCache()
+			return nil, err
+		}
+	}
+
 	flushCache()
+
+	// Collect matched local files strictly in deterministic walk order.
+	matchedLocal := make([]localFileRecord, 0, len(candidates))
+	for _, cand := range candidates {
+		if cand.sha256 != "" && len(idx.BySHA256[cand.sha256]) > 0 {
+			matchedLocal = append(matchedLocal, localFileRecord{
+				absPath: cand.absPath,
+				size:    cand.size,
+				sha256:  cand.sha256,
+			})
+		}
+	}
 
 	// Pass 1: Anchor repositories using files >= minAnchor (or repos whose total size < minAnchor
 	// where the largest file in that repo matches), recording inferred repo root directories.
@@ -513,9 +624,21 @@ func StageMatchWithOptions(stageBaseDir, torrentName string, files []MatchedFile
 	if err != nil {
 		return "", stats, err
 	}
+	if err := os.MkdirAll(absBase, 0o755); err != nil {
+		return "", stats, err
+	}
+	if realBase, rerr := filepath.EvalSymlinks(absBase); rerr == nil && realBase != "" {
+		absBase = realBase
+	}
 	linkRoot := filepath.Join(absBase, torrentName)
+	if linfo, lerr := os.Lstat(linkRoot); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+		return "", stats, fmt.Errorf("crossseed: refusing symlinked staging root %s", linkRoot)
+	}
 	if err := os.MkdirAll(linkRoot, 0o755); err != nil {
 		return "", stats, err
+	}
+	if realRoot, rerr := filepath.EvalSymlinks(linkRoot); rerr == nil && realRoot != "" {
+		linkRoot = realRoot
 	}
 
 	seenSources := make(map[string]bool, len(files))
@@ -770,19 +893,25 @@ func safeJoinUnder(baseDir, relPath string) (string, error) {
 		return "", fmt.Errorf("colon not allowed in relative path")
 	}
 	raw := strings.ReplaceAll(relPath, "\\", "/")
-	if strings.HasPrefix(raw, "/") {
+	if raw == "" || strings.HasPrefix(raw, "/") {
 		return "", fmt.Errorf("absolute path not allowed")
 	}
-	for _, seg := range strings.Split(raw, "/") {
-		if seg == ".." {
-			return "", fmt.Errorf("parent traversal not allowed")
+	segs := strings.Split(raw, "/")
+	for _, seg := range segs {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fmt.Errorf("invalid relative path segment %q", seg)
 		}
 	}
 	absBase, err := filepath.Abs(baseDir)
 	if err != nil {
 		return "", err
 	}
-	joined := filepath.Clean(filepath.Join(absBase, filepath.FromSlash(raw)))
+	realBase, err := filepath.EvalSymlinks(absBase)
+	if err != nil {
+		realBase = absBase
+	}
+	parts := append([]string{absBase}, segs...)
+	joined := filepath.Clean(filepath.Join(parts...))
 	prefix := absBase
 	sep := string(filepath.Separator)
 	if !strings.HasSuffix(prefix, sep) {
@@ -790,6 +919,25 @@ func safeJoinUnder(baseDir, relPath string) (string, error) {
 	}
 	if joined == absBase || !strings.HasPrefix(joined, prefix) {
 		return "", fmt.Errorf("path escapes base directory")
+	}
+	realPrefix := realBase
+	if !strings.HasSuffix(realPrefix, sep) {
+		realPrefix += sep
+	}
+	// Verify no existing intermediate directory is a symlink escaping realBase.
+	cur := absBase
+	for _, seg := range segs[:len(segs)-1] {
+		cur = filepath.Join(cur, seg)
+		if fi, statErr := os.Lstat(cur); statErr == nil {
+			if fi.Mode()&os.ModeSymlink != 0 {
+				resolved, rErr := filepath.EvalSymlinks(cur)
+				if rErr != nil || (resolved != realBase && !strings.HasPrefix(resolved, realPrefix)) {
+					return "", fmt.Errorf("symlink escapes base directory")
+				}
+			}
+		} else {
+			break
+		}
 	}
 	return joined, nil
 }
@@ -799,13 +947,16 @@ func hashRegularFile(path string) (string, error) {
 }
 
 func hashRegularFileContext(ctx context.Context, path string) (string, error) {
+	return hashRegularFileWithBuf(ctx, path, sha256simd.New(), make([]byte, 512<<10))
+}
+
+func hashRegularFileWithBuf(ctx context.Context, path string, h hash.Hash, buf []byte) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
-	h := sha256.New()
-	buf := make([]byte, 256<<10)
+	h.Reset()
 	for {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -821,7 +972,9 @@ func hashRegularFileContext(ctx context.Context, path string) (string, error) {
 			return "", rerr
 		}
 	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return hex.EncodeToString(sum[:]), nil
 }
 
 func loadHashCache(path string) map[string]cachedFileHash {

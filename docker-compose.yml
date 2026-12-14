@@ -24,6 +24,10 @@ services:
       start_period: 10s
     ports:
       - "127.0.0.1:8080:8080"
+    networks:
+      default:
+      proxy_net:
+        ipv4_address: 172.30.250.3
     volumes:
       - openface-catalog:/data
     environment:
@@ -31,6 +35,7 @@ services:
       - OPENFACE_DATA_DIR=/data
       - OPENFACE_SCRAPE_TRACKERS=true
       - OPENFACE_TRUST_PROXY=true
+      - OPENFACE_TRUSTED_PROXY_CIDRS=${OPENFACE_TRUSTED_PROXY_CIDRS:-127.0.0.1/32,::1/128,172.30.250.2/32}
       - OPENFACE_TRUST_CLOUDFLARE=${OPENFACE_TRUST_CLOUDFLARE:-false}
       - OPENFACE_TRUSTED_WITNESSES=${OPENFACE_TRUSTED_WITNESSES:-}
       - OPENFACE_PUBLISH_TOKEN=${OPENFACE_PUBLISH_TOKEN:-}
@@ -43,13 +48,18 @@ services:
       dockerfile: deploy/Dockerfile.seeder
     container_name: openface-seeder
     restart: unless-stopped
+    read_only: true
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
     logging: *default-logging
     depends_on:
       - openface-api
+    networks:
+      - default
     ports:
       - "6881:6881/tcp"
       - "6881:6881/udp"
@@ -74,13 +84,18 @@ services:
     profiles: ["worker"]
     container_name: openface-worker
     restart: unless-stopped
+    read_only: true
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
     logging: *default-logging
     depends_on:
       - openface-api
+    networks:
+      - default
     volumes:
       - ./worker-keys:/worker-keys:ro
     environment:
@@ -102,7 +117,7 @@ services:
 
   # Production automatic Let's Encrypt HTTPS for openface.co (docker compose --profile prod up -d)
   caddy:
-    image: caddy:2-alpine
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     profiles: ["prod"]
     restart: unless-stopped
     security_opt:
@@ -117,6 +132,17 @@ services:
       - caddy-config:/config
     depends_on:
       - openface-api
+    networks:
+      proxy_net:
+        ipv4_address: 172.30.250.2
+
+networks:
+  proxy_net:
+    ipam:
+      config:
+        - subnet: 172.30.250.0/29
+          ip_range: 172.30.250.4/30
+          gateway: 172.30.250.1
 
 volumes:
   openface-catalog:

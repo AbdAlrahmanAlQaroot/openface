@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
-	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -30,34 +29,24 @@ type rawPullOptions struct {
 	TrustedWitnesses string
 	ForceSeed        bool
 	CatalogOnly      bool
-	Revision         string
-	IncludeGlobs     []string
-	ExactFiles       map[string]bool
+	Revision             string
+	IncludeGlobs         []string
+	IncludeCaseSensitive bool
+	ExactFiles           map[string]bool
 	LatencyPad       string
 	OllamaImport     bool
 	OllamaName       string
 }
 
 // isPublicUDPTrackerURL permits strictly udp:// trackers pointing to public hosts (blocking
-// http/https SSRF, loopback, RFC1918/private, link-local/IMDS, and .local/.internal names).
+// http/https SSRF, userinfo, loopback, RFC1918/private, CGNAT, link-local/IMDS, zone IDs,
+// non-canonical IPv4 literals, and .local/.internal/.home.arpa names).
 func isPublicUDPTrackerURL(raw string) bool {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || !strings.EqualFold(u.Scheme, "udp") || u.Host == "" {
+	if err != nil || !strings.EqualFold(u.Scheme, "udp") || u.Host == "" || u.User != nil {
 		return false
 	}
-	host := strings.Trim(strings.ToLower(u.Hostname()), "[]")
-	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") ||
-		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") ||
-		strings.HasSuffix(host, ".home.arpa") {
-		return false
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-			ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
-			return false
-		}
-	}
-	return true
+	return !isLocalOrPrivateURLHost(u.Hostname())
 }
 
 func sanitizeMagnetDisplayName(raw string) string {
@@ -202,6 +191,9 @@ func pullRawMagnetTarget(ctx context.Context, target *rawPullTarget, opts rawPul
 	if strings.TrimSpace(opts.Revision) != "" {
 		return fmt.Errorf("--revision cannot be used with a raw %s", target.Kind)
 	}
+	if opts.OllamaImport && strings.TrimSpace(opts.OllamaName) != "" && !isValidOllamaName(strings.TrimSpace(opts.OllamaName)) {
+		return fmt.Errorf("invalid --ollama-name %q (use letters, digits, '.', '_', ':', '/', '-', no '..')", strings.TrimSpace(opts.OllamaName))
+	}
 
 	downloadDir := strings.TrimSpace(opts.OutDir)
 	if downloadDir == "" {
@@ -234,7 +226,11 @@ func pullRawMagnetTarget(ctx context.Context, target *rawPullTarget, opts rawPul
 		matchFn = func(dp string) bool { return opts.ExactFiles[dp] }
 		filterDesc = "--file"
 	} else if len(opts.IncludeGlobs) > 0 {
-		matchFn = func(dp string) bool { return p2p.MatchFileGlobs(dp, opts.IncludeGlobs) }
+		if opts.IncludeCaseSensitive {
+			matchFn = func(dp string) bool { return p2p.MatchFileGlobsCaseSensitive(dp, opts.IncludeGlobs) }
+		} else {
+			matchFn = func(dp string) bool { return p2p.MatchFileGlobs(dp, opts.IncludeGlobs) }
+		}
 		filterDesc = fmt.Sprintf("--include %v", opts.IncludeGlobs)
 	}
 

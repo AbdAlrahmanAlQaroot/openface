@@ -157,14 +157,11 @@ class TestHFHook(unittest.TestCase):
                 self.assertIn("--catalog-only", cmd)
                 self.assertIn("--hf-cache", cmd)
                 self.assertIn("--no-clobber-ref", cmd)
-                self.assertIn("--file", cmd)
-                self.assertIn("sub/model.safetensors", cmd)
-                self.assertIn("--out", cmd)
-                self.assertIn(tmp, cmd)
-                self.assertIn("--repo", cmd)
-                self.assertIn("Qwen/Qwen3-0.6B-FP8", cmd)
+                self.assertIn("--file=sub/model.safetensors", cmd)
+                self.assertIn(f"--out={tmp}", cmd)
+                self.assertIn("--repo=Qwen/Qwen3-0.6B-FP8", cmd)
                 self.assertIn("--no-seed", cmd)
-                self.assertNotIn("--include", cmd)
+                self.assertFalse(any(tok.startswith("--include") for tok in cmd))
             finally:
                 hf_hook.uninstall(fake_mod)
 
@@ -194,8 +191,7 @@ class TestHFHook(unittest.TestCase):
                 with mock.patch("subprocess.run", side_effect=fake_run):
                     out = fake_mod.hf_hub_download("Qwen/Qwen3-0.6B-FP8", "config.json", revision=commit_sha)
                 self.assertEqual(out, str(fake_cached))
-                self.assertIn("--revision", seen_cmds[0])
-                self.assertIn(commit_sha, seen_cmds[0])
+                self.assertIn(f"--revision={commit_sha}", seen_cmds[0])
 
                 # Non-main branch names must still bypass straight to Hugging Face.
                 with mock.patch("subprocess.run") as run_mock:
@@ -233,6 +229,12 @@ class TestHFHook(unittest.TestCase):
                     self.assertEqual(fake_mod.hf_hub_download("org/m", "config.json", "sub"), "from-hf")
                     # Custom endpoint kwarg -> bypasses
                     self.assertEqual(fake_mod.hf_hub_download("org/m", "config.json", endpoint="http://127.0.0.1:8081"), "from-hf")
+                    # proxies / etag_timeout -> bypasses matching snapshot_download
+                    self.assertEqual(
+                        fake_mod.hf_hub_download("org/m", "config.json", proxies={"https": "http://127.0.0.1:8080"}),
+                        "from-hf",
+                    )
+                    self.assertEqual(fake_mod.hf_hub_download("org/m", "config.json", etag_timeout=5), "from-hf")
                     # Custom HF_ENDPOINT env -> bypasses
                     os.environ["HF_ENDPOINT"] = "http://127.0.0.1:8081"
                     self.assertEqual(fake_mod.hf_hub_download("org/m", "config.json"), "from-hf")
@@ -311,7 +313,7 @@ class TestHFHook(unittest.TestCase):
                 seen_files = []
 
                 def fake_run_indexed(cmd, **kwargs):
-                    req_file = cmd[cmd.index("--file") + 1]
+                    req_file = next(tok.split("=", 1)[1] for tok in cmd if tok.startswith("--file="))
                     seen_files.append(req_file)
                     if req_file in ("chat_template.jinja", "adapter_config.json"):
                         return types.SimpleNamespace(returncode=1)
@@ -602,6 +604,654 @@ class TestHFHook(unittest.TestCase):
                 with mock.patch("subprocess.run", side_effect=fake_run):
                     res = fake_mod.hf_hub_download("org/rescued", "rescued.safetensors")
                 self.assertEqual(res, str(fake_cached))
+            finally:
+                hf_hook.uninstall(fake_mod)
+
+    def test_snapshot_download_batches_into_single_openface_pull_with_include_patterns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = pathlib.Path(tmp) / "openface"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            commit_sha = "a" * 40
+            snap_dir = pathlib.Path(tmp) / "models--Qwen--Qwen3-32B" / "snapshots" / commit_sha
+            snap_dir.mkdir(parents=True, exist_ok=True)
+            ds_snap_dir = pathlib.Path(tmp) / "datasets--HuggingFaceFW--fineweb" / "snapshots" / commit_sha
+            ds_snap_dir.mkdir(parents=True, exist_ok=True)
+            os.environ["OPENFACE_BIN"] = str(fake_bin)
+
+            snap_calls = []
+
+            def orig_dl(repo_id: str, filename: str, **kwargs):
+                return str(snap_dir / filename)
+
+            def orig_snap(*args, **kwargs):
+                snap_calls.append((args, dict(kwargs)))
+                if kwargs.get("local_files_only"):
+                    return str(ds_snap_dir if kwargs.get("repo_type") == "dataset" else snap_dir)
+                # Simulate a 25-shard snapshot_download invoking hf_hub_download per shard when not batched.
+                for i in range(1, 26):
+                    fake_mod.hf_hub_download(args[0] if args else kwargs["repo_id"], f"model-{i:05d}-of-00025.safetensors")
+                return str(snap_dir)
+
+            fake_mod = FakeHFModule(
+                hf_hub_download=orig_dl,
+                snapshot_download=orig_snap,
+                try_to_load_from_cache=lambda **kw: None,
+                constants=types.SimpleNamespace(HF_HUB_CACHE=tmp),
+            )
+            fake_sub_snap = FakeHFModule(snapshot_download=orig_snap, hf_hub_download=orig_dl)
+
+            with mock.patch.dict(
+                sys.modules,
+                {
+                    "huggingface_hub": fake_mod,
+                    "huggingface_hub._snapshot_download": fake_sub_snap,
+                },
+            ):
+                self.assertTrue(hf_hook.install(fake_mod))
+                try:
+                    self.assertTrue(getattr(fake_mod.snapshot_download, "_openface_wrapped", False))
+                    self.assertTrue(getattr(fake_sub_snap.snapshot_download, "_openface_wrapped", False))
+
+                    invoked_cmds = []
+
+                    def fake_run(cmd, **kwargs):
+                        invoked_cmds.append((cmd, kwargs.get("env", {})))
+                        return types.SimpleNamespace(
+                            returncode=0,
+                            stdout=f"[OK] committed\n[openface] hf-cache-revision: {commit_sha}\n",
+                        )
+
+                    with mock.patch("subprocess.run", side_effect=fake_run):
+                        out = fake_mod.snapshot_download(
+                            "Qwen/Qwen3-32B",
+                            revision=commit_sha,
+                            allow_patterns=["*.json", "*.safetensors"],
+                        )
+
+                    self.assertEqual(out, str(snap_dir))
+                    self.assertEqual(len(invoked_cmds), 1, "expected 1 batched openface pull for 25-shard snapshot")
+                    cmd = invoked_cmds[0][0]
+                    self.assertIn("--catalog-only", cmd)
+                    self.assertIn("--hf-cache", cmd)
+                    self.assertIn("--no-clobber-ref", cmd)
+                    self.assertFalse(any(tok.startswith("--file") for tok in cmd))
+                    self.assertIn(f"--revision={commit_sha}", cmd)
+                    self.assertIn(f"--out={tmp}", cmd)
+                    self.assertIn("--repo=Qwen/Qwen3-32B", cmd)
+                    self.assertIn("--no-seed", cmd)
+
+                    # Verify repeatable --include=... flags preserve exact allow_patterns order
+                    # and emit --include-case-sensitive to match Python fnmatchcase.
+                    self.assertIn("--include-case-sensitive", cmd)
+                    includes = [tok.split("=", 1)[1] for tok in cmd if tok.startswith("--include=")]
+                    self.assertEqual(includes, ["*.json", "*.safetensors"])
+
+                    # Original snapshot_download was invoked strictly with revision=written_rev and local_files_only=True.
+                    self.assertEqual(len(snap_calls), 1)
+                    self.assertTrue(snap_calls[0][1].get("local_files_only"))
+                    self.assertEqual(snap_calls[0][1].get("revision"), commit_sha)
+
+                    # Single-string allow_patterns + keyword repo_id + dataset type also batches cleanly.
+                    invoked_cmds.clear()
+                    snap_calls.clear()
+                    with mock.patch("subprocess.run", side_effect=fake_run):
+                        out2 = fake_mod.snapshot_download(
+                            repo_id="HuggingFaceFW/fineweb",
+                            repo_type="dataset",
+                            allow_patterns="*.parquet",
+                        )
+                    self.assertEqual(out2, str(ds_snap_dir))
+                    self.assertEqual(len(invoked_cmds), 1)
+                    cmd2 = invoked_cmds[0][0]
+                    self.assertIn("--type=dataset", cmd2)
+                    self.assertIn("--include-case-sensitive", cmd2)
+                    self.assertEqual([tok.split("=", 1)[1] for tok in cmd2 if tok.startswith("--include=")], ["*.parquet"])
+                    self.assertEqual(snap_calls[0][1].get("revision"), commit_sha)
+                    self.assertTrue(snap_calls[0][1].get("local_files_only"))
+
+                    # If local_files_only=True raises, fall back cleanly to orig_snap.
+                    def flaky_local_snap(*args, **kwargs):
+                        snap_calls.append((args, dict(kwargs)))
+                        if kwargs.get("local_files_only"):
+                            raise FileNotFoundError("snapshot not at refs/main")
+                        return "/fallback/from-hf"
+
+                    hf_hook.uninstall(fake_mod)
+                    fake_mod.snapshot_download = flaky_local_snap
+                    self.assertTrue(hf_hook.install(fake_mod))
+                    snap_calls.clear()
+                    with mock.patch(
+                        "subprocess.run",
+                        return_value=types.SimpleNamespace(
+                            returncode=0,
+                            stdout=f"[openface] hf-cache-revision: {commit_sha}\n",
+                        ),
+                    ) as run_mock:
+                        out3 = fake_mod.snapshot_download("Qwen/Qwen3-32B")
+                    self.assertEqual(out3, "/fallback/from-hf")
+                    self.assertEqual(run_mock.call_count, 1)
+                    self.assertEqual(len(snap_calls), 2)
+                    self.assertTrue(snap_calls[0][1].get("local_files_only"))
+                    self.assertEqual(snap_calls[0][1].get("revision"), commit_sha)
+                    self.assertFalse(snap_calls[1][1].get("local_files_only", False))
+                finally:
+                    hf_hook.uninstall(fake_mod)
+                    self.assertIs(fake_sub_snap.snapshot_download, orig_snap)
+
+    def test_snapshot_download_exit_44_falls_back_and_caches_repo_miss(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = pathlib.Path(tmp) / "openface"
+            fake_bin.write_text("#!/bin/sh\nexit 44\n", encoding="utf-8")
+            os.environ["OPENFACE_BIN"] = str(fake_bin)
+
+            hf_file_calls = []
+
+            def orig_dl(repo_id: str, filename: str, **kwargs):
+                hf_file_calls.append(filename)
+                return f"/hf/{filename}"
+
+            def orig_snap(repo_id: str, **kwargs):
+                for i in range(1, 6):
+                    fake_mod.hf_hub_download(repo_id, f"shard-{i}.safetensors")
+                return f"/hf/snapshots/{repo_id}"
+
+            fake_mod = FakeHFModule(
+                hf_hub_download=orig_dl,
+                snapshot_download=orig_snap,
+                try_to_load_from_cache=lambda **kw: None,
+            )
+            self.assertTrue(hf_hook.install(fake_mod))
+            try:
+                # Exit code 44 caches the repo miss so neither inner hf_hub_download calls
+                # nor a second snapshot_download spawn openface again!
+                with mock.patch("subprocess.run", return_value=types.SimpleNamespace(returncode=44)) as run_mock:
+                    res1 = fake_mod.snapshot_download("unindexed/big-model")
+                    res2 = fake_mod.snapshot_download("unindexed/big-model")
+                self.assertEqual(res1, "/hf/snapshots/unindexed/big-model")
+                self.assertEqual(res2, "/hf/snapshots/unindexed/big-model")
+                self.assertEqual(run_mock.call_count, 1)
+                self.assertTrue(hf_hook._is_miss_cached("model", "unindexed/big-model", ""))
+                self.assertEqual(len(hf_file_calls), 10)
+
+                # Exit code 1 (e.g. pattern mismatch / transient error) falls back cleanly WITHOUT caching repo miss.
+                with mock.patch("subprocess.run", return_value=types.SimpleNamespace(returncode=1)):
+                    fake_mod.snapshot_download("indexed/transient-err", allow_patterns=["*.missing"])
+                self.assertFalse(hf_hook._is_miss_cached("model", "indexed/transient-err", ""))
+            finally:
+                hf_hook.uninstall(fake_mod)
+
+    def test_snapshot_download_bypasses_auth_stored_token_local_dir_env_flags_and_ignore_patterns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = pathlib.Path(tmp) / "openface"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.environ["OPENFACE_BIN"] = str(fake_bin)
+
+            def orig_snap(repo_id: str, *args, **kwargs):
+                if kwargs.get("token") == "hf_secret":
+                    raise PermissionError("401 Unauthorized: gated repo")
+                return "/hf/snapshot"
+
+            fake_mod = FakeHFModule(
+                hf_hub_download=lambda *a, **kw: "/hf/file",
+                snapshot_download=orig_snap,
+                try_to_load_from_cache=lambda **kw: None,
+            )
+            self.assertTrue(hf_hook.install(fake_mod))
+            try:
+                with mock.patch("subprocess.run") as run_mock:
+                    # 1. Explicit token -> bypasses & preserves PermissionError
+                    with self.assertRaises(PermissionError):
+                        fake_mod.snapshot_download("meta-llama/Llama-Gated", token="hf_secret")
+                    # 2. use_auth_token / Authorization header
+                    self.assertEqual(fake_mod.snapshot_download("org/m", use_auth_token=True), "/hf/snapshot")
+                    self.assertEqual(fake_mod.snapshot_download("org/m", headers={"Authorization": "Bearer x"}), "/hf/snapshot")
+                    # 3. local_dir
+                    self.assertEqual(fake_mod.snapshot_download("org/m", local_dir=tmp), "/hf/snapshot")
+                    # 4. ignore_patterns (list and string)
+                    self.assertEqual(fake_mod.snapshot_download("org/m", ignore_patterns=["*.bin"]), "/hf/snapshot")
+                    self.assertEqual(fake_mod.snapshot_download("org/m", ignore_patterns="*.md"), "/hf/snapshot")
+                    # 5. proxies / etag_timeout / force_download / local_files_only / dry_run / custom endpoint
+                    self.assertEqual(fake_mod.snapshot_download("org/m", proxies={"https": "http://127.0.0.1:8080"}), "/hf/snapshot")
+                    self.assertEqual(fake_mod.snapshot_download("org/m", etag_timeout=5.0), "/hf/snapshot")
+                    self.assertEqual(fake_mod.snapshot_download("org/m", force_download=True), "/hf/snapshot")
+                    self.assertEqual(fake_mod.snapshot_download("org/m", local_files_only=True), "/hf/snapshot")
+                    self.assertEqual(fake_mod.snapshot_download("org/m", dry_run=True), "/hf/snapshot")
+                    self.assertEqual(fake_mod.snapshot_download("org/m", endpoint="http://127.0.0.1:8081"), "/hf/snapshot")
+                    # 6. non-main revision & unsupported allow_patterns (comma / empty list)
+                    self.assertEqual(fake_mod.snapshot_download("org/m", revision="fp16-branch"), "/hf/snapshot")
+                    self.assertEqual(fake_mod.snapshot_download("org/m", allow_patterns=["a,b.bin"]), "/hf/snapshot")
+                    self.assertEqual(fake_mod.snapshot_download("org/m", allow_patterns=[]), "/hf/snapshot")
+                    # 7. OPENFACE_DISABLE=1
+                    os.environ["OPENFACE_DISABLE"] = "1"
+                    self.assertEqual(fake_mod.snapshot_download("org/m"), "/hf/snapshot")
+                    os.environ.pop("OPENFACE_DISABLE", None)
+                    # 8. OPENFACE_HF_FIRST=1
+                    os.environ["OPENFACE_HF_FIRST"] = "1"
+                    self.assertEqual(fake_mod.snapshot_download("org/m"), "/hf/snapshot")
+                    os.environ.pop("OPENFACE_HF_FIRST", None)
+                    # 9. Env HF_TOKEN
+                    os.environ["HF_TOKEN"] = "hf_env_secret"
+                    self.assertEqual(fake_mod.snapshot_download("private-org/model"), "/hf/snapshot")
+                    os.environ.pop("HF_TOKEN", None)
+                    # 10. Stored `hf auth login` token file
+                    pathlib.Path(os.environ["HF_TOKEN_PATH"]).write_text("hf_stored_login_secret\n", encoding="utf-8")
+                    self.assertEqual(fake_mod.snapshot_download("private-org/model2"), "/hf/snapshot")
+                    run_mock.assert_not_called()
+
+                # With OPENFACE_HOOK_ALLOW_ENV_TOKEN=1, batched snapshot pull still strips HF_TOKEN from child env!
+                os.environ["HF_TOKEN"] = "hf_must_not_leak"
+                os.environ["OPENFACE_HOOK_ALLOW_ENV_TOKEN"] = "1"
+                os.environ["OPENFACE_DEBUG"] = "1"
+                captured_envs = []
+
+                def capture_run(cmd, **kwargs):
+                    captured_envs.append(kwargs.get("env", {}))
+                    return types.SimpleNamespace(returncode=0)
+
+                debug_buf = io.StringIO()
+                with mock.patch.object(sys, "stderr", debug_buf), mock.patch("subprocess.run", side_effect=capture_run):
+                    fake_mod.snapshot_download("public-org/model")
+                self.assertEqual(len(captured_envs), 1)
+                self.assertNotIn("HF_TOKEN", captured_envs[0])
+                self.assertNotIn("HUGGING_FACE_HUB_TOKEN", captured_envs[0])
+                self.assertIn("HIT", debug_buf.getvalue())
+            finally:
+                hf_hook.uninstall(fake_mod)
+
+    def test_snapshot_download_existing_refs_main_pins_revision_and_never_returns_stale(self) -> None:
+        # P0-2 Root Cause #1: When refs/main already points to OLD_REV on disk, pass
+        # --revision=<OLD_REV> so OpenFace populates that exact commit (or exits 44 and
+        # falls back to HF instead of silently returning stale snapshot files!).
+        old_rev = "1" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = pathlib.Path(tmp) / "openface"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.environ["OPENFACE_BIN"] = str(fake_bin)
+
+            repo_dir = pathlib.Path(tmp) / "models--Qwen--Qwen3-Stale"
+            refs_dir = repo_dir / "refs"
+            old_snap = repo_dir / "snapshots" / old_rev
+            refs_dir.mkdir(parents=True, exist_ok=True)
+            old_snap.mkdir(parents=True, exist_ok=True)
+            (refs_dir / "main").write_text(old_rev + "\n", encoding="utf-8")
+
+            snap_calls = []
+
+            def orig_snap(*args, **kwargs):
+                snap_calls.append((args, dict(kwargs)))
+                if kwargs.get("local_files_only"):
+                    return f"/local/{kwargs.get('revision', 'main')}"
+                return "/live-from-hf"
+
+            fake_mod = FakeHFModule(
+                hf_hub_download=lambda *a, **kw: "/hf/file",
+                snapshot_download=orig_snap,
+                try_to_load_from_cache=lambda **kw: None,
+                constants=types.SimpleNamespace(HF_HUB_CACHE=tmp),
+            )
+            self.assertTrue(hf_hook.install(fake_mod))
+            try:
+                # 1. Catalog has a newer revision -> openface pull --revision=<OLD_REV> exits 44 -> falls back to live HF!
+                seen_cmds = []
+
+                def miss_run(cmd, **kwargs):
+                    seen_cmds.append(cmd)
+                    return types.SimpleNamespace(returncode=44, stdout="")
+
+                with mock.patch("subprocess.run", side_effect=miss_run):
+                    res = fake_mod.snapshot_download("Qwen/Qwen3-Stale")
+                self.assertEqual(res, "/live-from-hf")
+                self.assertEqual(len(seen_cmds), 1)
+                self.assertIn(f"--revision={old_rev}", seen_cmds[0])
+                self.assertEqual(len(snap_calls), 1)
+                self.assertFalse(snap_calls[0][1].get("local_files_only", False))
+
+                # 2. Catalog matches OLD_REV and emits hf-cache-revision: <OLD_REV> -> passes revision=OLD_REV + local_files_only=True!
+                hf_hook.clear_miss_cache()
+                seen_cmds.clear()
+                snap_calls.clear()
+
+                def hit_run(cmd, **kwargs):
+                    seen_cmds.append(cmd)
+                    return types.SimpleNamespace(
+                        returncode=0,
+                        stdout=f"[OK] pulled\n[openface] hf-cache-revision: {old_rev}\n",
+                    )
+
+                with mock.patch("subprocess.run", side_effect=hit_run):
+                    res2 = fake_mod.snapshot_download("Qwen/Qwen3-Stale")
+                self.assertEqual(res2, f"/local/{old_rev}")
+                self.assertIn(f"--revision={old_rev}", seen_cmds[0])
+                self.assertEqual(len(snap_calls), 1)
+                self.assertTrue(snap_calls[0][1].get("local_files_only"))
+                self.assertEqual(snap_calls[0][1].get("revision"), old_rev)
+            finally:
+                hf_hook.uninstall(fake_mod)
+
+    def test_snapshot_download_written_rev_explicit_and_missing_rev_or_dir_falls_back(self) -> None:
+        new_rev = "b" * 40
+        missing_rev = "c" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = pathlib.Path(tmp) / "openface"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.environ["OPENFACE_BIN"] = str(fake_bin)
+
+            snap_calls = []
+
+            def orig_snap(*args, **kwargs):
+                snap_calls.append((args, dict(kwargs)))
+                if kwargs.get("local_files_only"):
+                    return f"/local/{kwargs.get('revision')}"
+                return "/live-from-hf"
+
+            fake_mod = FakeHFModule(
+                hf_hub_download=lambda *a, **kw: "/hf/file",
+                snapshot_download=orig_snap,
+                try_to_load_from_cache=lambda **kw: None,
+                constants=types.SimpleNamespace(HF_HUB_CACHE=tmp),
+            )
+            self.assertTrue(hf_hook.install(fake_mod))
+            try:
+                # 1. Written rev emitted AND snapshots/<written_rev> exists -> passes revision=written_rev, local_files_only=True!
+                def run_creating_snap(cmd, **kwargs):
+                    sdir = pathlib.Path(tmp) / "models--Qwen--Qwen3-Fresh" / "snapshots" / new_rev
+                    sdir.mkdir(parents=True, exist_ok=True)
+                    return types.SimpleNamespace(
+                        returncode=0,
+                        stdout=f"[openface] hf-cache-revision: {new_rev}\n",
+                    )
+
+                with mock.patch("subprocess.run", side_effect=run_creating_snap):
+                    res = fake_mod.snapshot_download("Qwen/Qwen3-Fresh")
+                self.assertEqual(res, f"/local/{new_rev}")
+                self.assertEqual(len(snap_calls), 1)
+                self.assertEqual(snap_calls[0][1].get("revision"), new_rev)
+                self.assertTrue(snap_calls[0][1].get("local_files_only"))
+
+                # 2. Missing hf-cache-revision line in stdout -> falls back WITHOUT local_files_only=True!
+                snap_calls.clear()
+                with mock.patch("subprocess.run", return_value=types.SimpleNamespace(returncode=0, stdout="[OK] done\n")):
+                    res2 = fake_mod.snapshot_download("Qwen/Qwen3-NoRev")
+                self.assertEqual(res2, "/live-from-hf")
+                self.assertEqual(len(snap_calls), 1)
+                self.assertFalse(snap_calls[0][1].get("local_files_only", False))
+
+                # 3. Emitted hf-cache-revision points to a non-existent snapshots/<rev> dir -> falls back WITHOUT local_files_only=True!
+                snap_calls.clear()
+                with mock.patch(
+                    "subprocess.run",
+                    return_value=types.SimpleNamespace(
+                        returncode=0,
+                        stdout=f"[openface] hf-cache-revision: {missing_rev}\n",
+                    ),
+                ):
+                    res3 = fake_mod.snapshot_download("Qwen/Qwen3-MissingDir")
+                self.assertEqual(res3, "/live-from-hf")
+                self.assertEqual(len(snap_calls), 1)
+                self.assertFalse(snap_calls[0][1].get("local_files_only", False))
+
+                # 4. Real Popen streaming path (_run_with_stall_timeout) parses hf-cache-revision across chunk splits!
+                rev_box: list[str | None] = [None]
+                rc = hf_hook._run_with_stall_timeout(
+                    [
+                        sys.executable,
+                        "-c",
+                        (
+                            "import sys; "
+                            f"s = '[openface] hf-cache-revision: {new_rev}\\n'; "
+                            "sys.stdout.write(s[:22]); sys.stdout.flush(); "
+                            "sys.stdout.write(s[22:]); sys.stdout.flush()"
+                        ),
+                    ],
+                    env=os.environ.copy(),
+                    stall_timeout=5.0,
+                    hard_timeout=5.0,
+                    quiet=True,
+                    captured_rev=rev_box,
+                )
+                self.assertEqual(rc, 0)
+                self.assertEqual(rev_box[0], new_rev)
+            finally:
+                hf_hook.uninstall(fake_mod)
+
+    def test_snapshot_download_complex_allow_patterns_bypass_batched_interception(self) -> None:
+        # P0-2 Root Cause #2: Any allow_patterns containing /, \, **, .., [, ], or leading -
+        # must cleanly bypass batched interception so fnmatch vs Go path.Match never diverge.
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = pathlib.Path(tmp) / "openface"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.environ["OPENFACE_BIN"] = str(fake_bin)
+
+            fake_mod = FakeHFModule(
+                hf_hub_download=lambda *a, **kw: "/hf/file",
+                snapshot_download=lambda *a, **kw: "/hf/snapshot",
+                try_to_load_from_cache=lambda **kw: None,
+            )
+            self.assertTrue(hf_hook.install(fake_mod))
+            try:
+                unsafe_patterns = [
+                    "sub/*.safetensors",
+                    "**/*.json",
+                    "subdir/",
+                    "[a-z].json",
+                    "model[0].bin",
+                    "-bad",
+                    "sub\\weights.bin",
+                    "../escape.json",
+                    ["*.json", "sub/*.safetensors"],
+                    ["*.json", "-flag"],
+                    "*vae*",
+                    "vae*",
+                    "config.json",
+                    "*Q4_K_M*.gguf",
+                    "*",
+                    "* ",
+                    "*   ",
+                    "*.json ",
+                    "*.j?on",
+                    "*.json\t",
+                    ["*.safetensors", "config.json"],
+                ]
+                with mock.patch("subprocess.run") as run_mock:
+                    for pat in unsafe_patterns:
+                        ok, norm = hf_hook._normalize_allow_patterns(pat)
+                        self.assertFalse(ok, f"expected _normalize_allow_patterns({pat!r}) to reject")
+                        self.assertEqual(norm, [])
+                        self.assertEqual(
+                            fake_mod.snapshot_download("Qwen/Qwen3-32B", allow_patterns=pat),
+                            "/hf/snapshot",
+                        )
+                    run_mock.assert_not_called()
+
+                # Pure suffix globs (both lowercase and uppercase ASCII) batch cleanly with --include-case-sensitive.
+                for good in (
+                    "*.safetensors",
+                    "*.json",
+                    "*.JSON",
+                    "*q4_k_m.gguf",
+                    "*Q4_K_M.gguf",
+                    ["*.json", "*.safetensors"],
+                    ["*Q4_K_M.gguf", "*.JSON"],
+                ):
+                    ok, norm = hf_hook._normalize_allow_patterns(good)
+                    self.assertTrue(ok, f"expected pure suffix glob {good!r} to pass")
+                    self.assertTrue(len(norm) >= 1)
+
+                batched_cmds = []
+
+                def fake_batch_run(cmd, **kwargs):
+                    batched_cmds.append(cmd)
+                    return types.SimpleNamespace(returncode=1)
+
+                with mock.patch("subprocess.run", side_effect=fake_batch_run):
+                    fake_mod.snapshot_download("Qwen/Qwen3-32B", allow_patterns=["*Q4_K_M.gguf", "*.JSON"])
+                self.assertEqual(len(batched_cmds), 1)
+                self.assertIn("--include-case-sensitive", batched_cmds[0])
+                self.assertIn("--include=*Q4_K_M.gguf", batched_cmds[0])
+                self.assertIn("--include=*.JSON", batched_cmds[0])
+            finally:
+                hf_hook.uninstall(fake_mod)
+
+    def test_cache_dir_expands_tilde_only_without_expandvars_or_strip(self) -> None:
+        # P2-1: Match huggingface_hub exactly: expand `~` ONCE in _resolve_cache_dir without
+        # expandvars, without .strip(), and without re-expanding inside _build_pull_cmd.
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = pathlib.Path(tmp) / "openface"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.environ["OPENFACE_BIN"] = str(fake_bin)
+            os.environ["job"] = "SHOULD_NOT_EXPAND"
+
+            want_tilde = os.path.expanduser("~/my-cache")
+            self.assertTrue(os.path.isabs(want_tilde))
+            self.assertFalse(want_tilde.startswith("~"))
+
+            # _resolve_cache_dir expands ~ (both str and PathLike) cleanly.
+            self.assertEqual(hf_hook._resolve_cache_dir(None, {"cache_dir": "~/my-cache"}), want_tilde)
+            self.assertEqual(hf_hook._resolve_cache_dir(None, {"cache_dir": pathlib.Path("~/my-cache")}), want_tilde)
+
+            # Literal /tmp/$job/hub must NOT be expanded by expandvars anywhere!
+            literal_dollar = "/tmp/$job/hub"
+            self.assertEqual(hf_hook._resolve_cache_dir(None, {"cache_dir": literal_dollar}), literal_dollar)
+            cmd_dollar = hf_hook._build_pull_cmd(str(fake_bin), "org/repo", "model", literal_dollar)
+            self.assertIn(f"--out={literal_dollar}", cmd_dollar)
+            self.assertFalse(any("SHOULD_NOT_EXPAND" in tok for tok in cmd_dollar))
+
+            # _build_pull_cmd does NOT re-expand or .strip() cache_dir, while still rejecting
+            # control characters and leading '-'.
+            cmd_raw = hf_hook._build_pull_cmd(str(fake_bin), "org/repo", "model", "/tmp/dir with space ")
+            self.assertIn("--out=/tmp/dir with space ", cmd_raw)
+            for bad_cache in ("-bad-cache", " -bad-cache", "/tmp/bad\ncache", "/tmp/bad\x00cache", "/tmp/bad\x1bcache"):
+                with self.assertRaises(ValueError):
+                    hf_hook._build_pull_cmd(str(fake_bin), "org/repo", "model", bad_cache)
+
+            fake_mod = FakeHFModule(
+                hf_hub_download=lambda *a, **kw: "/hf/file",
+                snapshot_download=lambda *a, **kw: "/hf/snapshot",
+                try_to_load_from_cache=lambda **kw: None,
+            )
+            self.assertTrue(hf_hook.install(fake_mod))
+            try:
+                seen_cmds: list[list[str]] = []
+
+                def fake_run(cmd, **kwargs):
+                    seen_cmds.append(cmd)
+                    return types.SimpleNamespace(returncode=1)
+
+                with mock.patch("subprocess.run", side_effect=fake_run):
+                    fake_mod.hf_hub_download("Qwen/Qwen3-0.6B-FP8", "config.json", cache_dir="~/my-cache")
+                    fake_mod.snapshot_download("Qwen/Qwen3-0.6B-FP8", cache_dir="~/my-cache")
+                    fake_mod.hf_hub_download("Qwen/Qwen3-0.6B-FP8", "config.json", cache_dir=literal_dollar)
+                    fake_mod.snapshot_download("Qwen/Qwen3-0.6B-FP8", cache_dir=literal_dollar)
+
+                self.assertEqual(len(seen_cmds), 4)
+                for cmd in seen_cmds[:2]:
+                    self.assertIn(f"--out={want_tilde}", cmd)
+                    self.assertNotIn("--out=~/my-cache", cmd)
+                for cmd in seen_cmds[2:]:
+                    self.assertIn(f"--out={literal_dollar}", cmd)
+                    self.assertFalse(any("SHOULD_NOT_EXPAND" in tok for tok in cmd))
+            finally:
+                hf_hook.uninstall(fake_mod)
+
+    def test_subfolder_root_slash_omits_leading_slash_and_proxies_etag_debug_reasons(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = pathlib.Path(tmp) / "openface"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.environ["OPENFACE_BIN"] = str(fake_bin)
+
+            fake_mod = FakeHFModule(
+                hf_hub_download=lambda *a, **kw: "/hf/file",
+                try_to_load_from_cache=lambda **kw: None,
+            )
+            self.assertTrue(hf_hook.install(fake_mod))
+            try:
+                seen_cmds: list[list[str]] = []
+
+                def fake_run(cmd, **kwargs):
+                    seen_cmds.append(cmd)
+                    return types.SimpleNamespace(returncode=1)
+
+                with mock.patch("subprocess.run", side_effect=fake_run):
+                    fake_mod.hf_hub_download("Qwen/Qwen3-0.6B-FP8", "config.json", subfolder="/")
+                    fake_mod.hf_hub_download("Qwen/Qwen3-0.6B-FP8", "config.json", subfolder="///")
+                    fake_mod.hf_hub_download("Qwen/Qwen3-0.6B-FP8", "/config.json", subfolder="/")
+
+                self.assertEqual(len(seen_cmds), 3)
+                for cmd in seen_cmds:
+                    self.assertIn("--file=config.json", cmd)
+                    self.assertNotIn("--file=/config.json", cmd)
+
+                # Verify exact debug bypass reasons for proxies and etag_timeout on hf_hub_download.
+                os.environ["OPENFACE_DEBUG"] = "1"
+                with mock.patch("subprocess.run") as run_mock:
+                    buf = io.StringIO()
+                    with mock.patch.object(sys, "stderr", buf):
+                        fake_mod.hf_hub_download("org/m", "config.json", proxies={"https": "http://127.0.0.1:8080"})
+                    self.assertIn("reason=proxies", buf.getvalue())
+
+                    buf = io.StringIO()
+                    with mock.patch.object(sys, "stderr", buf):
+                        fake_mod.hf_hub_download("org/m", "config.json", etag_timeout=5)
+                    self.assertIn("reason=etag_timeout", buf.getvalue())
+                    run_mock.assert_not_called()
+            finally:
+                hf_hook.uninstall(fake_mod)
+
+    def test_leading_dash_rejected_and_flag_equals_value_form_emitted(self) -> None:
+        # P2-4: Leading '-' in repo_id, filename, revision, or allow_patterns must bypass cleanly
+        # and raise ValueError in _build_pull_cmd; all flag-value args use --flag=value form.
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = pathlib.Path(tmp) / "openface"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.environ["OPENFACE_BIN"] = str(fake_bin)
+            os.environ["OPENFACE_CATALOG_API"] = "https://mirror.openface.co"
+
+            fake_mod = FakeHFModule(
+                hf_hub_download=lambda *a, **kw: "/hf/file",
+                snapshot_download=lambda *a, **kw: "/hf/snapshot",
+                try_to_load_from_cache=lambda **kw: None,
+            )
+            self.assertTrue(hf_hook.install(fake_mod))
+            try:
+                with mock.patch("subprocess.run") as run_mock:
+                    self.assertEqual(fake_mod.hf_hub_download("-evil/repo", "config.json"), "/hf/file")
+                    self.assertEqual(fake_mod.hf_hub_download("Qwen/Qwen3-0.6B-FP8", "-config.json"), "/hf/file")
+                    self.assertEqual(fake_mod.hf_hub_download("Qwen/Qwen3-0.6B-FP8", "config.json", subfolder="-sub"), "/hf/file")
+                    self.assertEqual(fake_mod.hf_hub_download("Qwen/Qwen3-0.6B-FP8", "config.json", revision="-main"), "/hf/file")
+                    self.assertEqual(fake_mod.snapshot_download("-evil/repo"), "/hf/snapshot")
+                    self.assertEqual(fake_mod.snapshot_download("--allow-unverified"), "/hf/snapshot")
+                    self.assertEqual(fake_mod.snapshot_download("Qwen/Qwen3-0.6B-FP8", allow_patterns="-bad"), "/hf/snapshot")
+                    run_mock.assert_not_called()
+
+                # Direct _build_pull_cmd defense-in-depth rejections.
+                with self.assertRaises(ValueError):
+                    hf_hook._build_pull_cmd("/bin/openface", "-evil/repo", "model", tmp)
+                with self.assertRaises(ValueError):
+                    hf_hook._build_pull_cmd("/bin/openface", "org/repo", "model", tmp, rel_filename="-bad.json")
+                with self.assertRaises(ValueError):
+                    hf_hook._build_pull_cmd("/bin/openface", "org/repo", "model", tmp, revision="-1234")
+                with self.assertRaises(ValueError):
+                    hf_hook._build_pull_cmd("/bin/openface", "org/repo", "model", tmp, include_patterns=["-bad"])
+
+                # Verify strict --flag=value formatting on valid command.
+                sha = "d" * 40
+                cmd = hf_hook._build_pull_cmd(
+                    "/bin/openface",
+                    "org/repo",
+                    "dataset",
+                    tmp,
+                    revision=sha,
+                    rel_filename="data/train.parquet",
+                    include_patterns=["*.parquet"],
+                )
+                self.assertIn("--type=dataset", cmd)
+                self.assertIn("--repo=org/repo", cmd)
+                self.assertIn(f"--revision={sha}", cmd)
+                self.assertIn("--file=data/train.parquet", cmd)
+                self.assertIn("--include-case-sensitive", cmd)
+                self.assertIn("--include=*.parquet", cmd)
+                self.assertIn(f"--out={tmp}", cmd)
+                self.assertIn("--catalog=https://mirror.openface.co", cmd)
             finally:
                 hf_hook.uninstall(fake_mod)
 

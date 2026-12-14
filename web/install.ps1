@@ -1,7 +1,7 @@
 # OpenFace one-line Windows PowerShell installer (Ed25519 + SHA-256 verified):
 #   irm https://openface.co/install.ps1 | iex
 # Optional environment variables:
-#   $env:OPENFACE_VERSION     = "v0.4.2"                 # Pin a specific release tag (default: latest)
+#   $env:OPENFACE_VERSION     = "v0.4.3"                 # Pin a specific release tag (default: latest)
 #   $env:OPENFACE_INSTALL_ALL = "1"                      # Install openface, openface-seeder, and openface-api
 #   $env:OPENFACE_BINS        = "openface openface-seeder"
 #   $env:OPENFACE_INSTALL_DIR = "$env:LOCALAPPDATA\OpenFace\bin"
@@ -169,7 +169,7 @@ if (-not $Version) {
     if ($LatestUri -match '/releases/tag/([^/?#]+)') {
         $Version = $Matches[1]
     } else {
-        throw "Could not resolve latest release tag from $LatestUri (set `$env:OPENFACE_VERSION = 'v0.4.2')"
+        throw "Could not resolve latest release tag from $LatestUri (set `$env:OPENFACE_VERSION = 'v0.4.3')"
     }
 }
 if ($Version -notmatch '^v?[0-9A-Za-z._-]+$' -or $Version.Contains('..')) {

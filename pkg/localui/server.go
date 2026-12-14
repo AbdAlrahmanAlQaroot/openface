@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
 	"encoding/hex"
@@ -28,24 +29,38 @@ import (
 	"sync"
 	"time"
 
+	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/crossseed"
+	"github.com/openface-ai/openface/pkg/manifest"
 	"github.com/openface-ai/openface/pkg/snapshotcache"
+	"github.com/openface-ai/openface/pkg/updater"
 )
 
 //go:embed ui.html app.js logo.png
 var uiAssets embed.FS
 
 const (
-	maxRetainedJobs   = 40
-	maxConcurrentJobs = 6
+	maxRetainedJobs          = 40
+	maxConcurrentJobs        = 6
+	maxConcurrentFindReqs    = 2
+	maxFindFileBytes         = int64(128) << 30 // 128 GiB safety cap for local SHA-256 verification
+	updateCheckCacheTTL      = 6 * time.Hour
+	updateCheckErrorCacheTTL = 5 * time.Minute
+	updateCheckTimeout       = 5 * time.Second
 )
 
 var (
-	validRepoIDRe   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
-	validHex64Re    = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
-	validGlobRe     = regexp.MustCompile(`^[A-Za-z0-9._/*? +@()\[\]-]{1,256}$`)
-	validUploadCap  = regexp.MustCompile(`^(?i)(0|[1-9][0-9]{0,5}(B|KB|KIB|MB|MIB|GB|GIB|TB|TIB)?)$`)
-	validOllamaName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$`)
+	errNotRegularFile = errors.New("path must point to a regular file")
+	errFileTooLarge   = errors.New("file exceeds maximum supported size (128 GiB)")
+)
+
+var (
+	validRepoIDRe        = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	validHex64Re         = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+	validGlobRe          = regexp.MustCompile(`^[A-Za-z0-9._/*? +@()\[\]-]{1,256}$`)
+	validUploadCap       = regexp.MustCompile(`^(?i)(0|[1-9][0-9]{0,5}(B|KB|KIB|MB|MIB|GB|GIB|TB|TIB)?)$`)
+	validStorageBudgetRe = regexp.MustCompile(`^(?i)([1-9][0-9]{0,4}(GB|TB))$`)
+	validOllamaName      = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$`)
 )
 
 // Config configures the local interactive OpenFace UI server.
@@ -54,11 +69,37 @@ type Config struct {
 	CatalogAPI       string // e.g. "https://openface.co"
 	Version          string
 	SeedHome         string // Optional `--home` state dir forwarded to `seed` and `cross-seed --daemon`
+	SnapshotCacheDir string // Optional catalog snapshot cache dir override (defaults to ~/.openface/cache)
 	TrustedWitnesses string // Optional comma-separated Ed25519 witness keys for self-hosted catalogs
 	AllowUnverified  bool   // Optional opt-out for unsigned self-hosted catalogs
 	ExecutablePath   string // Path to `openface` binary for managed pull/seed jobs
 	StatusProvider   func() any
-	HTTPClient       *http.Client // optional override for testing
+	HTTPClient       *http.Client // optional override for testing catalog fetches
+	UpdateCheckURL   string       // optional override for testing GitHub release update check
+	UpdateHTTPClient *http.Client // optional override for testing release update check
+}
+
+// SeedUIConfig persists local UI spare-disk pledge presets and pause state.
+type SeedUIConfig struct {
+	StorageBudget string    `json:"storage_budget"`
+	Paused        bool      `json:"paused"`
+	UpdatedAt     time.Time `json:"updated_at,omitempty"`
+}
+
+type updateCheckResult struct {
+	CurrentVersion  string    `json:"current_version"`
+	LatestVersion   string    `json:"latest_version,omitempty"`
+	UpdateAvailable bool      `json:"update_available"`
+	ReleaseURL      string    `json:"release_url,omitempty"`
+	CheckedAt       time.Time `json:"checked_at,omitempty"`
+	Cached          bool      `json:"cached,omitempty"`
+	Disabled        bool      `json:"disabled,omitempty"`
+	Error           string    `json:"error,omitempty"`
+}
+
+type updateCheckFlight struct {
+	done chan struct{}
+	res  updateCheckResult
 }
 
 // Job represents an asynchronous local CLI task (pull, cross-seed, seed, dedupe).
@@ -77,14 +118,16 @@ type Job struct {
 
 // Server serves the localhost interactive UI and protected local control API.
 type Server struct {
-	cfg        Config
-	csrfToken  string
-	httpClient *http.Client
-	indexHTML  []byte
+	cfg          Config
+	csrfToken    string
+	httpClient   *http.Client
+	updateClient *http.Client
+	indexHTML    []byte
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 	jobWG      sync.WaitGroup
+	findSem    chan struct{}
 
 	mu         sync.Mutex
 	jobs       map[string]*Job
@@ -95,6 +138,12 @@ type Server struct {
 	scanStatus string
 	scanError  string
 	scanCancel context.CancelFunc
+
+	updateMu       sync.Mutex
+	updateCache    *updateCheckResult
+	updateCachedAt time.Time
+	updateCacheTTL time.Duration
+	updateInFlight *updateCheckFlight
 }
 
 type scanSummary struct {
@@ -144,7 +193,7 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 
 	if cfg.Version == "" {
-		cfg.Version = "0.4.2"
+		cfg.Version = "0.4.3"
 	}
 	if cfg.ExecutablePath == "" {
 		if exe, err := os.Executable(); err == nil {
@@ -190,15 +239,41 @@ func NewServer(cfg Config) (*Server, error) {
 		}
 	}
 
+	updateClient := cfg.UpdateHTTPClient
+	if updateClient == nil {
+		if cfg.UpdateCheckURL != "" && cfg.HTTPClient != nil {
+			updateClient = cfg.HTTPClient
+		} else {
+			updateClient = &http.Client{
+				Timeout: updateCheckTimeout,
+				CheckRedirect: func(req *http.Request, via []*http.Request) error {
+					if len(via) >= 5 {
+						return errors.New("localui: too many update redirects")
+					}
+					if !strings.EqualFold(req.URL.Scheme, "https") {
+						return fmt.Errorf("localui: refused non-HTTPS update redirect to %q", req.URL.Scheme)
+					}
+					host := strings.ToLower(req.URL.Hostname())
+					if host != "github.com" && host != "api.github.com" && !strings.HasSuffix(host, ".github.com") {
+						return fmt.Errorf("localui: refused redirect to untrusted update host %q", host)
+					}
+					return nil
+				},
+			}
+		}
+	}
+
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &Server{
-		cfg:        cfg,
-		csrfToken:  csrf,
-		httpClient: client,
-		indexHTML:  []byte(rendered),
-		baseCtx:    baseCtx,
-		baseCancel: baseCancel,
-		jobs:       make(map[string]*Job),
+		cfg:          cfg,
+		csrfToken:    csrf,
+		httpClient:   client,
+		updateClient: updateClient,
+		indexHTML:    []byte(rendered),
+		baseCtx:      baseCtx,
+		baseCancel:   baseCancel,
+		findSem:      make(chan struct{}, maxConcurrentFindReqs),
+		jobs:         make(map[string]*Job),
 	}, nil
 }
 
@@ -237,8 +312,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/cross-seed/scan/cancel", s.handleCrossSeedScanCancel)
 	mux.HandleFunc("/api/cross-seed/seed", s.handleCrossSeedSeed)
 	mux.HandleFunc("/api/seed/control", s.handleSeedControl)
+	mux.HandleFunc("/api/seed/config", s.handleSeedConfig)
 	mux.HandleFunc("/api/seed/rm", s.handleSeedRemove)
 	mux.HandleFunc("/api/dedupe", s.handleDedupe)
+	mux.HandleFunc("/api/find", s.handleFindFile)
+	mux.HandleFunc("/api/update-check", s.handleUpdateCheck)
 	return s.withSecurityMiddleware(mux)
 }
 
@@ -373,12 +451,14 @@ func (s *Server) handleLocalStatus(w http.ResponseWriter, r *http.Request) {
 	scanning := s.scanning
 	scanStatus := s.scanStatus
 	scanError := s.scanError
+	seedCfg := s.loadSeedUIConfig()
 	s.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":     s.cfg.Version,
 		"catalog_api": s.cfg.CatalogAPI,
 		"status":      st,
+		"seed_config": seedCfg,
 		"last_scan":   scan,
 		"scanning":    scanning,
 		"scan_status": scanStatus,
@@ -609,8 +689,12 @@ func cleanExtraDir(raw string) (string, bool) {
 	if p == "" || len(p) > 512 || strings.ContainsAny(p, "\r\n\x00") {
 		return "", false
 	}
-	if strings.HasPrefix(p, "~/") {
-		if home, err := os.UserHomeDir(); err == nil {
+	if p == "~" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			p = home
+		}
+	} else if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, "~\\") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
 			p = filepath.Join(home, p[2:])
 		}
 	}
@@ -782,9 +866,11 @@ func (s *Server) handleCrossSeedScan(w http.ResponseWriter, r *http.Request) {
 		setStatus("Loading Ed25519-verified catalog snapshot…")
 		entries, _, err := snapshotcache.Load(scanCtx, snapshotcache.Options{
 			APIURL:              s.cfg.CatalogAPI,
+			CacheDir:            s.cfg.SnapshotCacheDir,
 			ForceRefresh:        req.Refresh,
 			TrustedWitnessesCSV: s.cfg.TrustedWitnesses,
 			AllowUnverified:     s.cfg.AllowUnverified,
+			Client:              s.httpClient,
 		})
 		if err != nil {
 			if scanCtx.Err() != nil {
@@ -934,6 +1020,7 @@ func (s *Server) handleSeedControl(w http.ResponseWriter, r *http.Request) {
 	}
 	var args []string
 	var title string
+	var nextPaused *bool
 	switch req.Action {
 	case "on":
 		args = []string{"seed", "on", "--api", s.cfg.CatalogAPI}
@@ -951,12 +1038,16 @@ func (s *Server) handleSeedControl(w http.ResponseWriter, r *http.Request) {
 			args = append(args, "--max-upload", capStr)
 		}
 		title = "Start Background Seeder"
+		p := false
+		nextPaused = &p
 	case "off":
 		args = []string{"seed", "off"}
 		if strings.TrimSpace(s.cfg.SeedHome) != "" {
 			args = append(args, "--home", filepath.Clean(s.cfg.SeedHome))
 		}
 		title = "Stop Background Seeder"
+		p := true
+		nextPaused = &p
 	case "cap":
 		capStr := strings.TrimSpace(req.MaxUpload)
 		if !validUploadCap.MatchString(capStr) {
@@ -968,6 +1059,8 @@ func (s *Server) handleSeedControl(w http.ResponseWriter, r *http.Request) {
 			args = append(args, "--home", filepath.Clean(s.cfg.SeedHome))
 		}
 		title = "Update Upload Cap (" + capStr + ")"
+		p := false
+		nextPaused = &p
 	default:
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "action must be on, off, or cap"})
 		return
@@ -976,6 +1069,9 @@ func (s *Server) handleSeedControl(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": err.Error()})
 		return
+	}
+	if nextPaused != nil {
+		s.updateSeedPausedState(*nextPaused)
 	}
 	writeJSON(w, http.StatusAccepted, job)
 }
@@ -1056,6 +1152,522 @@ func (s *Server) handleDedupe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, job)
+}
+
+func (s *Server) resolveSeedHome() string {
+	if h := strings.TrimSpace(s.cfg.SeedHome); h != "" {
+		return filepath.Clean(h)
+	}
+	if env := strings.TrimSpace(os.Getenv("OPENFACE_HOME")); env != "" {
+		return filepath.Join(env, "seed")
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".openface", "seed")
+	}
+	return filepath.Join(os.TempDir(), "openface-seed")
+}
+
+func (s *Server) seedUIConfigPath() string {
+	return filepath.Join(s.resolveSeedHome(), "localui_config.json")
+}
+
+func (s *Server) loadSeedUIConfig() SeedUIConfig {
+	cfg := SeedUIConfig{StorageBudget: "500GB"}
+	raw, err := os.ReadFile(s.seedUIConfigPath())
+	if err == nil {
+		var disk SeedUIConfig
+		if json.Unmarshal(raw, &disk) == nil {
+			if b := normalizeStorageBudget(disk.StorageBudget); b != "" {
+				cfg.StorageBudget = b
+			}
+			cfg.Paused = disk.Paused
+			cfg.UpdatedAt = disk.UpdatedAt
+		}
+	}
+	return cfg
+}
+
+func (s *Server) saveSeedUIConfig(cfg SeedUIConfig) error {
+	dst := s.seedUIConfigPath()
+	dir := filepath.Dir(dst)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	cfg.UpdatedAt = time.Now().UTC()
+	raw, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	tmp, err := os.CreateTemp(dir, ".localui-cfg-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+func (s *Server) updateSeedPausedState(paused bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cfg := s.loadSeedUIConfig()
+	cfg.Paused = paused
+	_ = s.saveSeedUIConfig(cfg)
+}
+
+func normalizeStorageBudget(raw string) string {
+	s := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(raw), " ", ""))
+	if !validStorageBudgetRe.MatchString(s) {
+		return ""
+	}
+	return s
+}
+
+func (s *Server) handleSeedConfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		s.mu.Lock()
+		cfg := s.loadSeedUIConfig()
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, cfg)
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET or POST required"})
+		return
+	}
+	var req struct {
+		StorageBudget string `json:"storage_budget"`
+		Paused        *bool  `json:"paused"`
+		ApplyDaemon   bool   `json:"apply_daemon"`
+		Autostart     bool   `json:"autostart"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+
+	var normBudget string
+	if strings.TrimSpace(req.StorageBudget) != "" {
+		normBudget = normalizeStorageBudget(req.StorageBudget)
+		if normBudget == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid storage_budget (expected e.g. 50GB, 100GB, 500GB, 1TB, 2TB)"})
+			return
+		}
+	}
+	if req.Paused != nil && !req.ApplyDaemon {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "apply_daemon must be true when toggling paused state"})
+		return
+	}
+
+	var job *Job
+	if req.Paused != nil {
+		var args []string
+		var title string
+		if *req.Paused {
+			args = []string{"seed", "off", "--keep-autostart"}
+			if strings.TrimSpace(s.cfg.SeedHome) != "" {
+				args = append(args, "--home", filepath.Clean(s.cfg.SeedHome))
+			}
+			title = "Pause Background Seeder"
+		} else {
+			args = []string{"seed", "on", "--api", s.cfg.CatalogAPI}
+			if strings.TrimSpace(s.cfg.SeedHome) != "" {
+				args = append(args, "--home", filepath.Clean(s.cfg.SeedHome))
+			}
+			if req.Autostart {
+				args = append(args, "--autostart")
+			}
+			title = "Resume Background Seeder"
+		}
+		j, err := s.startSubprocessJob("seed", title, args)
+		if err != nil {
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": err.Error()})
+			return
+		}
+		job = &j
+	}
+
+	s.mu.Lock()
+	cfg := s.loadSeedUIConfig()
+	if normBudget != "" {
+		cfg.StorageBudget = normBudget
+	}
+	if req.Paused != nil {
+		cfg.Paused = *req.Paused
+	}
+	if err := s.saveSeedUIConfig(cfg); err != nil {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "save seeder config: " + err.Error()})
+		return
+	}
+	saved := cfg
+	s.mu.Unlock()
+
+	resp := map[string]any{
+		"storage_budget": saved.StorageBudget,
+		"paused":         saved.Paused,
+		"updated_at":     saved.UpdatedAt,
+	}
+	if job != nil {
+		resp["job"] = job
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func cleanLocalFilePath(raw string) (string, bool) {
+	p := strings.TrimSpace(raw)
+	if p == "" || len(p) > 1024 {
+		return "", false
+	}
+	if strings.ContainsAny(p, "\r\n\x00") || strings.HasPrefix(p, "-") {
+		return "", false
+	}
+	for _, seg := range strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return "", false
+		}
+	}
+	if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, "~\\") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			p = filepath.Join(home, p[2:])
+		}
+	}
+	cleaned := filepath.Clean(p)
+	if cleaned == "" || cleaned == "." || strings.HasPrefix(cleaned, "-") {
+		return "", false
+	}
+	return cleaned, true
+}
+
+func hashOpenedRegularFile(ctx context.Context, f *os.File, expectedSize int64) (string, error) {
+	if expectedSize < 0 {
+		return "", errors.New("invalid negative file size")
+	}
+	if expectedSize > maxFindFileBytes {
+		return "", errFileTooLarge
+	}
+	h := sha256.New()
+	lr := io.LimitReader(f, expectedSize+1)
+	buf := make([]byte, 256<<10)
+	var written int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		n, rerr := lr.Read(buf)
+		if n > 0 {
+			_, _ = h.Write(buf[:n])
+			written += int64(n)
+			if written > expectedSize {
+				return "", fmt.Errorf("file grew while hashing (exceeded %d bytes)", expectedSize)
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return "", rerr
+		}
+	}
+	if written != expectedSize {
+		return "", fmt.Errorf("file changed while hashing (read %d of %d bytes)", written, expectedSize)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func (s *Server) handleFindFile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	select {
+	case s.findSem <- struct{}{}:
+		defer func() { <-s.findSem }()
+	default:
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many concurrent file verification requests (max 2); please retry shortly"})
+		return
+	}
+	var req struct {
+		Path    string `json:"path"`
+		Refresh bool   `json:"refresh"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	cleaned, ok := cleanLocalFilePath(req.Path)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid local file path"})
+		return
+	}
+	f, fi, err := openRegularFile(cleaned)
+	if err != nil {
+		if errors.Is(err, errNotRegularFile) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": errNotRegularFile.Error()})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "file not found or unreadable: " + err.Error()})
+		return
+	}
+	defer f.Close()
+	size := fi.Size()
+	if size < 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid file size"})
+		return
+	}
+	if size > maxFindFileBytes {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": errFileTooLarge.Error()})
+		return
+	}
+
+	wantSHA, err := hashOpenedRegularFile(r.Context(), f, size)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "hash local file: " + err.Error()})
+		return
+	}
+
+	entries, info, err := snapshotcache.Load(r.Context(), snapshotcache.Options{
+		APIURL:              s.cfg.CatalogAPI,
+		CacheDir:            s.cfg.SnapshotCacheDir,
+		ForceRefresh:        req.Refresh,
+		TrustedWitnessesCSV: s.cfg.TrustedWitnesses,
+		AllowUnverified:     s.cfg.AllowUnverified,
+		Client:              s.httpClient,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "load verified catalog snapshot: " + err.Error()})
+		return
+	}
+	idx := snapshotcache.BuildFileIndex(entries)
+	refs := idx.BySHA256[wantSHA]
+
+	type findMatch struct {
+		RepoID      string   `json:"repo_id"`
+		RepoType    string   `json:"repo_type"`
+		Subset      string   `json:"subset,omitempty"`
+		Revision    string   `json:"revision"`
+		FilePath    string   `json:"file_path"`
+		SizeBytes   int64    `json:"size_bytes"`
+		SHA256      string   `json:"sha256"`
+		InfoHashV2  string   `json:"infohash_v2"`
+		OfficialOrg bool     `json:"official_org"`
+		HasPickle   bool     `json:"has_pickle_files,omitempty"`
+		HasPython   bool     `json:"has_python_code,omitempty"`
+		Witnesses   []string `json:"witnesses,omitempty"`
+	}
+	matches := make([]findMatch, 0, len(refs))
+	for _, ref := range refs {
+		sec := manifest.EffectiveSecurity(ref.Entry.Manifest)
+		var witnesses []string
+		for _, att := range ref.Entry.Manifest.Attestations {
+			witnesses = append(witnesses, manifest.DisplayWitnessLabel(att))
+		}
+		matches = append(matches, findMatch{
+			RepoID:      ref.Entry.Manifest.RepoID,
+			RepoType:    ref.Entry.Manifest.RepoType,
+			Subset:      ref.Entry.Manifest.Subset,
+			Revision:    ref.Entry.Manifest.Revision,
+			FilePath:    ref.File.Path,
+			SizeBytes:   ref.File.SizeBytes,
+			SHA256:      wantSHA,
+			InfoHashV2:  ref.Entry.Manifest.InfoHashV2,
+			OfficialOrg: catalog.IsOfficialOrg(ref.Entry.Manifest.RepoID),
+			HasPickle:   sec.HasPickleFiles,
+			HasPython:   sec.HasPythonCode,
+			Witnesses:   witnesses,
+		})
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"path":             cleaned,
+		"file_name":        filepath.Base(cleaned),
+		"size_bytes":       fi.Size(),
+		"sha256":           wantSHA,
+		"verified_catalog": info.VerifiedEntries,
+		"from_cache":       info.FromCache,
+		"matches":          matches,
+	})
+}
+
+func (s *Server) fetchUpdateCheck(curVer string) updateCheckResult {
+	targetURL := strings.TrimSpace(s.cfg.UpdateCheckURL)
+	if targetURL == "" {
+		targetURL = updater.DefaultLatestAPIURL
+	}
+
+	parentCtx := s.baseCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, updateCheckTimeout)
+	defer cancel()
+
+	checkedAt := time.Now().UTC()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return updateCheckResult{
+			CurrentVersion: curVer,
+			CheckedAt:      checkedAt,
+			Error:          err.Error(),
+		}
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "openface-localui/"+curVer)
+
+	resp, err := s.updateClient.Do(req)
+	if err != nil {
+		return updateCheckResult{
+			CurrentVersion: curVer,
+			CheckedAt:      checkedAt,
+			Error:          err.Error(),
+		}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return updateCheckResult{
+			CurrentVersion: curVer,
+			CheckedAt:      checkedAt,
+			Error:          fmt.Sprintf("release check HTTP %d", resp.StatusCode),
+		}
+	}
+	var payload struct {
+		TagName string `json:"tag_name"`
+		HTMLURL string `json:"html_url"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 512<<10)).Decode(&payload); err != nil {
+		return updateCheckResult{
+			CurrentVersion: curVer,
+			CheckedAt:      checkedAt,
+			Error:          "decode release metadata: " + err.Error(),
+		}
+	}
+	if !updater.IsSafeReleaseTag(payload.TagName) {
+		return updateCheckResult{
+			CurrentVersion: curVer,
+			CheckedAt:      checkedAt,
+			Error:          "unexpected release tag",
+		}
+	}
+
+	latest := updater.NormalizeVersion(payload.TagName)
+	relURL := strings.TrimSpace(payload.HTMLURL)
+	if !strings.HasPrefix(relURL, "https://github.com/openface-ai/openface/releases/") || strings.Contains(relURL, "..") {
+		relURL = "https://github.com/openface-ai/openface/releases/tag/v" + latest
+	}
+	return updateCheckResult{
+		CurrentVersion:  curVer,
+		LatestVersion:   latest,
+		UpdateAvailable: updater.CompareSemver(curVer, latest) < 0,
+		ReleaseURL:      relURL,
+		CheckedAt:       time.Now().UTC(),
+		Cached:          false,
+	}
+}
+
+func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET required"})
+		return
+	}
+	curVer := updater.NormalizeVersion(s.cfg.Version)
+	if updater.Disabled() && strings.TrimSpace(s.cfg.UpdateCheckURL) == "" {
+		writeJSON(w, http.StatusOK, updateCheckResult{
+			CurrentVersion:  curVer,
+			UpdateAvailable: false,
+			Disabled:        true,
+		})
+		return
+	}
+
+	s.updateMu.Lock()
+	if s.updateCache != nil && time.Since(s.updateCachedAt) < s.updateCacheTTL {
+		cached := *s.updateCache
+		cached.Cached = true
+		s.updateMu.Unlock()
+		writeJSON(w, http.StatusOK, cached)
+		return
+	}
+	if flight := s.updateInFlight; flight != nil {
+		s.updateMu.Unlock()
+		select {
+		case <-flight.done:
+			res := flight.res
+			res.Cached = true
+			writeJSON(w, http.StatusOK, res)
+		case <-r.Context().Done():
+			writeJSON(w, http.StatusOK, updateCheckResult{
+				CurrentVersion: curVer,
+				Error:          r.Context().Err().Error(),
+			})
+		}
+		return
+	}
+	flight := &updateCheckFlight{done: make(chan struct{})}
+	s.updateInFlight = flight
+	s.updateMu.Unlock()
+
+	var res updateCheckResult
+	completed := false
+	finishFlight := func() {
+		if completed {
+			return
+		}
+		completed = true
+		ttl := updateCheckCacheTTL
+		if res.Error != "" {
+			ttl = updateCheckErrorCacheTTL
+		}
+		s.updateMu.Lock()
+		flight.res = res
+		if s.baseCtx == nil || s.baseCtx.Err() == nil {
+			cachedCopy := res
+			s.updateCache = &cachedCopy
+			s.updateCachedAt = time.Now()
+			s.updateCacheTTL = ttl
+		}
+		if s.updateInFlight == flight {
+			s.updateInFlight = nil
+		}
+		close(flight.done)
+		s.updateMu.Unlock()
+	}
+	defer func() {
+		if !completed {
+			res = updateCheckResult{
+				CurrentVersion: curVer,
+				CheckedAt:      time.Now().UTC(),
+				Error:          "update check aborted",
+			}
+			finishFlight()
+		}
+	}()
+
+	res = s.fetchUpdateCheck(curVer)
+	finishFlight()
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) startSubprocessJob(kind, title string, args []string) (Job, error) {

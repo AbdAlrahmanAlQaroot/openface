@@ -55,25 +55,33 @@ func terminateProcess(pid int, wait time.Duration) error {
 	return nil
 }
 
-// terminateDaemonProcess signals a clean graceful shutdown via the daemon stop sentinel
+// terminateDaemonProcessWithStatus signals a clean graceful shutdown via the daemon stop sentinel
 // file so the running Windows daemon loop flushes seeder_stats.json cleanly before exiting,
 // falling back to proc.Kill() if it does not exit within wait.
-func terminateDaemonProcess(home string, pid int, wait time.Duration) error {
+func terminateDaemonProcessWithStatus(home string, pid int, wait time.Duration) (bool, error) {
 	if pid <= 0 {
-		return nil
+		return false, nil
 	}
 	if home != "" {
 		stopPath := seedStopSentinelPath(home)
-		_ = os.MkdirAll(home, 0o755)
+		_ = os.MkdirAll(home, 0o700)
 		_ = os.WriteFile(stopPath, []byte(strconv.Itoa(pid)+"\n"), 0o600)
 		defer func() { _ = os.Remove(stopPath) }()
 		deadline := time.Now().Add(wait)
 		for time.Now().Before(deadline) {
 			if !isProcessAlive(pid) {
-				return nil
+				return false, nil
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
 	}
-	return terminateProcess(pid, time.Second)
+	return true, terminateProcess(pid, time.Second)
+}
+
+// terminateDaemonProcess signals a clean graceful shutdown via the daemon stop sentinel
+// file so the running Windows daemon loop flushes seeder_stats.json cleanly before exiting,
+// falling back to proc.Kill() if it does not exit within wait.
+func terminateDaemonProcess(home string, pid int, wait time.Duration) error {
+	_, err := terminateDaemonProcessWithStatus(home, pid, wait)
+	return err
 }

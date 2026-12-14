@@ -22,7 +22,7 @@ func defaultOpenFaceHome() string {
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		return filepath.Join(home, ".openface")
 	}
-	return filepath.Join(os.TempDir(), "openface")
+	return filepath.Join(os.TempDir(), fmt.Sprintf("openface-%d", os.Getuid()))
 }
 
 func cmdUpdate(args []string) error {

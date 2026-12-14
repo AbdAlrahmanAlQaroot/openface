@@ -56,9 +56,9 @@ uvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8
 Muốn kiểm tra trước hoặc ghim một phiên bản cụ thể?
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.2/web/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.3/web/install.sh -o install.sh
 less install.sh
-OPENFACE_VERSION=v0.4.2 sh install.sh
+OPENFACE_VERSION=v0.4.3 sh install.sh
 ```
 
 Hoặc tải trực tiếp các tệp nhị phân tĩnh dựng sẵn (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`, `windows/amd64`, `windows/arm64`) kèm `SHA256SUMS.txt` và nguồn gốc SLSA từ [GitHub Releases](https://github.com/openface-ai/openface/releases). Truyền `OPENFACE_INSTALL_ALL=1` để cài đặt đồng thời `openface`, `openface-seeder` và `openface-api`.
@@ -190,7 +190,7 @@ docker run -d --name openface-seeder --restart unless-stopped \
   -e STRATEGY=endangered-first \
   -e ENABLE_P2P=true \
   -e ENABLE_REBALANCE=true \
-  ghcr.io/openface-ai/openface-seeder:v0.4.2
+  ghcr.io/openface-ai/openface-seeder:v0.4.3
 ```
 
 Bạn đang chạy trên **Unraid, TrueNAS, Synology, CasaOS hoặc Docker Compose**? Lấy mẫu cấu hình đã gia cố bảo mật sẵn dùng tại [`deploy/nas/`](../../deploy/nas/). Bật `-e OPENFACE_METRICS_ADDR=:9090` (ánh xạ sang `127.0.0.1:9090`, hoặc `--metrics-addr 127.0.0.1:9090` trên bản gốc) để có bảng điều khiển trạng thái 100% cục bộ với biểu đồ tải lên 14 ngày, các cột mốc khởi đầu lưu cục bộ, `/api/stats` và Prometheus `/metrics` — hoặc chạy `openface status` bất cứ lúc nào trong terminal.
@@ -265,7 +265,7 @@ docker run -d --name openface-mirror --restart unless-stopped \
   -p 8080:8080 -v openface-mirror:/data \
   -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
   -e OPENFACE_DHT_REPUBLISH=true \
-  ghcr.io/openface-ai/openface-api:v0.4.2
+  ghcr.io/openface-ai/openface-api:v0.4.3
 ```
 
 Tự động nhân bản và đồng bộ liên tục cả `catalog.jsonl` lẫn các tệp `.torrent` đã xác minh Ed25519 mỗi 5 phút, đồng thời làm mới nhẹ nhàng các con trỏ BEP-44 DHT đã ký sẵn trên Mainline DHT mà không cần bất kỳ khóa riêng tư nào trên máy chủ.

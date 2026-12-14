@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/openface-ai/openface/pkg/fastfetch"
 )
 
 const (
@@ -55,6 +57,7 @@ type parallelRangeReader struct {
 	mu        sync.Mutex
 	slots     map[int]*chunkSlot
 	dispatchQ chan int
+	sem       chan struct{}
 	wg        sync.WaitGroup
 	closeOnce sync.Once
 }
@@ -67,6 +70,20 @@ func newParallelRangeReader(
 	totalSize int64,
 	workers int,
 	chunkSize int64,
+	onProgress func(done, total int64, bytesPerSec float64),
+) *parallelRangeReader {
+	return newParallelRangeReaderBounded(ctx, client, fileURL, token, totalSize, workers, chunkSize, nil, onProgress)
+}
+
+func newParallelRangeReaderBounded(
+	ctx context.Context,
+	client *http.Client,
+	fileURL string,
+	token string,
+	totalSize int64,
+	workers int,
+	chunkSize int64,
+	sem chan struct{},
 	onProgress func(done, total int64, bytesPerSec float64),
 ) *parallelRangeReader {
 	if workers <= 0 {
@@ -102,6 +119,7 @@ func newParallelRangeReader(
 		onProgress: onProgress,
 		slots:      make(map[int]*chunkSlot),
 		dispatchQ:  make(chan int, workers*2),
+		sem:        sem,
 	}
 
 	// Resolve presigned CDN URL once upfront (best effort; falls back to origURL).
@@ -129,10 +147,7 @@ func isLocalOrPrivateHost(host string) bool {
 		return true
 	}
 	if ip := net.ParseIP(h); ip != nil {
-		if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
-			return true
-		}
-		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+		return fastfetch.IsBlockedIP(ip, false)
 	}
 	return false
 }
@@ -318,6 +333,24 @@ func (r *parallelRangeReader) workerLoop() {
 	}
 }
 
+func (r *parallelRangeReader) acquireSem() error {
+	if r.sem == nil {
+		return nil
+	}
+	select {
+	case r.sem <- struct{}{}:
+		return nil
+	case <-r.ctx.Done():
+		return r.ctx.Err()
+	}
+}
+
+func (r *parallelRangeReader) releaseSem() {
+	if r.sem != nil {
+		<-r.sem
+	}
+}
+
 func (r *parallelRangeReader) fetchRange(start, end int64) ([]byte, error) {
 	want := int(end - start + 1)
 	var lastErr error
@@ -335,40 +368,74 @@ func (r *parallelRangeReader) fetchRange(start, end int64) ([]byte, error) {
 		if r.token != "" && canAttachOrigToken(req.URL, r.origHost) {
 			req.Header.Set("Authorization", "Bearer "+r.token)
 		}
-		resp, err := r.client.Do(req)
-		if err != nil {
-			lastErr = err
+
+		if err := r.acquireSem(); err != nil {
+			return nil, err
+		}
+		var (
+			buf        []byte
+			statusCode int
+			retryAfter string
+			errBody    string
+			doErr      error
+			readErr    error
+		)
+		func() {
+			defer r.releaseSem()
+			resp, err := r.client.Do(req)
+			if err != nil {
+				doErr = err
+				return
+			}
+			defer resp.Body.Close()
+			statusCode = resp.StatusCode
+			retryAfter = resp.Header.Get("Retry-After")
+			if statusCode != http.StatusPartialContent && !(start == 0 && statusCode == http.StatusOK) {
+				if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
+					b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+					errBody = string(b)
+				}
+				return
+			}
+			b := make([]byte, want)
+			_, readErr = io.ReadFull(resp.Body, b)
+			if readErr == nil {
+				buf = b
+			}
+		}()
+
+		if doErr != nil {
+			lastErr = doErr
 			if sErr := sleepWithContext(r.ctx, backoffDelay(attempt, "")); sErr != nil {
 				return nil, sErr
 			}
 			continue
 		}
 		// Presigned CDN URL expired mid-stream -> re-resolve once and retry immediately!
-		if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && targetURL != r.origURL {
-			resp.Body.Close()
-			lastErr = fmt.Errorf("HTTP %d for range %d-%d", resp.StatusCode, start, end)
+		// Cloud/CDN presigned URLs (S3, CloudFront, GCS, Xet) may return 400 (ExpiredToken),
+		// 401, 403, or 410 Gone when their signature TTL elapses during a large shard transfer.
+		if (statusCode == http.StatusBadRequest ||
+			statusCode == http.StatusUnauthorized ||
+			statusCode == http.StatusForbidden ||
+			statusCode == http.StatusGone) && targetURL != r.origURL {
+			lastErr = fmt.Errorf("HTTP %d for range %d-%d", statusCode, start, end)
 			r.refreshURL(resolvedAt)
 			continue
 		}
-		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-			ra := resp.Header.Get("Retry-After")
-			resp.Body.Close()
-			lastErr = fmt.Errorf("HTTP %d for range %d-%d", resp.StatusCode, start, end)
-			if sErr := sleepWithContext(r.ctx, backoffDelay(attempt, ra)); sErr != nil {
+		if statusCode == http.StatusTooManyRequests || statusCode >= 500 {
+			lastErr = fmt.Errorf("HTTP %d for range %d-%d", statusCode, start, end)
+			if sErr := sleepWithContext(r.ctx, backoffDelay(attempt, retryAfter)); sErr != nil {
 				return nil, sErr
 			}
 			continue
 		}
-		if resp.StatusCode != http.StatusPartialContent && !(start == 0 && resp.StatusCode == http.StatusOK) {
-			code := resp.StatusCode
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-			resp.Body.Close()
-			if code == http.StatusUnauthorized || code == http.StatusForbidden {
-				return nil, formatAuthDeniedError(code, targetURL, string(body))
+		if statusCode != http.StatusPartialContent && !(start == 0 && statusCode == http.StatusOK) {
+			if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
+				return nil, formatAuthDeniedError(statusCode, targetURL, errBody)
 			}
-			lastErr = fmt.Errorf("HTTP %d for range %d-%d", code, start, end)
+			lastErr = fmt.Errorf("HTTP %d for range %d-%d", statusCode, start, end)
 			// Fail fast on permanent client errors (400/404/410/451) instead of stalling 60s.
-			if code >= 400 && code < 500 && code != http.StatusRequestTimeout {
+			if statusCode >= 400 && statusCode < 500 && statusCode != http.StatusRequestTimeout {
 				return nil, lastErr
 			}
 			if sErr := sleepWithContext(r.ctx, backoffDelay(attempt, "")); sErr != nil {
@@ -376,9 +443,6 @@ func (r *parallelRangeReader) fetchRange(start, end int64) ([]byte, error) {
 			}
 			continue
 		}
-		buf := make([]byte, want)
-		_, readErr := io.ReadFull(resp.Body, buf)
-		resp.Body.Close()
 		if readErr == nil {
 			return buf, nil
 		}

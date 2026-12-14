@@ -27,10 +27,50 @@ func TestCompareSemverAndTagSafety(t *testing.T) {
 	if CompareSemver("v0.2.6", "0.2.6") != 0 {
 		t.Fatal("expected v0.2.6 == 0.2.6")
 	}
+	if CompareSemver("V0.4.3", "v0.4.3") != 0 {
+		t.Fatal("expected V0.4.3 == v0.4.3")
+	}
+	if NormalizeVersion("  V0.4.3  ") != "0.4.3" {
+		t.Fatalf("expected NormalizeVersion to strip uppercase V, got %q", NormalizeVersion("  V0.4.3  "))
+	}
 	if CompareSemver("0.10.0", "0.2.9") <= 0 {
 		t.Fatal("expected 0.10.0 > 0.2.9")
 	}
-	if !IsSafeReleaseTag("v0.2.6") || !IsSafeReleaseTag("v1.0.0-rc1") {
+
+	// SemVer 2.0.0 pre-release precedence & build metadata tests.
+	gtCases := [][2]string{
+		{"0.4.3", "0.4.3-rc1"},
+		{"v0.4.3", "v0.4.3-rc.1"},
+		{"0.4.3-rc.2", "0.4.3-rc.1"},
+		{"0.4.3-beta.11", "0.4.3-beta.2"},
+		{"0.4.3-beta", "0.4.3-alpha.beta"},
+		{"0.4.3-alpha.beta", "0.4.3-alpha.1"},
+		{"0.4.3-alpha.1", "0.4.3-alpha"},
+		{"0.4.3-rc.1", "0.4.3-beta.11"},
+		{"0.4.3-1.alpha", "0.4.3-1.2"},
+		{"0.4.3-alpha", "0.4.3-1"},
+	}
+	for _, tc := range gtCases {
+		if got := CompareSemver(tc[0], tc[1]); got <= 0 {
+			t.Fatalf("expected CompareSemver(%q, %q) > 0, got %d", tc[0], tc[1], got)
+		}
+		if got := CompareSemver(tc[1], tc[0]); got >= 0 {
+			t.Fatalf("expected CompareSemver(%q, %q) < 0, got %d", tc[1], tc[0], got)
+		}
+	}
+
+	eqCases := [][2]string{
+		{"V0.4.3", "v0.4.3"},
+		{"0.4.3+build.1", "0.4.3+build.2"},
+		{"v0.4.3-rc.1+sha.aaa", "V0.4.3-rc.1+sha.bbb"},
+	}
+	for _, tc := range eqCases {
+		if got := CompareSemver(tc[0], tc[1]); got != 0 {
+			t.Fatalf("expected CompareSemver(%q, %q) == 0, got %d", tc[0], tc[1], got)
+		}
+	}
+
+	if !IsSafeReleaseTag("v0.2.6") || !IsSafeReleaseTag("v1.0.0-rc1") || !IsSafeReleaseTag("V0.4.3") {
 		t.Fatal("expected valid tags to pass")
 	}
 	if IsSafeReleaseTag("../v0.2.6") || IsSafeReleaseTag("v0.2.6?x=1") || IsSafeReleaseTag("") {

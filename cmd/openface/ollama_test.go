@@ -77,4 +77,24 @@ func TestFindSinglePullGGUFAndDeriveOllamaName(t *testing.T) {
 	if _, err := findSinglePullGGUF(dir4, nil); err == nil {
 		t.Fatal("expected incomplete split GGUF set to fail")
 	}
+
+	// Single partial shard of a multi-part split GGUF (len(ggufs) == 1) must ALSO fail!
+	dir5 := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir5, "model-00002-of-00004.gguf"), []byte("GGUF2"), 0o644)
+	if _, err := findSinglePullGGUF(dir5, nil); err == nil || !strings.Contains(err.Error(), "incomplete split GGUF") {
+		t.Fatalf("expected single partial split shard (shard 2/4) to fail, got %v", err)
+	}
+	dir6 := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir6, "model-00001-of-00004.gguf"), []byte("GGUF1"), 0o644)
+	if _, err := findSinglePullGGUF(dir6, []string{"model-00001-of-00004.gguf"}); err == nil || !strings.Contains(err.Error(), "incomplete split GGUF") {
+		t.Fatalf("expected single partial split shard (shard 1/4) to fail, got %v", err)
+	}
+
+	// Duplicate split shard indices must fail instead of silently overwriting seen[idx].
+	dir7 := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir7, "model-00001-of-00002.gguf"), []byte("GGUF1"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir7, "model-00002-of-00002.gguf"), []byte("GGUF2"), 0o644)
+	if _, err := findSinglePullGGUF(dir7, []string{"model-00001-of-00002.gguf", "model-00001-of-00002.gguf", "model-00002-of-00002.gguf"}); err == nil || !strings.Contains(err.Error(), "duplicate split GGUF shard") {
+		t.Fatalf("expected duplicate split shard index to fail, got %v", err)
+	}
 }

@@ -61,17 +61,30 @@ const state = {
   nodeRuntime: "docker",
   cacheMode: "auto",
   mirrorMode: "docker",
-  installMode: "cli",
+  installMode: "pkg",
+  previewSeq: 0,
+  previewAbort: null,
+  previewState: null,
   siteConfig: {
     github_repo: "openface-ai/openface",
     docker_image: "ghcr.io/openface-ai/openface-seeder:latest",
     api_docker_image: "ghcr.io/openface-ai/openface-api:latest",
+    onion_url: "http://khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion",
     opencollective_url: "",
     github_sponsors_url: "",
     contact_email: "",
     crypto: { btc: "", eth: "", sol: "", xmr: "" },
   },
 };
+
+const DEFAULT_ONION_URL = "http://khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion";
+const BECOME_WITNESS_URL = "https://github.com/openface-ai/openface/blob/main/docs/become-a-witness.md";
+const MAX_PREVIEW_BYTES = 512 * 1024;
+const PREVIEW_EXTENSIONS = new Set([
+  ".md", ".txt", ".json", ".py", ".yaml", ".yml", ".jinja",
+  ".cfg", ".toml", ".ini", ".sh", ".rst", ".csv",
+]);
+const PREVIEW_EXACT_NAMES = new Set(["README", "LICENSE", "NOTICE", ".gitattributes"]);
 
 const BUDGET_BYTES = { "50GB": 50e9, "100GB": 100e9, "250GB": 250e9, "500GB": 500e9, "2TB": 2e12, "20TB": 20e12 };
 const SIZE_LABELS = { "lt10g": "< 10 GB", "10g-50g": "10–50 GB", "50g-250g": "50–250 GB", "gt250g": "250 GB+" };
@@ -92,12 +105,29 @@ function escapeHTML(str) {
     .replace(/'/g, "&#39;");
 }
 
-// POSIX shell-safe quoting: leaves clean alphanumeric/path tokens bare for readability,
-// and single-quotes anything containing shell metacharacters, spaces, or quotes.
+// POSIX shell-safe quoting: strips control/line-separator/bidi characters, leaves clean
+// alphanumeric/path tokens bare for readability, and single-quotes anything else.
 function shellQuote(raw) {
-  const s = String(raw ?? "").replace(/[\r\n\0]/g, "");
+  const s = String(raw ?? "").replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069\u200e\u200f]/g, "");
   if (/^[A-Za-z0-9._/@:+-]+$/.test(s)) return s;
   return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+// Strict cross-shell (POSIX sh, PowerShell, cmd.exe) safe relative path / identifier allowlist.
+// Rejects quotes, whitespace, shell metacharacters, leading dashes, and `..` path segments.
+function isCrossShellSafePath(p) {
+  if (typeof p !== "string") return false;
+  if (!p || p.length > 512 || p.startsWith("-")) return false;
+  if (!/^[A-Za-z0-9][A-Za-z0-9._\/\-+]*$/.test(p)) return false;
+  const segs = p.split("/");
+  if (segs.some((seg) => !seg || seg === "." || seg === "..")) return false;
+  return true;
+}
+
+// Detect Tor .onion hostnames even with trailing FQDN dots (e.g. "example.onion.").
+function isOnionHostname(hostname = window.location?.hostname) {
+  const host = String(hostname || "").toLowerCase().replace(/\.+$/, "");
+  return host.endsWith(".onion");
 }
 
 function encodeRepoPath(repoID) {
@@ -358,6 +388,8 @@ function hasExploreParams(params) {
 }
 
 function navigate(view, opts = {}) {
+  closePreviewModal();
+  closeCryptoModal();
   if (view === "contribute") view = "node";
   if (!["home", "explore", "models", "datasets", "repo", "swarm", "archive", "node", "guides"].includes(view)) view = "home";
 
@@ -453,6 +485,7 @@ async function loadSiteConfig() {
     }
   } catch {}
   renderFundingChannels();
+  renderOpenProtocols();
   renderNodeRole();
   renderRescuePlanner();
   const origin = window.location.origin;
@@ -461,6 +494,105 @@ async function loadSiteConfig() {
   const mCmd = `openface-api --upstream-mirror ${origin}`;
   if (snip) snip.textContent = mCmd;
   if (copyBtn) copyBtn.dataset.copy = mCmd;
+}
+
+function renderOpenProtocols() {
+  const origin = window.location.origin || "https://openface.co";
+  const onionURL = String(state.siteConfig.onion_url || DEFAULT_ONION_URL).trim() || DEFAULT_ONION_URL;
+  const witnesses = Number(state.stats?.verified_witness_count) || 0;
+  const witnessChip = witnesses > 0
+    ? `<span class="chip chip-safe">${escapeHTML(witnesses === 1 ? t("stats.witnessOne", { count: witnesses }) : t("stats.witnesses", { count: witnesses }))}</span>`
+    : "";
+
+  const snapshotURL = `${origin}/api/v1/snapshot/catalog.jsonl`;
+  const dhtCmd = "openface resolve --dht <org/repo>";
+  const rssURL = `${origin}/feed.xml?tier=0&official=1`;
+  const torznabURL = `${origin}/api/v1/torznab`;
+  const nostrWellKnown = `${origin}/.well-known/nostr.json`;
+  const nostrEventsURL = `${origin}/api/v1/nostr/events`;
+
+  const protocols = [
+    {
+      title: t("protocols.httpsSnapshot"),
+      desc: t("protocols.httpsSnapshotDesc"),
+      value: snapshotURL,
+      copy: snapshotURL,
+    },
+    {
+      title: t("protocols.torOnion"),
+      desc: t("protocols.torOnionDesc"),
+      value: onionURL,
+      copy: onionURL,
+    },
+    {
+      title: t("protocols.dht"),
+      desc: t("protocols.dhtDesc"),
+      value: dhtCmd,
+      copy: dhtCmd,
+    },
+    {
+      title: t("protocols.rss"),
+      desc: t("protocols.rssDesc"),
+      value: rssURL,
+      copy: rssURL,
+    },
+    {
+      title: t("protocols.torznab"),
+      desc: t("protocols.torznabDesc"),
+      value: torznabURL,
+      copy: torznabURL,
+    },
+    {
+      title: t("protocols.nostr"),
+      desc: t("protocols.nostrDesc"),
+      value: `${nostrWellKnown} · /api/v1/nostr/events`,
+      copy: nostrWellKnown,
+      extraCopy: { label: t("protocols.copyEvents"), value: nostrEventsURL },
+    },
+  ];
+
+  const cardsHTML = protocols.map((p) => `
+    <div class="protocol-card">
+      <div class="protocol-head">
+        <span class="protocol-title">${escapeHTML(p.title)}</span>
+      </div>
+      <p class="protocol-desc">${escapeHTML(p.desc)}</p>
+      <div class="protocol-endpoint">
+        <code title="${escapeHTML(p.value)}">${escapeHTML(p.value)}</code>
+        <div class="protocol-btn-group">
+          <button type="button" class="copy-btn" data-copy="${escapeHTML(p.copy)}">${ht("start.copy")}</button>
+          ${p.extraCopy ? `<button type="button" class="copy-btn" data-copy="${escapeHTML(p.extraCopy.value)}">${escapeHTML(p.extraCopy.label)}</button>` : ""}
+        </div>
+      </div>
+    </div>
+  `).join("");
+
+  const html = `
+    <div class="panel">
+      <div class="shelf-head" style="margin-bottom:4px;">
+        <div>
+          <h2 style="margin:0 0 4px;">${ht("protocols.title")}</h2>
+          <p class="muted" style="margin:0;font-size:0.85rem;">${ht("protocols.desc")}</p>
+        </div>
+      </div>
+      <div class="protocols-grid">${cardsHTML}</div>
+    </div>
+    <div class="witness-panel">
+      <div class="witness-panel-copy">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
+          <h3 style="margin:0;">${ht("witness.title")}</h3>
+          ${witnessChip}
+        </div>
+        <p>${ht("witness.desc")}</p>
+      </div>
+      <a class="btn-outline" href="${escapeHTML(BECOME_WITNESS_URL)}" target="_blank" rel="noopener noreferrer">${ht("witness.becomeLink")}</a>
+    </div>
+  `;
+
+  const homeEl = $("#home-protocols-section");
+  if (homeEl) homeEl.innerHTML = html;
+  const nodeEl = $("#node-protocols-section");
+  if (nodeEl) nodeEl.innerHTML = html;
 }
 
 function renderFundingChannels() {
@@ -509,9 +641,10 @@ function openCryptoModal() {
 }
 
 function closeCryptoModal() {
-  const wasOpen = !$("#crypto-modal")?.classList.contains("hidden");
+  const modal = $("#crypto-modal");
+  const wasOpen = Boolean(modal && !modal.classList.contains("hidden"));
   $("#crypto-backdrop")?.classList.add("hidden");
-  $("#crypto-modal")?.classList.add("hidden");
+  modal?.classList.add("hidden");
   if (wasOpen && lastModalFocusEl && typeof lastModalFocusEl.focus === "function") {
     try { lastModalFocusEl.focus(); } catch {}
     lastModalFocusEl = null;
@@ -617,6 +750,7 @@ function renderStats(st) {
   $("#sbar-vulnerable").style.width = `${Math.max(vul ? 3 : 0, Math.round((vul / sum) * 100))}%`;
   $("#sbar-endangered").style.width = `${Math.max(end ? 3 : 0, Math.round((end / sum) * 100))}%`;
   $("#swarm-live-meta").textContent = t("swarm.liveMeta", { verified, seeders: displaySeeders, leechers: activeDL });
+  renderOpenProtocols();
 }
 
 function renderHomeShelves() {
@@ -1344,6 +1478,810 @@ function buildFileDownloadURL(m, filePath) {
   return `https://huggingface.co/${prefix}${encodedRepo}/resolve/${encodeURIComponent(m.revision || "main")}/${encoded}`;
 }
 
+/* ==================== IN-BROWSER SHA-256 VERIFIED FILE PREVIEWER ==================== */
+function isPreviewableFile(f) {
+  if (!f || typeof f.path !== "string") return false;
+  const p = f.path;
+  if (!p || p.length > 512 || p.startsWith("/") || p.endsWith("/") || p.includes("\\") || p.includes("..")) return false;
+  if (/[\x00-\x1f\x7f]/.test(p)) return false;
+  const segs = p.split("/");
+  if (segs.some((seg) => !seg || seg === "." || seg === ".." || seg.toLowerCase() === ".pad")) return false;
+  const sizeOk = f.size_bytes == null || (typeof f.size_bytes === "number" && Number.isFinite(f.size_bytes) && f.size_bytes >= 0 && f.size_bytes <= MAX_PREVIEW_BYTES);
+  if (!sizeOk) return false;
+  const sha = String(f.sha256 || "").trim();
+  if (!/^[0-9a-f]{64}$/i.test(sha)) return false;
+  const base = segs[segs.length - 1];
+  if (PREVIEW_EXACT_NAMES.has(base)) return true;
+  const dot = base.lastIndexOf(".");
+  if (dot <= 0) return false;
+  return PREVIEW_EXTENSIONS.has(base.slice(dot).toLowerCase());
+}
+
+function isMarkdownPreviewPath(filePath) {
+  const base = String(filePath || "").split("/").pop() || "";
+  return base === "README" || base.toLowerCase().endsWith(".md");
+}
+
+function findModelCardFile(files) {
+  const list = (Array.isArray(files) ? files : []).filter(isPreviewableFile);
+  return (
+    list.find((f) => f.path === "README.md") ||
+    list.find((f) => f.path.toLowerCase() === "readme.md") ||
+    list.find((f) => f.path === "README") ||
+    null
+  );
+}
+
+function findPreviewablePythonFiles(files) {
+  return (Array.isArray(files) ? files : []).filter((f) => isPreviewableFile(f) && /\.py$/i.test(f.path));
+}
+
+function clearElement(el) {
+  if (!el) return;
+  while (el.firstChild) el.removeChild(el.firstChild);
+}
+
+function parseSafeHTTPS(raw) {
+  const s = String(raw || "").trim();
+  if (!s || /[\x00-\x1f\x7f]/.test(s)) return "";
+  try {
+    const u = new URL(s);
+    if (u.protocol !== "https:" || u.username || u.password || !u.hostname) return "";
+    return u.href;
+  } catch {
+    return "";
+  }
+}
+
+function firstWhitespaceToken(str) {
+  const trimmed = String(str || "").trim();
+  let end = 0;
+  while (end < trimmed.length && !/\s/.test(trimmed[end])) end++;
+  return trimmed.slice(0, end);
+}
+
+// Strict zero-innerHTML single-pass O(N) inline Markdown scanner: text nodes, inline code,
+// strong/em, https://-only links, and privacy-preserving plain-text placeholders for images.
+// Monotone delimiter cursors guarantee every character is scanned O(1) times with zero ReDoS.
+function appendInlineMarkdown(parent, rawText) {
+  const s = String(rawText || "");
+  const len = s.length;
+  if (len === 0) return;
+  let pos = 0;
+  let textStart = 0;
+  let cachedNewline = -2;
+  let cachedBacktick = -2;
+  let cachedStar = -2;
+  let cachedCloseBracket = -2;
+  let cachedCloseParen = -2;
+
+  while (pos < len) {
+    const ch = s[pos];
+    if (ch === "`") {
+      if (cachedNewline !== -1 && cachedNewline < pos) cachedNewline = s.indexOf("\n", pos);
+      if (cachedBacktick !== -1 && cachedBacktick < pos + 1) cachedBacktick = s.indexOf("`", pos + 1);
+      if (cachedBacktick > pos + 1 && (cachedNewline === -1 || cachedBacktick < cachedNewline)) {
+        if (pos > textStart) parent.appendChild(document.createTextNode(s.slice(textStart, pos)));
+        const code = document.createElement("code");
+        code.textContent = s.slice(pos + 1, cachedBacktick);
+        parent.appendChild(code);
+        pos = cachedBacktick + 1;
+        textStart = pos;
+        continue;
+      }
+      pos++;
+      continue;
+    }
+    if (ch === "!" && pos + 1 < len && s[pos + 1] === "[") {
+      if (cachedNewline !== -1 && cachedNewline < pos) cachedNewline = s.indexOf("\n", pos);
+      if (cachedCloseBracket !== -1 && cachedCloseBracket < pos + 2) cachedCloseBracket = s.indexOf("]", pos + 2);
+      if (
+        cachedCloseBracket !== -1 &&
+        (cachedNewline === -1 || cachedCloseBracket < cachedNewline) &&
+        cachedCloseBracket + 1 < len &&
+        s[cachedCloseBracket + 1] === "("
+      ) {
+        const urlStart = cachedCloseBracket + 2;
+        if (cachedCloseParen !== -1 && cachedCloseParen < urlStart) cachedCloseParen = s.indexOf(")", urlStart);
+        if (cachedCloseParen > urlStart && (cachedNewline === -1 || cachedCloseParen < cachedNewline)) {
+          if (pos > textStart) parent.appendChild(document.createTextNode(s.slice(textStart, pos)));
+          const rawImgTarget = firstWhitespaceToken(s.slice(urlStart, cachedCloseParen));
+          const span = document.createElement("span");
+          span.className = "md-img-omitted";
+          span.textContent = t("preview.imageOmitted", { url: rawImgTarget });
+          parent.appendChild(span);
+          pos = cachedCloseParen + 1;
+          textStart = pos;
+          continue;
+        }
+      }
+      pos++;
+      continue;
+    }
+    if (ch === "[") {
+      if (cachedNewline !== -1 && cachedNewline < pos) cachedNewline = s.indexOf("\n", pos);
+      if (cachedCloseBracket !== -1 && cachedCloseBracket < pos + 1) cachedCloseBracket = s.indexOf("]", pos + 1);
+      if (
+        cachedCloseBracket > pos + 1 &&
+        (cachedNewline === -1 || cachedCloseBracket < cachedNewline) &&
+        cachedCloseBracket + 1 < len &&
+        s[cachedCloseBracket + 1] === "("
+      ) {
+        const urlStart = cachedCloseBracket + 2;
+        if (cachedCloseParen !== -1 && cachedCloseParen < urlStart) cachedCloseParen = s.indexOf(")", urlStart);
+        if (cachedCloseParen > urlStart && (cachedNewline === -1 || cachedCloseParen < cachedNewline)) {
+          const label = s.slice(pos + 1, cachedCloseBracket);
+          const rawHref = firstWhitespaceToken(s.slice(urlStart, cachedCloseParen));
+          const safeHref = parseSafeHTTPS(rawHref);
+          if (safeHref) {
+            if (pos > textStart) parent.appendChild(document.createTextNode(s.slice(textStart, pos)));
+            const a = document.createElement("a");
+            a.href = safeHref;
+            a.target = "_blank";
+            a.rel = "noopener noreferrer";
+            a.textContent = label;
+            parent.appendChild(a);
+            pos = cachedCloseParen + 1;
+            textStart = pos;
+            continue;
+          }
+          // Non-https links stay literal text; advance past the token without re-scanning inside.
+          pos = cachedCloseParen + 1;
+          continue;
+        }
+      }
+      pos++;
+      continue;
+    }
+    if (ch === "*") {
+      if (pos + 1 < len && s[pos + 1] === "*") {
+        if (cachedNewline !== -1 && cachedNewline < pos) cachedNewline = s.indexOf("\n", pos);
+        if (cachedStar !== -1 && cachedStar < pos + 2) cachedStar = s.indexOf("*", pos + 2);
+        if (
+          cachedStar > pos + 2 &&
+          (cachedNewline === -1 || cachedStar < cachedNewline) &&
+          cachedStar + 1 < len &&
+          s[cachedStar + 1] === "*"
+        ) {
+          if (pos > textStart) parent.appendChild(document.createTextNode(s.slice(textStart, pos)));
+          const strong = document.createElement("strong");
+          strong.textContent = s.slice(pos + 2, cachedStar);
+          parent.appendChild(strong);
+          pos = cachedStar + 2;
+          textStart = pos;
+          continue;
+        }
+        pos++;
+        continue;
+      }
+      if (cachedNewline !== -1 && cachedNewline < pos) cachedNewline = s.indexOf("\n", pos);
+      if (cachedStar !== -1 && cachedStar < pos + 1) cachedStar = s.indexOf("*", pos + 1);
+      if (cachedStar > pos + 1 && (cachedNewline === -1 || cachedStar < cachedNewline)) {
+        if (pos > textStart) parent.appendChild(document.createTextNode(s.slice(textStart, pos)));
+        const em = document.createElement("em");
+        em.textContent = s.slice(pos + 1, cachedStar);
+        parent.appendChild(em);
+        pos = cachedStar + 1;
+        textStart = pos;
+        continue;
+      }
+      pos++;
+      continue;
+    }
+    pos++;
+  }
+  if (len > textStart) {
+    parent.appendChild(document.createTextNode(s.slice(textStart)));
+  }
+}
+
+function isHorizontalRuleLine(line) {
+  let count = 0;
+  for (let k = 0; k < line.length; k++) {
+    const c = line[k];
+    if (c === "-" || c === "*" || c === "_") {
+      count++;
+    } else if (c !== " " && c !== "\t") {
+      return false;
+    }
+  }
+  return count >= 3;
+}
+
+function isClosingFenceLine(line, fenceChar, fenceLen) {
+  let k = 0;
+  while (k < line.length && (line[k] === " " || line[k] === "\t")) k++;
+  let count = 0;
+  while (k < line.length && line[k] === fenceChar) {
+    count++;
+    k++;
+  }
+  if (count < fenceLen) return false;
+  while (k < line.length && (line[k] === " " || line[k] === "\t")) k++;
+  return k === line.length;
+}
+
+// Strict zero-innerHTML O(N) Markdown block builder (h1-h4, paragraphs, code fences, lists,
+// blockquotes, rules, YAML frontmatter). Raw HTML is treated strictly as literal text.
+function renderSafeMarkdownDOM(rawText) {
+  const frag = document.createDocumentFragment();
+  let text = String(rawText || "").replace(/\r\n?/g, "\n");
+
+  if (text.startsWith("---\n")) {
+    let searchFrom = 4;
+    let fmEnd = -1;
+    let sliceFrom = 0;
+    while (searchFrom < text.length) {
+      const idx = text.indexOf("\n---", searchFrom);
+      if (idx === -1) break;
+      const after = idx + 4;
+      if (after === text.length || text[after] === "\n") {
+        fmEnd = idx;
+        sliceFrom = after === text.length ? after : after + 1;
+        break;
+      }
+      searchFrom = after;
+    }
+    if (fmEnd !== -1) {
+      const details = document.createElement("details");
+      details.className = "md-frontmatter";
+      const summary = document.createElement("summary");
+      summary.textContent = t("preview.frontmatter");
+      const pre = document.createElement("pre");
+      const code = document.createElement("code");
+      code.textContent = text.slice(4, fmEnd).trim();
+      pre.appendChild(code);
+      details.appendChild(summary);
+      details.appendChild(pre);
+      frag.appendChild(details);
+      text = text.slice(sliceFrom);
+    }
+  }
+
+  const lines = text.split("\n");
+  let i = 0;
+  while (i < lines.length) {
+    const startI = i;
+    const line = lines[i];
+    let ns = 0;
+    while (ns < line.length && (line[ns] === " " || line[ns] === "\t" || line[ns] === "\v" || line[ns] === "\f")) ns++;
+    if (ns === line.length) {
+      i++;
+      continue;
+    }
+    const ch0 = line[ns];
+
+    // Fenced code block (``` or ~~~)
+    if (ch0 === "`" || ch0 === "~") {
+      const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
+      if (fenceMatch) {
+        const fenceChar = fenceMatch[1][0];
+        const fenceLen = fenceMatch[1].length;
+        i++;
+        const codeLines = [];
+        while (i < lines.length && !isClosingFenceLine(lines[i], fenceChar, fenceLen)) {
+          codeLines.push(lines[i]);
+          i++;
+        }
+        if (i < lines.length) i++;
+        const pre = document.createElement("pre");
+        const code = document.createElement("code");
+        code.textContent = codeLines.join("\n");
+        pre.appendChild(code);
+        frag.appendChild(pre);
+        continue;
+      }
+    }
+
+    // Horizontal rule
+    if ((ch0 === "-" || ch0 === "*" || ch0 === "_") && isHorizontalRuleLine(line)) {
+      frag.appendChild(document.createElement("hr"));
+      i++;
+      continue;
+    }
+
+    // Headings h1-h4 (clamp h5/h6 to h4); O(N) backward trim with zero backtracking regex.
+    if (ns === 0 && ch0 === "#") {
+      const headMatch = line.match(/^(#{1,6})\s+(.*)$/);
+      if (headMatch) {
+        const lvl = Math.min(4, headMatch[1].length);
+        let headingText = headMatch[2];
+        let end = headingText.length;
+        while (end > 0 && /\s/.test(headingText[end - 1])) end--;
+        let hashEnd = end;
+        while (hashEnd > 0 && headingText[hashEnd - 1] === "#") hashEnd--;
+        if (hashEnd < end && (hashEnd === 0 || /\s/.test(headingText[hashEnd - 1]))) {
+          end = hashEnd;
+          while (end > 0 && /\s/.test(headingText[end - 1])) end--;
+        }
+        headingText = headingText.slice(0, end);
+        const h = document.createElement(`h${lvl}`);
+        if (headingText) appendInlineMarkdown(h, headingText);
+        frag.appendChild(h);
+        i++;
+        continue;
+      }
+    }
+
+    // Blockquote
+    if (ch0 === ">" && /^\s*>\s?/.test(line)) {
+      const qLines = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        qLines.push(lines[i].replace(/^\s*>\s?/, ""));
+        i++;
+      }
+      const bq = document.createElement("blockquote");
+      const p = document.createElement("p");
+      appendInlineMarkdown(p, qLines.join(" ").trim());
+      bq.appendChild(p);
+      frag.appendChild(bq);
+      continue;
+    }
+
+    // Unordered list
+    if ((ch0 === "-" || ch0 === "*" || ch0 === "+") && /^\s*[-*+]\s+/.test(line)) {
+      const ul = document.createElement("ul");
+      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+        const li = document.createElement("li");
+        appendInlineMarkdown(li, lines[i].replace(/^\s*[-*+]\s+/, ""));
+        ul.appendChild(li);
+        i++;
+      }
+      frag.appendChild(ul);
+      continue;
+    }
+
+    // Ordered list
+    if (ch0 >= "0" && ch0 <= "9" && /^\s*\d+\.\s+/.test(line)) {
+      const ol = document.createElement("ol");
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        const li = document.createElement("li");
+        appendInlineMarkdown(li, lines[i].replace(/^\s*\d+\.\s+/, ""));
+        ol.appendChild(li);
+        i++;
+      }
+      frag.appendChild(ol);
+      continue;
+    }
+
+    // Paragraph (stop before blank line or next block construct)
+    const paraLines = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() !== "" &&
+      !/^\s*(`{3,}|~{3,})/.test(lines[i]) &&
+      !/^(#{1,6})\s+/.test(lines[i]) &&
+      !isHorizontalRuleLine(lines[i]) &&
+      !/^\s*>\s?/.test(lines[i]) &&
+      !/^\s*[-*+]\s+/.test(lines[i]) &&
+      !/^\s*\d+\.\s+/.test(lines[i])
+    ) {
+      paraLines.push(lines[i].trim());
+      i++;
+    }
+    if (paraLines.length) {
+      const p = document.createElement("p");
+      appendInlineMarkdown(p, paraLines.join(" "));
+      frag.appendChild(p);
+    }
+
+    // Mandatory forward-progress guard: malformed input can never stall this loop.
+    if (i === startI) {
+      i++;
+    }
+  }
+  return frag;
+}
+
+function buildPreviewCommandBoxDOM(cmd) {
+  const box = document.createElement("div");
+  box.className = "code-box";
+  const head = document.createElement("div");
+  head.className = "code-box-head";
+  const lbl = document.createElement("span");
+  lbl.textContent = t("repo.verifiedPull");
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "copy-btn";
+  btn.dataset.copy = cmd;
+  btn.textContent = t("start.copy");
+  head.appendChild(lbl);
+  head.appendChild(btn);
+  const pre = document.createElement("pre");
+  pre.textContent = cmd;
+  box.appendChild(head);
+  box.appendChild(pre);
+  return box;
+}
+
+function renderPreviewNoticeDOM(kind, titleText, descText, extraNodes = []) {
+  const statusBar = $("#preview-status-bar");
+  const body = $("#preview-modal-body");
+  clearElement(statusBar);
+  clearElement(body);
+
+  const badge = document.createElement("span");
+  badge.className = `preview-badge ${kind === "danger" ? "preview-badge-error" : "preview-badge-warn"}`;
+  badge.textContent = titleText;
+  statusBar.appendChild(badge);
+
+  const box = document.createElement("div");
+  box.className = `preview-notice ${kind === "danger" ? "preview-notice-danger" : "preview-notice-warn"}`;
+  const h3 = document.createElement("h3");
+  h3.textContent = titleText;
+  const p = document.createElement("p");
+  p.textContent = descText;
+  box.appendChild(h3);
+  box.appendChild(p);
+  for (const n of extraNodes) {
+    if (n) box.appendChild(n);
+  }
+  body.appendChild(box);
+}
+
+function renderPreviewSwitcherDOM(entry, activePath, pyFiles) {
+  const sw = $("#preview-switcher");
+  if (!sw) return;
+  clearElement(sw);
+  if (!Array.isArray(pyFiles) || pyFiles.length <= 1) {
+    sw.classList.add("hidden");
+    return;
+  }
+  sw.classList.remove("hidden");
+  const lbl = document.createElement("span");
+  lbl.className = "preview-switcher-lbl";
+  lbl.textContent = t("preview.pyFiles");
+  sw.appendChild(lbl);
+  for (const f of pyFiles) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `subset-pill${f.path === activePath ? " active" : ""}`;
+    btn.dataset.previewPath = f.path;
+    btn.textContent = f.path;
+    sw.appendChild(btn);
+  }
+}
+
+function renderVerifiedPreviewContent() {
+  const ps = state.previewState;
+  if (!ps || ps.kind !== "verified") return;
+  const statusBar = $("#preview-status-bar");
+  const body = $("#preview-modal-body");
+  clearElement(statusBar);
+  clearElement(body);
+
+  const left = document.createElement("div");
+  left.className = "preview-status-left";
+
+  const badge = document.createElement("span");
+  badge.className = "preview-badge preview-badge-verified";
+  badge.textContent = `✓ ${t("preview.verifiedBadge")}`;
+  left.appendChild(badge);
+
+  const hashSpan = document.createElement("span");
+  hashSpan.className = "mono-sm muted";
+  hashSpan.title = ps.computedHex;
+  hashSpan.textContent = `SHA-256: ${ps.computedHex.slice(0, 16)}…`;
+  left.appendChild(hashSpan);
+
+  const right = document.createElement("div");
+  right.className = "preview-status-right";
+
+  if (ps.isMarkdown) {
+    const seg = document.createElement("div");
+    seg.className = "segmented";
+    for (const m of ["rendered", "raw"]) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = `seg${ps.mode === m ? " active" : ""}`;
+      b.textContent = m === "rendered" ? t("preview.viewRendered") : t("preview.viewRaw");
+      b.addEventListener("click", () => {
+        if (state.previewState) {
+          state.previewState.mode = m;
+          renderVerifiedPreviewContent();
+        }
+      });
+      seg.appendChild(b);
+    }
+    right.appendChild(seg);
+  }
+
+  const copyShaBtn = document.createElement("button");
+  copyShaBtn.type = "button";
+  copyShaBtn.className = "copy-btn";
+  copyShaBtn.dataset.copy = ps.computedHex;
+  copyShaBtn.textContent = t("preview.copySha");
+  right.appendChild(copyShaBtn);
+
+  const copyRawBtn = document.createElement("button");
+  copyRawBtn.type = "button";
+  copyRawBtn.className = "copy-btn";
+  copyRawBtn.textContent = t("preview.copyRaw");
+  copyRawBtn.addEventListener("click", () => copyText(ps.rawText, t("preview.copiedRaw")));
+  right.appendChild(copyRawBtn);
+
+  statusBar.appendChild(left);
+  statusBar.appendChild(right);
+
+  if (ps.isMarkdown && ps.mode === "rendered") {
+    const mdWrap = document.createElement("div");
+    mdWrap.className = "preview-markdown";
+    mdWrap.appendChild(renderSafeMarkdownDOM(ps.rawText));
+    body.appendChild(mdWrap);
+  } else {
+    const pre = document.createElement("pre");
+    pre.className = "preview-code";
+    const code = document.createElement("code");
+    code.textContent = ps.rawText;
+    pre.appendChild(code);
+    body.appendChild(pre);
+  }
+
+  const note = document.createElement("p");
+  note.className = "preview-verified-note";
+  note.textContent = t("preview.verifiedNote");
+  body.appendChild(note);
+}
+
+function buildExpectedHashBoxDOM(expectedHex, actualHex = "") {
+  const hashBox = document.createElement("div");
+  hashBox.className = "preview-hash-box";
+  const expRow = document.createElement("div");
+  expRow.textContent = `${t("preview.expectedHash")} ${expectedHex}`;
+  hashBox.appendChild(expRow);
+  if (actualHex) {
+    const gotRow = document.createElement("div");
+    gotRow.textContent = `${t("preview.actualHash")} ${actualHex}`;
+    hashBox.appendChild(gotRow);
+  }
+  return hashBox;
+}
+
+// Re-render any open preview modal state (used both during state transitions and on UI language switch).
+function renderPreviewModalState() {
+  const ps = state.previewState;
+  if (!ps) return;
+  if (ps.entry && ps.file) {
+    renderPreviewSwitcherDOM(ps.entry, ps.file.path, ps.pyFiles || []);
+  }
+  const cmdNode = ps.canCopyPull && ps.pullFileCmd ? buildPreviewCommandBoxDOM(ps.pullFileCmd) : null;
+  if (ps.kind === "verified") {
+    renderVerifiedPreviewContent();
+  } else if (ps.kind === "loading") {
+    const statusBar = $("#preview-status-bar");
+    const body = $("#preview-modal-body");
+    clearElement(statusBar);
+    clearElement(body);
+    const loadingSpan = document.createElement("span");
+    loadingSpan.className = "muted";
+    loadingSpan.textContent = t("preview.loading");
+    statusBar.appendChild(loadingSpan);
+    const loadingP = document.createElement("p");
+    loadingP.className = "muted";
+    loadingP.textContent = t("preview.loading");
+    body.appendChild(loadingP);
+  } else if (ps.kind === "onion") {
+    renderPreviewNoticeDOM(
+      "warn",
+      t("preview.onionTitle"),
+      t("preview.onionDesc"),
+      [buildExpectedHashBoxDOM(ps.expectedHex), cmdNode]
+    );
+  } else if (ps.kind === "nocrypto") {
+    renderPreviewNoticeDOM(
+      "warn",
+      t("preview.noCryptoTitle"),
+      t("preview.noCryptoDesc"),
+      [buildExpectedHashBoxDOM(ps.expectedHex), cmdNode]
+    );
+  } else if (ps.kind === "mismatch") {
+    renderPreviewNoticeDOM(
+      "danger",
+      t("preview.mismatchTitle"),
+      t("preview.mismatchDesc"),
+      [buildExpectedHashBoxDOM(ps.expectedHex, ps.computedHex)]
+    );
+  } else if (ps.kind === "error") {
+    const extra = [];
+    if (ps.showHash && ps.expectedHex) extra.push(buildExpectedHashBoxDOM(ps.expectedHex));
+    if (cmdNode) extra.push(cmdNode);
+    renderPreviewNoticeDOM(
+      ps.severity || "warn",
+      t("preview.fetchError", { error: ps.error || "error" }),
+      "",
+      extra
+    );
+  }
+}
+
+function closePreviewModal() {
+  const modal = $("#preview-modal");
+  const wasOpen = modal && !modal.classList.contains("hidden");
+  if (state.previewAbort) {
+    try { state.previewAbort.abort(); } catch {}
+    state.previewAbort = null;
+  }
+  state.previewSeq++;
+  state.previewState = null;
+  $("#preview-backdrop")?.classList.add("hidden");
+  modal?.classList.add("hidden");
+  if (wasOpen && lastModalFocusEl && typeof lastModalFocusEl.focus === "function") {
+    try { lastModalFocusEl.focus(); } catch {}
+    lastModalFocusEl = null;
+  }
+}
+
+async function openFilePreview(entry, filePath, opts = {}) {
+  const m = entry?.manifest;
+  if (!m) return;
+  const files = Array.isArray(m.files) ? m.files : [];
+  const file = files.find((f) => f.path === filePath);
+  if (!file || !isPreviewableFile(file)) return;
+
+  const modal = $("#preview-modal");
+  if (modal && modal.classList.contains("hidden")) {
+    lastModalFocusEl = document.activeElement;
+  }
+  if (state.previewAbort) {
+    try { state.previewAbort.abort(); } catch {}
+  }
+  const seq = ++state.previewSeq;
+  const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+  state.previewAbort = ac;
+
+  const expectedHex = String(file.sha256 || "").trim().toLowerCase();
+  const isMd = isMarkdownPreviewPath(file.path);
+  const pyFiles = (opts.pyAudit || /\.py$/i.test(file.path)) ? findPreviewablePythonFiles(files) : [];
+
+  const hasSubSize = typeof file.size_bytes === "number" && Number.isFinite(file.size_bytes) && file.size_bytes >= 0;
+  $("#preview-modal-title").textContent = file.path;
+  $("#preview-modal-sub").textContent = `${m.repo_id}${m.subset ? ` [${m.subset}]` : ""}${hasSubSize ? ` · ${formatBytes(file.size_bytes)}` : ""}`;
+  renderPreviewSwitcherDOM(entry, file.path, pyFiles);
+
+  $("#preview-backdrop").classList.remove("hidden");
+  modal.classList.remove("hidden");
+  $("#preview-close-btn")?.focus();
+
+  const origin = window.location.origin || "https://openface.co";
+  const canCopyPull = isCrossShellSafePath(m.repo_id) && isCrossShellSafePath(file.path) && (!m.subset || isCrossShellSafePath(m.subset));
+  const pullFileCmd = canCopyPull ? buildPullCommand(m, origin, { p2p: true, seed: false, hfCache: false, exactFile: file.path }) : "";
+
+  // Tor .onion privacy guard: NEVER issue clearnet-correlated /api/v1/preview fetches on .onion (including trailing-dot .onion.).
+  if (isOnionHostname()) {
+    state.previewState = { kind: "onion", entry, file, expectedHex, pullFileCmd, canCopyPull, pyFiles };
+    renderPreviewModalState();
+    return;
+  }
+
+  // Require WebCrypto SHA-256 so client-side cryptographic verification never fails open.
+  if (!window.crypto || !window.crypto.subtle || typeof window.crypto.subtle.digest !== "function") {
+    state.previewState = { kind: "nocrypto", entry, file, expectedHex, pullFileCmd, canCopyPull, pyFiles };
+    renderPreviewModalState();
+    return;
+  }
+
+  state.previewState = { kind: "loading", entry, file, expectedHex, pullFileCmd, canCopyPull, pyFiles };
+  renderPreviewModalState();
+
+  const rType = m.repo_type === "dataset" ? "dataset" : "model";
+  const subQS = m.subset ? `&subset=${encodeURIComponent(m.subset)}` : "";
+  const url = `/api/v1/preview/${encodeURIComponent(rType)}/${encodeRepoPath(m.repo_id)}?path=${encodeURIComponent(file.path)}${subQS}`;
+
+  try {
+    const res = await fetch(url, ac ? { signal: ac.signal } : undefined);
+    if (seq !== state.previewSeq) return;
+    if (!res.ok) {
+      let errMsg = `HTTP ${res.status}`;
+      try {
+        const j = await res.json();
+        if (j && j.error) errMsg = String(j.error);
+      } catch {}
+      state.previewState = { kind: "error", entry, file, expectedHex, pullFileCmd, canCopyPull, pyFiles, error: errMsg, showHash: true, severity: "warn" };
+      renderPreviewModalState();
+      return;
+    }
+
+    const clHeader = res.headers?.get?.("content-length");
+    if (clHeader !== null && clHeader !== undefined && clHeader !== "") {
+      const clBytes = Number(clHeader);
+      if (Number.isFinite(clBytes) && clBytes > MAX_PREVIEW_BYTES) {
+        try { ac?.abort(); } catch {}
+        state.previewState = {
+          kind: "error",
+          entry,
+          file,
+          expectedHex,
+          pullFileCmd,
+          canCopyPull,
+          pyFiles,
+          error: `preview exceeds ${formatBytes(MAX_PREVIEW_BYTES)} limit`,
+          showHash: true,
+          severity: "danger",
+        };
+        renderPreviewModalState();
+        return;
+      }
+    }
+
+    const srvHeaderSHA = String(res.headers?.get?.("x-openface-sha256") || "").trim().toLowerCase();
+    if (srvHeaderSHA && srvHeaderSHA !== expectedHex) {
+      try { ac?.abort(); } catch {}
+      state.previewState = {
+        kind: "mismatch",
+        entry,
+        file,
+        computedHex: srvHeaderSHA,
+        expectedHex,
+        pullFileCmd,
+        canCopyPull,
+        pyFiles,
+      };
+      renderPreviewModalState();
+      return;
+    }
+
+    const buf = await res.arrayBuffer();
+    if (seq !== state.previewSeq) return;
+
+    const hasExpectedSize = typeof file.size_bytes === "number" && Number.isFinite(file.size_bytes) && file.size_bytes >= 0;
+    const expectedSize = hasExpectedSize ? file.size_bytes : -1;
+    if (buf.byteLength > MAX_PREVIEW_BYTES || (hasExpectedSize && buf.byteLength !== expectedSize)) {
+      const sizeErr = buf.byteLength > MAX_PREVIEW_BYTES
+        ? `preview exceeds ${formatBytes(MAX_PREVIEW_BYTES)} limit`
+        : `size mismatch (expected ${expectedSize} B, got ${buf.byteLength} B)`;
+      state.previewState = {
+        kind: "error",
+        entry,
+        file,
+        expectedHex,
+        pullFileCmd,
+        canCopyPull,
+        pyFiles,
+        error: sizeErr,
+        showHash: true,
+        severity: "danger",
+      };
+      renderPreviewModalState();
+      return;
+    }
+
+    const digestBuf = await window.crypto.subtle.digest("SHA-256", buf);
+    if (seq !== state.previewSeq) return;
+
+    const computedHex = Array.from(new Uint8Array(digestBuf))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+
+    if (computedHex !== expectedHex) {
+      state.previewState = { kind: "mismatch", entry, file, computedHex, expectedHex, pullFileCmd, canCopyPull, pyFiles };
+      renderPreviewModalState();
+      return;
+    }
+
+    const rawText = new TextDecoder("utf-8", { fatal: false }).decode(buf);
+    state.previewState = {
+      kind: "verified",
+      entry,
+      file,
+      rawText,
+      computedHex,
+      expectedHex,
+      pullFileCmd,
+      canCopyPull,
+      isMarkdown: isMd,
+      mode: isMd ? "rendered" : "raw",
+      pyFiles,
+    };
+    renderPreviewModalState();
+  } catch (err) {
+    if (err && err.name === "AbortError") return;
+    if (seq !== state.previewSeq) return;
+    const msg = err?.message || "network error";
+    state.previewState = { kind: "error", entry, file, expectedHex, pullFileCmd, canCopyPull, pyFiles, error: msg, showHash: false, severity: "warn" };
+    renderPreviewModalState();
+  }
+}
+
 function renderRepoFilesTable(m, files, query, showAll, upstreamStatus = "") {
   const q = String(query || "").trim().toLowerCase();
   const matched = q
@@ -1353,19 +2291,25 @@ function renderRepoFilesTable(m, files, query, showAll, upstreamStatus = "") {
   const slice = matched.slice(0, limit);
   const hideUpstreamDL = upstreamStatus === "deleted";
   const origin = window.location.origin;
+  const repoSafe = isCrossShellSafePath(m?.repo_id) && (!m?.subset || isCrossShellSafePath(m.subset));
   const rows = slice.map((f) => {
     const sha = String(f.sha256 || "");
     const dl = hideUpstreamDL ? "" : buildFileDownloadURL(m, f.path);
-    const pullFileCmd = buildPullCommand(m, origin, { p2p: true, seed: false, hfCache: false, exactFile: f.path });
+    const canCopyPull = repoSafe && isCrossShellSafePath(f.path);
+    const pullFileCmd = canCopyPull ? buildPullCommand(m, origin, { p2p: true, seed: false, hfCache: false, exactFile: f.path }) : "";
+    const canPreview = isPreviewableFile(f);
     return `
       <tr>
         <td class="mono-sm">${escapeHTML(f.path)}</td>
         <td class="mono-sm muted sha-col">${sha ? escapeHTML(sha.slice(0, 16)) + "…" : "—"}</td>
         <td class="mono-sm">${formatBytes(f.size_bytes)}</td>
         <td style="white-space:nowrap;">
-          <button type="button" class="copy-inline" data-copy="${escapeHTML(pullFileCmd)}">${ht("repo.copyPull")}</button>
-          ${sha ? `<button type="button" class="copy-inline" data-copy="${escapeHTML(sha)}">SHA</button>` : ""}
-          ${dl ? `<a class="copy-inline" href="${escapeHTML(dl)}" target="_blank" rel="noopener">${ht("repo.dl")}</a>` : ""}
+          <div class="file-actions-cell">
+            ${canPreview ? `<button type="button" class="copy-inline copy-inline-accent" data-preview-path="${escapeHTML(f.path)}">${ht("preview.btn")}</button>` : ""}
+            ${canCopyPull ? `<button type="button" class="copy-inline" data-copy="${escapeHTML(pullFileCmd)}">${ht("repo.copyPull")}</button>` : ""}
+            ${sha ? `<button type="button" class="copy-inline" data-copy="${escapeHTML(sha)}">SHA</button>` : ""}
+            ${dl ? `<a class="copy-inline" href="${escapeHTML(dl)}" target="_blank" rel="noopener">${ht("repo.dl")}</a>` : ""}
+          </div>
         </td>
       </tr>
     `;
@@ -1439,6 +2383,8 @@ function renderRepoDetail(fileFilter = "") {
 
   const files = Array.isArray(m.files) ? m.files : [];
   const fCount = Math.max(files.length, Number(e.file_count || 0));
+  const modelCardFile = findModelCardFile(files);
+  const previewablePyFiles = findPreviewablePythonFiles(files);
   const quants = getGGUFQuantOptions(files);
   const hasGGUF = quants.length > 0;
   const multiGGUF = quants.length > 1;
@@ -1470,7 +2416,10 @@ function renderRepoDetail(fileFilter = "") {
     const list = py.slice(0, 4).map((p) => `<code>${escapeHTML(p)}</code>`).join(", ");
     const includes = py.length === 1 ? ht("repo.pythonCountOne", { count: py.length }) : ht("repo.pythonCount", { count: py.length });
     const extra = py.length > 4 ? ht("repo.morePython", { count: py.length - 4 }) : "";
-    alerts.push(`<div class="alert-box alert-warn"><strong>${richText("repo.custom")}</strong> ${includes} (${list}${extra}). ${richText("repo.inspect")}</div>`);
+    const auditBtn = previewablePyFiles.length > 0
+      ? `<div class="alert-actions"><button type="button" class="alert-action-btn" data-audit-py="1">${ht("preview.auditPy")}</button></div>`
+      : "";
+    alerts.push(`<div class="alert-box alert-warn"><strong>${richText("repo.custom")}</strong> ${includes} (${list}${extra}). ${richText("repo.inspect")}${auditBtn}</div>`);
   }
 
   let tabBody = "";
@@ -1556,7 +2505,10 @@ function renderRepoDetail(fileFilter = "") {
         <div>
           ${alerts.join("")}
           <div class="panel" style="margin-bottom:20px;">
-            <h2>${ht("repo.about")}</h2>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
+              <h2 style="margin:0;">${ht("repo.about")}</h2>
+              ${modelCardFile ? `<button type="button" class="copy-inline copy-inline-accent" data-preview-path="${escapeHTML(modelCardFile.path)}">${ht("preview.modelCard")}</button>` : ""}
+            </div>
             <p class="muted" style="margin:0;">${escapeHTML(formatEntrySummary(e))}</p>
           </div>
           ${downloadCard}
@@ -1654,6 +2606,9 @@ function renderRepoDetail(fileFilter = "") {
             <div class="code-box-head"><span>${ht("repo.cosignCmdLabel")}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(cosignCmd)}">${ht("start.copy")}</button></div>
             <pre>${escapeHTML(cosignCmd)}</pre>
           </div>
+          <p class="muted" style="font-size:0.82rem;margin:12px 0 0;">
+            <a class="text-link-sm" href="${escapeHTML(BECOME_WITNESS_URL)}" target="_blank" rel="noopener noreferrer">${ht("witness.becomeLink")}</a>
+          </p>
         ` : ""}
       </div>
     `;
@@ -1666,7 +2621,7 @@ function renderRepoDetail(fileFilter = "") {
       const subName = String(s.subset || "");
       const active = subName === curSub;
       const dotCls = !s.has_torrent_blob ? "dot-warn" : s.health === "immortal" ? "dot-safe" : s.health === "vulnerable" ? "dot-warn" : "dot-danger";
-      const label = subName || "full";
+      const label = subName || t("card.full");
       const sz = Number(s.size_bytes) || 0;
       const sc = Number(s.seeder_count) || 0;
       const tip = `${label} · ${formatBytes(sz)} · ${seederLabel(sc)}`;
@@ -1692,6 +2647,7 @@ function renderRepoDetail(fileFilter = "") {
       </div>
       <div class="repo-head-actions">
         ${e.has_torrent_blob ? `<a class="btn-primary" href="/api/v1/torrents/${encodeURIComponent(m.infohash_v2)}.torrent" download>${ht("repo.download")}</a><button type="button" class="btn-outline" data-copy="${escapeHTML(m.magnet_uri || "")}">${ht("repo.copyMagnet")}</button>` : ""}
+        ${modelCardFile ? `<button type="button" class="btn-outline" data-preview-path="${escapeHTML(modelCardFile.path)}">${ht("preview.modelCard")}</button>` : ""}
         <button type="button" class="btn-outline" data-copy="${escapeHTML(shareURL)}">${ht("repo.share")}</button>
       </div>
     </div>
@@ -1929,19 +2885,25 @@ function renderNodeRole() {
     const ghRepo = state.siteConfig.github_repo || "openface-ai/openface";
     const releasesURL = `https://github.com/${ghRepo}/releases/latest`;
     const sumsURL = `https://github.com/${ghRepo}/releases/latest/download/SHA256SUMS.txt`;
+    const sigURL = `https://github.com/${ghRepo}/releases/latest/download/SHA256SUMS.txt.sig`;
     const scriptFile = state.installMode === "windows" ? "install.ps1" : "install.sh";
     const scriptSrcURL = `https://github.com/${ghRepo}/blob/main/web/${scriptFile}`;
 
-    let cmd = `curl -fsSL ${origin}/install.sh | sh`;
-    let lbl = t("node.installQuickUnix");
+    let cmd = `# macOS / Linux (Homebrew):\nbrew install openface-ai/tap/openface\n# Python / uvx (includes huggingface_hub P2P hook):\npip install openface-ai\nuvx openface-ai pull Qwen/Qwen3-0.6B-FP8 --hf-cache\n# Windows (Scoop):\nscoop bucket add openface https://github.com/openface-ai/scoop-bucket\nscoop install openface`;
+    let lbl = t("node.installPkgLbl");
     let auditLbl = t("node.installAuditUnix");
-    let auditCmd = `curl -fsSL https://raw.githubusercontent.com/${ghRepo}/v0.4.2/web/install.sh -o install.sh\nless install.sh   # review before running\nOPENFACE_VERSION=v0.4.2 sh install.sh`;
+    let auditCmd = `VER=v0.4.3\nBASE=https://github.com/${ghRepo}/releases/download/$VER\ncurl -fsSLO $BASE/openface-linux-amd64\ncurl -fsSLO $BASE/SHA256SUMS.txt && curl -fsSLO $BASE/SHA256SUMS.txt.sig\nsha256sum -c --ignore-missing SHA256SUMS.txt`;
 
-    if (state.installMode === "windows") {
+    if (state.installMode === "cli") {
+      lbl = t("node.installQuickUnix");
+      cmd = `curl -fsSL ${origin}/install.sh | sh`;
+      auditLbl = t("node.installAuditUnix");
+      auditCmd = `curl -fsSL https://raw.githubusercontent.com/${ghRepo}/v0.4.3/web/install.sh -o install.sh\nless install.sh   # review before running (verifies Ed25519 SHA256SUMS.txt.sig)\nOPENFACE_VERSION=v0.4.3 sh install.sh`;
+    } else if (state.installMode === "windows") {
       lbl = t("node.installQuickWin");
-      cmd = `irm ${origin}/install.ps1 | iex`;
+      cmd = `# Scoop (verifiable package manager):\nscoop bucket add openface https://github.com/openface-ai/scoop-bucket\nscoop install openface\n# Or PowerShell quick installer (verifies SHA256SUMS.txt + .sig):\nirm ${origin}/install.ps1 | iex`;
       auditLbl = t("node.installAuditWin");
-      auditCmd = `irm https://raw.githubusercontent.com/${ghRepo}/v0.4.2/web/install.ps1 -OutFile install.ps1\nnotepad install.ps1   # review before running\n$env:OPENFACE_VERSION="v0.4.2"; .\\install.ps1`;
+      auditCmd = `irm https://raw.githubusercontent.com/${ghRepo}/v0.4.3/web/install.ps1 -OutFile install.ps1\nnotepad install.ps1   # review before running (verifies Ed25519 SHA256SUMS.txt.sig)\n$env:OPENFACE_VERSION="v0.4.3"; .\\install.ps1`;
     } else if (state.installMode === "python") {
       lbl = t("node.installPythonLbl");
       cmd = `pip install openface-ai\n# Or run without installing:\nuvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8`;
@@ -1951,7 +2913,7 @@ function renderNodeRole() {
       lbl = t("node.installQuickAll");
       cmd = `curl -fsSL ${origin}/install.sh | OPENFACE_INSTALL_ALL=1 sh`;
       auditLbl = t("node.installAuditAll");
-      auditCmd = `curl -fsSL https://raw.githubusercontent.com/${ghRepo}/v0.4.2/web/install.sh -o install.sh\nless install.sh   # review before running\nOPENFACE_VERSION=v0.4.2 OPENFACE_INSTALL_ALL=1 sh install.sh`;
+      auditCmd = `curl -fsSL https://raw.githubusercontent.com/${ghRepo}/v0.4.3/web/install.sh -o install.sh\nless install.sh   # review before running (verifies Ed25519 SHA256SUMS.txt.sig)\nOPENFACE_VERSION=v0.4.3 OPENFACE_INSTALL_ALL=1 sh install.sh`;
     }
     const auditBox = auditCmd
       ? `<div class="code-box" style="margin-top:12px;"><div class="code-box-head"><span>${escapeHTML(auditLbl)}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(auditCmd)}">${ht("start.copy")}</button></div><pre>${escapeHTML(auditCmd)}</pre></div>`
@@ -1960,6 +2922,7 @@ function renderNodeRole() {
       <h2>${ht("node.installTitle")}</h2>
       <p class="muted">${richText("node.installInfoV4")}</p>
       <div class="segmented" style="margin-top:12px;">
+        <button type="button" class="seg${state.installMode === "pkg" ? " active" : ""}" data-install-mode="pkg">${ht("node.installPkgTab")}</button>
         <button type="button" class="seg${state.installMode === "cli" ? " active" : ""}" data-install-mode="cli">macOS / Linux</button>
         <button type="button" class="seg${state.installMode === "windows" ? " active" : ""}" data-install-mode="windows">Windows</button>
         <button type="button" class="seg${state.installMode === "python" ? " active" : ""}" data-install-mode="python">Python / uvx</button>
@@ -1970,6 +2933,7 @@ function renderNodeRole() {
       <p class="muted" style="font-size:0.8rem;margin:12px 0 0;display:flex;gap:14px;flex-wrap:wrap;">
         <a class="text-link-sm" href="${escapeHTML(releasesURL)}" target="_blank" rel="noopener">${ht("node.directBinaries")}</a>
         <a class="text-link-sm" href="${escapeHTML(sumsURL)}" target="_blank" rel="noopener">SHA256SUMS.txt →</a>
+        <a class="text-link-sm" href="${escapeHTML(sigURL)}" target="_blank" rel="noopener">${ht("node.installSignedSig")}</a>
         <a class="text-link-sm" href="${escapeHTML(scriptSrcURL)}" target="_blank" rel="noopener">${ht("node.inspectScript", { file: scriptFile })}</a>
       </p>
     `;
@@ -2050,32 +3014,42 @@ function wireEvents() {
 
   $("#crypto-close-btn")?.addEventListener("click", closeCryptoModal);
   $("#crypto-backdrop")?.addEventListener("click", closeCryptoModal);
+  $("#preview-close-btn")?.addEventListener("click", closePreviewModal);
+  $("#preview-backdrop")?.addEventListener("click", closePreviewModal);
 
   document.addEventListener("keydown", (e) => {
+    const previewModal = $("#preview-modal");
     const cryptoModal = $("#crypto-modal");
-    if (e.key === "Tab" && cryptoModal && !cryptoModal.classList.contains("hidden")) {
-      const focusable = Array.from(cryptoModal.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'));
+    const activeModal = (previewModal && !previewModal.classList.contains("hidden"))
+      ? previewModal
+      : (cryptoModal && !cryptoModal.classList.contains("hidden"))
+      ? cryptoModal
+      : null;
+    if (e.key === "Tab" && activeModal) {
+      const focusable = Array.from(activeModal.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])'))
+        .filter((el) => !el.classList.contains("hidden") && el.offsetParent !== null);
       if (focusable.length) {
         const first = focusable[0];
         const last = focusable[focusable.length - 1];
         if (e.shiftKey) {
-          if (document.activeElement === first || !cryptoModal.contains(document.activeElement)) {
+          if (document.activeElement === first || !activeModal.contains(document.activeElement)) {
             e.preventDefault();
             last.focus();
           }
-        } else if (document.activeElement === last || !cryptoModal.contains(document.activeElement)) {
+        } else if (document.activeElement === last || !activeModal.contains(document.activeElement)) {
           e.preventDefault();
           first.focus();
         }
       }
       return;
     }
-    if (e.key === "/" && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) {
+    if (e.key === "/" && !activeModal && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) {
       e.preventDefault();
       navigate("explore");
       setTimeout(() => $("#hero-search")?.focus(), 20);
     } else if (e.key === "Escape") {
-      closeCryptoModal();
+      if (previewModal && !previewModal.classList.contains("hidden")) closePreviewModal();
+      else closeCryptoModal();
     } else if ((e.key === "Enter" || e.key === " ") && document.activeElement?.matches("[data-open-idx]")) {
       if (e.target.closest("a, button, input, select, textarea")) return;
       e.preventDefault();
@@ -2307,6 +3281,26 @@ function wireEvents() {
       copyText(copyEl.dataset.copy);
       return;
     }
+    const previewBtn = e.target.closest("[data-preview-path]");
+    if (previewBtn) {
+      const targetEntry = previewBtn.closest("#preview-switcher")
+        ? (state.previewState?.entry || state.selectedEntry)
+        : state.selectedEntry;
+      if (targetEntry) {
+        e.stopPropagation();
+        openFilePreview(targetEntry, previewBtn.dataset.previewPath || "");
+        return;
+      }
+    }
+    const auditPyBtn = e.target.closest("[data-audit-py]");
+    if (auditPyBtn && state.selectedEntry) {
+      e.stopPropagation();
+      const pyFiles = findPreviewablePythonFiles(state.selectedEntry.manifest?.files || []);
+      if (pyFiles.length > 0) {
+        openFilePreview(state.selectedEntry, pyFiles[0].path, { pyAudit: true });
+      }
+      return;
+    }
     const expBtn = e.target.closest("button[data-expand-repo]");
     if (expBtn) {
       e.stopPropagation();
@@ -2483,6 +3477,13 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (state.view === "repo") renderRepoDetail($("#repo-file-filter")?.value);
     renderNodeRole();
     renderFundingChannels();
+    renderOpenProtocols();
+    if ($("#custom-budget-input")?.getAttribute("aria-invalid") === "true" && $("#custom-budget-error")) {
+      $("#custom-budget-error").textContent = t("swarm.invalidBudget");
+    }
+    if (state.previewState) {
+      renderPreviewModalState();
+    }
     if (state.view === "guides" && window.OpenFaceGuides) {
       window.OpenFaceGuides.render(state.openGuide);
     }
@@ -2505,6 +3506,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   wireEvents();
 
   window.addEventListener("popstate", () => {
+    closePreviewModal();
+    closeCryptoModal();
     readInitialURLState();
     if (state.view === "repo") {
       state.selectedEntry = null;
@@ -2513,6 +3516,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (state.view === "repo") openRepoFromURL();
   });
 
+  renderOpenProtocols();
   loadSiteConfig();
   fetchStats();
   fetchHomeShelves();

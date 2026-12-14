@@ -34,7 +34,7 @@ FULL_WAVE1_REPOS=(
   "model:google/gemma-4-31B-it"
   "model:allenai/Olmo-3-32B-Think-SFT"
   "model:Qwen/Qwen4-35B-A3B"
-  "model:deepseek-ai/DeepSeek-V4.1-Flash"
+  "model:deepseek-ai/DeepSeek-V4.1-Flash-1214"
   "dataset:open-thoughts/OpenThoughts3-1.2M"
 )
 

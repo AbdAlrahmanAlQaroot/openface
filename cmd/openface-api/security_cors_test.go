@@ -139,3 +139,51 @@ func TestArchiveJobHTTPCompletionOwnershipAndWorkerCap(t *testing.T) {
 		t.Fatalf("expected 200 for owning worker completion, got %d (%s)", recOwner.Code, recOwner.Body.String())
 	}
 }
+
+// L-6: Omitting worker_id (or sending empty worker_id) on POST /api/v1/archive/jobs/{id}/complete
+// must be rejected when the job was claimed by "worker-alpha", even with a valid publish token.
+func TestArchiveJobCompleteRejectsOmittedWorkerID(t *testing.T) {
+	store, err := catalog.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := buildRouter(store, "", apiConfig{
+		publishToken: "worker-tok",
+		upstreamHF:   "https://huggingface.co",
+	})
+
+	job, err := store.SubmitArchiveJob("model", "Qwen/JobEmptyWorker", "main", "tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, ok := store.ClaimNextArchiveJob("worker-alpha")
+	if !ok || claimed.ID != job.ID || claimed.ClaimedBy != "worker-alpha" {
+		t.Fatalf("ClaimNextArchiveJob failed: ok=%v claimed=%+v", ok, claimed)
+	}
+
+	// Both completely omitted worker_id and explicit empty worker_id must be rejected (403 Forbidden from ErrArchiveJobOwnership).
+	for _, payload := range []string{
+		`{"status":"completed"}`,
+		`{"worker_id":"","status":"failed","error":"sabotage"}`,
+		`{"worker_id":"   ","status":"completed"}`,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/archive/jobs/"+job.ID+"/complete", bytes.NewBufferString(payload))
+		req.Header.Set("Authorization", "Bearer worker-tok")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("SECURITY (L-6): payload %s on worker-alpha job expected HTTP 403 Forbidden, got %d (%s)",
+				payload, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Confirm the job is STILL in "indexing" state and can still be completed by "worker-alpha".
+	reqAlpha := httptest.NewRequest(http.MethodPost, "/api/v1/archive/jobs/"+job.ID+"/complete",
+		bytes.NewBufferString(`{"worker_id":"worker-alpha","status":"completed"}`))
+	reqAlpha.Header.Set("Authorization", "Bearer worker-tok")
+	recAlpha := httptest.NewRecorder()
+	h.ServeHTTP(recAlpha, reqAlpha)
+	if recAlpha.Code != http.StatusOK {
+		t.Fatalf("expected owning worker-alpha completion to succeed (200), got %d (%s)", recAlpha.Code, recAlpha.Body.String())
+	}
+}

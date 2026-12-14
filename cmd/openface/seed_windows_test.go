@@ -3,11 +3,14 @@
 package main
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestWindowsDaemonLockContentionAndRelease(t *testing.T) {
@@ -96,5 +99,34 @@ func TestWindowsStartupVBSAutostart(t *testing.T) {
 	removeAutostartService()
 	if _, err := os.Stat(vbsPath); !os.IsNotExist(err) {
 		t.Fatalf("expected removeAutostartService to delete %q, err=%v", vbsPath, err)
+	}
+}
+
+func TestWindowsGracefulStopSentinelWatcherAndTerminateHelper(t *testing.T) {
+	home := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startStopSentinelWatcher(ctx, home, cancel)
+	// Stale stop sentinel carrying a mismatched PID must be ignored.
+	if err := os.WriteFile(seedStopSentinelPath(home), []byte("99999999\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ctx.Done():
+		t.Fatal("stale stop sentinel with mismatched PID must NOT cancel context")
+	case <-time.After(450 * time.Millisecond):
+	}
+	// Matching PID cancels cleanly.
+	if err := os.WriteFile(seedStopSentinelPath(home), []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected Windows stop sentinel watcher to cancel context cleanly")
+	}
+	// Invalid/non-existent PID returns cleanly without leaving sentinel file behind.
+	if err := terminateDaemonProcess(home, 0, 50*time.Millisecond); err != nil {
+		t.Fatalf("terminateDaemonProcess(pid=0) failed: %v", err)
 	}
 }

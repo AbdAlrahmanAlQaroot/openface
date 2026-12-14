@@ -9,9 +9,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const testPieceLen = 16 * 1024
+
+var fixedTestCreatedAt = time.Unix(1700000000, 0).UTC()
 
 // writeTestTree writes files of awkward sizes: multi-piece and unaligned, exactly one piece,
 // sub-piece, and empty, so both v1 padding and v2 piece layers are exercised.
@@ -38,7 +41,7 @@ func writeTestTree(t *testing.T, dir string) map[string][]byte {
 
 func packDir(t *testing.T, dir string, cache HashCache) *PackResult {
 	t.Helper()
-	res, err := PackDirectory(dir, PackOptions{Name: "org--repo@rev", PieceLength: testPieceLen, HashCache: cache})
+	res, err := PackDirectory(dir, PackOptions{Name: "org--repo@rev", PieceLength: testPieceLen, CreatedAt: fixedTestCreatedAt, HashCache: cache})
 	if err != nil {
 		t.Fatalf("PackDirectory: %v", err)
 	}
@@ -98,7 +101,7 @@ func TestHashCacheReusesUnchangedFilesWithIdenticalOutput(t *testing.T) {
 			return nil, os.ErrPermission
 		}
 	}
-	noRead, err := PackStream(specs, PackOptions{Name: "org--repo@rev", PieceLength: testPieceLen, HashCache: cache})
+	noRead, err := PackStream(specs, PackOptions{Name: "org--repo@rev", PieceLength: testPieceLen, CreatedAt: fixedTestCreatedAt, HashCache: cache})
 	if err != nil {
 		t.Fatalf("PackStream without reads: %v", err)
 	}
@@ -144,7 +147,7 @@ func TestHashCacheBindsPaddingAndPieceLength(t *testing.T) {
 	assertSameTorrent(t, packDir(t, dir, cache), packDir(t, dir, nil))
 
 	// A different piece length must not reuse hashes computed for another one.
-	opts := PackOptions{Name: "org--repo@rev", PieceLength: 2 * testPieceLen}
+	opts := PackOptions{Name: "org--repo@rev", PieceLength: 2 * testPieceLen, CreatedAt: fixedTestCreatedAt}
 	want, err := PackDirectory(dir, opts)
 	if err != nil {
 		t.Fatal(err)

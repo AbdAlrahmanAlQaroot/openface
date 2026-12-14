@@ -124,23 +124,31 @@ func ResolveTrustedWitnessKeys(catalogAPI, flagOrEnvCSV string) (map[string]bool
 	return DefaultTrustedWitnessSet(), true
 }
 
-// VerifyTrustedWitness checks that at least one canonical, non-small-order Ed25519 attestation
-// on m is signed by a key present in trusted AND cryptographically verifies against m.CanonicalDigest()
-// (computed once), returning a spoof-resistant witness label.
-func (m *Manifest) VerifyTrustedWitness(trusted map[string]bool) (witnessID string, ok bool) {
-	if len(trusted) == 0 || len(m.Attestations) == 0 {
-		return "", false
+// PreparseTrustedKeys decodes and validates a trusted witness hex key set once into a canonical
+// 32-byte key map (key -> lowercase hex) so callers verifying thousands of entries avoid
+// hex-decoding and validating the trusted key set on every single manifest.
+func PreparseTrustedKeys(trustedKeys map[string]bool) map[[32]byte]string {
+	if len(trustedKeys) == 0 {
+		return nil
 	}
-	trustedBytes := make(map[[32]byte]bool, len(trusted))
-	for k, allowed := range trusted {
+	parsed := make(map[[32]byte]string, len(trustedKeys))
+	for k, allowed := range trustedKeys {
 		if !allowed {
 			continue
 		}
 		if pk, valid := ParseCanonicalEd25519PublicKey(k); valid {
-			trustedBytes[pk] = true
+			parsed[pk] = hex.EncodeToString(pk[:])
 		}
 	}
-	if len(trustedBytes) == 0 {
+	return parsed
+}
+
+// VerifyTrustedWitnessParsed checks that at least one canonical, non-small-order Ed25519
+// attestation on m is signed by a key present in parsedTrusted (from PreparseTrustedKeys) AND
+// cryptographically verifies against m.CanonicalDigest() (computed once), returning a
+// spoof-resistant witness label.
+func (m *Manifest) VerifyTrustedWitnessParsed(parsedTrusted map[[32]byte]string) (witnessID string, ok bool) {
+	if len(parsedTrusted) == 0 || len(m.Attestations) == 0 {
 		return "", false
 	}
 	digest, err := m.CanonicalDigest()
@@ -155,7 +163,10 @@ func (m *Manifest) VerifyTrustedWitness(trusted map[string]bool) (witnessID stri
 	// failed attempt would let a bogus earlier attestation shadow a later valid signature.
 	for _, att := range m.Attestations[:limit] {
 		pk, valid := ParseCanonicalEd25519PublicKey(att.PublicKeyHex)
-		if !valid || !trustedBytes[pk] {
+		if !valid {
+			continue
+		}
+		if _, allowed := parsedTrusted[pk]; !allowed {
 			continue
 		}
 		if VerifyAttestationWithDigest(att, digest) {
@@ -163,6 +174,16 @@ func (m *Manifest) VerifyTrustedWitness(trusted map[string]bool) (witnessID stri
 		}
 	}
 	return "", false
+}
+
+// VerifyTrustedWitness checks that at least one canonical, non-small-order Ed25519 attestation
+// on m is signed by a key present in trusted AND cryptographically verifies against m.CanonicalDigest()
+// (computed once), returning a spoof-resistant witness label.
+func (m *Manifest) VerifyTrustedWitness(trusted map[string]bool) (witnessID string, ok bool) {
+	if len(trusted) == 0 || len(m.Attestations) == 0 {
+		return "", false
+	}
+	return m.VerifyTrustedWitnessParsed(PreparseTrustedKeys(trusted))
 }
 
 // HasInvalidAttestation returns true if m carries any attestation whose Ed25519 signature

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -124,4 +125,89 @@ func TestCoSignEntryStrictAppendOnly(t *testing.T) {
 
 	// Suppress unused import check.
 	_ = manifest.SchemaVersion
+}
+
+func TestCoSignEntryRollbackVersionGuardAndPersistFailureRearmsTimer(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.flushInterval = 25 * time.Millisecond
+
+	pub1, priv1, _ := ed25519.GenerateKey(rand.Reader)
+	pub2, priv2, _ := ed25519.GenerateKey(rand.Reader)
+	allowed := map[string]bool{
+		hex.EncodeToString(pub1): true,
+		hex.EncodeToString(pub2): true,
+	}
+
+	entry := makeVerifiedTestEntry(t, store, "model", "org/rollback-model", "", "bbbbbbbbbbbb", 0)
+	m1 := entry.Manifest
+	if err := m1.Sign("w1", priv1); err != nil {
+		t.Fatal(err)
+	}
+	tBytes, _ := store.ReadTorrentBytes(m1.InfoHashV2)
+	entry, err = store.UpsertManifest(m1, tBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m2 := entry.Manifest
+	m2.Attestations = nil
+	if err := m2.Sign("w2", priv2); err != nil {
+		t.Fatal(err)
+	}
+	att2 := m2.Attestations[0]
+
+	// Force persistSnapshot failure by replacing catalog.json with a non-empty directory.
+	statePath := store.statePath()
+	if err := os.Remove(statePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(statePath+"/blocker", 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	verBefore := store.CatalogVersion()
+	if _, _, err := store.CoSignEntry("model", "org/rollback-model", "", entry.Manifest.InfoHashV2, att2, allowed); err == nil {
+		t.Fatal("expected CoSignEntry to fail when catalog.json path is a directory")
+	}
+
+	// 1. Rollback must restore 1 witness AND bump CatalogVersion() AND re-arm flushTimer!
+	afterFail, ok := store.Get("model", "org/rollback-model")
+	if !ok || len(afterFail.Manifest.Attestations) != 1 || afterFail.VerifiedWitness != 1 {
+		t.Fatalf("expected clean rollback to 1 attestation, got %+v", afterFail)
+	}
+	if verAfter := store.CatalogVersion(); verAfter <= verBefore {
+		t.Fatalf("expected CatalogVersion to bump on CoSignEntry rollback: before=%d after=%d", verBefore, verAfter)
+	}
+	store.mu.Lock()
+	timerArmed := store.flushTimer != nil
+	dirty := store.dirty
+	store.mu.Unlock()
+	if !dirty || !timerArmed {
+		t.Fatalf("expected persistSnapshot failure to re-arm flushTimer via markDirtyLocked: dirty=%v timerArmed=%v", dirty, timerArmed)
+	}
+
+	// 2. Remove the blocker directory and verify the re-armed flushTimer retries and persists catalog.json!
+	if err := os.RemoveAll(statePath); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if fi, statErr := os.Stat(statePath); statErr == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if fi, statErr := os.Stat(statePath); statErr != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
+		t.Fatalf("expected re-armed flushTimer to persist catalog.json after transient failure cleared: statErr=%v", statErr)
+	}
+
+	// 3. CoSignEntry now succeeds cleanly and bumps attVersion monotonically.
+	updated, added, err := store.CoSignEntry("model", "org/rollback-model", "", entry.Manifest.InfoHashV2, att2, allowed)
+	if err != nil || !added || len(updated.Manifest.Attestations) != 2 {
+		t.Fatalf("expected CoSignEntry to succeed after recovery, got added=%v len=%d err=%v", added, len(updated.Manifest.Attestations), err)
+	}
 }

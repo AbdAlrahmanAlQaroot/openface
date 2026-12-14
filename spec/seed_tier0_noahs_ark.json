@@ -104,13 +104,26 @@
     "webseed_base": "https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro/resolve/main/"
   },
   {
+    "repo_id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    "repo_type": "model",
+    "revision": "main",
+    "license": "MIT",
+    "tier": 0,
+    "tags": ["llm", "multimodal", "fast", "reasoning", "agentic", "moe", "1m-context", "mit", "safetensors"],
+    "summary": "Latest MIT-licensed DeepSeek-V4.1 Flash (1214) multimodal reasoning and agentic coding MoE with 1M context and parallel tool calling.",
+    "total_size_bytes": 510311320090,
+    "security_status": "caution_python_code",
+    "initial_seeders": 0,
+    "webseed_base": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/main/"
+  },
+  {
     "repo_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
     "repo_type": "model",
     "revision": "main",
     "license": "MIT",
     "tier": 0,
     "tags": ["llm", "fast", "reasoning", "moe", "mit", "safetensors"],
-    "summary": "Latest MIT-licensed DeepSeek-V4.1 Flash (1017) high-throughput reasoning and coding MoE built for fast inference.",
+    "summary": "MIT-licensed DeepSeek-V4.1 Flash (1017) high-throughput reasoning and coding MoE built for fast inference.",
     "total_size_bytes": 510311062017,
     "security_status": "safe",
     "initial_seeders": 0,

@@ -2,7 +2,7 @@
 
 [English](../../README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | हिन्दी | [العربية](README.ar.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Bahasa Indonesia](README.id.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
 
-> यह दस्तावेज़ आधिकारिक [English v0.4.2](../../README.md) संस्करण का हिन्दी अनुवाद है। किसी भी विसंगति की स्थिति में अंग्रेज़ी संस्करण मान्य होगा।
+> यह दस्तावेज़ आधिकारिक [English v0.4.3](../../README.md) संस्करण का हिन्दी अनुवाद है। किसी भी विसंगति की स्थिति में अंग्रेज़ी संस्करण मान्य होगा।
 
 **ओपन-सोर्स AI के लिए स्थायी, सेंसरशिप-प्रतिरोधी आर्काइव परत।**
 
@@ -56,9 +56,9 @@ uvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8
 क्या आप किसी विशिष्ट संस्करण की जाँच करना या उसे पिन करना पसंद करते हैं?
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.2/web/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.3/web/install.sh -o install.sh
 less install.sh
-OPENFACE_VERSION=v0.4.2 sh install.sh
+OPENFACE_VERSION=v0.4.3 sh install.sh
 ```
 
 या [GitHub Releases](https://github.com/openface-ai/openface/releases) से `SHA256SUMS.txt` और SLSA प्रोवेनेंस के साथ प्री-बिल्ट स्टैटिक बाइनरी (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`, `windows/amd64`, `windows/arm64`) डाउनलोड करें। `openface`, `openface-seeder` और `openface-api` को एक साथ इंस्टॉल करने के लिए `OPENFACE_INSTALL_ALL=1` पास करें।
@@ -190,7 +190,7 @@ docker run -d --name openface-seeder --restart unless-stopped \
   -e STRATEGY=endangered-first \
   -e ENABLE_P2P=true \
   -e ENABLE_REBALANCE=true \
-  ghcr.io/openface-ai/openface-seeder:v0.4.2
+  ghcr.io/openface-ai/openface-seeder:v0.4.3
 ```
 
 क्या आप **Unraid, TrueNAS, Synology, CasaOS या Docker Compose** पर चला रहे हैं? [`deploy/nas/`](../../deploy/nas/) से तैयार सुदृढ़ टेम्पलेट लें। 14-दिन के दैनिक अपलोड चार्ट, स्थायी स्थानीय शुरुआती उपलब्धियों, `/api/stats` और Prometheus `/metrics` के साथ 100% स्थानीय स्टेटस डैशबोर्ड के लिए `-e OPENFACE_METRICS_ADDR=:9090` (`127.0.0.1:9090` पर मैप किया गया, या नेटिव रूप से `--metrics-addr 127.0.0.1:9090`) सक्षम करें — या अपने टर्मिनल में कभी भी `openface status` चलाएँ।
@@ -265,7 +265,7 @@ docker run -d --name openface-mirror --restart unless-stopped \
   -p 8080:8080 -v openface-mirror:/data \
   -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
   -e OPENFACE_DHT_REPUBLISH=true \
-  ghcr.io/openface-ai/openface-api:v0.4.2
+  ghcr.io/openface-ai/openface-api:v0.4.3
 ```
 
 यह स्वचालित रूप से `catalog.jsonl` और Ed25519-सत्यापित `.torrent` ब्लॉब्स दोनों को क्लोन करता है, हर 5 मिनट में लगातार सिंक करता है, और होस्ट पर शून्य निजी कुंजी के साथ Mainline DHT पर पूर्व-हस्ताक्षरित BEP-44 DHT पॉइंटर को धीरे-धीरे रीफ़्रेश करता है।

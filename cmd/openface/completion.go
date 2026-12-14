@@ -51,24 +51,24 @@ var allCompletionCommands = []string{
 	"update", "upgrade", "completion", "version",
 	"seed", "daemon", "status", "cross-seed", "seed-hf-cache",
 	"serve", "pack", "verify", "co-sign", "publish", "index-hf",
-	"worker", "mirror-sync", "dht-backfill", "keygen",
+	"worker", "mirror-sync", "dht-backfill", "syndicate", "keygen",
 }
 
 var completionSubcommandFlags = map[string][]string{
-	"pull":          {"--repo", "--type", "--subset", "--catalog", "--api", "--out", "--hf-cache", "--concurrency", "--mode", "--p2p", "--http", "--no-p2p", "--dht", "--no-dht", "--include", "--file", "--catalog-only", "--revision", "--rev", "--no-clobber-ref", "--latency-pad", "--seed", "--no-seed", "--trusted-witnesses", "--allow-unverified", "--verify-hf", "--ollama", "--ollama-name", "--hf-token"},
+	"pull":          {"--repo", "--type", "--subset", "--catalog", "--api", "--out", "--hf-cache", "--concurrency", "--mode", "--p2p", "--http", "--no-p2p", "--dht", "--no-dht", "--nostr", "--nostr-relays", "--nostr-pubkey", "--allow-nostr-webseeds", "--include", "--include-case-sensitive", "--file", "--catalog-only", "--revision", "--rev", "--no-clobber-ref", "--latency-pad", "--seed", "--no-seed", "--trusted-witnesses", "--allow-unverified", "--verify-hf", "--ollama", "--ollama-name", "--hf-token"},
 	"ui":            {"--addr", "--api", "--home", "--data-dir", "--trusted-witnesses", "--allow-unverified", "--no-open"},
 	"search":        {"--api", "--catalog", "--type", "--official", "--tier", "--limit", "--refresh", "--offline", "--json", "--trusted-witnesses", "--allow-unverified"},
 	"find":          {"--api", "--catalog", "--refresh", "--offline", "--json", "--trusted-witnesses", "--allow-unverified"},
-	"resolve":       {"--type", "--subset", "--api", "--catalog", "--dht", "--timeout", "--json", "--trusted-witnesses", "--allow-unverified"},
+	"resolve":       {"--type", "--subset", "--api", "--catalog", "--dht", "--nostr", "--nostr-relays", "--nostr-pubkey", "--allow-nostr-webseeds", "--timeout", "--json", "--trusted-witnesses", "--allow-unverified"},
 	"dedupe":        {"--dir", "--cache-dir", "--min-size", "--apply", "--json"},
 	"doctor":        {"--api", "--catalog", "--home", "--cache-dir", "--dir", "--trusted-witnesses", "--timeout", "--offline", "--json"},
 	"update":        {"--check", "--version", "--all", "--signing-keys", "--require-signed", "--quiet"},
 	"upgrade":       {"--check", "--version", "--all", "--signing-keys", "--require-signed", "--quiet"},
 	"completion":    {"bash", "zsh", "fish", "powershell"},
-	"seed":          {"on", "off", "status", "rm", "run", "--home", "--api", "--region", "--port", "--listen-port", "--max-upload", "--latency-pad", "--autostart"},
-	"daemon":        {"on", "off", "status", "rm", "run", "--home", "--api", "--region", "--port", "--listen-port", "--max-upload", "--latency-pad", "--autostart"},
+	"seed":          {"on", "off", "pause", "status", "rm", "run", "--home", "--api", "--region", "--port", "--listen-port", "--max-upload", "--latency-pad", "--autostart", "--keep-autostart"},
+	"daemon":        {"on", "off", "pause", "status", "rm", "run", "--home", "--api", "--region", "--port", "--listen-port", "--max-upload", "--latency-pad", "--autostart", "--keep-autostart"},
 	"status":        {"--home", "--data-dir", "--json", "--markdown"},
-	"cross-seed":    {"--dir", "--auto", "--api", "--catalog", "--seed", "--daemon", "--home", "--qbt-url", "--qbt-user", "--qbt-pass", "--transmission-url", "--transmission-user", "--transmission-pass", "--remote-save-dir", "--bt-category", "--refresh", "--follow-symlinks", "--json", "--stage-dir", "--listen-port", "--port", "--max-upload", "--latency-pad", "--peer-id", "--region", "--trusted-witnesses", "--allow-unverified"},
+	"cross-seed":    {"--dir", "--auto", "--api", "--catalog", "--seed", "--daemon", "--home", "--qbt-url", "--qbt-user", "--qbt-pass", "--transmission-url", "--transmission-user", "--transmission-pass", "--remote-save-dir", "--stage-mode", "--bt-category", "--refresh", "--follow-symlinks", "--json", "--stage-dir", "--listen-port", "--port", "--max-upload", "--latency-pad", "--peer-id", "--region", "--trusted-witnesses", "--allow-unverified"},
 	"seed-hf-cache": {"--cache-dir", "--dir", "--out", "--api", "--webseed-gateway", "--seed", "--auto-submit", "--sync-interval", "--include-unverified", "--listen-port", "--port", "--latency-pad", "--peer-id", "--region", "--publish", "--publish-token", "--trusted-witnesses", "--allow-unverified", "--sign-key", "--witness-id", "--dry-run", "--hash-cache", "--no-hash-cache"},
 	"serve":         {"--addr", "--catalog", "--api", "--cache-dir", "--concurrency", "--p2p", "--latency-pad", "--trusted-witnesses", "--allow-unverified", "--hf-token"},
 	"pack":          {"--dir", "--repo", "--type", "--rev", "--revision", "--license", "--tier", "--webseed", "--out", "--sign-key", "--witness-id", "--publish", "--publish-token"},
@@ -79,6 +79,7 @@ var completionSubcommandFlags = map[string][]string{
 	"worker":        {"--api", "--webseed-gateway", "--worker-id", "--witness-id", "--sign-key", "--publish-token", "--hf-token", "--max-repo-size", "--hashing-threads", "--checkpoint-dir", "--poll-seconds", "--once"},
 	"mirror-sync":   {"--upstream", "--api", "--data-dir", "--with-torrents", "--trusted-witnesses", "--allow-unverified"},
 	"dht-backfill":  {"--api", "--publish-token", "--sign-key", "--force", "--dry-run", "--trusted-witnesses", "--allow-unverified"},
+	"syndicate":     {"nostr", "--api", "--sign-key", "--relays", "--publish-api", "--publish-token", "--dedup-file", "--tier", "--official", "--dry-run", "--limit", "--allow-insecure-relay", "--trusted-witnesses", "--allow-unverified"},
 	"keygen":        {"--out"},
 }
 
@@ -161,6 +162,7 @@ func renderZshCompletion() string {
 		"worker":        "Run distributed witness indexer worker",
 		"mirror-sync":   "Clone OpenFace catalog snapshot for mirroring",
 		"dht-backfill":  "Sign and upload pre-signed BEP-44 DHT records",
+		"syndicate":     "Sign and broadcast NIP-35 Nostr archive events locally",
 		"keygen":        "Generate an Ed25519 witness keypair",
 	}
 	for _, cmd := range allCompletionCommands {

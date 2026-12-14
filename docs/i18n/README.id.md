@@ -56,9 +56,9 @@ uvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8
 Ingin memeriksa skrip atau mengunci versi tertentu terlebih dahulu?
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.2/web/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.3/web/install.sh -o install.sh
 less install.sh
-OPENFACE_VERSION=v0.4.2 sh install.sh
+OPENFACE_VERSION=v0.4.3 sh install.sh
 ```
 
 Atau unduh biner statis siap pakai (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`, `windows/amd64`, `windows/arm64`) lengkap dengan `SHA256SUMS.txt` dan provenans SLSA dari [GitHub Releases](https://github.com/openface-ai/openface/releases). Berikan `OPENFACE_INSTALL_ALL=1` untuk memasang `openface`, `openface-seeder`, dan `openface-api` sekaligus.
@@ -190,7 +190,7 @@ docker run -d --name openface-seeder --restart unless-stopped \
   -e STRATEGY=endangered-first \
   -e ENABLE_P2P=true \
   -e ENABLE_REBALANCE=true \
-  ghcr.io/openface-ai/openface-seeder:v0.4.2
+  ghcr.io/openface-ai/openface-seeder:v0.4.3
 ```
 
 Berjalan di **Unraid, TrueNAS, Synology, CasaOS, atau Docker Compose**? Ambil templat siap pakai yang telah diperkeras dari [`deploy/nas/`](../../deploy/nas/). Aktifkan `-e OPENFACE_METRICS_ADDR=:9090` (dipetakan ke `127.0.0.1:9090`, atau `--metrics-addr 127.0.0.1:9090` secara native) untuk dasbor status 100% lokal dengan grafik unggahan harian 14 hari, pencapaian awal lokal persisten, `/api/stats`, dan Prometheus `/metrics` — atau jalankan `openface status` kapan saja di terminal Anda.
@@ -265,7 +265,7 @@ docker run -d --name openface-mirror --restart unless-stopped \
   -p 8080:8080 -v openface-mirror:/data \
   -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
   -e OPENFACE_DHT_REPUBLISH=true \
-  ghcr.io/openface-ai/openface-api:v0.4.2
+  ghcr.io/openface-ai/openface-api:v0.4.3
 ```
 
 Otomatis mengkloning dan terus menyinkronkan `catalog.jsonl` maupun blob `.torrent` terverifikasi Ed25519 setiap 5 menit, serta memperbarui penunjuk DHT BEP-44 prapenandatanganan secara halus di Mainline DHT tanpa kunci privat di host.

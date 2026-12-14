@@ -7,6 +7,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -225,5 +229,147 @@ func TestRateLimiterDeterministicEvictionAndReadEndpointThrottling(t *testing.T)
 		if !got429 {
 			t.Fatalf("expected HTTP 429 rate limit on %s after >%d requests", ep.path, ep.limit)
 		}
+	}
+}
+
+func TestPaginationCapTorrentETagHEADAndCompleteJobStatusMapping(t *testing.T) {
+	dir := t.TempDir()
+	store, err := catalog.NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pack, err := torrentpack.PackStream([]torrentpack.FileSpec{
+		{RelPath: "w.safetensors", Size: 32, Open: func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("q"), 32))), nil
+		}},
+	}, torrentpack.PackOptions{Name: "Qwen--HardeningP2@rev1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.UpsertManifest(manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "Qwen/HardeningP2",
+		RepoType:       "model",
+		Revision:       "rev1",
+		TotalSizeBytes: pack.TotalBytes,
+		PieceLength:    pack.PieceLength,
+		InfoHashV1:     pack.InfoHashV1,
+		InfoHashV2:     pack.InfoHashV2,
+		MagnetURI:      pack.MagnetURI,
+	}, pack.TorrentBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h := buildRouter(store, "", apiConfig{
+		upstreamHF:   "https://huggingface.co",
+		publishToken: "worker-tok",
+	})
+
+	// 1. Pagination query cap (page and offset clamped to <= 1,000,000 -> no integer overflow!).
+	recPage := httptest.NewRecorder()
+	h.ServeHTTP(recPage, httptest.NewRequest(http.MethodGet, "/api/v1/repos?page=9999999999999999&limit=500", nil))
+	if recPage.Code != http.StatusOK {
+		t.Fatalf("page overflow request failed: code=%d body=%s", recPage.Code, recPage.Body.String())
+	}
+	var sp catalog.SearchPage
+	if err := json.Unmarshal(recPage.Body.Bytes(), &sp); err != nil {
+		t.Fatal(err)
+	}
+	if sp.Page != 1_000_000 || sp.Offset != (1_000_000-1)*500 {
+		t.Fatalf("expected page clamped to 1_000_000, got page=%d offset=%d", sp.Page, sp.Offset)
+	}
+
+	recOff := httptest.NewRecorder()
+	h.ServeHTTP(recOff, httptest.NewRequest(http.MethodGet, "/api/v1/repos?offset=9999999999999999&limit=100", nil))
+	if recOff.Code != http.StatusOK {
+		t.Fatalf("offset overflow request failed: code=%d", recOff.Code)
+	}
+	var spOff catalog.SearchPage
+	if err := json.Unmarshal(recOff.Body.Bytes(), &spOff); err != nil {
+		t.Fatal(err)
+	}
+	if spOff.Offset != 1_000_000 {
+		t.Fatalf("expected offset clamped to 1_000_000, got %d", spOff.Offset)
+	}
+
+	// 2. If-None-Match (304 Not Modified) and Content-Length on HEAD for BOTH torrent download routes.
+	wantLen := strconv.Itoa(len(pack.TorrentBytes))
+	wantETag := `"` + pack.InfoHashV2 + `"`
+	for _, torrentURL := range []string{
+		"/api/v1/repos/model/Qwen/HardeningP2/torrent",
+		"/api/v1/torrents/" + pack.InfoHashV2 + ".torrent",
+	} {
+		recHead := httptest.NewRecorder()
+		h.ServeHTTP(recHead, httptest.NewRequest(http.MethodHead, torrentURL, nil))
+		if recHead.Code != http.StatusOK || recHead.Body.Len() != 0 {
+			t.Fatalf("HEAD %s failed: code=%d bodyLen=%d", torrentURL, recHead.Code, recHead.Body.Len())
+		}
+		if recHead.Header().Get("Content-Length") != wantLen {
+			t.Fatalf("HEAD %s Content-Length=%q want %q", torrentURL, recHead.Header().Get("Content-Length"), wantLen)
+		}
+		if recHead.Header().Get("ETag") != wantETag {
+			t.Fatalf("HEAD %s ETag=%q want %q", torrentURL, recHead.Header().Get("ETag"), wantETag)
+		}
+
+		req304 := httptest.NewRequest(http.MethodGet, torrentURL, nil)
+		req304.Header.Set("If-None-Match", wantETag)
+		rec304 := httptest.NewRecorder()
+		h.ServeHTTP(rec304, req304)
+		if rec304.Code != http.StatusNotModified || rec304.Body.Len() != 0 {
+			t.Fatalf("GET %s with matching If-None-Match expected 304 empty body, got code=%d len=%d",
+				torrentURL, rec304.Code, rec304.Body.Len())
+		}
+	}
+
+	// 3. CompleteArchiveJobForWorker HTTP status mapping: 404 (not found), 403 (ownership),
+	//    409 (not indexing), and 500 (unexpected persistence I/O error).
+	postComplete := func(jobID, workerID, status string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]string{
+			"worker_id": workerID,
+			"status":    status,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/archive/jobs/"+jobID+"/complete", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer worker-tok")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Not found -> 404
+	if rec := postComplete("nonexistent-job-id", "w1", "completed"); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for nonexistent job, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Submitted (queued, not indexing) -> 409
+	job, err := store.SubmitArchiveJob("model", "org/job-status-map", "main", "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := postComplete(job.ID, "w1", "completed"); rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for queued/non-indexing job, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Claimed by w1, completed by wrong worker w2 -> 403
+	claimed, ok := store.ClaimNextArchiveJob("w1")
+	if !ok || claimed.ID != job.ID {
+		t.Fatalf("expected claim of %s, got %+v", job.ID, claimed)
+	}
+	if rec := postComplete(job.ID, "w2", "completed"); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for wrong worker ownership, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Persistence I/O error on catalog.json -> 500 Internal Server Error (NOT 404!)
+	catPath := filepath.Join(dir, "catalog.json")
+	_ = os.Remove(catPath)
+	if err := os.MkdirAll(filepath.Join(catPath, "blocker"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rec500 := postComplete(job.ID, "w1", "completed")
+	if rec500.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on persistence I/O error, got %d (%s)", rec500.Code, rec500.Body.String())
+	}
+	if !strings.Contains(rec500.Body.String(), "error") {
+		t.Fatalf("expected JSON error body on 500, got %s", rec500.Body.String())
 	}
 }

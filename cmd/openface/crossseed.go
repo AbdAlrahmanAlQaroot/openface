@@ -43,6 +43,7 @@ func cmdCrossSeed(args []string) error {
 	trUser := fs.String("transmission-user", os.Getenv("OPENFACE_TRANSMISSION_USER"), "Optional Transmission RPC username")
 	trPass := fs.String("transmission-pass", os.Getenv("OPENFACE_TRANSMISSION_PASS"), "Optional Transmission RPC password (prefer OPENFACE_TRANSMISSION_PASS env var)")
 	remoteSaveDir := fs.String("remote-save-dir", "", "Optional save path as seen inside a containerized qBittorrent/Transmission client (defaults to absolute --stage-dir)")
+	stageMode := fs.String("stage-mode", "auto", "Link strategy for staging trees: auto (hardlink/relative-symlink when --remote-save-dir is set, else symlink), symlink, relative, or hardlink")
 	btCategory := fs.String("bt-category", "openface", "Category/label used when adding torrents to qBittorrent")
 	refresh := fs.Bool("refresh", false, "Force refresh the locally cached verified catalog snapshot")
 	followSymlinks := fs.Bool("follow-symlinks", false, "Follow symlinks while scanning (off by default for traversal safety)")
@@ -70,6 +71,11 @@ func cmdCrossSeed(args []string) error {
 	}
 	if (useQBT || useTR) && (*seedLive || *useDaemon) {
 		return fmt.Errorf("external BT client RPC (--qbt-url / --transmission-url) cannot be combined with --seed or --daemon")
+	}
+	containerMode := strings.TrimSpace(*remoteSaveDir) != ""
+	resolvedStageOpts, err := resolveCrossSeedStageOptions(*stageMode, containerMode)
+	if err != nil {
+		return err
 	}
 	explicitDirs := append([]string(nil), dirs...)
 	for _, positional := range fs.Args() {
@@ -210,10 +216,11 @@ func cmdCrossSeed(args []string) error {
 		if err != nil {
 			return nil, "", err
 		}
-		if sanitized, serr := p2p.SanitizeTorrentBytes(raw); serr == nil && len(sanitized) > 0 {
-			raw = sanitized
+		sanitized, serr := p2p.SanitizeTorrentBytes(raw)
+		if serr != nil || len(sanitized) == 0 {
+			return nil, "", fmt.Errorf("sanitize torrent bytes: %w", serr)
 		}
-		return raw, name, nil
+		return sanitized, name, nil
 	}
 
 	// Mode 0: Push staged zero-copy torrents straight into external qBittorrent / Transmission RPC (paused + recheck).
@@ -234,15 +241,14 @@ func cmdCrossSeed(args []string) error {
 		if err := os.MkdirAll(absStage, 0o755); err != nil {
 			return err
 		}
+		if resolvedStage, rerr := filepath.EvalSymlinks(absStage); rerr == nil && resolvedStage != "" {
+			absStage = resolvedStage
+		}
 		savePath := absStage
-		containerMode := strings.TrimSpace(*remoteSaveDir) != ""
 		if containerMode {
 			savePath = strings.TrimSpace(*remoteSaveDir)
 		}
-		stageOpts := crossseed.StageOptions{
-			PreferHardlinks:        containerMode,
-			PreferRelativeSymlinks: containerMode,
-		}
+		stageOpts := resolvedStageOpts
 		printedMountHint := false
 		added := 0
 		fullEligible := 0
@@ -263,10 +269,10 @@ func cmdCrossSeed(args []string) error {
 				fmt.Fprintf(os.Stderr, "  [%s] skipped %s: stage links: %v\n", btc.Name(), m.RepoID, serr)
 				continue
 			}
-			if containerMode && !printedMountHint && (stageStats.CrossDevice || stageStats.AbsoluteSymlinks > 0 || stageStats.RelativeSymlinks > 0) {
+			if (containerMode || stageOpts.PreferHardlinks) && !printedMountHint && (stageStats.CrossDevice || stageStats.AbsoluteSymlinks > 0) {
 				printedMountHint = true
-				fmt.Fprintf(os.Stderr, "  [hint] %s: %d file(s) used symlinks instead of hardlinks (cross-device or filesystem limit). For containerized %s (--remote-save-dir %s), place --stage-dir on the same volume as your weights for zero-copy hardlinks, or bind-mount the source weights path identically inside the container.\n",
-					m.RepoID, stageStats.AbsoluteSymlinks+stageStats.RelativeSymlinks, btc.Name(), savePath)
+				fmt.Fprintf(os.Stderr, "  [hint] %s: %d file(s) fell back to absolute symlinks (cross-device or filesystem limit). For containerized %s (--remote-save-dir %s), place --stage-dir on the same volume as your weights for zero-copy hardlinks, use --stage-mode relative on a shared parent mount, or bind-mount the source weights path identically inside the container.\n",
+					m.RepoID, stageStats.AbsoluteSymlinks, btc.Name(), savePath)
 			}
 			if perr := crossseed.StagePadFiles(linkRoot, m.Entry.Manifest, m.MatchedFiles); perr != nil {
 				fmt.Fprintf(os.Stderr, "  [%s] skipped %s: stage BEP-47 pad files: %v\n", btc.Name(), m.RepoID, perr)
@@ -303,8 +309,18 @@ func cmdCrossSeed(args []string) error {
 	// Mode 1: Hand off matched repos to persistent `openface seed` background daemon.
 	if *useDaemon {
 		home := *seedHome
-		if err := os.MkdirAll(seedTorrentsDir(home), 0o755); err != nil {
+		if err := os.MkdirAll(home, 0o700); err != nil {
 			return err
+		}
+		if err := os.MkdirAll(seedTorrentsDir(home), 0o700); err != nil {
+			return err
+		}
+		daemonStageDir := seedDataDir(home)
+		if err := os.MkdirAll(daemonStageDir, 0o700); err != nil {
+			return err
+		}
+		if resolved, rerr := filepath.EvalSymlinks(daemonStageDir); rerr == nil && resolved != "" {
+			daemonStageDir = resolved
 		}
 		cfg := loadSeedConfig(home)
 		cfg.Enabled = true
@@ -317,6 +333,7 @@ func cmdCrossSeed(args []string) error {
 			return err
 		}
 
+		persistedStageMode := normalizeCrossSeedStageMode(*stageMode)
 		var newRecords []seedRegistryEntry
 		registered := 0
 		for _, m := range scanRes.Matches {
@@ -340,7 +357,7 @@ func cmdCrossSeed(args []string) error {
 					continue
 				}
 			}
-			linkRoot, err := crossseed.StageMatch(seedDataDir(home), tName, m.MatchedFiles)
+			linkRoot, _, err := crossseed.StageMatchWithOptions(daemonStageDir, tName, m.MatchedFiles, resolvedStageOpts)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "  [daemon] skipped %s: stage symlinks: %v\n", m.RepoID, err)
 				continue
@@ -360,6 +377,7 @@ func cmdCrossSeed(args []string) error {
 				TorrentName:   tName,
 				SizeBytes:     m.MatchedBytes,
 				FileMap:       fmap,
+				StageMode:     persistedStageMode,
 				Partial:       !m.FullMatch,
 				CoveredSlices: m.CoveredSliceIDs,
 				AddedAt:       time.Now().UTC(),
@@ -401,6 +419,9 @@ func cmdCrossSeed(args []string) error {
 	torrentsDir := filepath.Join(*stageDir, "torrents")
 	if err := os.MkdirAll(linksDir, 0o755); err != nil {
 		return err
+	}
+	if resolvedLinks, rerr := filepath.EvalSymlinks(linksDir); rerr == nil && resolvedLinks != "" {
+		linksDir = resolvedLinks
 	}
 	if err := os.MkdirAll(torrentsDir, 0o755); err != nil {
 		return err
@@ -454,7 +475,7 @@ func cmdCrossSeed(args []string) error {
 			}
 			_ = os.WriteFile(tCache, tBytes, 0o644)
 		}
-		linkRoot, err := crossseed.StageMatch(linksDir, tName, m.MatchedFiles)
+		linkRoot, _, err := crossseed.StageMatchWithOptions(linksDir, tName, m.MatchedFiles, resolvedStageOpts)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "  [cross-seed] skipped %s: stage symlinks: %v\n", m.RepoID, err)
 			continue
@@ -544,5 +565,50 @@ func cmdCrossSeed(args []string) error {
 			fmt.Printf("[openface cross-seed] active=%d peers=%d uploaded=%.1f MB\n",
 				st.ActiveTorrents, st.ConnectedPeers, float64(st.BytesWritten)/1e6)
 		}
+	}
+}
+
+// normalizeCrossSeedStageMode canonicalizes `--stage-mode` for persistence in registry.json.
+func normalizeCrossSeedStageMode(stageMode string) string {
+	switch strings.ToLower(strings.TrimSpace(stageMode)) {
+	case "hardlink", "hardlinks":
+		return "hardlink"
+	case "relative", "relative-symlink", "rel-symlink":
+		return "relative"
+	case "symlink", "symlinks":
+		return "symlink"
+	default:
+		return ""
+	}
+}
+
+// resolveCrossSeedStageOptions translates `--stage-mode` (`auto|symlink|relative|hardlink`)
+// and `--remote-save-dir` presence into zero-copy staging link preferences.
+// In `auto` mode, setting `--remote-save-dir` automatically prefers same-filesystem hardlinks
+// and relative symlinks so containerized BitTorrent clients never see dangling host-absolute symlinks.
+func resolveCrossSeedStageOptions(stageMode string, containerMode bool) (crossseed.StageOptions, error) {
+	switch strings.ToLower(strings.TrimSpace(stageMode)) {
+	case "", "auto":
+		return crossseed.StageOptions{
+			PreferHardlinks:        containerMode,
+			PreferRelativeSymlinks: containerMode,
+		}, nil
+	case "hardlink", "hardlinks":
+		return crossseed.StageOptions{
+			PreferHardlinks:        true,
+			PreferRelativeSymlinks: true,
+		}, nil
+	case "relative", "relative-symlink", "rel-symlink":
+		return crossseed.StageOptions{
+			PreferHardlinks:        false,
+			PreferRelativeSymlinks: true,
+		}, nil
+	case "symlink", "symlinks":
+		return crossseed.StageOptions{
+			PreferHardlinks:        false,
+			PreferRelativeSymlinks: false,
+		}, nil
+	default:
+		return crossseed.StageOptions{}, fmt.Errorf("invalid --stage-mode %q (expected auto, symlink, relative, or hardlink)", stageMode)
 	}
 }

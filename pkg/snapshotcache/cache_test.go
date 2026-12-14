@@ -1,6 +1,7 @@
 package snapshotcache
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/ed25519"
@@ -8,8 +9,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -199,5 +204,404 @@ func TestParseAndVerifyRejectsSmallOrderWitness(t *testing.T) {
 	}
 	if len(entries) != 0 || stats.Rejected != 1 {
 		t.Fatalf("small-order witness must be rejected even when enforceWitness=false; got entries=%d stats=%+v", len(entries), stats)
+	}
+}
+
+func TestParallelParseAndVerifyPreservesExactOrderAndStats(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, roguePriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trusted := map[string]bool{hex.EncodeToString(pub): true}
+
+	var buf bytes.Buffer
+	var wantOrder []string
+	wantTotal := 0
+	wantVerified := 0
+	wantRejected := 0
+
+	for i := 0; i < 40; i++ {
+		switch i % 5 {
+		case 0, 1, 2:
+			repo := fmt.Sprintf("org/model-%03d", i)
+			sha := fmt.Sprintf("%064x", i+1)
+			e := makeSignedEntry(t, priv, repo, "weights.safetensors", sha, int64(4096+i))
+			b, _ := json.Marshal(e)
+			buf.Write(b)
+			buf.WriteByte('\n')
+			wantOrder = append(wantOrder, repo)
+			wantTotal++
+			wantVerified++
+		case 3:
+			// Untrusted witness signature: counted in Total and Rejected.
+			repo := fmt.Sprintf("rogue/model-%03d", i)
+			e := makeSignedEntry(t, roguePriv, repo, "weights.safetensors", strings.Repeat("8", 64), 4096)
+			b, _ := json.Marshal(e)
+			buf.Write(b)
+			buf.WriteByte('\n')
+			wantTotal++
+			wantRejected++
+		case 4:
+			// Invalid JSON line: counted in Rejected only (NOT Total).
+			buf.WriteString("{corrupt-json\n")
+			wantRejected++
+		}
+	}
+
+	entries, stats, err := ParseAndVerify(buf.Bytes(), trusted, true)
+	if err != nil {
+		t.Fatalf("ParseAndVerify failed: %v", err)
+	}
+	if stats.Total != wantTotal || stats.Verified != wantVerified || stats.Rejected != wantRejected {
+		t.Fatalf("ParseStats mismatch: got=%+v want={Total:%d Verified:%d Rejected:%d}", stats, wantTotal, wantVerified, wantRejected)
+	}
+	if len(entries) != len(wantOrder) {
+		t.Fatalf("entry count mismatch: got=%d want=%d", len(entries), len(wantOrder))
+	}
+	for i, wantRepo := range wantOrder {
+		if entries[i].Manifest.RepoID != wantRepo {
+			t.Fatalf("order mismatch at index %d: got=%q want=%q", i, entries[i].Manifest.RepoID, wantRepo)
+		}
+	}
+}
+
+func TestVerifiedIndexCacheWarmHitTamperRejectionAndKeysetInvalidation(t *testing.T) {
+	pubA, privA, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubB, privB, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	entryA1 := makeSignedEntry(t, privA, "org/alpha-1", "a1.safetensors", strings.Repeat("1", 64), 10000)
+	entryA2 := makeSignedEntry(t, privA, "org/alpha-2", "a2.safetensors", strings.Repeat("2", 64), 20000)
+	entryB1 := makeSignedEntry(t, privB, "org/beta-1", "b1.safetensors", strings.Repeat("3", 64), 30000)
+
+	l1, _ := json.Marshal(entryA1)
+	l2, _ := json.Marshal(entryA2)
+	l3, _ := json.Marshal(entryB1)
+	payload := append(append(append(l1, '\n'), append(l2, '\n')...), append(l3, '\n')...)
+
+	client := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			rec.Header().Set("ETag", `"v1"`)
+			rec.WriteHeader(http.StatusOK)
+			_, _ = rec.Write(payload)
+			return rec.Result(), nil
+		}),
+	}
+
+	cacheDir := t.TempDir()
+	baseURL := "http://verified-cache.local"
+	keyA := hex.EncodeToString(pubA)
+	keyB := hex.EncodeToString(pubB)
+
+	// 1. Cold load populates catalog-snapshot.jsonl and 0600 catalog.verified.gob.
+	coldEntries, coldInfo, err := Load(context.Background(), Options{
+		APIURL:              baseURL,
+		CacheDir:            cacheDir,
+		MaxAge:              time.Hour,
+		TrustedWitnessesCSV: keyA,
+		Client:              client,
+	})
+	if err != nil {
+		t.Fatalf("cold Load failed: %v", err)
+	}
+	if len(coldEntries) != 2 || coldInfo.VerifiedEntries != 2 || coldInfo.RejectedEntries != 1 {
+		t.Fatalf("unexpected cold result: len=%d info=%+v", len(coldEntries), coldInfo)
+	}
+
+	verifiedPath := filepath.Join(cacheDir, verifiedCacheFileName)
+	fi, err := os.Stat(verifiedPath)
+	if err != nil {
+		t.Fatalf("expected verified cache file at %s: %v", verifiedPath, err)
+	}
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
+		t.Fatalf("expected verified cache mode 0600, got %o", fi.Mode().Perm())
+	}
+
+	// 2. Verify warm cache hit directly returns identical entries and stats.
+	snapPath := filepath.Join(cacheDir, "catalog-snapshot.jsonl")
+	rawSnap, err := os.ReadFile(snapPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trustedA := map[string]bool{keyA: true}
+	cachedEntries, cachedStats, hit := loadVerifiedIndexCache(verifiedPath, rawSnap, trustedA, true)
+	if !hit {
+		t.Fatal("expected warm loadVerifiedIndexCache hit")
+	}
+	if cachedStats.Total != 3 || cachedStats.Verified != 2 || cachedStats.Rejected != 1 {
+		t.Fatalf("unexpected cached stats: %+v", cachedStats)
+	}
+	coldJSON, _ := json.Marshal(coldEntries)
+	cachedJSON, _ := json.Marshal(cachedEntries)
+	if !bytes.Equal(coldJSON, cachedJSON) {
+		t.Fatalf("warm cache entries differ from cold ParseAndVerify:\n got=%s\nwant=%s", cachedJSON, coldJSON)
+	}
+
+	warmEntries, warmInfo, err := Load(context.Background(), Options{
+		APIURL:              baseURL,
+		CacheDir:            cacheDir,
+		MaxAge:              time.Hour,
+		OfflineOnly:         true,
+		TrustedWitnessesCSV: keyA,
+	})
+	if err != nil {
+		t.Fatalf("warm offline Load failed: %v", err)
+	}
+	warmJSON, _ := json.Marshal(warmEntries)
+	if !warmInfo.FromCache || !bytes.Equal(coldJSON, warmJSON) {
+		t.Fatalf("warm Load mismatch: info=%+v", warmInfo)
+	}
+
+	// 3. Keyset change (keyA -> keyB) MUST fail closed on binding hash, re-verify, and return ONLY entryB1!
+	if _, _, hit := loadVerifiedIndexCache(verifiedPath, rawSnap, map[string]bool{keyB: true}, true); hit {
+		t.Fatal("SECURITY: verified cache hit despite trusted keyset change!")
+	}
+	entriesB, infoB, err := Load(context.Background(), Options{
+		APIURL:              baseURL,
+		CacheDir:            cacheDir,
+		MaxAge:              time.Hour,
+		OfflineOnly:         true,
+		TrustedWitnessesCSV: keyB,
+	})
+	if err != nil {
+		t.Fatalf("offline Load with keyB failed: %v", err)
+	}
+	if len(entriesB) != 1 || entriesB[0].Manifest.RepoID != "org/beta-1" || infoB.RejectedEntries != 2 {
+		t.Fatalf("expected only org/beta-1 under keyB, got len=%d info=%+v entries=%+v", len(entriesB), infoB, entriesB)
+	}
+
+	// 4. Restore cache for keyA, then flip 1 byte in catalog-snapshot.jsonl inside entryA1's RepoID!
+	//    Warm cache MUST miss and full re-verification MUST reject the tampered entryA1!
+	_, _, err = Load(context.Background(), Options{
+		APIURL:              baseURL,
+		CacheDir:            cacheDir,
+		MaxAge:              time.Hour,
+		OfflineOnly:         true,
+		TrustedWitnessesCSV: keyA,
+	})
+	if err != nil {
+		t.Fatalf("re-warm keyA failed: %v", err)
+	}
+	tampered := bytes.Replace(rawSnap, []byte("org/alpha-1"), []byte("org/alpha-9"), 1)
+	if bytes.Equal(tampered, rawSnap) {
+		t.Fatal("failed to construct 1-byte tampered snapshot")
+	}
+	if err := os.WriteFile(snapPath, tampered, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, hit := loadVerifiedIndexCache(verifiedPath, tampered, trustedA, true); hit {
+		t.Fatal("SECURITY: verified cache hit despite 1-byte tamper in catalog-snapshot.jsonl!")
+	}
+	afterTamper, tamperInfo, err := Load(context.Background(), Options{
+		APIURL:              baseURL,
+		CacheDir:            cacheDir,
+		MaxAge:              time.Hour,
+		OfflineOnly:         true,
+		TrustedWitnessesCSV: keyA,
+	})
+	if err != nil {
+		t.Fatalf("Load after 1-byte tamper failed: %v", err)
+	}
+	if len(afterTamper) != 1 || afterTamper[0].Manifest.RepoID != "org/alpha-2" || tamperInfo.RejectedEntries != 2 {
+		t.Fatalf("SECURITY: tampered entry was not rejected! len=%d info=%+v entries=%+v", len(afterTamper), tamperInfo, afterTamper)
+	}
+
+	// 5. Corrupt 1 byte inside catalog.verified.gob itself -> must fail closed and fall back cleanly!
+	gobRaw, err := os.ReadFile(verifiedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gobRaw[len(gobRaw)-1] ^= 0xff
+	if err := os.WriteFile(verifiedPath, gobRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, hit := loadVerifiedIndexCache(verifiedPath, tampered, trustedA, true); hit {
+		t.Fatal("SECURITY: corrupted catalog.verified.gob must never hit cache")
+	}
+	recovered, _, err := Load(context.Background(), Options{
+		APIURL:              baseURL,
+		CacheDir:            cacheDir,
+		MaxAge:              time.Hour,
+		OfflineOnly:         true,
+		TrustedWitnessesCSV: keyA,
+	})
+	if err != nil || len(recovered) != 1 || recovered[0].Manifest.RepoID != "org/alpha-2" {
+		t.Fatalf("expected clean fallback after corrupt verified cache, got err=%v len=%d", err, len(recovered))
+	}
+}
+
+func TestTamperedVerifiedGobWithValidBindingHashStillRejectedByEd25519(t *testing.T) {
+	pubA, privA, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, evilPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyA := hex.EncodeToString(pubA)
+	trustedA := map[string]bool{keyA: true}
+
+	validEntry := makeSignedEntry(t, privA, "org/legit-model", "weights.safetensors", strings.Repeat("1", 64), 4096)
+	forgedEntry := makeSignedEntry(t, evilPriv, "evil/injected-model", "backdoor.safetensors", strings.Repeat("9", 64), 4096)
+
+	rawSnap, _ := json.Marshal(validEntry)
+	rawSnap = append(rawSnap, '\n')
+
+	cacheDir := t.TempDir()
+	baseURL := "http://zero-trust-gob.local"
+	snapPath := filepath.Join(cacheDir, "catalog-snapshot.jsonl")
+	metaPath := filepath.Join(cacheDir, "catalog-snapshot.meta.json")
+	verifiedPath := filepath.Join(cacheDir, verifiedCacheFileName)
+
+	if err := os.WriteFile(snapPath, rawSnap, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeMetaAtomic(metaPath, Meta{
+		ETag:      `"etag-1"`,
+		FetchedAt: time.Now().UTC(),
+		SourceURL: baseURL,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Tamper catalog.verified.gob to inject forgedEntry alongside validEntry WITH matching valid
+	//    binding hash + payload SHA-256 -> loadVerifiedIndexCache rejects the tampered sidecar (ok=false),
+	//    and Load() self-heals by re-parsing intact catalog-snapshot.jsonl (never returning forgedEntry)!
+	if err := saveVerifiedIndexCache(verifiedPath, rawSnap, trustedA, true,
+		[]catalog.Entry{validEntry, forgedEntry},
+		ParseStats{Total: 2, Verified: 2, Rejected: 0},
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, hit := loadVerifiedIndexCache(verifiedPath, rawSnap, trustedA, true); hit {
+		t.Fatal("SECURITY: tampered catalog.verified.gob containing forged entry must return ok=false so sidecar self-heals")
+	}
+	entries, info, err := Load(context.Background(), Options{
+		APIURL:              baseURL,
+		CacheDir:            cacheDir,
+		MaxAge:              time.Hour,
+		OfflineOnly:         true,
+		TrustedWitnessesCSV: keyA,
+	})
+	if err != nil {
+		t.Fatalf("Load with mixed valid+forged gob failed: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Manifest.RepoID != "org/legit-model" {
+		t.Fatalf("SECURITY: tampered catalog.verified.gob injected forged entry! got=%+v", entries)
+	}
+	if info.VerifiedEntries != 1 || info.RejectedEntries != 0 {
+		t.Fatalf("expected clean self-healed VerifiedEntries=1 RejectedEntries=0 from rawSnap, got %+v", info)
+	}
+
+	// 2. When catalog-snapshot.jsonl ITSELF contains only forgedEntry (and gob is also tampered with
+	//    valid binding hash & fake Stats{Verified:1, Rejected:0}) -> Load() MUST FAIL CLOSED across ALL paths!
+	forgedSnap, _ := json.Marshal(forgedEntry)
+	forgedSnap = append(forgedSnap, '\n')
+	if err := os.WriteFile(snapPath, forgedSnap, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveVerifiedIndexCache(verifiedPath, forgedSnap, trustedA, true,
+		[]catalog.Entry{forgedEntry},
+		ParseStats{Total: 1, Verified: 1, Rejected: 0},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2a. Offline cached path
+	if _, _, err := Load(context.Background(), Options{
+		APIURL:              baseURL,
+		CacheDir:            cacheDir,
+		MaxAge:              time.Hour,
+		OfflineOnly:         true,
+		TrustedWitnessesCSV: keyA,
+	}); err == nil {
+		t.Fatal("SECURITY: OfflineOnly Load must fail when all cached entries fail Ed25519")
+	}
+
+	// 2b. HTTP 304 Not Modified path
+	client304 := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			rec.Header().Set("ETag", `"etag-1"`)
+			rec.WriteHeader(http.StatusNotModified)
+			return rec.Result(), nil
+		}),
+	}
+	if _, _, err := Load(context.Background(), Options{
+		APIURL:              baseURL,
+		CacheDir:            cacheDir,
+		MaxAge:              time.Nanosecond,
+		TrustedWitnessesCSV: keyA,
+		Client:              client304,
+	}); err == nil {
+		t.Fatal("SECURITY: 304 Not Modified Load must fail when verified==0 && rejected>0")
+	}
+
+	// 2c. Network-error stale fallback path
+	clientNetErr := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return nil, context.DeadlineExceeded
+		}),
+	}
+	if _, _, err := Load(context.Background(), Options{
+		APIURL:              baseURL,
+		CacheDir:            cacheDir,
+		ForceRefresh:        true,
+		TrustedWitnessesCSV: keyA,
+		Client:              clientNetErr,
+	}); err == nil {
+		t.Fatal("SECURITY: stale fallback on network error must fail when verified==0 && rejected>0")
+	}
+
+	// 2d. Non-200 HTTP stale fallback path
+	client500 := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			rec.WriteHeader(http.StatusInternalServerError)
+			return rec.Result(), nil
+		}),
+	}
+	if _, _, err := Load(context.Background(), Options{
+		APIURL:              baseURL,
+		CacheDir:            cacheDir,
+		ForceRefresh:        true,
+		TrustedWitnessesCSV: keyA,
+		Client:              client500,
+	}); err == nil {
+		t.Fatal("SECURITY: stale fallback on HTTP 500 must fail when verified==0 && rejected>0")
+	}
+
+	// 3. On Unix, permissive mode (0644) or symlink on catalog.verified.gob must miss cache cleanly.
+	if runtime.GOOS != "windows" {
+		if err := saveVerifiedIndexCache(verifiedPath, rawSnap, trustedA, true,
+			[]catalog.Entry{validEntry},
+			ParseStats{Total: 1, Verified: 1, Rejected: 0},
+		); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(verifiedPath, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, hit := loadVerifiedIndexCache(verifiedPath, rawSnap, trustedA, true); hit {
+			t.Fatal("SECURITY: permissive 0644 catalog.verified.gob must be rejected")
+		}
+		symPath := filepath.Join(cacheDir, "sym.gob")
+		if err := os.Symlink(verifiedPath, symPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, hit := loadVerifiedIndexCache(symPath, rawSnap, trustedA, true); hit {
+			t.Fatal("SECURITY: symlink catalog.verified.gob must be rejected via O_NOFOLLOW")
+		}
 	}
 }

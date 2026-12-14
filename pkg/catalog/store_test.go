@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -89,9 +90,13 @@ func TestStoreSeedSearchHealthAndSnapshot(t *testing.T) {
 	if _, ok2 := store.ClaimNextArchiveJob("worker-us-2"); ok2 {
 		t.Fatal("second worker should not reclaim an actively indexing job")
 	}
-	doneJob, err := store.CompleteArchiveJob(job.ID, "completed", "")
+	// L-6: Omitting worker_id on an owned claimed job MUST fail with ErrArchiveJobOwnership.
+	if _, err := store.CompleteArchiveJob(job.ID, "completed", ""); !errors.Is(err, ErrArchiveJobOwnership) {
+		t.Fatalf("SECURITY (L-6): CompleteArchiveJob with empty worker_id must return ErrArchiveJobOwnership, got %v", err)
+	}
+	doneJob, err := store.CompleteArchiveJobForWorker(job.ID, "worker-eu-1", "completed", "")
 	if err != nil || doneJob.Status != "completed" {
-		t.Fatalf("CompleteArchiveJob failed: job=%+v err=%v", doneJob, err)
+		t.Fatalf("CompleteArchiveJobForWorker failed: job=%+v err=%v", doneJob, err)
 	}
 }
 
@@ -134,8 +139,16 @@ func TestSearchPaginatedMultiTokenFacetsAndStatus(t *testing.T) {
 	}
 
 	ds1m := store.SearchPaginated(QueryFilters{Query: "deepseek 1m", Tier: -1, Limit: 25})
-	if ds1m.Total != 1 || ds1m.Items[0].Manifest.RepoID != "deepseek-ai/DeepSeek-V4-Pro" {
-		t.Fatalf("expected 'deepseek 1m' to uniquely match DeepSeek-V4-Pro, got total=%d items=%+v", ds1m.Total, ds1m.Items)
+	if ds1m.Total < 2 {
+		t.Fatalf("expected 'deepseek 1m' to match DeepSeek 1M-context models (V4-Pro & V4.1-Flash-1214), got total=%d", ds1m.Total)
+	}
+	dsPro1m := store.SearchPaginated(QueryFilters{Query: "deepseek pro 1m", Tier: -1, Limit: 25})
+	if dsPro1m.Total != 1 || dsPro1m.Items[0].Manifest.RepoID != "deepseek-ai/DeepSeek-V4-Pro" {
+		t.Fatalf("expected 'deepseek pro 1m' to uniquely match DeepSeek-V4-Pro, got total=%d items=%+v", dsPro1m.Total, dsPro1m.Items)
+	}
+	ds1214 := store.SearchPaginated(QueryFilters{Query: "deepseek 1214 1m", Tier: -1, Limit: 25})
+	if ds1214.Total != 1 || ds1214.Items[0].Manifest.RepoID != "deepseek-ai/DeepSeek-V4.1-Flash-1214" {
+		t.Fatalf("expected 'deepseek 1214 1m' to uniquely match DeepSeek-V4.1-Flash-1214, got total=%d items=%+v", ds1214.Total, ds1214.Items)
 	}
 
 	// 3. Tag + Status server-side filtering + out-of-range offset returns empty non-nil slice.

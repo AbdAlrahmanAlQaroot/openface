@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -290,6 +291,7 @@ func repackManifestFromDir(dir string, m manifest.Manifest) (*torrentpack.PackRe
 	return torrentpack.PackStream(specs, torrentpack.PackOptions{
 		Name:        torrentpack.CanonicalSubsetName(m.RepoID, m.Subset, m.Revision),
 		PieceLength: m.PieceLength,
+		Concurrency: defaultHashConcurrency(),
 	})
 }
 
@@ -358,6 +360,9 @@ func repackManifestFromHF(ctx context.Context, hf *hfclient.Client, m manifest.M
 	if err := verifyCoSignHFTree(ctx, hf, m); err != nil {
 		return nil, err
 	}
+	packCtx, packCancel := context.WithCancel(ctx)
+	defer packCancel()
+	var logMu sync.Mutex
 	specs := make([]torrentpack.FileSpec, 0, len(m.Files))
 	for i, f := range m.Files {
 		fileEntry := f
@@ -367,14 +372,18 @@ func repackManifestFromHF(ctx context.Context, hf *hfclient.Client, m manifest.M
 			RelPath: fileEntry.Path,
 			Size:    fileEntry.SizeBytes,
 			Open: func() (io.ReadCloser, error) {
+				logMu.Lock()
 				fmt.Printf("  [%d/%d] streaming %s (%.1f MB)...\n", idx, total, fileEntry.Path, float64(fileEntry.SizeBytes)/1e6)
-				return hf.OpenFileStream(ctx, m.RepoType, m.RepoID, m.Revision, fileEntry.Path, fileEntry.SizeBytes, nil)
+				logMu.Unlock()
+				return hf.OpenFileStream(packCtx, m.RepoType, m.RepoID, m.Revision, fileEntry.Path, fileEntry.SizeBytes, nil)
 			},
 		})
 	}
 	return torrentpack.PackStream(specs, torrentpack.PackOptions{
 		Name:        torrentpack.CanonicalSubsetName(m.RepoID, m.Subset, m.Revision),
 		PieceLength: m.PieceLength,
+		Concurrency: defaultHashConcurrency(),
+		OnAbort:     packCancel,
 	})
 }
 

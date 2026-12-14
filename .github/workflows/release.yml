@@ -65,7 +65,7 @@ jobs:
           go build -trimpath -ldflags="-s -w" -o dist-win/openface-windows-amd64.exe ./cmd/openface
           go build -trimpath -ldflags="-s -w" -o dist-win/openface-seeder-windows-amd64.exe ./cmd/openface-seeder
           go build -trimpath -ldflags="-s -w" -o dist-win/openface-api-windows-amd64.exe ./cmd/openface-api
-          python python/scripts/build_wheels.py --version v0.4.2 --dist-dir dist-win --out-dir wheels-win
+          python python/scripts/build_wheels.py --version v0.4.3 --dist-dir dist-win --out-dir wheels-win
           python -m venv .win-venv
           & .\.win-venv\Scripts\pip.exe install (Get-ChildItem wheels-win\*.whl)[0].FullName huggingface_hub
           & .\.win-venv\Scripts\openface.exe version
@@ -98,6 +98,13 @@ jobs:
       attestations: write
     runs-on: ubuntu-latest
     steps:
+      - name: Validate release tag format
+        shell: bash
+        run: |
+          if [[ ! "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag format: ${GITHUB_REF_NAME}"
+            exit 1
+          fi
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -142,6 +149,14 @@ jobs:
           name: openface-ai-wheels
           path: dist-wheels/*.whl
           retention-days: 7
+      - name: Upload package manager manifests (Homebrew & Scoop)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: openface-package-manifests
+          path: |
+            dist/openface.rb
+            dist/openface.json
+          retention-days: 7
       - name: Generate SLSA Build Provenance Attestation
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
@@ -158,10 +173,11 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: dist/*
+          prerelease: ${{ contains(github.ref_name, '-') }}
 
   publish-pypi:
     needs: release-binaries
-    if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_PYPI_PUBLISH == 'true'
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') && vars.ENABLE_PYPI_PUBLISH == 'true'
     environment:
       name: pypi
       url: https://pypi.org/p/openface-ai
@@ -179,6 +195,78 @@ jobs:
         with:
           packages-dir: dist-wheels/
 
+  publish-package-managers:
+    needs: release-binaries
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate release tag format
+        shell: bash
+        run: |
+          if [[ ! "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            echo "::error::Invalid or pre-release tag for package manager publish: ${GITHUB_REF_NAME}"
+            exit 1
+          fi
+      - name: Download package manager manifests
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: openface-package-manifests
+          path: dist-pkg
+      - name: Publish Homebrew formula to openface-ai/homebrew-tap
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN secret is not set; skipping Homebrew tap update."
+            exit 0
+          fi
+          set -euo pipefail
+          B64_AUTH="$(printf 'x-access-token:%s' "$HOMEBREW_TAP_TOKEN" | base64 -w0)"
+          echo "::add-mask::${B64_AUTH}"
+          AUTH_HEADER="AUTHORIZATION: basic ${B64_AUTH}"
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" clone --depth 1 https://github.com/openface-ai/homebrew-tap.git tap-repo
+          mkdir -p tap-repo/Formula
+          cp dist-pkg/openface.rb tap-repo/Formula/openface.rb
+          cd tap-repo
+          git config user.name "openface-release-bot"
+          git config user.email "release-bot@openface.co"
+          git add Formula/openface.rb
+          if git diff --cached --quiet; then
+            echo "::notice::Formula/openface.rb is already up to date for ${RELEASE_TAG}."
+            exit 0
+          fi
+          git commit -m "chore(formula): update openface to ${RELEASE_TAG}"
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" push origin HEAD:main
+      - name: Publish Scoop manifest to openface-ai/scoop-bucket
+        env:
+          SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if [ -z "${SCOOP_BUCKET_TOKEN:-}" ]; then
+            echo "::notice::SCOOP_BUCKET_TOKEN secret is not set; skipping Scoop bucket update."
+            exit 0
+          fi
+          set -euo pipefail
+          B64_AUTH="$(printf 'x-access-token:%s' "$SCOOP_BUCKET_TOKEN" | base64 -w0)"
+          echo "::add-mask::${B64_AUTH}"
+          AUTH_HEADER="AUTHORIZATION: basic ${B64_AUTH}"
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" clone --depth 1 https://github.com/openface-ai/scoop-bucket.git scoop-repo
+          mkdir -p scoop-repo/bucket
+          cp dist-pkg/openface.json scoop-repo/bucket/openface.json
+          cd scoop-repo
+          git config user.name "openface-release-bot"
+          git config user.email "release-bot@openface.co"
+          git add bucket/openface.json
+          if git diff --cached --quiet; then
+            echo "::notice::bucket/openface.json is already up to date for ${RELEASE_TAG}."
+            exit 0
+          fi
+          git commit -m "chore(bucket): update openface to ${RELEASE_TAG}"
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" push origin HEAD:main
+
   publish-docker:
     needs: test
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
@@ -187,15 +275,38 @@ jobs:
       packages: write
     runs-on: ubuntu-latest
     steps:
+      - name: Validate release tag format
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          if [[ ! "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag format: ${GITHUB_REF_NAME}"
+            exit 1
+          fi
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Normalize GHCR repository owner and compute image version
+        id: ghcr
+        shell: bash
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          printf 'owner=%s\n' "$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+          if [ "$IS_TAG" = "true" ]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            VER="0.4.3-dev"
+          fi
+          printf 'version=%s\n' "$VER" >> "$GITHUB_OUTPUT"
       - name: Build & Push openface-api image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
@@ -203,9 +314,10 @@ jobs:
           file: deploy/Dockerfile.api
           push: true
           platforms: linux/amd64,linux/arm64
+          build-args: VERSION=${{ steps.ghcr.outputs.version }}
           tags: |
-            ghcr.io/${{ github.repository_owner }}/openface-api:latest
-            ${{ startsWith(github.ref, 'refs/tags/v') && format('ghcr.io/{0}/openface-api:{1}', github.repository_owner, github.ref_name) || '' }}
+            ${{ (github.ref == 'refs/heads/main' || (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-'))) && format('ghcr.io/{0}/openface-api:latest', steps.ghcr.outputs.owner) || '' }}
+            ${{ startsWith(github.ref, 'refs/tags/v') && format('ghcr.io/{0}/openface-api:{1}', steps.ghcr.outputs.owner, github.ref_name) || '' }}
       - name: Build & Push openface-seeder image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
@@ -213,6 +325,7 @@ jobs:
           file: deploy/Dockerfile.seeder
           push: true
           platforms: linux/amd64,linux/arm64
+          build-args: VERSION=${{ steps.ghcr.outputs.version }}
           tags: |
-            ghcr.io/${{ github.repository_owner }}/openface-seeder:latest
-            ${{ startsWith(github.ref, 'refs/tags/v') && format('ghcr.io/{0}/openface-seeder:{1}', github.repository_owner, github.ref_name) || '' }}
+            ${{ (github.ref == 'refs/heads/main' || (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-'))) && format('ghcr.io/{0}/openface-seeder:latest', steps.ghcr.outputs.owner) || '' }}
+            ${{ startsWith(github.ref, 'refs/tags/v') && format('ghcr.io/{0}/openface-seeder:{1}', steps.ghcr.outputs.owner, github.ref_name) || '' }}

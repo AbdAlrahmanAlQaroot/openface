@@ -1237,6 +1237,12 @@ func (d *Daemon) fetchAndVerifyTorrent(ctx context.Context, entry catalog.Entry)
 			log.Printf("[openface-seeder] discarding corrupted local torrent cache %s; refetching...", localTorrentPath)
 			_ = os.Remove(localTorrentPath)
 			tBytes = nil
+		} else if sanitized, sErr := p2p.SanitizeTorrentBytes(tBytes); sErr != nil || len(sanitized) == 0 {
+			log.Printf("[openface-seeder] discarding unsanitizable local torrent cache %s (%v); refetching...", localTorrentPath, sErr)
+			_ = os.Remove(localTorrentPath)
+			tBytes = nil
+		} else {
+			tBytes = sanitized
 		}
 	}
 	if len(tBytes) == 0 && entry.HasTorrentBlob {
@@ -1260,6 +1266,13 @@ func (d *Daemon) fetchAndVerifyTorrent(ctx context.Context, entry catalog.Entry)
 	if !strings.EqualFold(v2, ih) || (entry.Manifest.InfoHashV1 != "" && !strings.EqualFold(v1, entry.Manifest.InfoHashV1)) {
 		return nil, fmt.Errorf("SECURITY: rejected poisoned .torrent for %s (blob v2=%s != manifest v2=%s)", entryLabel(entry), v2, ih)
 	}
+	// Fail closed: strip untrusted root trackers, DHT nodes, and unsafe WebSeeds BEFORE persisting
+	// or dropping into any external watch directory (M-6).
+	sanitized, sErr := p2p.SanitizeTorrentBytes(tBytes)
+	if sErr != nil || len(sanitized) == 0 {
+		return nil, fmt.Errorf("SECURITY: rejected unsanitizable .torrent for %s: %w", entryLabel(entry), sErr)
+	}
+	tBytes = sanitized
 	if err := os.MkdirAll(torrentDir, 0o755); err == nil {
 		_ = os.WriteFile(localTorrentPath, tBytes, 0o644)
 	}
@@ -1301,15 +1314,15 @@ func (d *Daemon) adoptEntry(ctx context.Context, entry catalog.Entry, allowedPat
 	}
 
 	// Only drop into external BitTorrent client watchDir for whole-archive adoption so external clients don't exceed budget!
-	// Strip untrusted root trackers/unsafe WebSeeds and attach DefaultTrackers while preserving infohash bit-for-bit.
+	// Fail closed on sanitization so hostile outer keys (announce/nodes/url-list/httpseeds) can never reach WatchDir.
 	if len(allowedPaths) == 0 && d.cfg.WatchDir != "" {
-		watchBytes := tBytes
-		if sanitized, sErr := p2p.SanitizeTorrentBytes(tBytes); sErr == nil && len(sanitized) > 0 {
-			watchBytes = sanitized
-		} else if merged, mErr := torrentpack.MergeTrackersInTorrent(tBytes, torrentpack.DefaultTrackers); mErr == nil && len(merged) > 0 {
-			watchBytes = merged
+		watchBytes, sErr := p2p.SanitizeTorrentBytes(tBytes)
+		if sErr != nil || len(watchBytes) == 0 {
+			return fmt.Errorf("SECURITY: sanitize watch-dir .torrent for %s: %w", entryLabel(entry), sErr)
 		}
-		_ = os.WriteFile(filepath.Join(d.cfg.WatchDir, safeName+".torrent"), watchBytes, 0o644)
+		if err := os.WriteFile(filepath.Join(d.cfg.WatchDir, safeName+".torrent"), watchBytes, 0o644); err != nil {
+			return fmt.Errorf("write watch-dir .torrent for %s: %w", entryLabel(entry), err)
+		}
 	}
 	return nil
 }

@@ -3,12 +3,15 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -367,6 +370,90 @@ func TestCatalogOnlyRepoMissReturnsExitCode44(t *testing.T) {
 	}
 	if !strings.Contains(errFileMiss.Error(), "not found") {
 		t.Fatalf("expected missing file error message, got %v", errFileMiss)
+	}
+}
+
+func TestPullHFCacheEmitsRevisionMarker(t *testing.T) {
+	pub, priv, err := manifest.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubHex := hex.EncodeToString(pub)
+	rev := strings.Repeat("e", 40)
+	payload := []byte(`{"model_type":"qwen3","ok":true}`)
+	sum := sha256.Sum256(payload)
+	sumHex := hex.EncodeToString(sum[:])
+
+	var srvURL string
+	var entryJSON []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/repos/model/org/hfcache-demo":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(entryJSON)
+		case "/files/config.json":
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+			w.Header().Set("Accept-Ranges", "bytes")
+			if r.Method == http.MethodHead {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			_, _ = w.Write(payload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	m := manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "org/hfcache-demo",
+		RepoType:       "model",
+		Revision:       rev,
+		TotalSizeBytes: int64(len(payload)),
+		InfoHashV2:     strings.Repeat("3", 64),
+		WebSeeds:       []string{srvURL + "/files"},
+		Files: []manifest.FileEntry{
+			{Path: "config.json", SizeBytes: int64(len(payload)), SHA256: sumHex},
+		},
+		CreatedAt: time.Now().UTC().Truncate(time.Second),
+	}
+	if err := m.Sign("test-witness", priv); err != nil {
+		t.Fatal(err)
+	}
+	entryJSON, _ = json.Marshal(catalog.Entry{HasTorrentBlob: true, Manifest: m})
+
+	hubDir := t.TempDir()
+	origStdout := os.Stdout
+	rPipe, wPipe, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = wPipe
+	pullErr := cmdPull([]string{
+		"--catalog-only", "--hf-cache", "--no-clobber-ref", "--no-dht", "--http", "--no-seed",
+		"--api=" + srvURL,
+		"--out=" + hubDir,
+		"--trusted-witnesses=" + pubHex,
+		"--repo=org/hfcache-demo",
+	})
+	_ = wPipe.Close()
+	os.Stdout = origStdout
+	outBytes, _ := io.ReadAll(rPipe)
+	_ = rPipe.Close()
+
+	if pullErr != nil {
+		t.Fatalf("cmdPull --hf-cache failed: %v\nstdout:\n%s", pullErr, string(outBytes))
+	}
+	wantLine := "[openface] hf-cache-revision: " + rev
+	if !strings.Contains(string(outBytes), wantLine) {
+		t.Fatalf("expected stdout to include %q, got:\n%s", wantLine, string(outBytes))
+	}
+	snapFile := filepath.Join(hubDir, "models--org--hfcache-demo", "snapshots", rev, "config.json")
+	got, err := os.ReadFile(snapFile)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("expected committed HF cache file at %s, err=%v", snapFile, err)
 	}
 }
 

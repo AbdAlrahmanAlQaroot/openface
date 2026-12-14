@@ -309,3 +309,65 @@ func TestGHSA_WitnessV2BindsNameAndTimeAndV1SpoofResistantLabels(t *testing.T) {
 		t.Fatalf("SECURITY: legacy v1 attestation displayed untrusted spoofed label %q", wid)
 	}
 }
+
+func TestPreparseTrustedKeysAndVerifyTrustedWitnessParsed(t *testing.T) {
+	pub, priv, err := GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub2, priv2, err := GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Include uppercase valid key, disabled key, invalid hex, and small-order key.
+	smallOrderHex := "0100000000000000000000000000000000000000000000000000000000000000"
+	trusted := map[string]bool{
+		strings.ToUpper(hex.EncodeToString(pub)): true,
+		hex.EncodeToString(pub2):                 false,
+		"not-hex":                                true,
+		smallOrderHex:                            true,
+	}
+
+	parsed := PreparseTrustedKeys(trusted)
+	if len(parsed) != 1 {
+		t.Fatalf("expected exactly 1 valid canonical trusted key, got %d", len(parsed))
+	}
+	var wantKey [32]byte
+	copy(wantKey[:], pub)
+	if parsed[wantKey] != hex.EncodeToString(pub) {
+		t.Fatalf("expected normalized lowercase hex %s, got %q", hex.EncodeToString(pub), parsed[wantKey])
+	}
+
+	m := Manifest{
+		SchemaVersion:  SchemaVersion,
+		RepoID:         "org/preparse-test",
+		RepoType:       "model",
+		Revision:       "abc",
+		TotalSizeBytes: 128,
+		InfoHashV2:     strings.Repeat("c", 64),
+		CreatedAt:      time.Now().UTC().Truncate(time.Second),
+	}
+	if err := m.Sign("preparse-witness", priv); err != nil {
+		t.Fatal(err)
+	}
+	wid, ok := m.VerifyTrustedWitnessParsed(parsed)
+	if !ok || wid != "preparse-witness" {
+		t.Fatalf("expected VerifyTrustedWitnessParsed match, got wid=%q ok=%v", wid, ok)
+	}
+
+	untrusted := Manifest{
+		SchemaVersion:  SchemaVersion,
+		RepoID:         "org/untrusted",
+		RepoType:       "model",
+		Revision:       "def",
+		TotalSizeBytes: 128,
+		InfoHashV2:     strings.Repeat("d", 64),
+		CreatedAt:      time.Now().UTC().Truncate(time.Second),
+	}
+	if err := untrusted.Sign("disabled-witness", priv2); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := untrusted.VerifyTrustedWitnessParsed(parsed); ok {
+		t.Fatal("disabled key must fail VerifyTrustedWitnessParsed")
+	}
+}

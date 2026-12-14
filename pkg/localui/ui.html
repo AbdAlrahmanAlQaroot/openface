@@ -282,6 +282,30 @@
     .toast.show { display: block; }
     .hidden { display: none !important; }
 
+    /* Update banner & local file verify */
+    .update-banner {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+      padding: 10px 14px; margin-bottom: 16px; border-radius: 10px;
+      background: var(--accent-bg); border: 1px solid rgba(56, 189, 248, 0.35);
+      font-size: 0.83rem;
+    }
+    .update-banner-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+    .update-banner-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+    .find-result {
+      margin-top: 12px; padding: 12px 14px; border-radius: 10px;
+      border: 1px solid var(--border); background: var(--code-bg);
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .find-hash-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+      font-family: var(--mono); font-size: 0.76rem; word-break: break-all;
+    }
+    .budget-row {
+      margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    }
+    .budget-presets { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
     @media (max-width: 960px) {
       .topbar-inner { gap: 8px 12px; }
       .tabs { order: 3; width: 100%; }
@@ -319,6 +343,19 @@
   </header>
 
   <main class="shell">
+    <!-- Subtle In-App Update Banner (populated asynchronously from GET /api/update-check) -->
+    <div class="update-banner hidden" id="update-banner" role="status">
+      <div class="update-banner-left">
+        <span class="badge badge-accent">Update</span>
+        <span id="update-banner-text"></span>
+      </div>
+      <div class="update-banner-actions">
+        <a class="btn btn-sm" id="update-banner-link" href="https://github.com/openface-ai/openface/releases/latest" target="_blank" rel="noopener noreferrer">Release Notes ↗</a>
+        <button type="button" class="btn btn-sm" id="btn-copy-update">Copy <code>openface update</code></button>
+        <button type="button" class="btn btn-sm" id="btn-dismiss-update" aria-label="Dismiss update notification">×</button>
+      </div>
+    </div>
+
     <!-- TAB 1: DISCOVER & DOWNLOAD -->
     <section class="pane active" id="pane-discover">
       <div class="panel">
@@ -375,6 +412,20 @@
       <div id="scan-results"></div>
 
       <div class="panel">
+        <h2 style="margin-bottom:4px;">Verify Local File (<code>openface find</code>)</h2>
+        <p class="muted" style="margin:0;font-size:0.84rem;">Hash any local <code>.safetensors</code>, <code>.gguf</code>, or weight file by SHA-256 and check its exact Ed25519-verified provenance against the OpenFace catalog.</p>
+        <form class="search-row" id="find-file-form" style="margin-bottom:8px;">
+          <input type="text" class="input" id="find-file-path" placeholder="Path to local file (e.g. ~/models/model-00001-of-00004.safetensors)" autocomplete="off" />
+          <button type="submit" class="btn btn-primary" id="btn-find-file">Verify SHA-256</button>
+        </form>
+        <label class="check-row" style="margin:0;font-size:0.8rem;">
+          <input type="checkbox" id="find-refresh" />
+          <span class="muted">Refresh catalog snapshot before lookup</span>
+        </label>
+        <div id="find-result-box"></div>
+      </div>
+
+      <div class="panel">
         <div class="job-head">
           <div>
             <h2 style="margin-bottom:4px;">Reclaim Disk (Dedupe)</h2>
@@ -399,8 +450,8 @@
             <p class="muted" style="margin:0;font-size:0.86rem;">100% local telemetry stored on your disk — zero accounts, zero central tracking.</p>
           </div>
           <div class="top-actions">
-            <button type="button" class="btn btn-safe" id="btn-seed-on">Start Seeding</button>
-            <button type="button" class="btn btn-danger" id="btn-seed-off" title="Stops the background seeder and disables login autostart (local model files stay intact)">Pause / Stop</button>
+            <button type="button" class="btn btn-safe" id="btn-seed-toggle">Resume Seeding</button>
+            <button type="button" class="btn btn-danger" id="btn-seed-off" title="Stops the background seeder and disables login autostart (local model files stay intact)">Stop</button>
           </div>
         </div>
         <div style="margin-top:14px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
@@ -415,6 +466,20 @@
             <input type="checkbox" id="seed-autostart" />
             <span>Autostart on login (<code>--autostart</code>)</span>
           </label>
+        </div>
+        <div class="budget-row">
+          <div class="budget-presets">
+            <span class="muted" style="font-size:0.8rem;font-weight:600;">Share Spare Disk:</span>
+            <button type="button" class="pill" data-budget="50GB">50 GB</button>
+            <button type="button" class="pill" data-budget="100GB">100 GB</button>
+            <button type="button" class="pill" data-budget="500GB">500 GB</button>
+            <button type="button" class="pill" data-budget="1TB">1 TB</button>
+            <button type="button" class="pill" data-budget="2TB">2 TB</button>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="muted mono" style="font-size:0.76rem;" id="seed-budget-note">Budget: 500GB</span>
+            <button type="button" class="btn btn-sm" id="btn-copy-seeder-cmd">Copy Seeder CLI</button>
+          </div>
         </div>
       </div>
 

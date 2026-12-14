@@ -163,12 +163,12 @@ func findSinglePullGGUF(dir string, selectedRelPaths []string) (string, error) {
 		return "", fmt.Errorf("ollama import: no .gguf file found under %s (tip: pull a GGUF repo with --include \"*Q4_K_M*.gguf\")", dir)
 	}
 	sort.Strings(ggufs)
-	if len(ggufs) == 1 {
+	if len(ggufs) == 1 && !splitGGUFRe.MatchString(filepath.Base(ggufs[0])) {
 		return ggufs[0], nil
 	}
 	// Support split multi-part GGUF sets (e.g. model-00001-of-00004.gguf):
 	// ONLY accept when EVERY discovered .gguf shares the exact same directory + prefix + total shard count
-	// and shards 1..M are all present.
+	// and shards 1..M are all present without duplicates.
 	var commonDir, commonPrefix string
 	var totalShards int
 	seen := make(map[int]string, len(ggufs))
@@ -188,6 +188,9 @@ func findSinglePullGGUF(dir string, selectedRelPaths []string) (string, error) {
 			commonDir, commonPrefix, totalShards = d, pref, tot
 		} else if d != commonDir || pref != commonPrefix || tot != totalShards {
 			return "", fmt.Errorf("ollama import: found %d .gguf files from multiple quant sets under %s — use --include to select a single quant", len(ggufs), dir)
+		}
+		if _, dup := seen[idx]; dup {
+			return "", fmt.Errorf("ollama import: duplicate split GGUF shard index %d (%q)", idx, filepath.Base(p))
 		}
 		seen[idx] = p
 	}

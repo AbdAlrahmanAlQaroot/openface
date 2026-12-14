@@ -23,6 +23,11 @@
     scanning: false,
     scanPollTimer: null,
     autostartTouched: false,
+    seedBudget: "500GB",
+    seedPaused: false,
+    daemonRunning: false,
+    catalogAPI: "https://openface.co",
+    latestUpdateVer: "",
   };
 
   function esc(s) {
@@ -49,6 +54,35 @@
     el.classList.add("show");
     clearTimeout(window.__uiToast);
     window.__uiToast = setTimeout(() => el.classList.remove("show"), 2600);
+  }
+
+  async function copyText(text, label = "Copied to clipboard") {
+    const val = String(text ?? "");
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function" && window.isSecureContext) {
+        await navigator.clipboard.writeText(val);
+        toast(label);
+        return;
+      }
+    } catch {}
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = val;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.top = "-9999px";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand && document.execCommand("copy");
+      document.body.removeChild(ta);
+      if (ok) {
+        toast(label);
+        return;
+      }
+    } catch {}
+    toast("Copy failed — select manually");
   }
 
   async function apiGet(path) {
@@ -587,6 +621,127 @@
     }
   }
 
+  async function verifyLocalFile(e) {
+    if (e) e.preventDefault();
+    const input = $("#find-file-path");
+    const box = $("#find-result-box");
+    const btn = $("#btn-find-file");
+    const filePath = (input?.value || "").trim();
+    if (!filePath) {
+      toast("Enter a local file path to verify");
+      input?.focus();
+      return;
+    }
+    if (btn) btn.disabled = true;
+    box.innerHTML = `<div class="find-result"><span class="muted" style="font-size:0.84rem;">Hashing local file by SHA-256 and checking Ed25519-verified catalog…</span></div>`;
+    try {
+      const data = await apiPost("/api/find", {
+        path: filePath,
+        refresh: Boolean($("#find-refresh")?.checked),
+      });
+      const matches = Array.isArray(data.matches) ? data.matches : [];
+      const sha = String(data.sha256 || "");
+      const metaBadge = `<span class="badge">${fmtBytes(data.size_bytes)}</span> <span class="badge">${Number(data.verified_catalog) || 0} verified archives (${data.from_cache ? "cached" : "live"})</span>`;
+      const hashHeader = `
+        <div class="find-hash-row">
+          <span><strong>${esc(data.file_name || filePath)}</strong> · SHA-256: <code>${esc(sha)}</code></span>
+          <button type="button" class="btn btn-sm" data-copy-text="${esc(sha)}">Copy SHA-256</button>
+        </div>
+        <div class="card-meta">${metaBadge}</div>
+      `;
+      if (!matches.length) {
+        box.innerHTML = `
+          <div class="find-result">
+            ${hashHeader}
+            <div class="badge badge-warn" style="align-self:flex-start;">No match in verified OpenFace catalog</div>
+            <p class="muted" style="margin:0;font-size:0.82rem;">This file's SHA-256 did not match any currently indexed archive in the verified catalog snapshot.</p>
+          </div>
+        `;
+        return;
+      }
+      const rows = matches.map((m) => {
+        const orgBadge = m.official_org
+          ? `<span class="badge badge-safe">Official Org ✓</span>`
+          : `<span class="badge">Community Org</span>`;
+        const secBadge = (m.has_pickle_files || m.has_python_code)
+          ? `<span class="badge badge-warn">${m.has_pickle_files ? "Pickle" : ""}${m.has_pickle_files && m.has_python_code ? " + " : ""}${m.has_python_code ? "Custom .py" : ""}</span>`
+          : `<span class="badge badge-safe">SafeTensors / Clean</span>`;
+        const witnesses = Array.isArray(m.witnesses) && m.witnesses.length
+          ? `<div class="muted mono" style="font-size:0.74rem;">Witnesses: ${esc(m.witnesses.join(", "))}</div>`
+          : "";
+        return `
+          <div class="card">
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">${orgBadge}${secBadge}<span class="badge badge-accent">${esc(m.repo_type || "model")}</span></div>
+            <div class="card-title">${esc(m.repo_id)}${m.subset ? ` [${esc(m.subset)}]` : ""}</div>
+            <div class="card-meta mono">
+              <span>${esc(m.file_path)}</span>
+              <span>·</span>
+              <span>commit ${esc(String(m.revision || "").slice(0, 12))}</span>
+            </div>
+            ${witnesses}
+          </div>
+        `;
+      }).join("");
+      box.innerHTML = `
+        <div class="find-result">
+          ${hashHeader}
+          <div class="badge badge-safe" style="align-self:flex-start;">✓ Cryptographic SHA-256 Match (${matches.length})</div>
+          <div class="grid-2">${rows}</div>
+        </div>
+      `;
+    } catch (err) {
+      box.innerHTML = `
+        <div class="find-result">
+          <div class="badge badge-danger" style="align-self:flex-start;">Verification Error</div>
+          <p class="muted" style="margin:0;font-size:0.83rem;">${esc(err.message)}</p>
+        </div>
+      `;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function checkForUpdates() {
+    const banner = $("#update-banner");
+    if (!banner) return;
+    try {
+      const data = await apiGet("/api/update-check");
+      if (!data || !data.update_available || !data.latest_version) return;
+      let dismissed = "";
+      try { dismissed = localStorage.getItem("openface-local-dismissed-update") || ""; } catch {}
+      if (dismissed === data.latest_version) return;
+      state.latestUpdateVer = data.latest_version;
+      $("#update-banner-text").textContent = `OpenFace v${data.latest_version} is available (currently running v${data.current_version}).`;
+      const link = $("#update-banner-link");
+      if (link && typeof data.release_url === "string" && data.release_url.startsWith("https://github.com/openface-ai/openface/releases/") && !data.release_url.includes("..")) {
+        link.href = data.release_url;
+      }
+      banner.classList.remove("hidden");
+    } catch {}
+  }
+
+  function syncSeedControlsUI() {
+    const toggleBtn = $("#btn-seed-toggle");
+    if (toggleBtn) {
+      if (state.daemonRunning) {
+        toggleBtn.textContent = "Pause Seeding";
+        toggleBtn.classList.remove("btn-safe");
+        toggleBtn.classList.add("btn-danger");
+      } else {
+        toggleBtn.textContent = "Resume Seeding";
+        toggleBtn.classList.remove("btn-danger");
+        toggleBtn.classList.add("btn-safe");
+      }
+    }
+    $$("[data-budget]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.budget === state.seedBudget);
+    });
+    const note = $("#seed-budget-note");
+    if (note) {
+      note.textContent = `Budget: ${state.seedBudget}${state.seedPaused && !state.daemonRunning ? " · Paused" : ""}`;
+    }
+  }
+
   async function seedMatched() {
     const extra = $("#scan-extra-dir").value.trim();
     try {
@@ -654,6 +809,14 @@
       }
 
       const st = payload.status || {};
+      if (payload.catalog_api) state.catalogAPI = payload.catalog_api;
+      state.daemonRunning = Boolean(st.daemon_running);
+      if (payload.seed_config) {
+        if (payload.seed_config.storage_budget) state.seedBudget = payload.seed_config.storage_budget;
+        state.seedPaused = Boolean(payload.seed_config.paused);
+      }
+      syncSeedControlsUI();
+
       $("#st-today").textContent = fmtBytes(st.uploaded_today_bytes || 0);
       $("#st-7d").textContent = `7d: ${fmtBytes(st.uploaded_7d_bytes || 0)} · 30d: ${fmtBytes(st.uploaded_30d_bytes || 0)}`;
       $("#st-up").textContent = fmtBytes(st.lifetime_uploaded_bytes || 0);
@@ -771,13 +934,39 @@
     $("#pull-ollama")?.addEventListener("change", syncPullModalOptions);
 
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && $("#pull-modal-backdrop")?.classList.contains("open")) {
+      const backdrop = $("#pull-modal-backdrop");
+      const isOpen = Boolean(backdrop && backdrop.classList.contains("open"));
+      if (!isOpen) return;
+      if (e.key === "Escape") {
         e.preventDefault();
         closePullModal();
+        return;
+      }
+      if (e.key === "Tab") {
+        const modal = backdrop.querySelector(".modal") || backdrop;
+        const focusable = Array.from(modal.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'))
+          .filter((el) => !el.classList.contains("hidden") && el.offsetParent !== null);
+        if (!focusable.length) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (e.shiftKey) {
+          if (document.activeElement === first || !modal.contains(document.activeElement)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (document.activeElement === last || !modal.contains(document.activeElement)) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     });
 
     document.addEventListener("click", async (e) => {
+      const copyBtn = e.target.closest("[data-copy-text]");
+      if (copyBtn) {
+        copyText(copyBtn.dataset.copyText || "");
+        return;
+      }
       if (e.target.id === "btn-search-all-pubs") {
         state.official = false;
         state.offset = 0;
@@ -819,9 +1008,24 @@
       if (capBtn) {
         try {
           await apiPost("/api/seed/control", { action: "cap", max_upload: capBtn.dataset.cap });
+          state.seedPaused = false;
+          syncSeedControlsUI();
           toast(`Upload cap set to ${capBtn.dataset.cap === "0" ? "Unlimited" : capBtn.dataset.cap + "/s"}`);
           loadJobs();
           setTimeout(loadLocalStatus, 1200);
+        } catch (err) {
+          toast(err.message);
+        }
+        return;
+      }
+      const budgetBtn = e.target.closest("[data-budget]");
+      if (budgetBtn) {
+        const nextBudget = budgetBtn.dataset.budget || "500GB";
+        try {
+          const saved = await apiPost("/api/seed/config", { storage_budget: nextBudget });
+          state.seedBudget = saved.storage_budget || nextBudget;
+          syncSeedControlsUI();
+          toast(`Saved spare disk budget: ${state.seedBudget}`);
         } catch (err) {
           toast(err.message);
         }
@@ -837,8 +1041,20 @@
     $("#btn-scan-pc").addEventListener("click", scanMyPC);
     $("#btn-scan-cancel").addEventListener("click", cancelScan);
     $("#btn-seed-matched").addEventListener("click", seedMatched);
+    $("#find-file-form")?.addEventListener("submit", verifyLocalFile);
     $("#btn-dedupe-dry").addEventListener("click", () => runDedupe(false));
     $("#btn-dedupe-apply").addEventListener("click", () => runDedupe(true));
+    $("#btn-copy-update")?.addEventListener("click", () => copyText("openface update", "Copied: openface update"));
+    $("#btn-dismiss-update")?.addEventListener("click", () => {
+      $("#update-banner")?.classList.add("hidden");
+      if (state.latestUpdateVer) {
+        try { localStorage.setItem("openface-local-dismissed-update", state.latestUpdateVer); } catch {}
+      }
+    });
+    $("#btn-copy-seeder-cmd")?.addEventListener("click", () => {
+      const cmd = `openface-seeder --api ${state.catalogAPI} --budget ${state.seedBudget} --data-dir ~/.openface-seeder --metrics-addr 127.0.0.1:9090`;
+      copyText(cmd, `Copied ${state.seedBudget} seeder command`);
+    });
 
     $("#seed-autostart").addEventListener("change", async (e) => {
       state.autostartTouched = true;
@@ -855,21 +1071,24 @@
           toast(err.message);
         }
       } else {
-        toast("Login autostart unchecked (click Pause / Stop to remove an installed login service).");
+        toast("Login autostart unchecked (click Stop to remove an installed login service).");
       }
     });
 
-    $("#btn-seed-on").addEventListener("click", async () => {
+    $("#btn-seed-toggle")?.addEventListener("click", async () => {
       try {
-        const wantAutostart = Boolean($("#seed-autostart")?.checked);
-        await apiPost("/api/seed/control", {
-          action: "on",
+        const nextPaused = Boolean(state.daemonRunning);
+        const wantAutostart = !nextPaused && Boolean($("#seed-autostart")?.checked);
+        const saved = await apiPost("/api/seed/config", {
+          paused: nextPaused,
+          apply_daemon: true,
           autostart: wantAutostart,
         });
+        state.seedPaused = Boolean(saved.paused);
         state.autostartTouched = false;
-        toast(wantAutostart ? "Starting background seeder with login autostart…" : "Starting background seeder…");
+        toast(nextPaused ? "Pausing background seeder (keeping login autostart)…" : (wantAutostart ? "Resuming background seeder with login autostart…" : "Resuming background seeder…"));
         loadJobs();
-        setTimeout(() => { state.autostartTouched = false; loadLocalStatus(); }, 1500);
+        setTimeout(() => { state.autostartTouched = false; loadLocalStatus(); }, 1200);
         setTimeout(() => { state.autostartTouched = false; loadLocalStatus(); }, 3000);
       } catch (err) { toast(err.message); }
     });
@@ -877,6 +1096,7 @@
       try {
         await apiPost("/api/seed/control", { action: "off" });
         state.autostartTouched = false;
+        state.seedPaused = true;
         if ($("#seed-autostart")) $("#seed-autostart").checked = false;
         toast("Stopping background seeder & disabling login autostart…");
         loadJobs();
@@ -889,9 +1109,11 @@
   document.addEventListener("DOMContentLoaded", () => {
     wire();
     syncDiscoverPills();
+    syncSeedControlsUI();
     searchCatalog();
     loadLocalStatus();
     loadJobs();
+    checkForUpdates();
     setInterval(loadJobs, 3000);
   });
 })();

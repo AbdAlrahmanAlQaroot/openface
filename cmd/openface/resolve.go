@@ -20,6 +20,7 @@ import (
 	"github.com/openface-ai/openface/pkg/manifest"
 	"github.com/openface-ai/openface/pkg/mirror"
 	"github.com/openface-ai/openface/pkg/snapshotcache"
+	"github.com/openface-ai/openface/pkg/syndicate"
 	"github.com/openface-ai/openface/pkg/torrentpack"
 )
 
@@ -28,10 +29,15 @@ func cmdResolve(args []string) error {
 	repoType := fs.String("type", "model", "model or dataset")
 	subset := fs.String("subset", "", "Optional v0.2 archive subset label (e.g. eng_Latn)")
 	var apiURL string
-	fs.StringVar(&apiURL, "api", "https://openface.co", "OpenFace catalog API URL (skipped when --dht is set)")
+	fs.StringVar(&apiURL, "api", "https://openface.co", "OpenFace catalog API URL (skipped when --dht or --nostr is set)")
 	fs.StringVar(&apiURL, "catalog", "https://openface.co", "Alias for --api")
 	dhtOnly := fs.Bool("dht", false, "Resolve strictly via serverless Mainline BitTorrent DHT (BEP-44 Ed25519 mutable items, zero HTTP/DNS)")
-	timeout := fs.Duration("timeout", 20*time.Second, "Timeout for DHT/HTTP resolution")
+	nostrOnly := fs.Bool("nostr", false, "Resolve via Nostr NIP-35 (kind:2003) relays with dual BIP-340 + Ed25519 witness verification (zero HTTP gateways)")
+	nostrRelays := fs.String("nostr-relays", os.Getenv("OPENFACE_NOSTR_RELAYS"), "Comma-separated wss:// Nostr relay URLs for --nostr or automatic fallback")
+	nostrPubKey := fs.String("nostr-pubkey", os.Getenv("OPENFACE_NOSTR_PUBKEY"), "Trusted 64-char hex or npub1... Nostr public key (required for Nostr resolution; fail-closed)")
+	allowNostrWebSeeds := fs.Bool("allow-nostr-webseeds", false, "Allow un-witnessed third-party WebSeed URLs advertised in Nostr tags (disabled by default)")
+	allowInsecureRelay := fs.Bool("allow-insecure-relay", false, "Allow ws:// or loopback Nostr relays (local dev/testing only)")
+	timeout := fs.Duration("timeout", 20*time.Second, "Timeout for DHT/Nostr/HTTP resolution")
 	asJSON := fs.Bool("json", false, "Output resolved pointer as JSON")
 	trustedWitnesses := fs.String("trusted-witnesses", os.Getenv("OPENFACE_TRUSTED_WITNESSES"), "Optional comma-separated Ed25519 witness public keys (hex)")
 	allowUnverified := fs.Bool("allow-unverified", false, "Allow resolving catalog manifests without a trusted Ed25519 witness signature (unsafe)")
@@ -39,9 +45,12 @@ func cmdResolve(args []string) error {
 		return err
 	}
 	if fs.NArg() == 0 {
-		return fmt.Errorf("usage: openface resolve <org/repo> [--type model|dataset] [--subset ...] [--dht] [--json]")
+		return fmt.Errorf("usage: openface resolve <org/repo> [--type model|dataset] [--subset ...] [--dht] [--nostr] [--json]")
 	}
 	repoID := strings.TrimSpace(fs.Arg(0))
+	if err := validateRepoID(repoID); err != nil {
+		return err
+	}
 	if strings.TrimSpace(*trustedWitnesses) != "" {
 		if _, err := manifest.ParseTrustedWitnessKeysStrict(*trustedWitnesses); err != nil {
 			return fmt.Errorf("invalid --trusted-witnesses: %w", err)
@@ -53,8 +62,8 @@ func cmdResolve(args []string) error {
 	rctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
 
-	// Try HTTP catalog + mirror failover first unless --dht is explicitly requested.
-	if !*dhtOnly {
+	// Try HTTP catalog + mirror failover first unless --dht or --nostr is explicitly requested.
+	if !*dhtOnly && !*nostrOnly {
 		apiBase := strings.TrimRight(apiURL, "/")
 		candidates := mirror.BuildCandidateList(apiBase, nil)
 		entryPath := fmt.Sprintf("/api/v1/repos/%s/%s", *repoType, repoID)
@@ -108,8 +117,43 @@ func cmdResolve(args []string) error {
 	if len(trustedKeys) == 0 {
 		trustedKeys = manifest.DefaultTrustedWitnessSet()
 	}
+
+	// Explicit --nostr (without --dht) queries Nostr NIP-35 relays directly (fail-closed on pubkey + Ed25519 witness).
+	if *nostrOnly && !*dhtOnly {
+		nres, nerr := resolveViaNostrWithOptions(rctx, *nostrRelays, *nostrPubKey, *repoType, repoID, *subset, trustedKeys, nostrResolveOptions{
+			RelayOpts: syndicate.RelayClientOptions{
+				AllowInsecureRelay: *allowInsecureRelay,
+				Timeout:            *timeout,
+				Subset:             *subset,
+			},
+			AllowNostrWebSeeds: *allowNostrWebSeeds,
+		})
+		if nerr != nil {
+			return nerr
+		}
+		return printNostrResolvedRepo(nres, *asJSON)
+	}
+
 	resolved, err := resolveViaDHT(rctx, *repoType, repoID, *subset, trustedKeys)
 	if err != nil {
+		// Fallback to Nostr NIP-35 when explicitly enabled or when both --nostr-pubkey and --nostr-relays are configured.
+		if *nostrOnly || (strings.TrimSpace(*nostrPubKey) != "" && strings.TrimSpace(*nostrRelays) != "") {
+			if !*asJSON {
+				fmt.Fprintf(os.Stderr, "[openface] BEP-44 DHT did not resolve (%v); falling back to Nostr NIP-35 relays...\n", err)
+			}
+			nres, nerr := resolveViaNostrWithOptions(rctx, *nostrRelays, *nostrPubKey, *repoType, repoID, *subset, trustedKeys, nostrResolveOptions{
+				RelayOpts: syndicate.RelayClientOptions{
+					AllowInsecureRelay: *allowInsecureRelay,
+					Timeout:            *timeout,
+					Subset:             *subset,
+				},
+				AllowNostrWebSeeds: *allowNostrWebSeeds,
+			})
+			if nerr == nil {
+				return printNostrResolvedRepo(nres, *asJSON)
+			}
+			return fmt.Errorf("DHT failed (%v) and Nostr fallback failed: %w", err, nerr)
+		}
 		return err
 	}
 	canonName := torrentpack.CanonicalSubsetName(repoID, *subset, resolved.Payload.Revision)
@@ -150,6 +194,49 @@ func cmdResolve(args []string) error {
 		}, os.Stderr)
 	}
 	fmt.Printf("  Magnet:      %s\n", magnet)
+	return nil
+}
+
+func printNostrResolvedRepo(res *nostrResolvedRepo, asJSON bool) error {
+	if asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(map[string]any{
+			"source":           "nostr-nip35",
+			"event_id":         res.Event.ID,
+			"nostr_pubkey":     res.NostrPubKey,
+			"witness":          res.WitnessLabel,
+			"public_key_hex":   res.PublicKeyHex,
+			"seq":              res.WitnessRec.Seq,
+			"repo_type":        res.RepoType,
+			"repo_id":          res.RepoID,
+			"subset":           res.Subset,
+			"revision":         res.Payload.Revision,
+			"infohash_v2":      res.Payload.InfoHashV2,
+			"infohash_v1":      res.Payload.InfoHashV1,
+			"size_bytes":       res.Payload.SizeBytes,
+			"has_pickle_files": res.Payload.HasPickleFiles(),
+			"has_python_code":  res.Payload.HasPythonCode(),
+			"timestamp":        time.Unix(res.Payload.Timestamp, 0).UTC().Format(time.RFC3339),
+			"magnet_uri":       res.MagnetURI,
+		})
+	}
+	fmt.Printf("[NOSTR NIP-35] %s/%s @ %s (BIP-340 %s + Ed25519 verified: %s, seq=%d)\n",
+		res.RepoType, res.RepoID, res.Payload.Revision, res.NostrPubKey[:12]+"...", res.WitnessLabel, res.WitnessRec.Seq)
+	fmt.Printf("  Event ID:    %s\n", res.Event.ID)
+	fmt.Printf("  InfoHash v2: %s\n", res.Payload.InfoHashV2)
+	if res.Payload.InfoHashV1 != "" {
+		fmt.Printf("  InfoHash v1: %s\n", res.Payload.InfoHashV1)
+	}
+	fmt.Printf("  Size:        %s\n", formatSeedBytes(res.Payload.SizeBytes))
+	fmt.Printf("  Signed:      %s\n", time.Unix(res.Payload.Timestamp, 0).UTC().Format(time.RFC3339))
+	if res.Payload.HasPickleFiles() || res.Payload.HasPythonCode() {
+		printSecurityWarnings(res.RepoID, manifest.SecurityAudit{
+			HasPickleFiles: res.Payload.HasPickleFiles(),
+			HasPythonCode:  res.Payload.HasPythonCode(),
+		}, os.Stderr)
+	}
+	fmt.Printf("  Magnet:      %s\n", res.MagnetURI)
 	return nil
 }
 

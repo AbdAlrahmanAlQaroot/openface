@@ -1,4 +1,4 @@
-# OpenFace CLI Cookbook (`v0.4.2`)
+# OpenFace CLI Cookbook (`v0.4.3`)
 
 Copy-paste recipes for every OpenFace CLI command and workflow. Run `openface <command> -h` anytime for complete flag help.
 
@@ -171,5 +171,5 @@ openface update
 
 See [`docs/node-setup.md`](node-setup.md) and [`SECURITY.md`](../SECURITY.md) for full mirror/seeder deployment steps. Key `v0.4.1`+ operator flags & env vars:
 - `OPENFACE_ADMIN_TOKEN`: Distinct bearer token required for admin `PATCH` / `DELETE` endpoints (kept disabled/fail-closed when unset; never reuse `OPENFACE_PUBLISH_TOKEN`).
-- `--trusted-proxy-cidrs` / `OPENFACE_TRUSTED_PROXY_CIDRS`: Comma-separated CIDRs trusted for `X-Forwarded-For` / `X-Real-IP` client IP extraction (defaults to `127.0.0.0/8,::1/128,172.16.0.0/12` — loopback + Docker Compose bridge; empty list fails closed).
+- `--trusted-proxy-cidrs` / `OPENFACE_TRUSTED_PROXY_CIDRS`: Comma-separated CIDRs trusted for `X-Forwarded-For` / `X-Real-IP` client IP extraction (defaults to loopback-only `127.0.0.0/8,::1/128`; empty list fails closed). In Docker Compose, `caddy` is isolated on a dedicated `proxy_net` (`172.30.250.0/29`) and pinned to `172.30.250.2/32` (`OPENFACE_TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128,172.30.250.2/32`) so sibling containers on `default` cannot spoof forwarded headers.
 - `--trusted-witnesses` / `OPENFACE_TRUSTED_WITNESSES`: Required when running `--upstream-mirror` (fail-closed unless explicitly overridden with `--allow-unverified`).

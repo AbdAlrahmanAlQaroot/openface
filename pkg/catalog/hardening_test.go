@@ -3,9 +3,12 @@ package catalog
 import (
 	"bytes"
 	"encoding/hex"
+	"fmt"
 	"io"
+	"math"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -278,15 +281,164 @@ func TestValidateTorrentOuterDictBlocksCGNATHTTPTrackersAndDotLocalhost(t *testi
 		"https://foo.localhost./announce",
 		"udp://100.64.0.1:6969/announce",
 		"https://100.127.255.254/announce",
+		"udp://[fe80::1%25eth0]:6969/announce",
+		"udp://127.1:6969/announce",
+		"udp://2130706433:6969/announce",
+		"udp://0177.0.0.1:6969/announce",
+		"https://nas.home.arpa/announce",
 	} {
 		if err := validateTorrentOuterDict(makeTorrent(badAnnounce, "")); err == nil {
 			t.Fatalf("expected validateTorrentOuterDict to reject announce %q", badAnnounce)
 		}
 	}
-	if err := validateTorrentOuterDict(makeTorrent("", "https://100.64.10.5/ws/")); err == nil {
-		t.Fatal("expected validateTorrentOuterDict to reject CGNAT url-list")
+	for _, badWS := range []string{
+		"https://100.64.10.5/ws/",
+		"https://[fe80::1%25eth0]/ws/",
+		"https://127.1/ws/",
+		"https://2130706433/ws/",
+		"https://0177.0.0.1/ws/",
+		"https://router.home.arpa/ws/",
+	} {
+		if err := validateTorrentOuterDict(makeTorrent("", badWS)); err == nil {
+			t.Fatalf("expected validateTorrentOuterDict to reject url-list %q", badWS)
+		}
+	}
+	nodesRaw, _ := bencode.Marshal(map[string]any{
+		"info":  map[string]any{"name": "demo", "piece length": int64(16384), "length": int64(16)},
+		"nodes": []any{[]any{"127.0.0.1", int64(6881)}},
+	})
+	if err := validateTorrentOuterDict(nodesRaw); err == nil {
+		t.Fatal("expected validateTorrentOuterDict to reject root[\"nodes\"]")
+	}
+	tiers65 := make([]any, 65)
+	for i := range tiers65 {
+		tiers65[i] = []any{"udp://tracker.openface.co:6969/announce"}
+	}
+	tooManyRaw, _ := bencode.Marshal(map[string]any{
+		"info":          map[string]any{"name": "demo", "piece length": int64(16384), "length": int64(16)},
+		"announce-list": tiers65,
+	})
+	if err := validateTorrentOuterDict(tooManyRaw); err == nil {
+		t.Fatal("expected validateTorrentOuterDict to reject >64 announce-list URLs")
 	}
 	if err := validateTorrentOuterDict(makeTorrent("udp://tracker.openface.co:6969/announce", "https://openface.co/ws/")); err != nil {
 		t.Fatalf("expected valid public udp tracker and https webseed to pass, got %v", err)
+	}
+}
+
+func TestCatalogHeartbeatVersionPaginationOverflowAndDeleteHeartbeatGC(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pack1, files1 := buildTestArchive(t, "Qwen--Overflow1@rev1", map[string]int{"a.safetensors": 64})
+	pack2, files2 := buildTestArchive(t, "Qwen--Overflow2@rev1", map[string]int{"b.safetensors": 64})
+	for i, tc := range []struct {
+		repo  string
+		pack  *torrentpack.PackResult
+		files []manifest.FileEntry
+	}{
+		{"Qwen/Overflow1", pack1, files1},
+		{"Qwen/Overflow2", pack2, files2},
+	} {
+		if _, err := store.UpsertManifest(manifest.Manifest{
+			SchemaVersion:  manifest.SchemaVersion,
+			RepoID:         tc.repo,
+			RepoType:       "model",
+			Revision:       "rev1",
+			Tier:           i % 2,
+			TotalSizeBytes: tc.pack.TotalBytes,
+			PieceLength:    tc.pack.PieceLength,
+			InfoHashV1:     tc.pack.InfoHashV1,
+			InfoHashV2:     tc.pack.InfoHashV2,
+			MagnetURI:      tc.pack.MagnetURI,
+			Files:          tc.files,
+		}, tc.pack.TorrentBytes); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. HeartbeatVersion increments on heartbeat while CatalogVersion stays constant.
+	catV0 := store.CatalogVersion()
+	hbV0 := store.HeartbeatVersion()
+	store.RecordHeartbeatV3("node-hb", "eu", "198.51.100.1", []string{pack1.InfoHashV2}, nil, nil)
+	if store.CatalogVersion() != catV0 {
+		t.Fatalf("expected CatalogVersion to remain %d on heartbeat, got %d", catV0, store.CatalogVersion())
+	}
+	if store.HeartbeatVersion() <= hbV0 {
+		t.Fatalf("expected HeartbeatVersion to increment (> %d), got %d", hbV0, store.HeartbeatVersion())
+	}
+
+	// 2. SearchPaginated integer overflow guards (Limit=MaxInt, Offset=MaxInt, Offset=1+Limit=MaxInt, Offset=MaxInt+Limit=1).
+	overflowCases := []QueryFilters{
+		{Tier: -1, Limit: math.MaxInt, Offset: 0},
+		{Tier: -1, Limit: math.MaxInt, Offset: 1},
+		{Tier: -1, Limit: math.MaxInt, Offset: math.MaxInt},
+		{Tier: -1, Limit: 1, Offset: math.MaxInt},
+		{Tier: -1, Limit: 100, Offset: math.MaxInt},
+	}
+	for idx, f := range overflowCases {
+		page := store.SearchPaginated(f)
+		if page.Total != 2 {
+			t.Fatalf("case %d: expected total=2, got %d", idx, page.Total)
+		}
+		if page.Page < 1 || page.TotalPages < 1 {
+			t.Fatalf("case %d: integer overflow in pagination metadata: page=%d totalPages=%d", idx, page.Page, page.TotalPages)
+		}
+	}
+
+	// 3. Concurrent RecordHeartbeatV3 vs Delete stress test: deleted infohashes must NEVER leave orphaned heartbeat maps.
+	for round := 0; round < 20; round++ {
+		repoName := fmt.Sprintf("Qwen/RaceDel-%02d", round)
+		p, fls := buildTestArchive(t, fmt.Sprintf("Qwen--RaceDel-%02d@rev1", round), map[string]int{"w.safetensors": 32})
+		if _, err := store.UpsertManifest(manifest.Manifest{
+			SchemaVersion:  manifest.SchemaVersion,
+			RepoID:         repoName,
+			RepoType:       "model",
+			Revision:       "rev1",
+			TotalSizeBytes: p.TotalBytes,
+			PieceLength:    p.PieceLength,
+			InfoHashV1:     p.InfoHashV1,
+			InfoHashV2:     p.InfoHashV2,
+			MagnetURI:      p.MagnetURI,
+			Files:          fls,
+		}, p.TorrentBytes); err != nil {
+			t.Fatal(err)
+		}
+		// Seed once so the steady-state fast path is also exercised during concurrent Delete.
+		store.RecordHeartbeatV3("peer-steady", "eu", "198.51.100.10", []string{p.InfoHashV2}, nil, nil)
+
+		var wg sync.WaitGroup
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			id := g
+			go func() {
+				defer wg.Done()
+				for j := 0; j < 8; j++ {
+					store.RecordHeartbeatV3(
+						fmt.Sprintf("peer-%d", id),
+						"us",
+						fmt.Sprintf("203.0.113.%d", id+1),
+						[]string{p.InfoHashV2},
+						nil,
+						nil,
+					)
+				}
+			}()
+		}
+		if _, err := store.Delete("model", repoName, ""); err != nil {
+			t.Fatal(err)
+		}
+		wg.Wait()
+
+		store.hbMu.Lock()
+		_, hasHB := store.heartbeats[p.InfoHashV2]
+		_, hasSliceHB := store.sliceHeartbeats[p.InfoHashV2]
+		_, hasSyncHB := store.syncingHeartbeats[p.InfoHashV2]
+		store.hbMu.Unlock()
+		if hasHB || hasSliceHB || hasSyncHB {
+			t.Fatalf("round %d: orphaned heartbeat map survived Delete for %s (hb=%v slice=%v sync=%v)",
+				round, p.InfoHashV2, hasHB, hasSliceHB, hasSyncHB)
+		}
 	}
 }

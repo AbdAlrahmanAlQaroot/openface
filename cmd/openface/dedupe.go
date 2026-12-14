@@ -2,19 +2,29 @@ package main
 
 import (
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
+
+	sha256simd "github.com/minio/sha256-simd"
 
 	"github.com/openface-ai/openface/pkg/hfclient"
 	"github.com/openface-ai/openface/pkg/seeder"
+)
+
+const (
+	dedupePreHashThreshold int64 = 64 << 10  // 64 KiB: apply 4 KiB head + 4 KiB tail quick pre-hash
+	dedupePreHashChunk     int64 = 4 << 10   // 4 KiB head + 4 KiB tail
+	dedupeHashBufSize            = 512 << 10 // 512 KiB reusable buffer per hashing worker
 )
 
 type dedupeDuplicate struct {
@@ -170,6 +180,28 @@ func buildDedupePartitionKey(sum string, f dedupeFile) dedupePartitionKey {
 	}
 }
 
+type dedupePreHashKey struct {
+	pre     [32]byte
+	dev     uint64
+	vol     string
+	perm    os.FileMode
+	uid     uint32
+	gid     uint32
+	hasUnix bool
+}
+
+func buildDedupePreHashKey(pre [32]byte, f dedupeFile) dedupePreHashKey {
+	return dedupePreHashKey{
+		pre:     pre,
+		dev:     f.dev,
+		vol:     normalizeDedupeVolume(f.vol),
+		perm:    f.info.Mode().Perm(),
+		uid:     f.uid,
+		gid:     f.gid,
+		hasUnix: f.hasUnix,
+	}
+}
+
 func runDedupe(opts dedupeOptions) (*dedupeReport, error) {
 	rep := &dedupeReport{
 		Dirs:         opts.Dirs,
@@ -262,6 +294,18 @@ func runDedupe(opts dedupeOptions) (*dedupeReport, error) {
 	}
 	sort.Slice(sizes, func(i, j int) bool { return sizes[i] > sizes[j] })
 
+	type dedupeSizeBatch struct {
+		size       int64
+		candidates []dedupeInodeGroup
+		jobStart   int
+	}
+	type dedupeHashJob struct {
+		file dedupeFile
+	}
+
+	var batches []dedupeSizeBatch
+	var hashJobs []dedupeHashJob
+
 	for _, sz := range sizes {
 		group := bySize[sz]
 		sort.Slice(group, func(i, j int) bool { return group[i].path < group[j].path })
@@ -296,13 +340,93 @@ func runDedupe(opts dedupeOptions) (*dedupeReport, error) {
 			continue
 		}
 
-		// Hash only distinct same-size inodes using O_NOFOLLOW + post-open verification,
-		// partitioning by (sha256, filesystem device/volume, permission bits, uid, gid) so we never
-		// cross filesystems or silently relax permissions/ownership boundaries.
+		// Pre-filter by (4 KiB head + 4 KiB tail quick pre-hash for >= 64 KiB, filesystem device/volume,
+		// permission bits, uid, gid) so non-matching same-size files are discarded in microseconds
+		// before reading gigabytes for full-file SHA-256 verification.
+		preBuckets := make(map[dedupePreHashKey][]int, len(inodeGroups))
+		for idx, ig := range inodeGroups {
+			var pre [32]byte
+			if sz >= dedupePreHashThreshold {
+				var err error
+				pre, err = dedupeQuickPreHash(ig.rep)
+				if err != nil {
+					continue
+				}
+			}
+			pk := buildDedupePreHashKey(pre, ig.rep)
+			preBuckets[pk] = append(preBuckets[pk], idx)
+		}
+
+		keep := make([]bool, len(inodeGroups))
+		keepCount := 0
+		for _, idxs := range preBuckets {
+			if len(idxs) >= 2 {
+				for _, idx := range idxs {
+					keep[idx] = true
+					keepCount++
+				}
+			} else if len(idxs) == 1 && len(inodeGroups[idxs[0]].paths) > 1 {
+				rep.AlreadyLinked += len(inodeGroups[idxs[0]].paths) - 1
+			}
+		}
+		if keepCount < 2 {
+			continue
+		}
+
+		batch := dedupeSizeBatch{
+			size:       sz,
+			candidates: make([]dedupeInodeGroup, 0, keepCount),
+			jobStart:   len(hashJobs),
+		}
+		for idx, ig := range inodeGroups {
+			if !keep[idx] {
+				continue
+			}
+			batch.candidates = append(batch.candidates, ig)
+			hashJobs = append(hashJobs, dedupeHashJob{file: ig.rep})
+		}
+		batches = append(batches, batch)
+	}
+
+	// Parallelize mandatory full-file SHA-256 verification across min(4, runtime.NumCPU()) workers
+	// using sha256-simd + reusable 512 KiB read buffers while preserving O_NOFOLLOW + TOCTOU guards.
+	fullSums := make([]string, len(hashJobs))
+	if len(hashJobs) > 0 {
+		workers := defaultHashConcurrency()
+		if len(hashJobs) < workers {
+			workers = len(hashJobs)
+		}
+		var next atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				h := sha256simd.New()
+				buf := make([]byte, dedupeHashBufSize)
+				for {
+					pos := int(next.Add(1) - 1)
+					if pos >= len(hashJobs) {
+						return
+					}
+					sum, err := dedupeSHA256WithBuf(hashJobs[pos].file, h, buf)
+					if err == nil {
+						fullSums[pos] = sum
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	for _, batch := range batches {
+		sz := batch.size
+		// Partition strictly by full-file (sha256, filesystem device/volume, permission bits, uid, gid)
+		// so we never hardlink without full-file SHA-256 verification and never cross security boundaries.
 		byPart := make(map[dedupePartitionKey][]dedupeInodeGroup)
-		for _, ig := range inodeGroups {
-			sum, err := dedupeSHA256(ig.rep)
-			if err != nil {
+		for i, ig := range batch.candidates {
+			sum := fullSums[batch.jobStart+i]
+			if sum == "" {
 				continue
 			}
 			rep.CandidatesHashed++
@@ -397,7 +521,35 @@ func runDedupe(opts dedupeOptions) (*dedupeReport, error) {
 	return rep, nil
 }
 
-func dedupeSHA256(f dedupeFile) (string, error) {
+func dedupeQuickPreHash(f dedupeFile) ([32]byte, error) {
+	var zero [32]byte
+	fh, err := openNoFollow(f.path)
+	if err != nil {
+		return zero, err
+	}
+	defer fh.Close()
+	fi, err := fh.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		return zero, fmt.Errorf("not a regular file")
+	}
+	if !sameUnchangedFile(f.info, fi) {
+		return zero, fmt.Errorf("file modified during scan")
+	}
+	var sample [2 * dedupePreHashChunk]byte
+	if _, err := fh.ReadAt(sample[:dedupePreHashChunk], 0); err != nil {
+		return zero, err
+	}
+	if _, err := fh.ReadAt(sample[dedupePreHashChunk:], f.size-dedupePreHashChunk); err != nil {
+		return zero, err
+	}
+	fiAfter, err := fh.Stat()
+	if err != nil || !sameUnchangedFile(f.info, fiAfter) {
+		return zero, fmt.Errorf("file modified while pre-hashing")
+	}
+	return sha256simd.Sum256(sample[:]), nil
+}
+
+func dedupeSHA256WithBuf(f dedupeFile, h hash.Hash, buf []byte) (string, error) {
 	fh, err := openNoFollow(f.path)
 	if err != nil {
 		return "", err
@@ -410,8 +562,8 @@ func dedupeSHA256(f dedupeFile) (string, error) {
 	if !sameUnchangedFile(f.info, fi) {
 		return "", fmt.Errorf("file modified during scan")
 	}
-	h := sha256.New()
-	n, err := io.Copy(h, fh)
+	h.Reset()
+	n, err := io.CopyBuffer(h, fh, buf)
 	if err != nil {
 		return "", err
 	}
@@ -424,6 +576,10 @@ func dedupeSHA256(f dedupeFile) (string, error) {
 		return "", fmt.Errorf("file modified while hashing")
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func dedupeSHA256(f dedupeFile) (string, error) {
+	return dedupeSHA256WithBuf(f, sha256simd.New(), make([]byte, dedupeHashBufSize))
 }
 
 func sameUnchangedFile(orig, cur os.FileInfo) bool {

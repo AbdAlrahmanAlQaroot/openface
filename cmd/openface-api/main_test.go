@@ -1267,6 +1267,62 @@ func TestDHTRecordPublishValidationAndRollbackProtection(t *testing.T) {
 	}
 }
 
+// L-7: Default --trusted-proxy-cidrs must be loopback-only (rejecting Docker bridge 172.17.0.5),
+// while an explicitly pinned proxy CIDR (172.30.250.2/32 on proxy_net) trusts ONLY that proxy IP.
+func TestDefaultTrustedProxyCIDRsRejectDockerBridgeAndPinProxyIP(t *testing.T) {
+	if defaultTrustedProxyCIDRs != "127.0.0.0/8,::1/128" {
+		t.Fatalf("expected loopback-only defaultTrustedProxyCIDRs, got %q", defaultTrustedProxyCIDRs)
+	}
+	defaultCfg := apiConfig{
+		trustProxy:        true,
+		trustedProxyCIDRs: parseCIDRs(strings.Split(defaultTrustedProxyCIDRs, ",")),
+	}
+
+	// Default CIDRs MUST ignore X-Real-IP / X-Forwarded-For from a Docker bridge container (172.17.0.5).
+	reqDocker := httptest.NewRequest(http.MethodGet, "/api/v1/stats", nil)
+	reqDocker.RemoteAddr = "172.17.0.5:41234"
+	reqDocker.Header.Set("X-Real-IP", "1.2.3.4")
+	reqDocker.Header.Set("X-Forwarded-For", "5.6.7.8")
+	if got := clientIP(reqDocker, defaultCfg); got != "172.17.0.5" {
+		t.Fatalf("SECURITY (L-7): default trustedProxyCIDRs trusted Docker bridge 172.17.0.5, got %q want 172.17.0.5", got)
+	}
+
+	// Default CIDRs MUST trust loopback proxies (127.0.0.1 and ::1).
+	reqLoop4 := httptest.NewRequest(http.MethodGet, "/api/v1/stats", nil)
+	reqLoop4.RemoteAddr = "127.0.0.1:41235"
+	reqLoop4.Header.Set("X-Real-IP", "198.51.100.42")
+	if got := clientIP(reqLoop4, defaultCfg); got != "198.51.100.42" {
+		t.Fatalf("expected default loopback CIDR to trust 127.0.0.1 X-Real-IP, got %q", got)
+	}
+	reqLoop6 := httptest.NewRequest(http.MethodGet, "/api/v1/stats", nil)
+	reqLoop6.RemoteAddr = "[::1]:41236"
+	reqLoop6.Header.Set("X-Real-IP", "203.0.113.77")
+	if got := clientIP(reqLoop6, defaultCfg); got != "203.0.113.77" {
+		t.Fatalf("expected default loopback CIDR to trust ::1 X-Real-IP, got %q", got)
+	}
+
+	// Explicitly pinned Compose proxy_net IP (172.30.250.2/32) trusts ONLY 172.30.250.2, NOT 172.17.0.5 or 172.30.250.3.
+	pinnedCfg := apiConfig{
+		trustProxy:        true,
+		trustedProxyCIDRs: parseCIDRs([]string{"127.0.0.1/32", "::1/128", "172.30.250.2/32"}),
+	}
+	reqCaddy := httptest.NewRequest(http.MethodGet, "/api/v1/stats", nil)
+	reqCaddy.RemoteAddr = "172.30.250.2:55555"
+	reqCaddy.Header.Set("X-Real-IP", "198.51.100.99")
+	if got := clientIP(reqCaddy, pinnedCfg); got != "198.51.100.99" {
+		t.Fatalf("expected pinned Caddy IP 172.30.250.2 to be trusted, got %q", got)
+	}
+	if got := clientIP(reqDocker, pinnedCfg); got != "172.17.0.5" {
+		t.Fatalf("SECURITY (L-7): pinned proxy_net CIDR must reject 172.17.0.5, got %q", got)
+	}
+	reqSibling := httptest.NewRequest(http.MethodGet, "/api/v1/stats", nil)
+	reqSibling.RemoteAddr = "172.30.250.3:55556"
+	reqSibling.Header.Set("X-Real-IP", "1.2.3.4")
+	if got := clientIP(reqSibling, pinnedCfg); got != "172.30.250.3" {
+		t.Fatalf("SECURITY (L-7): pinned proxy_net CIDR must reject non-Caddy peer 172.30.250.3, got %q", got)
+	}
+}
+
 type roundTripHandler struct{ h http.Handler }
 
 func (rt roundTripHandler) RoundTrip(r *http.Request) (*http.Response, error) {

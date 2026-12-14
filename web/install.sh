@@ -4,7 +4,7 @@
 # Optional env vars:
 #   OPENFACE_INSTALL_ALL=1          Install openface, openface-seeder, and openface-api
 #   OPENFACE_BINS="openface ..."    Explicit space-separated binary list to install
-#   OPENFACE_VERSION=v0.4.2         Pin a specific release tag (default: latest)
+#   OPENFACE_VERSION=v0.4.3         Pin a specific release tag (default: latest)
 #   OPENFACE_INSTALL_DIR=~/.local/bin
 set -eu
 
@@ -81,7 +81,7 @@ if [ -z "$VERSION" ]; then
   VERSION="$(curl -fsSL --proto '=https' --tlsv1.2 "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
 fi
 if [ -z "$VERSION" ]; then
-  echo "error: could not resolve latest release tag for ${REPO}; re-run with OPENFACE_VERSION=v0.4.2" >&2
+  echo "error: could not resolve latest release tag for ${REPO}; re-run with OPENFACE_VERSION=v0.4.3" >&2
   exit 1
 fi
 

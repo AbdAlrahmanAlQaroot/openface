@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -18,6 +19,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"sort"
@@ -27,6 +29,7 @@ import (
 	"time"
 
 	"github.com/anacrolix/torrent"
+	"github.com/anacrolix/torrent/metainfo"
 
 	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/crossseed"
@@ -65,6 +68,7 @@ type seedRegistryEntry struct {
 	SizeBytes     int64             `json:"size_bytes"`
 	Files         []string          `json:"files,omitempty"`
 	FileMap       map[string]string `json:"file_map,omitempty"` // Optional manifest relPath -> local absPath (used by cross-seed)
+	StageMode     string            `json:"stage_mode,omitempty"`
 	Partial       bool              `json:"partial,omitempty"`
 	CoveredSlices []string          `json:"covered_slices,omitempty"`
 	AddedAt       time.Time         `json:"added_at"`
@@ -77,13 +81,14 @@ func defaultSeedHome() string {
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		return filepath.Join(home, ".openface", "seed")
 	}
-	return filepath.Join(os.TempDir(), "openface-seed")
+	return filepath.Join(os.TempDir(), fmt.Sprintf("openface-seed-%d", os.Getuid()))
 }
 
 func seedConfigPath(home string) string           { return filepath.Join(home, "config.json") }
 func seedRegistryPath(home string) string         { return filepath.Join(home, "registry.json") }
 func seedPIDPath(home string) string              { return filepath.Join(home, "daemon.pid") }
 func seedStopSentinelPath(home string) string     { return filepath.Join(home, "daemon.stop") }
+func seedAltStopSentinelPath(home string) string  { return filepath.Join(home, "seed.stop") }
 func seedLogPath(home string) string              { return filepath.Join(home, "daemon.log") }
 func seedTorrentsDir(home string) string          { return filepath.Join(home, "torrents") }
 func seedDataDir(home string) string              { return filepath.Join(home, "data") }
@@ -131,7 +136,7 @@ func loadSeedConfig(home string) seedConfig {
 
 func writeFileAtomic(dst string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(dst)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	f, err := os.CreateTemp(dir, ".openface-tmp-*")
@@ -274,7 +279,9 @@ func cmdSeed(args []string) error {
 	case "on", "start":
 		return cmdSeedOn(args[1:])
 	case "off", "stop":
-		return cmdSeedOff(args[1:])
+		return cmdSeedOff(args[1:], false)
+	case "pause":
+		return cmdSeedOff(args[1:], true)
 	case "status":
 		return cmdSeedStatus(args[1:])
 	case "rm", "remove":
@@ -282,7 +289,7 @@ func cmdSeed(args []string) error {
 	case "run":
 		return cmdSeedRun(args[1:])
 	default:
-		return fmt.Errorf("unknown seed subcommand %q (expected: on, off, status, rm, run)", args[0])
+		return fmt.Errorf("unknown seed subcommand %q (expected: on, off, pause, status, rm, run)", args[0])
 	}
 }
 
@@ -291,7 +298,8 @@ func printSeedUsage() {
 
 Usage:
   openface seed on [flags]      Enable & start background seeding for pulled repos
-  openface seed off             Stop background seeder (never deletes downloaded models)
+  openface seed off [flags]     Stop background seeder & disable autostart (use --keep-autostart to pause)
+  openface seed pause           Stop background seeder while preserving login autostart (--keep-autostart)
   openface seed status          Show daemon status, upload cap, and seeded repos
   openface seed rm <repo_id>    Stop seeding a specific repo (keeps files on disk)
   openface seed run             Run the background seeder loop in the foreground
@@ -302,7 +310,11 @@ Flags for "openface seed on":
   --port <port>           BitTorrent TCP/UDP listen port (default: 6883, 0=ephemeral)
   --api <url>           OpenFace catalog API URL (default: https://openface.co)
   --region <label>      Optional region tag for heartbeats (default: global)
-  --autostart           Also install user login autostart (macOS launchd / Linux systemd)
+  --autostart           Install user login autostart (macOS launchd / Linux systemd / Windows Startup)
+  --home <dir>          State directory (default: ~/.openface/seed)
+
+Flags for "openface seed off":
+  --keep-autostart      Stop the daemon cleanly without removing login autostart configuration
   --home <dir>          State directory (default: ~/.openface/seed)
 `)
 }
@@ -368,21 +380,30 @@ func cmdSeedOn(args []string) error {
 			cfg.LatencyPad = strings.TrimSpace(*latencyPad)
 		}
 	}
-	if *autostart {
-		cfg.Autostart = true
+	autostartExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "autostart" {
+			autostartExplicit = true
+		}
+	})
+	if autostartExplicit {
+		cfg.Autostart = *autostart
 	}
 	if err := saveSeedConfig(*home, cfg); err != nil {
 		return err
+	}
+	if autostartExplicit && !*autostart {
+		removeAutostartService()
 	}
 
 	settingsChanged := cfg.ListenPort != prevPort || cfg.MaxUploadBytesPerS != prevUp || cfg.CatalogAPI != prevAPI || cfg.LatencyPad != prevPad
 	var pid int
 	var err error
-	if *autostart {
+	if cfg.Autostart {
 		// Stop any manually spawned daemon before letting launchd/systemd own the single daemon instance
 		// (prevents duplicate-daemon restart loops).
 		if curPID, running := isSeedDaemonRunning(*home); running {
-			_ = terminateDaemonProcess(*home, curPID, 3*time.Second)
+			_ = terminateDaemonProcess(*home, curPID, 5*time.Second)
 			_ = os.Remove(seedPIDPath(*home))
 		}
 		if svcPath, aErr := installAutostartService(*home); aErr != nil {
@@ -426,9 +447,10 @@ func cmdSeedOn(args []string) error {
 	return nil
 }
 
-func cmdSeedOff(args []string) error {
+func cmdSeedOff(args []string, defaultKeepAutostart bool) error {
 	fs := flag.NewFlagSet("seed off", flag.ExitOnError)
 	home := fs.String("home", defaultSeedHome(), "State directory for background seeder")
+	keepAutostart := fs.Bool("keep-autostart", defaultKeepAutostart, "Stop the running daemon without removing login autostart configuration")
 	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
@@ -436,21 +458,89 @@ func cmdSeedOff(args []string) error {
 	cfg := loadSeedConfig(*home)
 	cfg.Enabled = false
 	cfg.Prompted = true
-	cfg.Autostart = false
+	if !*keepAutostart {
+		cfg.Autostart = false
+	}
 	if err := saveSeedConfig(*home, cfg); err != nil {
 		return err
 	}
 
-	removeAutostartService()
+	if !*keepAutostart {
+		removeAutostartService()
+	}
 
-	if pid, running := isSeedDaemonRunning(*home); running {
-		_ = terminateDaemonProcess(*home, pid, 3*time.Second)
+	autostartNote := ""
+	if *keepAutostart && cfg.Autostart {
+		autostartNote = " Login autostart preserved."
+	}
+
+	pid, running := isSeedDaemonRunning(*home)
+
+	// When preserving login autostart, coordinate cleanly with launchd/systemd so the
+	// service manager does not respawn the paused daemon.
+	if *keepAutostart {
+		switch runtime.GOOS {
+		case "darwin":
+			if plistPath, pErr := launchdPlistPath(); pErr == nil {
+				upgraded, _ := upgradeLegacyLaunchdKeepAlivePlist(plistPath)
+				if upgraded {
+					stopLaunchdJobKeepPlist(plistPath)
+					if running {
+						waitProcessExit(pid, 5*time.Second)
+						if isProcessAlive(pid) {
+							_ = terminateDaemonProcess(*home, pid, 5*time.Second)
+						}
+						_ = os.Remove(seedPIDPath(*home))
+						fmt.Printf("[OK] Background seeder stopped (pid=%d). All downloaded models remain intact on disk.%s\n", pid, autostartNote)
+						return nil
+					}
+				} else if running {
+					escalated, _ := terminateDaemonProcessWithStatus(*home, pid, 5*time.Second)
+					if _, statErr := os.Stat(plistPath); statErr == nil {
+						if escalated {
+							stopLaunchdJobKeepPlist(plistPath)
+						} else {
+							time.Sleep(150 * time.Millisecond)
+						}
+						if respawnPID, stillRunning := isSeedDaemonRunning(*home); stillRunning {
+							stopLaunchdJobKeepPlist(plistPath)
+							waitProcessExit(respawnPID, 5*time.Second)
+							if isProcessAlive(respawnPID) {
+								_ = terminateDaemonProcess(*home, respawnPID, 5*time.Second)
+							}
+						}
+					}
+					_ = os.Remove(seedPIDPath(*home))
+					fmt.Printf("[OK] Background seeder stopped (pid=%d). All downloaded models remain intact on disk.%s\n", pid, autostartNote)
+					return nil
+				}
+			}
+		case "linux":
+			if stopSystemdUserServiceKeepUnit() {
+				if running {
+					waitProcessExit(pid, 5*time.Second)
+					if isProcessAlive(pid) {
+						_ = terminateDaemonProcess(*home, pid, 5*time.Second)
+					}
+					_ = os.Remove(seedPIDPath(*home))
+					fmt.Printf("[OK] Background seeder stopped (pid=%d). All downloaded models remain intact on disk.%s\n", pid, autostartNote)
+					return nil
+				}
+				_ = os.Remove(seedPIDPath(*home))
+				fmt.Printf("[OK] Background seeder stopped. All downloaded models remain intact on disk.%s\n", autostartNote)
+				return nil
+			}
+		}
+	}
+
+	if running {
+		_ = terminateDaemonProcess(*home, pid, 5*time.Second)
 		_ = os.Remove(seedPIDPath(*home))
-		fmt.Printf("[OK] Background seeder stopped (pid=%d). All downloaded models remain intact on disk.\n", pid)
+		fmt.Printf("[OK] Background seeder stopped (pid=%d). All downloaded models remain intact on disk.%s\n", pid, autostartNote)
 		return nil
 	}
 	_ = os.Remove(seedPIDPath(*home))
-	fmt.Println("[OK] Background seeding disabled (daemon was not running).")
+	fmt.Printf("[OK] Background seeding disabled (daemon was not running).%s\n", autostartNote)
 	return nil
 }
 
@@ -622,10 +712,10 @@ func ensureSeedDaemonRunning(home, exeOverride string, restartIfRunning bool) (i
 		if !restartIfRunning {
 			return pid, nil
 		}
-		_ = terminateDaemonProcess(home, pid, 3*time.Second)
+		_ = terminateDaemonProcess(home, pid, 5*time.Second)
 		_ = os.Remove(seedPIDPath(home))
 	}
-	if err := os.MkdirAll(home, 0o755); err != nil {
+	if err := os.MkdirAll(home, 0o700); err != nil {
 		return 0, err
 	}
 	exe := strings.TrimSpace(exeOverride)
@@ -636,7 +726,7 @@ func ensureSeedDaemonRunning(home, exeOverride string, restartIfRunning bool) (i
 			return 0, fmt.Errorf("locate openface binary: %w", err)
 		}
 	}
-	logFile, err := os.OpenFile(seedLogPath(home), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	logFile, err := os.OpenFile(seedLogPath(home), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return 0, fmt.Errorf("open daemon log: %w", err)
 	}
@@ -667,7 +757,7 @@ func ensureSeedDaemonRunning(home, exeOverride string, restartIfRunning bool) (i
 }
 
 func seedRegistryEntrySameTarget(prev, cur seedRegistryEntry) bool {
-	if prev.SourceDir != cur.SourceDir || prev.Partial != cur.Partial {
+	if prev.SourceDir != cur.SourceDir || prev.Partial != cur.Partial || prev.StageMode != cur.StageMode {
 		return false
 	}
 	if !maps.Equal(prev.FileMap, cur.FileMap) {
@@ -680,6 +770,30 @@ func seedRegistryEntrySameTarget(prev, cur seedRegistryEntry) bool {
 		return false
 	}
 	return true
+}
+
+func stageCrossSeedRegistryEntry(dataDir, tName string, it seedRegistryEntry, tBytes []byte) (string, crossseed.StageStats, error) {
+	mfiles := make([]crossseed.MatchedFile, 0, len(it.FileMap))
+	for rel, localPath := range it.FileMap {
+		sz := int64(1)
+		if localPath == "" {
+			sz = 0
+		}
+		mfiles = append(mfiles, crossseed.MatchedFile{ManifestPath: rel, LocalPath: localPath, SizeBytes: sz})
+	}
+	sort.Slice(mfiles, func(i, j int) bool {
+		return mfiles[i].ManifestPath < mfiles[j].ManifestPath
+	})
+	stageOpts, err := resolveCrossSeedStageOptions(it.StageMode, false)
+	if err != nil {
+		stageOpts = crossseed.StageOptions{}
+	}
+	linkRoot, stats, err := crossseed.StageMatchWithOptions(dataDir, tName, mfiles, stageOpts)
+	if err != nil {
+		return "", stats, err
+	}
+	_ = crossseed.StagePadFilesFromTorrent(linkRoot, tBytes)
+	return linkRoot, stats, nil
 }
 
 type stageFileFingerprint struct {
@@ -899,18 +1013,41 @@ func verifiedCoveredSlices(tor *torrent.Torrent, claimedSlices []string) []strin
 	return filterVerifiedSlicesFromFiles(entries, completed, claimedSlices)
 }
 
+func shouldTriggerStopSentinel(path string, selfPID int) bool {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed != "" {
+		if targetPID, convErr := strconv.Atoi(trimmed); convErr == nil {
+			if targetPID != selfPID {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func startStopSentinelWatcher(ctx context.Context, home string, cancel context.CancelFunc) {
 	stopPath := seedStopSentinelPath(home)
+	altStopPath := seedAltStopSentinelPath(home)
+	selfPID := os.Getpid()
 	go func() {
-		ticker := time.NewTicker(150 * time.Millisecond)
+		ticker := time.NewTicker(250 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if _, err := os.Stat(stopPath); err == nil {
+				if shouldTriggerStopSentinel(stopPath, selfPID) {
 					log.Printf("[openface-seed] graceful stop sentinel detected (%s)", stopPath)
+					cancel()
+					return
+				}
+				if shouldTriggerStopSentinel(altStopPath, selfPID) {
+					log.Printf("[openface-seed] graceful stop sentinel detected (%s)", altStopPath)
 					cancel()
 					return
 				}
@@ -941,13 +1078,20 @@ func cmdSeedRun(args []string) error {
 	}
 	// Clear any stale graceful-stop sentinel left from an earlier shutdown.
 	_ = os.Remove(seedStopSentinelPath(*home))
-	defer func() { _ = os.Remove(seedStopSentinelPath(*home)) }()
+	_ = os.Remove(seedAltStopSentinelPath(*home))
+	defer func() {
+		_ = os.Remove(seedStopSentinelPath(*home))
+		_ = os.Remove(seedAltStopSentinelPath(*home))
+	}()
 
 	cfg := loadSeedConfig(*home)
-	if err := os.MkdirAll(seedTorrentsDir(*home), 0o755); err != nil {
+	if err := os.MkdirAll(*home, 0o700); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(seedDataDir(*home), 0o755); err != nil {
+	if err := os.MkdirAll(seedTorrentsDir(*home), 0o700); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(seedDataDir(*home), 0o700); err != nil {
 		return err
 	}
 
@@ -1095,21 +1239,11 @@ func cmdSeedRun(args []string) error {
 				continue
 			}
 			if len(it.FileMap) > 0 {
-				var mfiles []crossseed.MatchedFile
-				for rel, localPath := range it.FileMap {
-					sz := int64(1)
-					if localPath == "" {
-						sz = 0
-					}
-					mfiles = append(mfiles, crossseed.MatchedFile{ManifestPath: rel, LocalPath: localPath, SizeBytes: sz})
-				}
-				if linkRoot, err := crossseed.StageMatch(seedDataDir(*home), tName, mfiles); err != nil {
-					log.Printf("[openface-seed] cross-seed symlink prep failed for %s: %v", it.RepoID, err)
+				if _, _, err := stageCrossSeedRegistryEntry(seedDataDir(*home), tName, it, tBytes); err != nil {
+					log.Printf("[openface-seed] cross-seed stage prep failed for %s: %v", it.RepoID, err)
 					continue
-				} else {
-					_ = crossseed.StagePadFilesFromTorrent(linkRoot, tBytes)
 				}
-			} else if err := prepareSeedLinkTree(seedDataDir(*home), tName, it.SourceDir, it.Files); err != nil {
+			} else if err := prepareSeedLinkTree(seedDataDir(*home), tName, it.SourceDir, it.Files, torrentZeroByteFiles(tBytes)); err != nil {
 				log.Printf("[openface-seed] symlink prep failed for %s: %v", it.RepoID, err)
 				continue
 			}
@@ -1237,15 +1371,23 @@ func cmdSeedRun(args []string) error {
 // maybeRegisterPulledArchive handles opt-in background seeding right after `openface pull` finishes.
 // Never silently starts a daemon without consent; never blocks non-TTY scripts/CI.
 func maybeRegisterPulledArchive(ctx context.Context, apiBase string, entry *catalog.Entry, downloadDir string, forceSeed, noSeed bool) {
+	maybeRegisterPulledArchiveInHome(ctx, defaultSeedHome(), apiBase, entry, downloadDir, forceSeed, noSeed, os.Stderr)
+}
+
+func maybeRegisterPulledArchiveInHome(ctx context.Context, home, apiBase string, entry *catalog.Entry, downloadDir string, forceSeed, noSeed bool, warnOut io.Writer) {
 	if noSeed || entry == nil || !entry.HasTorrentBlob {
 		return
+	}
+	if warnOut == nil {
+		warnOut = os.Stderr
 	}
 	ih := strings.ToLower(strings.TrimSpace(entry.Manifest.InfoHashV2))
 	if !isValidHex64(ih) {
 		return
 	}
-
-	home := defaultSeedHome()
+	if strings.TrimSpace(home) == "" {
+		home = defaultSeedHome()
+	}
 	cfg := loadSeedConfig(home)
 
 	shouldSeed := forceSeed || cfg.Enabled
@@ -1285,12 +1427,12 @@ func maybeRegisterPulledArchive(ctx context.Context, apiBase string, entry *cata
 	}
 
 	if err := registerPulledRepoForSeeding(ctx, home, apiBase, entry, downloadDir); err != nil {
-		fmt.Fprintf(os.Stderr, "[openface] background seed handoff skipped: %v\n", err)
+		fmt.Fprintf(warnOut, "[openface] background seed handoff skipped: %v\n", err)
 		return
 	}
 	pid, err := ensureSeedDaemonRunning(home, "", false)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[openface] registered for seeding, but could not start background daemon: %v\n", err)
+		fmt.Fprintf(warnOut, "[openface] registered for seeding, but could not start background daemon: %v\n", err)
 		return
 	}
 	capNote := "uncapped upload"
@@ -1342,7 +1484,10 @@ func registerPulledRepoForSeeding(ctx context.Context, home, apiBase string, ent
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(seedTorrentsDir(home), 0o755); err != nil {
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(seedTorrentsDir(home), 0o700); err != nil {
 		return err
 	}
 
@@ -1372,7 +1517,14 @@ func registerPulledRepoForSeeding(ctx context.Context, home, apiBase string, ent
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(tPath, tBytes, 0o644); err != nil {
+	sanitized, err := p2p.SanitizeTorrentBytes(tBytes)
+	if err != nil {
+		return fmt.Errorf("sanitize canonical torrent: %w", err)
+	}
+	if len(sanitized) == 0 {
+		return errors.New("sanitize canonical torrent: empty output")
+	}
+	if err := os.WriteFile(tPath, sanitized, 0o644); err != nil {
 		return err
 	}
 
@@ -1384,14 +1536,18 @@ func registerPulledRepoForSeeding(ctx context.Context, home, apiBase string, ent
 	}
 
 	filePaths := make([]string, 0, len(entry.Manifest.Files))
+	zeroByteFiles := make(map[string]bool)
 	for _, f := range entry.Manifest.Files {
-		clean := strings.TrimPrefix(filepath.ToSlash(f.Path), "/")
+		clean := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(f.Path)), "/")
 		if clean != "" {
 			filePaths = append(filePaths, clean)
+			if f.SizeBytes == 0 {
+				zeroByteFiles[clean] = true
+			}
 		}
 	}
 
-	if err := prepareSeedLinkTree(seedDataDir(home), tName, sourceDir, filePaths); err != nil {
+	if err := prepareSeedLinkTree(seedDataDir(home), tName, sourceDir, filePaths, zeroByteFiles); err != nil {
 		return err
 	}
 
@@ -1439,7 +1595,10 @@ func registerPartialPulledRepoForSeeding(ctx context.Context, home, apiBase stri
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(seedTorrentsDir(home), 0o755); err != nil {
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(seedTorrentsDir(home), 0o700); err != nil {
 		return err
 	}
 	tPath := filepath.Join(seedTorrentsDir(home), ih+".torrent")
@@ -1466,7 +1625,14 @@ func registerPartialPulledRepoForSeeding(ctx context.Context, home, apiBase stri
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(tPath, tBytes, 0o644); err != nil {
+	sanitized, err := p2p.SanitizeTorrentBytes(tBytes)
+	if err != nil {
+		return fmt.Errorf("sanitize canonical torrent: %w", err)
+	}
+	if len(sanitized) == 0 {
+		return errors.New("sanitize canonical torrent: empty output")
+	}
+	if err := os.WriteFile(tPath, sanitized, 0o644); err != nil {
 		return err
 	}
 	sourceDir := absDir
@@ -1522,13 +1688,51 @@ func registerPartialPulledRepoForSeeding(ctx context.Context, home, apiBase stri
 	return upsertSeedRegistryEntry(home, rec)
 }
 
-func prepareSeedLinkTree(dataDir, torrentName, sourceDir string, manifestFiles []string) error {
+func torrentZeroByteFiles(tBytes []byte) map[string]bool {
+	mi, err := metainfo.Load(bytes.NewReader(tBytes))
+	if err != nil {
+		return nil
+	}
+	info, err := mi.UnmarshalInfo()
+	if err != nil {
+		return nil
+	}
+	var zeros map[string]bool
+	for _, f := range info.UpvertedFiles() {
+		if f.Length != 0 {
+			continue
+		}
+		if len(f.Path) > 0 && f.Path[0] == ".pad" {
+			continue
+		}
+		rel := strings.TrimPrefix(filepath.ToSlash(strings.Join(f.Path, "/")), "/")
+		if rel != "" {
+			if zeros == nil {
+				zeros = make(map[string]bool)
+			}
+			zeros[rel] = true
+		}
+	}
+	return zeros
+}
+
+func prepareSeedLinkTree(dataDir, torrentName, sourceDir string, manifestFiles []string, zeroByteSets ...map[string]bool) error {
 	if torrentName == "" || strings.Contains(torrentName, "..") || strings.ContainsAny(torrentName, `/\`) {
 		return fmt.Errorf("unsafe torrent name %q", torrentName)
 	}
 	linkRoot := filepath.Join(dataDir, torrentName)
 	if err := os.MkdirAll(linkRoot, 0o755); err != nil {
 		return err
+	}
+
+	isZeroByte := func(rel string) bool {
+		norm := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(rel)), "/")
+		for _, s := range zeroByteSets {
+			if s != nil && s[norm] {
+				return true
+			}
+		}
+		return false
 	}
 
 	seenSources := make(map[string]bool)
@@ -1545,10 +1749,21 @@ func prepareSeedLinkTree(dataDir, torrentName, sourceDir string, manifestFiles [
 		if err != nil {
 			realSrc = src
 		}
-		if fi, err := os.Stat(realSrc); err != nil || !fi.Mode().IsRegular() {
-			if err != nil {
-				return err
+		fi, err := os.Stat(realSrc)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) && isZeroByte(rel) {
+				if mkErr := os.MkdirAll(filepath.Dir(dst), 0o755); mkErr != nil {
+					return mkErr
+				}
+				_ = os.Remove(dst)
+				if wErr := os.WriteFile(dst, nil, 0o644); wErr != nil {
+					return fmt.Errorf("materialize empty file %s: %w", dst, wErr)
+				}
+				return nil
 			}
+			return err
+		}
+		if !fi.Mode().IsRegular() {
 			return fmt.Errorf("non-regular source file %q", rel)
 		}
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
@@ -1670,7 +1885,10 @@ func installAutostartService(home string) (string, error) {
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
-  <true/>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
   <key>StandardOutPath</key>
   <string>%s</string>
   <key>StandardErrorPath</key>
@@ -1755,6 +1973,83 @@ func hasUnsafeWindowsLauncherChar(s string) bool {
 		}
 	}
 	return false
+}
+
+var legacyLaunchdKeepAliveRe = regexp.MustCompile(`<key>KeepAlive</key>\s*<true\s*/>`)
+
+const upgradedLaunchdKeepAliveXML = "<key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>"
+
+func launchdPlistPath() (string, error) {
+	userHome, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(userHome, "Library", "LaunchAgents", "co.openface.seed.plist"), nil
+}
+
+// upgradeLegacyLaunchdKeepAlivePlist atomically rewrites legacy macOS LaunchAgent plists
+// containing `<key>KeepAlive</key><true/>` to `<SuccessfulExit><false/>` so clean pauses
+// (`openface seed off --keep-autostart` / `openface seed pause`) are not immediately respawned.
+func upgradeLegacyLaunchdKeepAlivePlist(plistPath string) (bool, error) {
+	raw, err := os.ReadFile(plistPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !legacyLaunchdKeepAliveRe.Match(raw) {
+		return false, nil
+	}
+	updated := legacyLaunchdKeepAliveRe.ReplaceAll(raw, []byte(upgradedLaunchdKeepAliveXML))
+	perm := os.FileMode(0o644)
+	if fi, serr := os.Stat(plistPath); serr == nil && fi.Mode().Perm() != 0 {
+		perm = fi.Mode().Perm()
+	}
+	if err := writeFileAtomic(plistPath, updated, perm); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// stopLaunchdJobKeepPlist unloads the active macOS launchd job without deleting the plist
+// on disk or permanently disabling it, preserving login autostart on next login.
+func stopLaunchdJobKeepPlist(plistPath string) {
+	target := fmt.Sprintf("gui/%d/co.openface.seed", os.Getuid())
+	if err := exec.Command("launchctl", "bootout", target).Run(); err == nil {
+		return
+	}
+	if strings.TrimSpace(plistPath) != "" {
+		_ = exec.Command("launchctl", "unload", plistPath).Run()
+	}
+}
+
+func stopSystemdUserServiceKeepUnit() bool {
+	userHome, err := os.UserHomeDir()
+	if err != nil {
+		return false
+	}
+	unitPath := filepath.Join(userHome, ".config", "systemd", "user", "openface-seed.service")
+	if _, err := os.Stat(unitPath); err != nil {
+		return false
+	}
+	if exec.Command("systemctl", "--user", "is-active", "--quiet", "openface-seed.service").Run() != nil {
+		return false
+	}
+	return exec.Command("systemctl", "--user", "stop", "openface-seed.service").Run() == nil
+}
+
+func waitProcessExit(pid int, wait time.Duration) {
+	if pid <= 0 {
+		return
+	}
+	deadline := time.Now().Add(wait)
+	for time.Now().Before(deadline) {
+		if !isProcessAlive(pid) {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 func removeAutostartService() {

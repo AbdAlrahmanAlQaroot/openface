@@ -5,7 +5,7 @@ package fastfetch
 
 import (
 	"context"
-	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -21,6 +21,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	sha256simd "github.com/minio/sha256-simd"
 )
 
 const (
@@ -66,31 +68,200 @@ type Result struct {
 }
 
 type probeInfo struct {
-	url           string
-	contentLength int64
-	acceptRanges  bool
-	latency       time.Duration
+	url              string
+	resolvedURL      string
+	contentLength    int64
+	hasContentLength bool
+	acceptRanges     bool
+	latency          time.Duration
 }
 
-// isCGNAT reports whether ip falls within RFC 6598 Shared Address Space (100.64.0.0/10).
-func isCGNAT(ip net.IP) bool {
+// probeRank orders mirror probes so mirrors supporting parallel byte-range downloads with a valid
+// positive Content-Length always outrank range-only mirrors omitting Content-Length (which would
+// otherwise disable parallel range downloads if they answered HEAD faster).
+func probeRank(p *probeInfo) int {
+	if p == nil {
+		return -1
+	}
+	if p.acceptRanges && p.hasContentLength && p.contentLength > 0 {
+		return 2
+	}
+	if p.acceptRanges {
+		return 1
+	}
+	return 0
+}
+
+type mirrorTarget struct {
+	origURL string
+
+	mu          sync.RWMutex
+	resolvedURL string
+	resolvedGen uint64
+}
+
+func (m *mirrorTarget) current() (targetURL string, gen uint64, usingCached bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.resolvedURL != "" && m.resolvedURL != m.origURL {
+		return m.resolvedURL, m.resolvedGen, true
+	}
+	return m.origURL, m.resolvedGen, false
+}
+
+func (m *mirrorTarget) invalidate(gen uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.resolvedGen == gen {
+		m.resolvedURL = ""
+		m.resolvedGen++
+	}
+}
+
+func (m *mirrorTarget) updateResolved(finalURL *url.URL) {
+	resolved := safeResolvedRedirectURL(m.origURL, finalURL)
+	if resolved == "" || resolved == m.origURL {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.resolvedURL != resolved {
+		m.resolvedURL = resolved
+		m.resolvedGen++
+	}
+}
+
+func safeResolvedRedirectURL(origURL string, finalURL *url.URL) string {
+	if finalURL == nil || finalURL.Host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(finalURL.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	if orig, err := url.Parse(origURL); err == nil && strings.EqualFold(orig.Scheme, "https") && scheme != "https" {
+		return ""
+	}
+	resolved := strings.TrimSpace(finalURL.String())
+	if resolved == "" || resolved == origURL {
+		return ""
+	}
+	return resolved
+}
+
+// IsBlockedIP reports whether ip falls into a non-public, reserved, tunneling, or metadata IP
+// range that must be refused for outbound fetches and SSRF validation.
+// IPv4-mapped IPv6 addresses (::ffff:a.b.c.d) are normalized via ip.To4() before evaluation.
+// Cloud metadata, link-local, unspecified/this-network (0.0.0.0/8), multicast, reserved/broadcast,
+// NAT64 (64:ff9b::/96, 64:ff9b:1::/48), 6to4 (2002::/16), Teredo (2001::/32), RFC 2765 IPv4-translated
+// (::ffff:0:0:0/96), and discard-only (100::/64) ranges are ALWAYS blocked even when allowExplicitLocal
+// is true; RFC 1918 private, loopback, CGNAT, ULA, and IETF/TEST-NET/benchmarking/documentation ranges
+// are blocked whenever allowExplicitLocal is false.
+func IsBlockedIP(ip net.IP, allowExplicitLocal bool) bool {
 	if ip == nil {
-		return false
+		return true
 	}
 	if ip4 := ip.To4(); ip4 != nil {
-		return ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127
+		// Always blocked IPv4 ranges (even when allowExplicitLocal is true):
+		// - 0.0.0.0/8 (RFC 1122 "this network", e.g. 0.0.0.0, 0.1.2.3)
+		// - 169.254.0.0/16 (RFC 3927 link-local / cloud IMDS metadata)
+		// - 100.100.100.200/32 (Alibaba Cloud metadata endpoint)
+		// - 224.0.0.0/4 (multicast) and 240.0.0.0/4 (reserved / broadcast incl. 255.255.255.255)
+		if ip4[0] == 0 ||
+			(ip4[0] == 169 && ip4[1] == 254) ||
+			(ip4[0] == 100 && ip4[1] == 100 && ip4[2] == 100 && ip4[3] == 200) ||
+			ip4[0] >= 224 {
+			return true
+		}
+		if allowExplicitLocal {
+			return false
+		}
+		// Blocked IPv4 ranges when allowExplicitLocal is false:
+		// - 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 (RFC 1918 private)
+		// - 127.0.0.0/8 (loopback)
+		// - 100.64.0.0/10 (RFC 6598 CGNAT)
+		// - 192.0.0.0/24 (IETF protocol assignments)
+		// - 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24 (TEST-NET-1/2/3)
+		// - 198.18.0.0/15 (RFC 2544 benchmarking)
+		if ip4[0] == 10 ||
+			(ip4[0] == 172 && ip4[1] >= 16 && ip4[1] <= 31) ||
+			(ip4[0] == 192 && ip4[1] == 168) ||
+			ip4[0] == 127 ||
+			(ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127) ||
+			(ip4[0] == 192 && ip4[1] == 0 && (ip4[2] == 0 || ip4[2] == 2)) ||
+			(ip4[0] == 198 && ip4[1] == 51 && ip4[2] == 100) ||
+			(ip4[0] == 203 && ip4[1] == 0 && ip4[2] == 113) ||
+			(ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19)) {
+			return true
+		}
+		return false
+	}
+
+	ip16 := ip.To16()
+	if ip16 == nil {
+		return true
+	}
+	// Always blocked IPv6 ranges (even when allowExplicitLocal is true):
+	// - ::/96 except ::1 (unspecified :: + deprecated IPv4-compatible ::a.b.c.d such as ::169.254.169.254)
+	// - fe80::/10 (link-local)
+	// - fec0::/10 (deprecated site-local)
+	// - fd00:ec2::/32 (AWS EC2 IPv6 IMDS fd00:ec2::254)
+	// - ff00::/8 (multicast)
+	// - 64:ff9b::/96 (RFC 6052 NAT64 well-known prefix)
+	// - 64:ff9b:1::/48 (RFC 8215 NAT64 local-use prefix)
+	// - 2002::/16 (RFC 3056 6to4)
+	// - 2001::/32 (RFC 4380 Teredo)
+	// - ::ffff:0:0:0/96 (RFC 2765 IPv4-translated)
+	// - 100::/64 (RFC 6666 discard-only)
+	zeroPrefix96 := ip16[0] == 0 && ip16[1] == 0 && ip16[2] == 0 && ip16[3] == 0 &&
+		ip16[4] == 0 && ip16[5] == 0 && ip16[6] == 0 && ip16[7] == 0 &&
+		ip16[8] == 0 && ip16[9] == 0 && ip16[10] == 0 && ip16[11] == 0
+	if (zeroPrefix96 && !ip16.IsLoopback()) ||
+		(ip16[0] == 0xfe && (ip16[1]&0xc0) == 0x80) ||
+		(ip16[0] == 0xfe && (ip16[1]&0xc0) == 0xc0) ||
+		(ip16[0] == 0xfd && ip16[1] == 0x00 && ip16[2] == 0x0e && ip16[3] == 0xc2) ||
+		ip16[0] == 0xff ||
+		(ip16[0] == 0x00 && ip16[1] == 0x64 && ip16[2] == 0xff && ip16[3] == 0x9b &&
+			ip16[4] == 0 && ip16[5] == 0 && ip16[6] == 0 && ip16[7] == 0 &&
+			ip16[8] == 0 && ip16[9] == 0 && ip16[10] == 0 && ip16[11] == 0) ||
+		(ip16[0] == 0x00 && ip16[1] == 0x64 && ip16[2] == 0xff && ip16[3] == 0x9b &&
+			ip16[4] == 0x00 && ip16[5] == 0x01) ||
+		(ip16[0] == 0x20 && ip16[1] == 0x02) ||
+		(ip16[0] == 0x20 && ip16[1] == 0x01 && ip16[2] == 0x00 && ip16[3] == 0x00) ||
+		(ip16[0] == 0 && ip16[1] == 0 && ip16[2] == 0 && ip16[3] == 0 &&
+			ip16[4] == 0 && ip16[5] == 0 && ip16[6] == 0 && ip16[7] == 0 &&
+			ip16[8] == 0xff && ip16[9] == 0xff && ip16[10] == 0 && ip16[11] == 0) ||
+		(ip16[0] == 0x01 && ip16[1] == 0 && ip16[2] == 0 && ip16[3] == 0 &&
+			ip16[4] == 0 && ip16[5] == 0 && ip16[6] == 0 && ip16[7] == 0) {
+		return true
+	}
+	if allowExplicitLocal {
+		return false
+	}
+	// Fail-closed IPv6 global-unicast enforcement when allowExplicitLocal is false:
+	// - Anything outside 2000::/3 (covers ::1, fc00::/7 ULA, and all unassigned/reserved prefixes)
+	// - Special non-global ranges inside 2000::/3:
+	//   - 2001:2::/48 (RFC 5180 benchmarking)
+	//   - 2001:10::/28 & 2001:20::/28 (ORCHID / ORCHIDv2)
+	//   - 2001:db8::/32 & 3fff::/20 (RFC 3849 / RFC 9637 documentation)
+	if (ip16[0]&0xe0) != 0x20 ||
+		(ip16[0] == 0x20 && ip16[1] == 0x01 && ip16[2] == 0x00 && ip16[3] == 0x02 && ip16[4] == 0 && ip16[5] == 0) ||
+		(ip16[0] == 0x20 && ip16[1] == 0x01 && ip16[2] == 0x00 && ((ip16[3]&0xf0) == 0x10 || (ip16[3]&0xf0) == 0x20)) ||
+		(ip16[0] == 0x20 && ip16[1] == 0x01 && ip16[2] == 0x0d && ip16[3] == 0xb8) ||
+		(ip16[0] == 0x3f && ip16[1] == 0xff && (ip16[2]&0xf0) == 0x00) {
+		return true
 	}
 	return false
 }
 
-// isLocalOrPrivateHost reports whether host is localhost, loopback, private, CGNAT, link-local, or unspecified.
+// isLocalOrPrivateHost reports whether host is localhost or any blocked non-public/reserved IP literal.
 func isLocalOrPrivateHost(host string) bool {
-	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
+	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(strings.Trim(host, "[]"))), ".")
 	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") {
 		return true
 	}
 	if ip := net.ParseIP(h); ip != nil {
-		return ip.IsLoopback() || ip.IsPrivate() || isCGNAT(ip) || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+		return IsBlockedIP(ip, false)
 	}
 	return false
 }
@@ -122,19 +293,8 @@ func isConfiguredEnvProxyHost(host string) bool {
 }
 
 // isBlockedResolvedIP reports whether a post-DNS resolved IP address must be refused by the socket guard.
-// Link-local/metadata and unspecified addresses are always blocked; private/loopback/CGNAT/multicast addresses
-// are blocked whenever allowExplicitLocal is false (defeating DNS-rebinding SSRF from public hostnames).
 func isBlockedResolvedIP(ip net.IP, allowExplicitLocal bool) bool {
-	if ip == nil {
-		return true
-	}
-	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
-		return true
-	}
-	if !allowExplicitLocal && (ip.IsLoopback() || ip.IsPrivate() || isCGNAT(ip)) {
-		return true
-	}
-	return false
+	return IsBlockedIP(ip, allowExplicitLocal)
 }
 
 // SafeDialContext returns a net.Dialer DialContext enforcing post-DNS IP filtering via Control
@@ -177,20 +337,37 @@ func SafeDialContext(allowExplicitLocal bool, allowedLocalHosts ...string) func(
 	}
 }
 
-// NewSafeTransport constructs an *http.Transport with HTTP_PROXY/HTTPS_PROXY support, HTTP/2
-// enabled, and post-DNS IP filtering via net.Dialer.Control.
+// NewSafeTransport constructs an *http.Transport tuned for high-throughput HTTP/1.1
+// multi-socket parallelism (avoiding HTTP/2 single-connection head-of-line blocking),
+// with HTTP_PROXY/HTTPS_PROXY support and post-DNS IP filtering via net.Dialer.Control.
 func NewSafeTransport(allowExplicitLocal bool, concurrency int, allowedLocalHosts ...string) *http.Transport {
 	if concurrency <= 0 {
 		concurrency = DefaultConcurrency
 	}
+	maxConns := concurrency * 2
+	if maxConns < 16 {
+		maxConns = 16
+	}
 	return &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           SafeDialContext(allowExplicitLocal, allowedLocalHosts...),
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          concurrency * 2,
-		MaxIdleConnsPerHost:   concurrency * 2,
+		ForceAttemptHTTP2:     false,
+		TLSNextProto:          make(map[string]func(string, *tls.Conn) http.RoundTripper),
+		MaxIdleConns:          maxConns,
+		MaxIdleConnsPerHost:   maxConns,
+		MaxConnsPerHost:       maxConns,
 		IdleConnTimeout:       60 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
+	}
+}
+
+// NewSafeClient constructs a reusable *http.Client backed by NewSafeTransport and
+// SafeCheckRedirect so callers pulling multiple files can share one connection pool.
+func NewSafeClient(allowExplicitLocal bool, concurrency int, allowedLocalHosts ...string) *http.Client {
+	return &http.Client{
+		Transport:     NewSafeTransport(allowExplicitLocal, concurrency, allowedLocalHosts...),
+		Timeout:       0,
+		CheckRedirect: SafeCheckRedirect,
 	}
 }
 
@@ -209,15 +386,17 @@ func SafeCheckRedirect(req *http.Request, via []*http.Request) error {
 		return fmt.Errorf("fastfetch: blocked HTTPS-to-HTTP redirect downgrade to %s", req.URL.Host)
 	}
 	host := strings.ToLower(req.URL.Hostname())
-	if ip := net.ParseIP(host); ip != nil && (ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()) {
-		return fmt.Errorf("fastfetch: blocked redirect to link-local/metadata IP %s", ip)
+	if ip := net.ParseIP(host); ip != nil && IsBlockedIP(ip, true) {
+		return fmt.Errorf("fastfetch: blocked redirect to reserved/metadata IP %s", ip)
 	}
 	initialLocal := len(via) > 0 && isLocalOrPrivateHost(via[0].URL.Hostname())
 	if !initialLocal && isLocalOrPrivateHost(host) {
 		return fmt.Errorf("fastfetch: blocked redirect to local/private host %q", host)
 	}
-	// Never carry HF_TOKEN across redirects to non-HuggingFace hosts or cleartext HTTP.
-	if scheme != "https" || (host != "huggingface.co" && !strings.HasSuffix(host, ".huggingface.co")) {
+	// Never carry HF_TOKEN across redirects to non-HuggingFace hosts, cleartext HTTP,
+	// or when the original request did not originate from HTTPS huggingface.co.
+	origHF := len(via) > 0 && via[0] != nil && via[0].URL != nil && isHTTPSHuggingFaceURL(via[0].URL.String())
+	if !origHF || scheme != "https" || (host != "huggingface.co" && !strings.HasSuffix(host, ".huggingface.co")) {
 		req.Header.Del("Authorization")
 	}
 	return nil
@@ -228,6 +407,10 @@ func SafeCheckRedirect(req *http.Request, via []*http.Request) error {
 func Download(ctx context.Context, opts Options) (*Result, error) {
 	if len(opts.URLs) == 0 {
 		return nil, errors.New("fastfetch: at least one URL is required")
+	}
+	enforceSize := opts.HasExpectedSize || opts.ExpectedSize > 0
+	if enforceSize && opts.ExpectedSize < 0 {
+		return nil, fmt.Errorf("fastfetch: invalid negative expected size %d", opts.ExpectedSize)
 	}
 	if opts.Concurrency <= 0 {
 		opts.Concurrency = DefaultConcurrency
@@ -250,10 +433,9 @@ func Download(ctx context.Context, opts Options) (*Result, error) {
 				break
 			}
 		}
-		client = &http.Client{
-			Transport:     NewSafeTransport(allowLocal, opts.Concurrency),
-			Timeout:       0,
-			CheckRedirect: SafeCheckRedirect,
+		client = NewSafeClient(allowLocal, opts.Concurrency)
+		if tr, ok := client.Transport.(*http.Transport); ok {
+			defer tr.CloseIdleConnections()
 		}
 	} else if client.CheckRedirect == nil {
 		cp := *client
@@ -267,21 +449,32 @@ func Download(ctx context.Context, opts Options) (*Result, error) {
 
 	start := time.Now()
 	probes := probeMirrors(ctx, client, opts.URLs, opts.AuthToken)
-	healthyURLs := make([]string, 0, len(opts.URLs))
+	mirrors := make([]*mirrorTarget, 0, len(opts.URLs))
+	rangeMirrors := make([]*mirrorTarget, 0, len(opts.URLs))
 	var best *probeInfo
 	for i := range probes {
 		p := &probes[i]
-		if opts.ExpectedSize > 0 && p.contentLength > 0 && p.contentLength != opts.ExpectedSize {
+		if enforceSize && p.hasContentLength && p.contentLength != opts.ExpectedSize {
 			continue
 		}
-		healthyURLs = append(healthyURLs, p.url)
-		if best == nil || (p.acceptRanges && !best.acceptRanges) || (p.acceptRanges == best.acceptRanges && p.latency < best.latency) {
+		mt := &mirrorTarget{
+			origURL:     p.url,
+			resolvedURL: p.resolvedURL,
+		}
+		mirrors = append(mirrors, mt)
+		if p.acceptRanges {
+			rangeMirrors = append(rangeMirrors, mt)
+		}
+		pRank := probeRank(p)
+		if best == nil || pRank > probeRank(best) || (pRank == probeRank(best) && p.latency < best.latency) {
 			best = p
 		}
 	}
-	if len(healthyURLs) == 0 {
+	if len(mirrors) == 0 {
 		// Probe failed (e.g. HEAD blocked); fall back to trying original URLs directly via GET.
-		healthyURLs = opts.URLs
+		for _, u := range opts.URLs {
+			mirrors = append(mirrors, &mirrorTarget{origURL: u})
+		}
 	}
 
 	tmpFile, err := os.CreateTemp(filepath.Dir(opts.DestPath), "."+filepath.Base(opts.DestPath)+"-*.part")
@@ -296,23 +489,22 @@ func Download(ctx context.Context, opts Options) (*Result, error) {
 	var bytesWritten int64
 	var chunksCount int
 	var shaHex string
-	mirrorUsed := healthyURLs[0]
+	mirrorUsed := mirrors[0].origURL
 
-	if best != nil && best.acceptRanges && best.contentLength >= opts.RangeThreshold && opts.Concurrency > 1 {
+	useParallel := best != nil && best.acceptRanges && best.hasContentLength && len(rangeMirrors) > 0 &&
+		best.contentLength >= opts.RangeThreshold && opts.Concurrency > 1 &&
+		!(enforceSize && opts.ExpectedSize == 0)
+	if useParallel {
 		mirrorUsed = best.url
 		var err error
-		chunksCount, err = downloadParallelRanges(ctx, client, healthyURLs, tmpPath, best.contentLength, opts)
+		chunksCount, shaHex, err = downloadParallelRanges(ctx, client, rangeMirrors, tmpPath, best.contentLength, opts)
 		if err != nil {
 			return nil, err
 		}
 		bytesWritten = best.contentLength
-		shaHex, err = hashFileSHA256(tmpPath)
-		if err != nil {
-			return nil, err
-		}
 	} else {
 		var err error
-		bytesWritten, shaHex, mirrorUsed, err = downloadSingleStream(ctx, client, healthyURLs, tmpPath, opts)
+		bytesWritten, shaHex, mirrorUsed, err = downloadSingleStream(ctx, client, mirrors, tmpPath, opts)
 		if err != nil {
 			return nil, err
 		}
@@ -350,15 +542,20 @@ type byteRange struct {
 	end   int64 // inclusive
 }
 
-func downloadParallelRanges(ctx context.Context, client *http.Client, urls []string, tmpPath string, totalSize int64, opts Options) (int, error) {
+func downloadParallelRanges(ctx context.Context, client *http.Client, mirrors []*mirrorTarget, tmpPath string, totalSize int64, opts Options) (int, string, error) {
 	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
-	defer f.Close()
+	closed := false
+	defer func() {
+		if !closed {
+			_ = f.Close()
+		}
+	}()
 
 	if err := f.Truncate(totalSize); err != nil {
-		return 0, err
+		return 0, "", err
 	}
 
 	var ranges []byteRange
@@ -386,9 +583,70 @@ func downloadParallelRanges(ctx context.Context, client *http.Client, urls []str
 
 	var doneBytes atomic.Int64
 	start := time.Now()
-	var firstErr error
-	var errOnce sync.Once
 	var wg sync.WaitGroup
+
+	// Overlap contiguous in-order SHA-256 verification (1 MiB buffer + sha256-simd)
+	// with network I/O while each chunk's written bytes are still hot in the OS page cache.
+	// firstErr is strictly guarded by hashMu and only read after hashWg.Wait().
+	completed := make([]bool, len(ranges))
+	var hashMu sync.Mutex
+	hashCond := sync.NewCond(&hashMu)
+	hashAborted := false
+	var firstErr error
+	var shaHex string
+
+	abortAll := func(err error) {
+		if err == nil {
+			return
+		}
+		hashMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		hashAborted = true
+		hashCond.Broadcast()
+		hashMu.Unlock()
+		cancel()
+	}
+
+	var hashWg sync.WaitGroup
+	hashWg.Add(1)
+	go func() {
+		defer hashWg.Done()
+		h := sha256simd.New()
+		hBuf := make([]byte, 1<<20) // 1 MiB sequential read buffer
+		for idx := 0; idx < len(ranges); idx++ {
+			hashMu.Lock()
+			for !completed[idx] && !hashAborted {
+				hashCond.Wait()
+			}
+			aborted := hashAborted
+			hashMu.Unlock()
+			if aborted {
+				return
+			}
+			br := ranges[idx]
+			rem := br.end - br.start + 1
+			off := br.start
+			for rem > 0 {
+				toRead := int64(len(hBuf))
+				if rem < toRead {
+					toRead = rem
+				}
+				n, rerr := f.ReadAt(hBuf[:toRead], off)
+				if n > 0 {
+					_, _ = h.Write(hBuf[:n])
+					off += int64(n)
+					rem -= int64(n)
+				}
+				if rerr != nil && !(rerr == io.EOF && rem == 0) {
+					abortAll(fmt.Errorf("fastfetch: verify chunk %d: %w", idx, rerr))
+					return
+				}
+			}
+		}
+		shaHex = hex.EncodeToString(h.Sum(nil))
+	}()
 
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
@@ -397,31 +655,51 @@ func downloadParallelRanges(ctx context.Context, client *http.Client, urls []str
 			defer wg.Done()
 			buf := make([]byte, 128*1024)
 			for br := range workCh {
-				if ctx.Err() != nil {
+				if err := ctx.Err(); err != nil {
+					abortAll(err)
 					return
 				}
-				if err := fetchChunkWithRetries(ctx, client, urls, workerID, f, br, buf, opts.AuthToken, opts.MaxRetries, &doneBytes, totalSize, start, opts.OnProgress); err != nil {
-					errOnce.Do(func() {
-						firstErr = err
-						cancel()
-					})
+				if err := fetchChunkWithRetries(ctx, client, mirrors, workerID, f, br, buf, opts.AuthToken, opts.MaxRetries, &doneBytes, totalSize, start, opts.OnProgress); err != nil {
+					abortAll(err)
 					return
 				}
+				hashMu.Lock()
+				completed[br.index] = true
+				hashCond.Signal()
+				hashMu.Unlock()
 			}
 		}()
 	}
 
 	wg.Wait()
-	if firstErr != nil {
-		return 0, firstErr
+	if cerr := ctx.Err(); cerr != nil {
+		abortAll(cerr)
 	}
-	return len(ranges), nil
+	hashMu.Lock()
+	if firstErr != nil {
+		hashAborted = true
+		hashCond.Broadcast()
+	}
+	hashMu.Unlock()
+	hashWg.Wait()
+
+	hashMu.Lock()
+	errOut := firstErr
+	hashMu.Unlock()
+	if errOut != nil {
+		return 0, "", errOut
+	}
+	closed = true
+	if err := f.Close(); err != nil {
+		return 0, "", fmt.Errorf("fastfetch: close temp file: %w", err)
+	}
+	return len(ranges), shaHex, nil
 }
 
 func fetchChunkWithRetries(
 	ctx context.Context,
 	client *http.Client,
-	urls []string,
+	mirrors []*mirrorTarget,
 	workerID int,
 	f *os.File,
 	br byteRange,
@@ -441,19 +719,46 @@ func fetchChunkWithRetries(
 			return ctx.Err()
 		}
 		// Rotate across mirrors per worker + retry attempt for automatic multi-mirror failover.
-		u := urls[(workerID+attempt)%len(urls)]
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", br.start, br.end))
-		req.Header.Set("User-Agent", "openface-fastfetch/1.0 (+https://openface.co)")
-		attachAuthIfHF(req, authToken)
+		mirror := mirrors[(workerID+attempt)%len(mirrors)]
+		targetURL, resolvedGen, usingCached := mirror.current()
 
-		resp, err := client.Do(req)
-		if err != nil {
-			lastErr = err
+		var resp *http.Response
+		var reqErr error
+		for fallbackPass := 0; fallbackPass < 2; fallbackPass++ {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+			if err != nil {
+				reqErr = err
+				break
+			}
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", br.start, br.end))
+			req.Header.Set("User-Agent", "openface-fastfetch/1.0 (+https://openface.co)")
+			attachAuthIfHFForOrigin(req, mirror.origURL, authToken)
+
+			resp, reqErr = client.Do(req)
+			if reqErr != nil {
+				if usingCached && ctx.Err() == nil {
+					mirror.invalidate(resolvedGen)
+					targetURL = mirror.origURL
+					usingCached = false
+					reqErr = nil
+					continue
+				}
+				break
+			}
+			// If a cached presigned CDN URL expires or errors (400/401/403/404/405/410/5xx),
+			// invalidate it and immediately fall back to the original WebSeed URL to re-resolve.
+			if usingCached && shouldInvalidateCachedRedirect(resp.StatusCode) {
+				resp.Body.Close()
+				resp = nil
+				mirror.invalidate(resolvedGen)
+				targetURL = mirror.origURL
+				usingCached = false
+				continue
+			}
+			break
+		}
+		if reqErr != nil {
+			lastErr = reqErr
 			backoffSleep(ctx, attempt)
 			continue
 		}
@@ -461,15 +766,27 @@ func fetchChunkWithRetries(
 			code := resp.StatusCode
 			resp.Body.Close()
 			if code == http.StatusUnauthorized || code == http.StatusForbidden {
-				lastErr = fmt.Errorf("HTTP %d access denied for range %d-%d from %s (check HF_TOKEN or repository permissions)", code, br.start, br.end, u)
-				if attempt+1 >= len(urls) {
+				lastErr = fmt.Errorf("HTTP %d access denied for range %d-%d from %s (check HF_TOKEN or repository permissions)", code, br.start, br.end, mirror.origURL)
+				if attempt+1 >= len(mirrors) {
 					return lastErr
 				}
 				continue
 			}
-			lastErr = fmt.Errorf("HTTP %d for range %d-%d from %s", code, br.start, br.end, u)
+			lastErr = fmt.Errorf("HTTP %d for range %d-%d from %s", code, br.start, br.end, targetURL)
 			backoffSleep(ctx, attempt)
 			continue
+		}
+		if resp.StatusCode == http.StatusPartialContent {
+			cr := resp.Header.Get("Content-Range")
+			if !validateContentRange(cr, br.start, br.end, totalSize) {
+				resp.Body.Close()
+				lastErr = fmt.Errorf("invalid Content-Range %q for range %d-%d/%d from %s", cr, br.start, br.end, totalSize, targetURL)
+				backoffSleep(ctx, attempt)
+				continue
+			}
+		}
+		if !usingCached && resp.Request != nil && resp.Request.URL != nil {
+			mirror.updateResolved(resp.Request.URL)
 		}
 
 		var written int64
@@ -527,19 +844,46 @@ func fetchChunkWithRetries(
 	return fmt.Errorf("chunk %d (%d-%d) failed after %d attempts: %w", br.index, br.start, br.end, maxRetries, lastErr)
 }
 
-func downloadSingleStream(ctx context.Context, client *http.Client, urls []string, tmpPath string, opts Options) (int64, string, string, error) {
+func downloadSingleStream(ctx context.Context, client *http.Client, mirrors []*mirrorTarget, tmpPath string, opts Options) (int64, string, string, error) {
 	var lastErr error
-	for _, u := range urls {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-		if err != nil {
-			lastErr = err
-			continue
+	copyBuf := make([]byte, 512*1024)
+	for _, mirror := range mirrors {
+		u := mirror.origURL
+		targetURL, resolvedGen, usingCached := mirror.current()
+
+		var resp *http.Response
+		var reqErr error
+		for fallbackPass := 0; fallbackPass < 2; fallbackPass++ {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+			if err != nil {
+				reqErr = err
+				break
+			}
+			req.Header.Set("User-Agent", "openface-fastfetch/1.0 (+https://openface.co)")
+			attachAuthIfHFForOrigin(req, mirror.origURL, opts.AuthToken)
+			resp, reqErr = client.Do(req)
+			if reqErr != nil {
+				if usingCached && ctx.Err() == nil {
+					mirror.invalidate(resolvedGen)
+					targetURL = mirror.origURL
+					usingCached = false
+					reqErr = nil
+					continue
+				}
+				break
+			}
+			if usingCached && shouldInvalidateCachedRedirect(resp.StatusCode) {
+				resp.Body.Close()
+				resp = nil
+				mirror.invalidate(resolvedGen)
+				targetURL = mirror.origURL
+				usingCached = false
+				continue
+			}
+			break
 		}
-		req.Header.Set("User-Agent", "openface-fastfetch/1.0 (+https://openface.co)")
-		attachAuthIfHF(req, opts.AuthToken)
-		resp, err := client.Do(req)
-		if err != nil {
-			lastErr = err
+		if reqErr != nil {
+			lastErr = reqErr
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
@@ -576,7 +920,7 @@ func downloadSingleStream(ctx context.Context, client *http.Client, urls []strin
 			resp.Body.Close()
 			return 0, "", "", err
 		}
-		h := sha256.New()
+		h := sha256simd.New()
 		dst := io.MultiWriter(f, h)
 		if opts.OnProgress != nil {
 			totalHint := opts.ExpectedSize
@@ -606,7 +950,7 @@ func downloadSingleStream(ctx context.Context, client *http.Client, urls []strin
 				})
 			}))
 		}
-		n, copyErr := io.Copy(dst, io.LimitReader(resp.Body, maxBytes+1))
+		n, copyErr := io.CopyBuffer(dst, io.LimitReader(resp.Body, maxBytes+1), copyBuf)
 		closeErr := f.Close()
 		resp.Body.Close()
 		if copyErr != nil || closeErr != nil {
@@ -652,7 +996,7 @@ func probeMirrors(ctx context.Context, client *http.Client, urls []string, authT
 				return
 			}
 			req.Header.Set("User-Agent", "openface-fastfetch/1.0 (+https://openface.co)")
-			attachAuthIfHF(req, authToken)
+			attachAuthIfHFForOrigin(req, u, authToken)
 			resp, err := client.Do(req)
 			if err != nil {
 				return
@@ -661,17 +1005,29 @@ func probeMirrors(ctx context.Context, client *http.Client, urls []string, authT
 			if resp.StatusCode != http.StatusOK {
 				return
 			}
-			cl, _ := strconv.ParseInt(resp.Header.Get("Content-Length"), 10, 64)
-			if cl < 0 || cl > maxSaneFileBytes {
-				return
+			var cl int64
+			hasCL := false
+			if clStr := strings.TrimSpace(resp.Header.Get("Content-Length")); clStr != "" {
+				parsedCL, perr := strconv.ParseInt(clStr, 10, 64)
+				if perr != nil || parsedCL < 0 || parsedCL > maxSaneFileBytes {
+					return
+				}
+				cl = parsedCL
+				hasCL = true
 			}
 			ar := strings.EqualFold(resp.Header.Get("Accept-Ranges"), "bytes")
+			var resolvedURL string
+			if resp.Request != nil && resp.Request.URL != nil {
+				resolvedURL = safeResolvedRedirectURL(u, resp.Request.URL)
+			}
 			mu.Lock()
 			out = append(out, probeInfo{
-				url:           u,
-				contentLength: cl,
-				acceptRanges:  ar,
-				latency:       time.Since(t0),
+				url:              u,
+				resolvedURL:      resolvedURL,
+				contentLength:    cl,
+				hasContentLength: hasCL,
+				acceptRanges:     ar,
+				latency:          time.Since(t0),
 			})
 			mu.Unlock()
 		}()
@@ -686,15 +1042,22 @@ func hashFileSHA256(path string) (string, error) {
 		return "", err
 	}
 	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	h := sha256simd.New()
+	buf := make([]byte, 1<<20) // 1 MiB sequential read buffer
+	if _, err := io.CopyBuffer(h, f, buf); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func backoffSleep(ctx context.Context, attempt int) {
-	d := time.Duration(100*(1<<attempt)) * time.Millisecond
+	if attempt < 0 {
+		attempt = 0
+	}
+	if attempt > 6 {
+		attempt = 6
+	}
+	d := time.Duration(100*(1<<uint(attempt))) * time.Millisecond
 	if d > 2*time.Second {
 		d = 2 * time.Second
 	}
@@ -702,6 +1065,55 @@ func backoffSleep(ctx context.Context, attempt int) {
 	case <-ctx.Done():
 	case <-time.After(d):
 	}
+}
+
+func shouldInvalidateCachedRedirect(statusCode int) bool {
+	return statusCode == http.StatusBadRequest ||
+		statusCode == http.StatusUnauthorized ||
+		statusCode == http.StatusForbidden ||
+		statusCode == http.StatusNotFound ||
+		statusCode == http.StatusMethodNotAllowed ||
+		statusCode == http.StatusGone ||
+		(statusCode >= 500 && statusCode <= 599)
+}
+
+func validateContentRange(hdr string, wantStart, wantEnd, totalSize int64) bool {
+	s := strings.TrimSpace(hdr)
+	if len(s) < 6 || !strings.EqualFold(s[:6], "bytes ") {
+		return false
+	}
+	rest := strings.TrimSpace(s[6:])
+	slash := strings.IndexByte(rest, '/')
+	if slash <= 0 || slash >= len(rest)-1 {
+		return false
+	}
+	rangePart := strings.TrimSpace(rest[:slash])
+	totalPart := strings.TrimSpace(rest[slash+1:])
+	dash := strings.IndexByte(rangePart, '-')
+	if dash <= 0 || dash >= len(rangePart)-1 {
+		return false
+	}
+	gotStart, err1 := strconv.ParseInt(rangePart[:dash], 10, 64)
+	gotEnd, err2 := strconv.ParseInt(rangePart[dash+1:], 10, 64)
+	if err1 != nil || err2 != nil || gotStart != wantStart || gotEnd != wantEnd {
+		return false
+	}
+	if totalPart != "*" {
+		gotTotal, err3 := strconv.ParseInt(totalPart, 10, 64)
+		if err3 != nil || (totalSize > 0 && gotTotal != totalSize) {
+			return false
+		}
+	}
+	return true
+}
+
+func isHTTPSHuggingFaceURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
+		return false
+	}
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	return host == "huggingface.co" || strings.HasSuffix(host, ".huggingface.co")
 }
 
 type progressWriterFunc func(int)
@@ -716,14 +1128,21 @@ func (fn progressWriterFunc) Write(p []byte) (int, error) {
 // attachAuthIfHF only attaches a Hugging Face Bearer token to HTTPS huggingface.co hosts so credentials
 // are never leaked over cleartext HTTP or to third-party WebSeeds / presigned object-storage mirrors.
 func attachAuthIfHF(req *http.Request, token string) {
+	if req == nil || req.URL == nil {
+		return
+	}
+	attachAuthIfHFForOrigin(req, req.URL.String(), token)
+}
+
+// attachAuthIfHFForOrigin only attaches HF_TOKEN when BOTH the original mirror URL and the
+// target request URL are HTTPS huggingface.co / *.huggingface.co (preventing a third-party
+// mirror from redirecting to huggingface.co and harvesting or abusing HF_TOKEN).
+func attachAuthIfHFForOrigin(req *http.Request, origURL, token string) {
 	if token == "" || req == nil || req.URL == nil {
 		return
 	}
-	if !strings.EqualFold(req.URL.Scheme, "https") {
+	if !isHTTPSHuggingFaceURL(origURL) || !isHTTPSHuggingFaceURL(req.URL.String()) {
 		return
 	}
-	host := strings.ToLower(req.URL.Hostname())
-	if host == "huggingface.co" || strings.HasSuffix(host, ".huggingface.co") {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
+	req.Header.Set("Authorization", "Bearer "+token)
 }

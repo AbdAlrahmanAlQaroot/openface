@@ -24,6 +24,7 @@ import (
 	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/fastfetch"
 	"github.com/openface-ai/openface/pkg/manifest"
+	"github.com/openface-ai/openface/pkg/p2p"
 	"github.com/openface-ai/openface/pkg/torrentpack"
 )
 
@@ -654,14 +655,21 @@ func (s *Server) lookupTorrentBytes(ctx context.Context, infoHashV2 string) []by
 	}
 	if s.LocalStore != nil {
 		if b, err := s.LocalStore.ReadTorrentBytes(ih); err == nil && len(b) > 0 {
-			return b
+			if sanitized, serr := p2p.SanitizeTorrentBytes(b); serr == nil && len(sanitized) > 0 {
+				return sanitized
+			}
 		}
 	}
 	tCache := filepath.Join(s.CacheDir, "_torrents", ih+".torrent")
 	if fi, err := os.Lstat(tCache); err == nil && fi.Mode().IsRegular() {
 		if b, err := os.ReadFile(tCache); err == nil && len(b) > 0 {
 			if _, gotV2, verr := torrentpack.VerifyTorrentInfoHashes(b); verr == nil && strings.EqualFold(gotV2, ih) {
-				return b
+				if sanitized, serr := p2p.SanitizeTorrentBytes(b); serr == nil && len(sanitized) > 0 {
+					if p2p.ValidateTorrentOuterDict(b) != nil {
+						writeFileAtomicMode(tCache, sanitized, 0o600)
+					}
+					return sanitized
+				}
 			}
 			_ = os.Remove(tCache)
 		}
@@ -690,9 +698,13 @@ func (s *Server) lookupTorrentBytes(ctx context.Context, infoHashV2 string) []by
 	if _, gotV2, err := torrentpack.VerifyTorrentInfoHashes(raw); err != nil || !strings.EqualFold(gotV2, ih) {
 		return nil
 	}
+	sanitized, err := p2p.SanitizeTorrentBytes(raw)
+	if err != nil || len(sanitized) == 0 {
+		return nil
+	}
 	_ = os.MkdirAll(filepath.Dir(tCache), 0o700)
-	writeFileAtomicMode(tCache, raw, 0o600)
-	return raw
+	writeFileAtomicMode(tCache, sanitized, 0o600)
+	return sanitized
 }
 
 func (s *Server) lookupEntry(ctx context.Context, repoType, repoID string) (*catalog.Entry, bool) {

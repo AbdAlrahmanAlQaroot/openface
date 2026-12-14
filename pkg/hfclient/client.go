@@ -32,54 +32,119 @@ func formatAuthDeniedError(statusCode int, target, detail string) error {
 	return fmt.Errorf("%w (%s)", ErrAuthDenied, msg)
 }
 
-const DefaultHFBaseURL = "https://huggingface.co"
+const (
+	DefaultHFBaseURL          = "https://huggingface.co"
+	maxAggregateRangeRequests = 24
+)
 
 // Client talks to the Hugging Face Hub REST API and CDN streams.
 type Client struct {
 	BaseURL    string
 	Token      string
 	HTTPClient *http.Client
+
+	defaultHTTPOnce   sync.Once
+	defaultHTTPClient *http.Client
+}
+
+func isLoopbackBaseURL(raw string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return "", false
+	}
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return host, true
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return host, true
+	}
+	return "", false
+}
+
+func hfCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return fmt.Errorf("hfclient: stopped after 10 redirects")
+	}
+	scheme := strings.ToLower(req.URL.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("hfclient: blocked redirect to unsupported scheme %q", req.URL.Scheme)
+	}
+	if len(via) > 0 && strings.EqualFold(via[0].URL.Scheme, "https") && scheme != "https" {
+		return fmt.Errorf("hfclient: blocked HTTPS-to-HTTP redirect downgrade to %s", req.URL.Host)
+	}
+	origLocal := len(via) > 0 && isLocalOrPrivateHost(via[0].URL.Hostname())
+	if !origLocal && isLocalOrPrivateHost(req.URL.Hostname()) {
+		return fmt.Errorf("hfclient: blocked redirect to local/private host %q", req.URL.Hostname())
+	}
+	// Strip Authorization on cross-host redirects or cleartext HTTP.
+	if len(via) > 0 && (!strings.EqualFold(req.URL.Host, via[0].URL.Host) || scheme != "https") {
+		req.Header.Del("Authorization")
+	}
+	return nil
+}
+
+func newSafeHTTPClient(baseURL string) *http.Client {
+	var tr *http.Transport
+	if loopbackHost, ok := isLoopbackBaseURL(baseURL); ok {
+		// Allow explicit loopback hosts for local test servers while keeping RFC1918,
+		// CGNAT, and cloud metadata IPs strictly blocked by SafeDialContext.
+		tr = fastfetch.NewSafeTransport(false, maxAggregateRangeRequests, loopbackHost, "127.0.0.1", "::1", "localhost")
+	} else {
+		tr = fastfetch.NewSafeTransport(false, maxAggregateRangeRequests)
+	}
+	tr.TLSHandshakeTimeout = 15 * time.Second
+	return &http.Client{
+		Transport:     tr,
+		Timeout:       0, // Streaming multi-GB model files must not hit a short global client timeout.
+		CheckRedirect: hfCheckRedirect,
+	}
 }
 
 // NewClient creates a Hugging Face API client. token is optional (for public repos leave empty).
 func NewClient(token string) *Client {
-	return &Client{
-		BaseURL: DefaultHFBaseURL,
-		Token:   token,
-		HTTPClient: &http.Client{
-			Transport: &http.Transport{
-				Proxy:                 http.ProxyFromEnvironment,
-				DialContext:           fastfetch.SafeDialContext(false),
-				TLSHandshakeTimeout:   15 * time.Second,
-				ResponseHeaderTimeout: 30 * time.Second,
-				MaxIdleConns:          64,
-				MaxIdleConnsPerHost:   48,
-				IdleConnTimeout:       60 * time.Second,
-			},
-			Timeout: 0, // Streaming multi-GB model files must not hit a short global client timeout.
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if len(via) >= 10 {
-					return fmt.Errorf("hfclient: stopped after 10 redirects")
-				}
-				scheme := strings.ToLower(req.URL.Scheme)
-				if scheme != "http" && scheme != "https" {
-					return fmt.Errorf("hfclient: blocked redirect to unsupported scheme %q", req.URL.Scheme)
-				}
-				if len(via) > 0 && strings.EqualFold(via[0].URL.Scheme, "https") && scheme != "https" {
-					return fmt.Errorf("hfclient: blocked HTTPS-to-HTTP redirect downgrade to %s", req.URL.Host)
-				}
-				origLocal := len(via) > 0 && isLocalOrPrivateHost(via[0].URL.Hostname())
-				if !origLocal && isLocalOrPrivateHost(req.URL.Hostname()) {
-					return fmt.Errorf("hfclient: blocked redirect to local/private host %q", req.URL.Hostname())
-				}
-				// Strip Authorization on cross-host redirects or cleartext HTTP.
-				if len(via) > 0 && (!strings.EqualFold(req.URL.Host, via[0].URL.Host) || scheme != "https") {
-					req.Header.Del("Authorization")
-				}
-				return nil
-			},
-		},
+	return NewClientWithBaseURL(DefaultHFBaseURL, token)
+}
+
+// NewClientWithBaseURL creates a Hugging Face API client targeting baseURL with
+// fastfetch.NewSafeTransport (enforcing post-DNS SSRF blocking while allowing explicit
+// loopback targets when baseURL itself is loopback, such as local unit tests).
+func NewClientWithBaseURL(baseURL, token string) *Client {
+	if strings.TrimSpace(baseURL) == "" {
+		baseURL = DefaultHFBaseURL
 	}
+	return &Client{
+		BaseURL:    baseURL,
+		Token:      token,
+		HTTPClient: newSafeHTTPClient(baseURL),
+	}
+}
+
+func (c *Client) httpClient() *http.Client {
+	if c.HTTPClient != nil {
+		return c.HTTPClient
+	}
+	c.defaultHTTPOnce.Do(func() {
+		c.defaultHTTPClient = newSafeHTTPClient(c.BaseURL)
+	})
+	return c.defaultHTTPClient
+}
+
+// perFilePrefetchWorkers computes per-file parallel range workers when hashing multiple files
+// concurrently: max(2, min(8, 24/hashingThreads)), avoiding starvation while keeping aggregate
+// concurrent HF range requests bounded <= 24.
+func perFilePrefetchWorkers(hashingThreads int) int {
+	if hashingThreads <= 1 {
+		return prefetchWorkers
+	}
+	w := maxAggregateRangeRequests / hashingThreads
+	if w > prefetchWorkers {
+		w = prefetchWorkers
+	}
+	if w < 2 {
+		w = 2
+	}
+	return w
 }
 
 // RepoMeta holds upstream metadata returned by Hugging Face's Hub API.
@@ -270,9 +335,7 @@ type IndexResult struct {
 // OpenFileStream opens a read-only zero-disk HTTP stream for a single Hugging Face file at revision,
 // using parallel ordered range prefetching automatically for files >= 8 MiB.
 func (c *Client) OpenFileStream(ctx context.Context, repoType, repoID, revision, relPath string, size int64, onProgress func(done, total int64, bps float64)) (io.ReadCloser, error) {
-	if c.HTTPClient == nil {
-		c.HTTPClient = NewClient(c.Token).HTTPClient
-	}
+	httpCl := c.httpClient()
 	cleanRepo := strings.Trim(strings.TrimSpace(repoID), "/")
 	repoParts := strings.Split(cleanRepo, "/")
 	if len(repoParts) != 2 || repoParts[0] == "" || repoParts[1] == "" ||
@@ -294,7 +357,7 @@ func (c *Client) OpenFileStream(ctx context.Context, repoType, repoID, revision,
 	}
 	fileURL := c.ResolveFileURL(repoType, cleanRepo, rev, cleanPath)
 	if size >= prefetchThreshold {
-		return newParallelRangeReader(ctx, c.HTTPClient, fileURL, c.Token, size, prefetchWorkers, prefetchChunkSize, onProgress), nil
+		return newParallelRangeReader(ctx, httpCl, fileURL, c.Token, size, prefetchWorkers, prefetchChunkSize, onProgress), nil
 	}
 	resp, err := c.doWithRetry(ctx, fileURL)
 	if err != nil {
@@ -599,14 +662,14 @@ func (c *Client) streamIndexEntries(
 	if hashingThreads > 16 {
 		hashingThreads = 16
 	}
-	// Scale per-file RAM range prefetch slots so multi-file streaming stays tightly bounded in RAM.
-	perFilePrefetch := prefetchWorkers
+	// Scale per-file RAM range prefetch slots without starving concurrency:
+	// max(2, min(8, 24/hashingThreads)) per thread, capped at <= 24 aggregate HF range requests.
+	perFilePrefetch := perFilePrefetchWorkers(hashingThreads)
+	var rangeSem chan struct{}
 	if hashingThreads >= 2 {
-		perFilePrefetch = prefetchWorkers / hashingThreads
-		if perFilePrefetch < 2 {
-			perFilePrefetch = 2
-		}
+		rangeSem = make(chan struct{}, maxAggregateRangeRequests)
 	}
+	httpCl := c.httpClient()
 
 	packCtx, packCancel := context.WithCancel(ctx)
 	defer packCancel()
@@ -641,7 +704,7 @@ func (c *Client) streamIndexEntries(
 				// For large shards (>= 8 MiB), use parallel ordered RAM range prefetching
 				// against the resolved CDN URL (zero disk, 1 origin redirect per file).
 				if sz >= prefetchThreshold {
-					return newParallelRangeReader(packCtx, c.HTTPClient, fileURL, c.Token, sz, perFilePrefetch, prefetchChunkSize, func(done, total int64, bps float64) {
+					return newParallelRangeReaderBounded(packCtx, httpCl, fileURL, c.Token, sz, perFilePrefetch, prefetchChunkSize, rangeSem, func(done, total int64, bps float64) {
 						if opts.OnFileProgress != nil {
 							cbMu.Lock()
 							opts.OnFileProgress(entry.Path, done, total, bps)
@@ -761,6 +824,7 @@ func (c *Client) attachHeaders(req *http.Request) {
 
 // doWithRetry performs an HTTP GET with automatic Retry-After / exponential backoff on 429 and 5xx responses.
 func (c *Client) doWithRetry(ctx context.Context, rawURL string) (*http.Response, error) {
+	httpCl := c.httpClient()
 	var lastErr error
 	for attempt := 0; attempt < 6; attempt++ {
 		if ctx.Err() != nil {
@@ -771,7 +835,7 @@ func (c *Client) doWithRetry(ctx context.Context, rawURL string) (*http.Response
 			return nil, err
 		}
 		c.attachHeaders(req)
-		resp, err := c.HTTPClient.Do(req)
+		resp, err := httpCl.Do(req)
 		if err != nil {
 			lastErr = err
 			if sErr := sleepWithContext(ctx, backoffDelay(attempt, "")); sErr != nil {

@@ -188,7 +188,7 @@
       <figure class="guide-visual guide-visual-photo">
         <div class="guide-browser-bar">
           <span class="gb-dots"><i></i><i></i><i></i></span>
-          <span class="gb-url">http://127.0.0.1:8787 · openface.local · v0.4.2 (100% local · zero accounts)</span>
+          <span class="gb-url">http://127.0.0.1:8787 · openface.local · v0.4.3 (100% local · zero accounts)</span>
         </div>
         <img src="/assets/guide-openface-ui.png" alt="${_ht("guides.ui.figAria")}" loading="lazy" />
         <figcaption>${_rt("guides.ui.figCap")}</figcaption>
@@ -287,9 +287,9 @@
             ${renderTabGroup("qs-install", [
               {
                 id: "brew",
-                label: "Homebrew / PyPI",
+                label: _t("guides.qs.s1PkgTab"),
                 html: renderCmdBlock(
-                  "pip install openface-ai   # or: uvx openface-ai version\n# macOS / Linux Homebrew:\nbrew install openface-ai/tap/openface",
+                  "# macOS / Linux (Homebrew):\nbrew install openface-ai/tap/openface\n# Python / uvx (includes huggingface_hub P2P hook):\npip install openface-ai\nuvx openface-ai pull Qwen/Qwen3-0.6B-FP8 --hf-cache\n# Windows (Scoop):\nscoop bucket add openface https://github.com/openface-ai/scoop-bucket\nscoop install openface",
                   _t("guides.qs.s1BrewNote")
                 ),
               },
@@ -297,13 +297,13 @@
                 id: "verify",
                 label: _t("guides.qs.s1VerifyTab"),
                 html: renderCmdBlock(
-                  "curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.2/web/install.sh -o install.sh\nless install.sh   # inspect before running\nOPENFACE_VERSION=v0.4.2 sh install.sh",
+                  "VER=v0.4.3\nBASE=https://github.com/openface-ai/openface/releases/download/$VER\ncurl -fsSLO $BASE/openface-linux-amd64\ncurl -fsSLO $BASE/SHA256SUMS.txt && curl -fsSLO $BASE/SHA256SUMS.txt.sig\nsha256sum -c --ignore-missing SHA256SUMS.txt\n# Or audit the pinned installer before running:\ncurl -fsSL https://raw.githubusercontent.com/openface-ai/openface/$VER/web/install.sh -o install.sh\nless install.sh && OPENFACE_VERSION=$VER sh install.sh",
                   _t("guides.qs.s1VerifyNote")
                 ),
               },
               {
                 id: "unix",
-                label: "macOS / Linux",
+                label: _t("guides.qs.s1ScriptTab"),
                 html: renderCmdBlock(
                   "curl -fsSL https://openface.co/install.sh | sh",
                   _t("guides.qs.s1UnixNote")

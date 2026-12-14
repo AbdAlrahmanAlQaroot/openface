@@ -6,9 +6,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -310,5 +312,106 @@ func TestScanContextCancellationAndStageOptions(t *testing.T) {
 	target, err := os.Readlink(filepath.Join(relRoot, "nested", "w1.safetensors"))
 	if err != nil || filepath.IsAbs(target) {
 		t.Fatalf("expected relative symlink target, got %q err=%v", target, err)
+	}
+	// Verify relative symlink resolves cleanly (even when t.TempDir() sits under a symlinked root like /var -> /private/var).
+	if strings.Contains(filepath.ToSlash(target), "private/var") {
+		t.Fatalf("expected EvalSymlinks-normalized stageBaseDir without /private/var detour in relative target %q", target)
+	}
+	if got, rerr := os.ReadFile(filepath.Join(relRoot, "nested", "w1.safetensors")); rerr != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("relative symlink failed to resolve back to payload: err=%v len=%d", rerr, len(got))
+	}
+
+	// P2-2: Intermediate directory symlink escape inside staging tree MUST be rejected by safeJoinUnder / StageMatchWithOptions.
+	escapeStage := filepath.Join(root, "stage-escape")
+	outsideDir := t.TempDir()
+	torrentDir := filepath.Join(escapeStage, "escape-torrent")
+	if err := os.MkdirAll(torrentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(torrentDir, "nested")); err == nil {
+		_, _, symErr := StageMatchWithOptions(escapeStage, "escape-torrent", []MatchedFile{
+			{ManifestPath: "nested/pwn.safetensors", LocalPath: f1, SizeBytes: int64(len(payload))},
+		}, StageOptions{})
+		if symErr == nil || !strings.Contains(symErr.Error(), "symlink escapes") {
+			t.Fatalf("SECURITY: expected StageMatchWithOptions to reject intermediate symlink escape, got err=%v", symErr)
+		}
+		if _, statErr := os.Lstat(filepath.Join(outsideDir, "pwn.safetensors")); !os.IsNotExist(statErr) {
+			t.Fatalf("SECURITY: StageMatchWithOptions wrote through escaping intermediate symlink into outsideDir!")
+		}
+	}
+}
+
+func TestParallelCandidateHashingDeterministicAcrossRuns(t *testing.T) {
+	root := t.TempDir()
+	var catalogEntries []catalog.Entry
+
+	// Create 12 distinct multi-file repos (24 files total) plus duplicate copies in a later dir
+	// so parallel hashing across workers is exercised AND deterministic first-walk-order matching is verified.
+	for i := 0; i < 12; i++ {
+		repoDir := filepath.Join(root, fmt.Sprintf("repo-%02d", i))
+		if err := os.MkdirAll(repoDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		weight := bytes.Repeat([]byte{byte(0x10 + i), byte(0x80 + i)}, 80*1024+i*17) // ~160 KiB
+		cfg := []byte(fmt.Sprintf(`{"repo":%d}`, i))
+		if err := os.WriteFile(filepath.Join(repoDir, "model.safetensors"), weight, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repoDir, "config.json"), cfg, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		catalogEntries = append(catalogEntries, catalog.Entry{
+			HasTorrentBlob: true,
+			Manifest: manifest.Manifest{
+				RepoID:         fmt.Sprintf("org/model-%02d", i),
+				RepoType:       "model",
+				Revision:       strings.Repeat("a", 40),
+				InfoHashV2:     fmt.Sprintf("%064x", i+1),
+				TotalSizeBytes: int64(len(weight) + len(cfg)),
+				Files: []manifest.FileEntry{
+					{Path: "config.json", SizeBytes: int64(len(cfg)), SHA256: sha256Hex(cfg)},
+					{Path: "model.safetensors", SizeBytes: int64(len(weight)), SHA256: sha256Hex(weight)},
+				},
+			},
+		})
+	}
+	// Duplicate copy of repo-00's weight in z-dup/ so walk order deterministically selects repo-00 first.
+	dupDir := filepath.Join(root, "z-dup")
+	if err := os.MkdirAll(dupDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	origWeight, err := os.ReadFile(filepath.Join(root, "repo-00", "model.safetensors"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dupDir, "model.safetensors"), origWeight, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	idx := snapshotcache.BuildFileIndex(catalogEntries)
+	var first *ScanResult
+	for run := 0; run < 5; run++ {
+		var progCount int
+		res, err := ScanContext(context.Background(), idx, ScanOptions{
+			Dirs:           []string{root},
+			MinAnchorBytes: 100 * 1024,
+			OnProgress: func(hashedFiles int, hashedBytes int64, currentPath string) {
+				progCount++
+			},
+		})
+		if err != nil {
+			t.Fatalf("run %d ScanContext failed: %v", run, err)
+		}
+		if res.Stats.FilesHashed != 25 || res.Stats.FullRepos != 12 || len(res.Matches) != 12 {
+			t.Fatalf("run %d unexpected stats: %+v", run, res.Stats)
+		}
+		if progCount != 25 {
+			t.Fatalf("run %d expected 25 OnProgress callbacks, got %d", run, progCount)
+		}
+		if first == nil {
+			first = res
+		} else if !reflect.DeepEqual(res.Matches, first.Matches) {
+			t.Fatalf("run %d produced non-deterministic match results", run)
+		}
 	}
 }

@@ -9,14 +9,22 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/binary"
+	"encoding/gob"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+
+	sha256simd "github.com/minio/sha256-simd"
 
 	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/manifest"
@@ -28,6 +36,12 @@ const (
 	DefaultMaxAge = 6 * time.Hour
 	// MaxSnapshotBytes bounds untrusted HTTP snapshot downloads to prevent memory exhaustion.
 	MaxSnapshotBytes = 128 << 20 // 128 MiB
+
+	verifiedCacheFileName = "catalog.verified.gob"
+	verifiedCacheMagic    = "OFV1"
+	verifiedCacheVersion  = 1
+	maxVerifiedCacheBytes = 256 << 20 // 256 MiB safety bound for local verified sidecar
+	maxSnapshotLineBytes  = 16 << 20  // 16 MiB per JSONL line (matches bufio.Scanner cap)
 )
 
 // Options controls local catalog snapshot loading, verification, and refresh behavior.
@@ -114,13 +128,14 @@ func Load(ctx context.Context, opts Options) ([]catalog.Entry, LoadInfo, error) 
 
 	snapPath := filepath.Join(cacheDir, "catalog-snapshot.jsonl")
 	metaPath := filepath.Join(cacheDir, "catalog-snapshot.meta.json")
+	verifiedPath := filepath.Join(cacheDir, verifiedCacheFileName)
 
 	var meta Meta
 	hasLocal := false
-	if rawMeta, err := os.ReadFile(metaPath); err == nil {
+	if rawMeta, err := readRegularFileBounded(metaPath, 64<<10, false); err == nil {
 		_ = json.Unmarshal(rawMeta, &meta)
 	}
-	if fi, err := os.Stat(snapPath); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
+	if fi, err := os.Lstat(snapPath); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 && fi.Size() <= MaxSnapshotBytes {
 		hasLocal = true
 		if meta.FetchedAt.IsZero() {
 			meta.FetchedAt = fi.ModTime().UTC()
@@ -130,20 +145,35 @@ func Load(ctx context.Context, opts Options) ([]catalog.Entry, LoadInfo, error) 
 	// Fast path: fresh local cache (or explicit offline mode) for the same API origin.
 	sameOrigin := meta.SourceURL == "" || strings.EqualFold(strings.TrimRight(meta.SourceURL, "/"), apiBase)
 	if hasLocal && sameOrigin && (opts.OfflineOnly || (!opts.ForceRefresh && time.Since(meta.FetchedAt) < maxAge)) {
-		raw, err := os.ReadFile(snapPath)
+		raw, err := readRegularFileBounded(snapPath, MaxSnapshotBytes, false)
 		if err == nil {
-			entries, stats, perr := ParseAndVerify(raw, trustedKeys, enforceWitness)
+			entries, stats, perr := parseAndVerifyWithCache(verifiedPath, raw, trustedKeys, enforceWitness)
 			if perr == nil {
-				return entries, LoadInfo{
-					FromCache:       true,
-					SourceURL:       meta.SourceURL,
-					CachePath:       snapPath,
-					FetchedAt:       meta.FetchedAt,
-					TotalEntries:    stats.Total,
-					VerifiedEntries: stats.Verified,
-					RejectedEntries: stats.Rejected,
-				}, nil
+				if zerr := checkZeroVerified(meta.SourceURL, apiBase, stats, enforceWitness); zerr != nil {
+					if opts.OfflineOnly {
+						return nil, LoadInfo{
+							CachePath:       snapPath,
+							TotalEntries:    stats.Total,
+							RejectedEntries: stats.Rejected,
+						}, zerr
+					}
+					// Fall through to online refresh when cached snapshot fails verification.
+				} else {
+					return entries, LoadInfo{
+						FromCache:       true,
+						SourceURL:       meta.SourceURL,
+						CachePath:       snapPath,
+						FetchedAt:       meta.FetchedAt,
+						TotalEntries:    stats.Total,
+						VerifiedEntries: stats.Verified,
+						RejectedEntries: stats.Rejected,
+					}, nil
+				}
+			} else if opts.OfflineOnly {
+				return nil, LoadInfo{CachePath: snapPath}, perr
 			}
+		} else if opts.OfflineOnly {
+			return nil, LoadInfo{CachePath: snapPath}, fmt.Errorf("read cached snapshot: %w", err)
 		}
 	}
 
@@ -164,18 +194,26 @@ func Load(ctx context.Context, opts Options) ([]catalog.Entry, LoadInfo, error) 
 	resp, winner, err := mirror.GetWithHeadersFailover(ctx, client, candidates, "/api/v1/snapshot/catalog.jsonl", headers)
 	if err != nil {
 		if hasLocal {
-			if raw, rerr := os.ReadFile(snapPath); rerr == nil {
-				if entries, stats, perr := ParseAndVerify(raw, trustedKeys, enforceWitness); perr == nil {
-					return entries, LoadInfo{
-						FromCache:       true,
-						StaleFallback:   true,
-						SourceURL:       meta.SourceURL,
-						CachePath:       snapPath,
-						FetchedAt:       meta.FetchedAt,
-						TotalEntries:    stats.Total,
-						VerifiedEntries: stats.Verified,
-						RejectedEntries: stats.Rejected,
-					}, nil
+			if raw, rerr := readRegularFileBounded(snapPath, MaxSnapshotBytes, false); rerr == nil {
+				if entries, stats, perr := parseAndVerifyWithCache(verifiedPath, raw, trustedKeys, enforceWitness); perr == nil {
+					if zerr := checkZeroVerified(meta.SourceURL, apiBase, stats, enforceWitness); zerr == nil {
+						return entries, LoadInfo{
+							FromCache:       true,
+							StaleFallback:   true,
+							SourceURL:       meta.SourceURL,
+							CachePath:       snapPath,
+							FetchedAt:       meta.FetchedAt,
+							TotalEntries:    stats.Total,
+							VerifiedEntries: stats.Verified,
+							RejectedEntries: stats.Rejected,
+						}, nil
+					} else {
+						return nil, LoadInfo{
+							CachePath:       snapPath,
+							TotalEntries:    stats.Total,
+							RejectedEntries: stats.Rejected,
+						}, zerr
+					}
 				}
 			}
 		}
@@ -189,13 +227,20 @@ func Load(ctx context.Context, opts Options) ([]catalog.Entry, LoadInfo, error) 
 			meta.ETag = et
 		}
 		_ = writeMetaAtomic(metaPath, meta)
-		raw, rerr := os.ReadFile(snapPath)
+		raw, rerr := readRegularFileBounded(snapPath, MaxSnapshotBytes, false)
 		if rerr != nil {
 			return nil, LoadInfo{CachePath: snapPath}, fmt.Errorf("read cached snapshot after 304: %w", rerr)
 		}
-		entries, stats, perr := ParseAndVerify(raw, trustedKeys, enforceWitness)
+		entries, stats, perr := parseAndVerifyWithCache(verifiedPath, raw, trustedKeys, enforceWitness)
 		if perr != nil {
 			return nil, LoadInfo{CachePath: snapPath}, perr
+		}
+		if zerr := checkZeroVerified(winner, apiBase, stats, enforceWitness); zerr != nil {
+			return nil, LoadInfo{
+				CachePath:       snapPath,
+				TotalEntries:    stats.Total,
+				RejectedEntries: stats.Rejected,
+			}, zerr
 		}
 		return entries, LoadInfo{
 			FromCache:       true,
@@ -211,18 +256,26 @@ func Load(ctx context.Context, opts Options) ([]catalog.Entry, LoadInfo, error) 
 
 	if resp.StatusCode != http.StatusOK {
 		if hasLocal {
-			if raw, rerr := os.ReadFile(snapPath); rerr == nil {
-				if entries, stats, perr := ParseAndVerify(raw, trustedKeys, enforceWitness); perr == nil {
-					return entries, LoadInfo{
-						FromCache:       true,
-						StaleFallback:   true,
-						SourceURL:       meta.SourceURL,
-						CachePath:       snapPath,
-						FetchedAt:       meta.FetchedAt,
-						TotalEntries:    stats.Total,
-						VerifiedEntries: stats.Verified,
-						RejectedEntries: stats.Rejected,
-					}, nil
+			if raw, rerr := readRegularFileBounded(snapPath, MaxSnapshotBytes, false); rerr == nil {
+				if entries, stats, perr := parseAndVerifyWithCache(verifiedPath, raw, trustedKeys, enforceWitness); perr == nil {
+					if zerr := checkZeroVerified(meta.SourceURL, apiBase, stats, enforceWitness); zerr == nil {
+						return entries, LoadInfo{
+							FromCache:       true,
+							StaleFallback:   true,
+							SourceURL:       meta.SourceURL,
+							CachePath:       snapPath,
+							FetchedAt:       meta.FetchedAt,
+							TotalEntries:    stats.Total,
+							VerifiedEntries: stats.Verified,
+							RejectedEntries: stats.Rejected,
+						}, nil
+					} else {
+						return nil, LoadInfo{
+							CachePath:       snapPath,
+							TotalEntries:    stats.Total,
+							RejectedEntries: stats.Rejected,
+						}, zerr
+					}
 				}
 			}
 		}
@@ -238,12 +291,12 @@ func Load(ctx context.Context, opts Options) ([]catalog.Entry, LoadInfo, error) 
 	if err != nil {
 		return nil, LoadInfo{CachePath: snapPath}, err
 	}
-	if enforceWitness && stats.Verified == 0 && stats.Rejected > 0 {
+	if zerr := checkZeroVerified(winner, apiBase, stats, enforceWitness); zerr != nil {
 		return nil, LoadInfo{
 			CachePath:       snapPath,
 			TotalEntries:    stats.Total,
 			RejectedEntries: stats.Rejected,
-		}, fmt.Errorf("snapshot from %s failed Ed25519 witness verification (%d entries rejected)", winner, stats.Rejected)
+		}, zerr
 	}
 
 	now := time.Now().UTC().Truncate(time.Second)
@@ -254,6 +307,7 @@ func Load(ctx context.Context, opts Options) ([]catalog.Entry, LoadInfo, error) 
 			FetchedAt: now,
 			SourceURL: apiBase,
 		})
+		_ = saveVerifiedIndexCache(verifiedPath, raw, trustedKeys, enforceWitness, entries, stats)
 	}
 
 	return entries, LoadInfo{
@@ -274,52 +328,380 @@ type ParseStats struct {
 	Rejected int
 }
 
-// ParseAndVerify decodes an NDJSON catalog snapshot and enforces strict Ed25519 witness
-// verification (rejecting invalid, tampered, small-order, or untrusted attestations).
+// ParseAndVerify decodes an NDJSON catalog snapshot in parallel across up to min(NumCPU, 8)
+// workers and enforces strict Ed25519 witness verification (rejecting invalid, tampered,
+// small-order, or untrusted attestations) while preserving exact input order and ParseStats.
 func ParseAndVerify(raw []byte, trustedKeys map[string]bool, enforceWitness bool) ([]catalog.Entry, ParseStats, error) {
-	var out []catalog.Entry
-	var stats ParseStats
+	lines, err := splitSnapshotLines(raw)
+	if err != nil {
+		return nil, ParseStats{}, fmt.Errorf("parse snapshot jsonl: %w", err)
+	}
+	if len(lines) == 0 {
+		return nil, ParseStats{}, nil
+	}
 
-	scanner := bufio.NewScanner(bytes.NewReader(raw))
-	scanner.Buffer(make([]byte, 0, 256<<10), 16<<20)
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
-		}
+	var parsedTrusted map[[32]byte]string
+	if enforceWitness {
+		parsedTrusted = manifest.PreparseTrustedKeys(trustedKeys)
+	}
+
+	type lineResult struct {
+		entry    catalog.Entry
+		accepted bool
+		total    int
+		verified int
+		rejected int
+	}
+
+	results := make([]lineResult, len(lines))
+	processLine := func(i int) {
 		var entry catalog.Entry
-		if err := json.Unmarshal(line, &entry); err != nil {
-			stats.Rejected++
-			continue
+		if err := json.Unmarshal(lines[i], &entry); err != nil {
+			results[i] = lineResult{rejected: 1}
+			return
 		}
 		if strings.TrimSpace(entry.Manifest.RepoID) == "" {
-			stats.Rejected++
-			continue
+			results[i] = lineResult{rejected: 1}
+			return
 		}
-		stats.Total++
 		if entry.HasTorrentBlob && enforceWitness {
-			// Check VerifyTrustedWitness directly when enforcing so a bogus extra attestation
+			// Check VerifyTrustedWitnessParsed directly when enforcing so a bogus extra attestation
 			// cannot shadow/DoS a valid signature from a trusted witness (L-1).
-			if _, ok := entry.Manifest.VerifyTrustedWitness(trustedKeys); !ok {
-				stats.Rejected++
-				continue
+			if _, ok := entry.Manifest.VerifyTrustedWitnessParsed(parsedTrusted); !ok {
+				results[i] = lineResult{total: 1, rejected: 1}
+				return
 			}
-			stats.Verified++
-		} else {
-			if entry.Manifest.HasInvalidAttestation() {
-				stats.Rejected++
-				continue
-			}
-			if entry.HasTorrentBlob {
-				stats.Verified++
-			}
+			results[i] = lineResult{entry: entry, accepted: true, total: 1, verified: 1}
+			return
 		}
-		out = append(out, entry)
+		if entry.Manifest.HasInvalidAttestation() {
+			results[i] = lineResult{total: 1, rejected: 1}
+			return
+		}
+		verified := 0
+		if entry.HasTorrentBlob {
+			verified = 1
+		}
+		results[i] = lineResult{entry: entry, accepted: true, total: 1, verified: verified}
 	}
-	if err := scanner.Err(); err != nil {
-		return nil, stats, fmt.Errorf("parse snapshot jsonl: %w", err)
+
+	workers := runtime.NumCPU()
+	if workers > 8 {
+		workers = 8
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > len(lines) {
+		workers = len(lines)
+	}
+
+	if workers == 1 {
+		for i := range lines {
+			processLine(i)
+		}
+	} else {
+		var next atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for {
+					i := int(next.Add(1) - 1)
+					if i >= len(lines) {
+						return
+					}
+					processLine(i)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	var out []catalog.Entry
+	var stats ParseStats
+	for i := range results {
+		r := &results[i]
+		stats.Total += r.total
+		stats.Verified += r.verified
+		stats.Rejected += r.rejected
+		if r.accepted {
+			out = append(out, r.entry)
+		}
 	}
 	return out, stats, nil
+}
+
+func splitSnapshotLines(raw []byte) ([][]byte, error) {
+	var lines [][]byte
+	start := 0
+	for start < len(raw) {
+		nl := bytes.IndexByte(raw[start:], '\n')
+		var end int
+		if nl < 0 {
+			end = len(raw)
+		} else {
+			end = start + nl
+		}
+		rawLine := raw[start:end]
+		if len(rawLine) > maxSnapshotLineBytes {
+			return nil, bufio.ErrTooLong
+		}
+		trimmed := bytes.TrimSpace(rawLine)
+		if len(trimmed) > 0 {
+			lines = append(lines, trimmed)
+		}
+		if nl < 0 {
+			break
+		}
+		start = end + 1
+	}
+	return lines, nil
+}
+
+type verifiedIndexPayload struct {
+	Version int
+	Stats   ParseStats
+	Entries []catalog.Entry
+}
+
+func computeVerifiedBindingHash(raw []byte, trustedKeys map[string]bool, enforceWitness bool) [32]byte {
+	h := sha256simd.New()
+	_, _ = h.Write([]byte("openface-verified-index-v1\x00"))
+	var lenBuf [8]byte
+	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(raw)))
+	_, _ = h.Write(lenBuf[:])
+	_, _ = h.Write(raw)
+	if enforceWitness {
+		_, _ = h.Write([]byte{1})
+	} else {
+		_, _ = h.Write([]byte{0})
+	}
+
+	seen := make(map[string]struct{}, len(trustedKeys))
+	keys := make([]string, 0, len(trustedKeys))
+	for k, allowed := range trustedKeys {
+		if !allowed {
+			continue
+		}
+		norm := strings.ToLower(strings.TrimSpace(k))
+		if _, dup := seen[norm]; !dup {
+			seen[norm] = struct{}{}
+			keys = append(keys, norm)
+		}
+	}
+	sort.Strings(keys)
+	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(keys)))
+	_, _ = h.Write(lenBuf[:])
+	for _, k := range keys {
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(k)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write([]byte(k))
+	}
+
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+func checkZeroVerified(source, fallbackSource string, stats ParseStats, enforceWitness bool) error {
+	if enforceWitness && stats.Verified == 0 && stats.Rejected > 0 {
+		src := strings.TrimSpace(source)
+		if src == "" {
+			src = fallbackSource
+		}
+		return fmt.Errorf("snapshot from %s failed Ed25519 witness verification (%d entries rejected)", src, stats.Rejected)
+	}
+	return nil
+}
+
+func decodeVerifiedGobPayload(payloadBytes []byte) (payload verifiedIndexPayload, ok bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			payload = verifiedIndexPayload{}
+			ok = false
+		}
+	}()
+	if err := gob.NewDecoder(bytes.NewReader(payloadBytes)).Decode(&payload); err != nil {
+		return verifiedIndexPayload{}, false
+	}
+	return payload, true
+}
+
+// verifyDecodedEntries runs parallel cryptographic Ed25519 witness verification across
+// gob-decoded entries so a tampered local catalog.verified.gob can never bypass zero-trust
+// witness pinning even if its binding hash and payload SHA-256 were recomputed.
+func verifyDecodedEntries(entries []catalog.Entry, trustedKeys map[string]bool, enforceWitness bool) (accepted []catalog.Entry, verifiedCount int, rejectedCount int) {
+	if len(entries) == 0 {
+		return nil, 0, 0
+	}
+	var parsedTrusted map[[32]byte]string
+	if enforceWitness {
+		parsedTrusted = manifest.PreparseTrustedKeys(trustedKeys)
+	}
+
+	type itemOutcome struct {
+		accepted bool
+		verified bool
+		rejected bool
+	}
+	outcomes := make([]itemOutcome, len(entries))
+	checkEntry := func(i int) {
+		e := &entries[i]
+		if strings.TrimSpace(e.Manifest.RepoID) == "" {
+			outcomes[i] = itemOutcome{rejected: true}
+			return
+		}
+		if e.HasTorrentBlob && enforceWitness {
+			if _, ok := e.Manifest.VerifyTrustedWitnessParsed(parsedTrusted); !ok {
+				outcomes[i] = itemOutcome{rejected: true}
+				return
+			}
+			outcomes[i] = itemOutcome{accepted: true, verified: true}
+			return
+		}
+		if e.Manifest.HasInvalidAttestation() {
+			outcomes[i] = itemOutcome{rejected: true}
+			return
+		}
+		outcomes[i] = itemOutcome{accepted: true, verified: e.HasTorrentBlob}
+	}
+
+	workers := runtime.NumCPU()
+	if workers > 8 {
+		workers = 8
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > len(entries) {
+		workers = len(entries)
+	}
+
+	if workers == 1 {
+		for i := range entries {
+			checkEntry(i)
+		}
+	} else {
+		var next atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for {
+					i := int(next.Add(1) - 1)
+					if i >= len(entries) {
+						return
+					}
+					checkEntry(i)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	accepted = make([]catalog.Entry, 0, len(entries))
+	for i := range outcomes {
+		if outcomes[i].accepted {
+			accepted = append(accepted, entries[i])
+		}
+		if outcomes[i].verified {
+			verifiedCount++
+		}
+		if outcomes[i].rejected {
+			rejectedCount++
+		}
+	}
+	return accepted, verifiedCount, rejectedCount
+}
+
+func loadVerifiedIndexCache(path string, raw []byte, trustedKeys map[string]bool, enforceWitness bool) ([]catalog.Entry, ParseStats, bool) {
+	data, err := readRegularFileBounded(path, maxVerifiedCacheBytes, true)
+	if err != nil || len(data) <= 4+32+32 {
+		return nil, ParseStats{}, false
+	}
+	if string(data[:4]) != verifiedCacheMagic {
+		return nil, ParseStats{}, false
+	}
+	wantBinding := computeVerifiedBindingHash(raw, trustedKeys, enforceWitness)
+	if !bytes.Equal(data[4:36], wantBinding[:]) {
+		return nil, ParseStats{}, false
+	}
+	payloadBytes := data[68:]
+	ph := sha256simd.New()
+	_, _ = ph.Write(payloadBytes)
+	var gotPayloadSum [32]byte
+	ph.Sum(gotPayloadSum[:0])
+	if !bytes.Equal(data[36:68], gotPayloadSum[:]) {
+		return nil, ParseStats{}, false
+	}
+
+	payload, ok := decodeVerifiedGobPayload(payloadBytes)
+	if !ok {
+		return nil, ParseStats{}, false
+	}
+	if payload.Version != verifiedCacheVersion || payload.Stats.Total < len(payload.Entries) || payload.Stats.Verified < 0 || payload.Stats.Rejected < 0 {
+		return nil, ParseStats{}, false
+	}
+
+	// Zero-trust guarantee: ALWAYS re-verify Ed25519 witness signatures in parallel over every
+	// decoded entry so catalog.verified.gob acts strictly as a fast JSON-decode cache.
+	// If any cached entry fails verification, the sidecar is tampered/stale: fail closed on the
+	// cache lookup (ok=false) so parseAndVerifyWithCache re-parses catalog-snapshot.jsonl and
+	// self-heals the sidecar from the canonical JSONL.
+	verifiedEntries, verifiedCount, extraRejected := verifyDecodedEntries(payload.Entries, trustedKeys, enforceWitness)
+	if extraRejected > 0 {
+		return nil, ParseStats{}, false
+	}
+	stats := payload.Stats
+	stats.Verified = verifiedCount
+	if stats.Total < len(verifiedEntries) {
+		stats.Total = len(verifiedEntries)
+	}
+	return verifiedEntries, stats, true
+}
+
+func saveVerifiedIndexCache(path string, raw []byte, trustedKeys map[string]bool, enforceWitness bool, entries []catalog.Entry, stats ParseStats) error {
+	var payloadBuf bytes.Buffer
+	err := gob.NewEncoder(&payloadBuf).Encode(verifiedIndexPayload{
+		Version: verifiedCacheVersion,
+		Stats:   stats,
+		Entries: entries,
+	})
+	if err != nil {
+		return err
+	}
+	payloadBytes := payloadBuf.Bytes()
+	binding := computeVerifiedBindingHash(raw, trustedKeys, enforceWitness)
+	ph := sha256simd.New()
+	_, _ = ph.Write(payloadBytes)
+	var payloadSum [32]byte
+	ph.Sum(payloadSum[:0])
+
+	out := make([]byte, 0, 4+32+32+len(payloadBytes))
+	out = append(out, verifiedCacheMagic...)
+	out = append(out, binding[:]...)
+	out = append(out, payloadSum[:]...)
+	out = append(out, payloadBytes...)
+	return writeFileAtomic(path, out, 0o600)
+}
+
+func parseAndVerifyWithCache(verifiedPath string, raw []byte, trustedKeys map[string]bool, enforceWitness bool) ([]catalog.Entry, ParseStats, error) {
+	if verifiedPath != "" {
+		if entries, stats, ok := loadVerifiedIndexCache(verifiedPath, raw, trustedKeys, enforceWitness); ok {
+			return entries, stats, nil
+		}
+	}
+	entries, stats, err := ParseAndVerify(raw, trustedKeys, enforceWitness)
+	if err != nil {
+		return nil, stats, err
+	}
+	if verifiedPath != "" && !(enforceWitness && stats.Verified == 0 && stats.Rejected > 0) {
+		_ = saveVerifiedIndexCache(verifiedPath, raw, trustedKeys, enforceWitness, entries, stats)
+	}
+	return entries, stats, nil
 }
 
 // BuildFileIndex indexes all cryptographically verified archive files by exact byte size

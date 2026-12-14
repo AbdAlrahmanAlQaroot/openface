@@ -15,7 +15,7 @@ func seedLockPath(home string) string         { return filepath.Join(home, "daem
 func seedRegistryLockPath(home string) string { return filepath.Join(home, "registry.lock") }
 
 func acquireDaemonLock(home string) (*os.File, error) {
-	if err := os.MkdirAll(home, 0o755); err != nil {
+	if err := os.MkdirAll(home, 0o700); err != nil {
 		return nil, err
 	}
 	f, err := os.OpenFile(seedLockPath(home), os.O_CREATE|os.O_RDWR, 0o600)
@@ -38,7 +38,7 @@ func releaseDaemonLock(f *os.File) {
 }
 
 func acquireFileLockBlocking(lockPath string, timeout time.Duration) (*os.File, error) {
-	if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
 		return nil, err
 	}
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)

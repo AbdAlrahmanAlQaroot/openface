@@ -12,7 +12,7 @@ from ._cli import binary_path
 try:
     __version__ = _metadata.version("openface-ai")
 except Exception:
-    __version__ = "0.4.2"
+    __version__ = "0.4.3"
 
 __all__ = ["__version__", "binary_path", "install_hook", "uninstall_hook", "status"]
 
