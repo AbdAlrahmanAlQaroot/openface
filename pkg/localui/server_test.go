@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -299,7 +300,8 @@ func TestSeedRemoveAndDedupeEndpoints(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &job); err != nil {
 			t.Fatalf("unmarshal seed/rm job: %v", err)
 		}
-		if len(job.Logs) == 0 || !strings.Contains(job.Logs[0], "seed rm --home /tmp/openface-seed-test "+repo) {
+		wantSeedRm := "seed rm --home " + filepath.FromSlash("/tmp/openface-seed-test") + " " + repo
+		if len(job.Logs) == 0 || !strings.Contains(job.Logs[0], wantSeedRm) {
 			t.Fatalf("unexpected seed/rm command line: %v", job.Logs)
 		}
 	}
@@ -321,7 +323,8 @@ func TestSeedRemoveAndDedupeEndpoints(t *testing.T) {
 	if err := json.Unmarshal(recDry.Body.Bytes(), &dryJob); err != nil {
 		t.Fatalf("unmarshal dryJob: %v", err)
 	}
-	if len(dryJob.Logs) == 0 || strings.Contains(dryJob.Logs[0], "--apply") || !strings.Contains(dryJob.Logs[0], "dedupe --dir /tmp/hf-cache --min-size 10MB") {
+	wantDedupeDir := "dedupe --dir " + filepath.FromSlash("/tmp/hf-cache") + " --min-size 10MB"
+	if len(dryJob.Logs) == 0 || strings.Contains(dryJob.Logs[0], "--apply") || !strings.Contains(dryJob.Logs[0], wantDedupeDir) {
 		t.Fatalf("unexpected dedupe dry-run args: %v", dryJob.Logs)
 	}
 
@@ -379,7 +382,8 @@ func TestRelaxedGlobAndOutDirValidation(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &job); err != nil {
 		t.Fatalf("unmarshal pull job: %v", err)
 	}
-	if len(job.Logs) == 0 || !strings.Contains(job.Logs[0], "--include Model (v2) +Q4@1-*.gguf") || !strings.Contains(job.Logs[0], "--out weights/qwen3 (v2)") {
+	wantOutArg := "--out " + filepath.FromSlash("weights/qwen3 (v2)")
+	if len(job.Logs) == 0 || !strings.Contains(job.Logs[0], "--include Model (v2) +Q4@1-*.gguf") || !strings.Contains(job.Logs[0], wantOutArg) {
 		t.Fatalf("unexpected pull args: %v", job.Logs)
 	}
 
