@@ -288,21 +288,24 @@ docker compose up -d --build
 
 ---
 
-## البقاء محدّثاً (`openface update`)
+## البقاء محدّثاً (`openface upgrade` / `openface update`)
 
 يتحقق OpenFace من إصدارات GitHub مرة واحدة على الأكثر كل 24 ساعة (مخزّنة محلياً؛ يمكنك التعطيل في أي وقت عبر `OPENFACE_NO_UPDATE_CHECK=1`) وينبّهك عند صدور نسخة أحدث.
 
 ```bash
 # التحقق من توفر إصدار أحدث دون إجراء أي تعديل
-openface update --check
+openface upgrade --check
 
-# التنزيل والتحقق الدقيق من SHA-256 مقابل SHA256SUMS.txt والترقية الذرية
+# التنزيل والتحقق من توقيع الإصدار Ed25519 المرتبط بالوسم (SHA256SUMS.txt.sig) مقابل المفتاح المثبّت،
+# والتحقق الدقيق من SHA-256 مقابل SHA256SUMS.txt، ثم الترقية الذرية
 # (يرقّي أيضاً openface-seeder وopenface-api إذا كانا مثبّتين معاً، ويعيد تشغيل `openface seed` بسلاسة)
-openface update
+openface upgrade
 ```
 
+**التوقيع التشفيري للإصدارات:** بدءاً من `v0.4.1`، يوقّع كل إصدار ملف `SHA256SUMS.txt` ← `SHA256SUMS.txt.sig` بمفتاح توقيع إصدارات Ed25519 مثبّت (`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`) وينشر إثبات بناء SLSA (SLSA Build Provenance). راجع [`SECURITY.md`](SECURITY.md) للاطلاع على تعليمات التحقق.
+
 **تحديثات تلقائية طوعية:** لا ينفّذ OpenFace أبداً تحديثات غير موقّعة أو صامتة دون علمك. وإذا رغبت في ترقيات تلقائية:
-- **CLI الأصلي / macOS / Linux:** أضف مهمة cron يومية لتشغيل `openface update --quiet`
+- **CLI الأصلي / macOS / Linux:** أضف مهمة cron يومية لتشغيل `openface upgrade --quiet`
 - **ناشر Docker:** اسحب وسماً مثبّتاً أحدث أو `ghcr.io/openface-ai/openface-seeder:latest` دورياً (أو اربطه مع Watchtower).
 
 ---
@@ -325,28 +328,30 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # أو متغير ال
 
 ## مرجع أوامر CLI
 
-نفّذ `openface <command> -h` للاطلاع على التوثيق الكامل للخيارات.
+نفّذ `openface <command> -h` للاطلاع على التوثيق الكامل للخيارات، أو راجع الأدلة التفصيلية في [`docs/cli-cookbook.md`](docs/cli-cookbook.md) و[`docs/local-ui.md`](docs/local-ui.md) و[`docs/node-setup.md`](docs/node-setup.md) و[`SECURITY.md`](SECURITY.md) و[openface.co/#guides](https://openface.co/#guides).
 
 | الأمر | الغرض |
 | :--- | :--- |
-| `openface pull` | تنزيل النماذج ومجموعات البيانات المتحقق منها عبر WebSeed أو `--p2p` (`--hf-cache` و`--include` و`--file` و`--dht` و`--verify-hf` و`--seed` وروابط magnet/infohash المباشرة) |
-| `openface cross-seed` | مطابقة أوزان PirateFace وModelScope وLM Studio وOllama وComfyUI وذاكرة HF أو NAS عبر SHA-256 ونشرها دون مساحة إضافية (`--auto` و`--seed` و`--daemon`) |
-| `openface status` | استعراض أثر الحفظ المحلي وإجماليات النقل المتجدّدة (يومي/7 أيام/30 يوماً/الإجمالي؛ يدعم `--json` و`--markdown`؛ محلي 100%) |
+| `openface ui` | تشغيل لوحة التحكم المدمجة في المتصفح محلياً فقط (`127.0.0.1:8787`) للتنزيل بنقرة واحدة، وفحص ذاكرات الجهاز، والتحكم في الناشر |
+| `openface pull` | تنزيل النماذج ومجموعات البيانات المتحقق منها عبر WebSeed أو `--p2p` (`--hf-cache` و`--include` و`--file` و`--ollama` و`--dht` و`--verify-hf` و`--seed` وروابط magnet/infohash المباشرة) |
+| `openface cross-seed` | مطابقة أوزان PirateFace وModelScope وLM Studio وOllama وComfyUI وذاكرة HF أو NAS عبر SHA-256 ونشرها دون مساحة إضافية (`--auto` و`--seed` و`--daemon` و`--qbt-url` و`--transmission-url`) |
+| `openface dedupe` | فحص وربط كتل الأوزان المكرّرة المتطابقة بالبايت بروابط صلبة بأمان في `~/.cache/huggingface/hub` أو المجلدات المخصّصة (وضع تجريبي افتراضياً؛ مرّر `--apply` لاستعادة الغيغابايتات) |
+| `openface status` | استعراض أثر الحفظ المحلي، وسجل التسليم لـ 14 يوماً، و9 إنجازات محلية، وإجماليات النقل المتجدّدة (`--json` و`--markdown`؛ محلي 100%) |
 | `openface co-sign` | إعادة التحقق المستقل من إيداع في الفهرس (`--from-hf` أو `--dir`) وإضافة توقيع مشترك لشاهد Ed25519 v2 |
 | `openface search` | بحث قابل للعمل دون اتصال عبر لقطة فهرس OpenFace المتحقق منها بـ Ed25519 |
-| `openface find` | التعرّف العكسي على أي ملف `.safetensors` أو `.gguf` محلي أو بصمة SHA-256 سداسية عشرية |
+| `openface find` | التعرّف العكسي على دفعات لملفات `.safetensors` و`.gguf` المحلية، أو مجلدات كاملة، أو بصمات SHA-256 السداسية عشرية |
 | `openface resolve` | استدلال رابط Magnet أو infohash المتحقق منه لمستودع عبر مرايا HTTPS أو حصراً عبر BEP-44 DHT اللاخادمي (`--dht`) |
 | `openface seed` (`daemon`) | إدارة خدمة النشر الخلفية دون نسخ إضافي (`on` و`off` و`status` و`rm` و`--max-upload` و`--autostart` و`--latency-pad`) |
-| `openface serve` | تشغيل وكيل HTTP محلي جاهز لـ `HF_ENDPOINT` يستند إلى بيانات OpenFace المتحقق منها |
+| `openface serve` | تشغيل وكيل HTTP محلي جاهز لـ `HF_ENDPOINT` يستند إلى بيانات OpenFace المتحقق منها (fail-closed ومتحقق بـ SHA-256) |
 | `openface seed-hf-cache` | فحص `~/.cache/huggingface/hub` والنشر المتقاطع للنماذج المتحقق منها، مع إمكانية إرسال مستودعات HF غير المفهرسة |
-| `openface index-hf` | مفهرس Hugging Face بالبث المباشر دون استخدام القرص (`--include-prefix` و`--subset` و`--max-archive-size` و`--sign-key`) |
+| `openface index-hf` | مفهرس Hugging Face بالبث المباشر دون استخدام القرص (`--hashing-threads` و`--checkpoint-dir` و`--include-prefix` و`--subset` و`--max-archive-size` و`--sign-key`) |
 | `openface pack` | حزم مجلد محلي بشكل حتمي في ملف `.torrent` هجين وفق BEP-52 مع بيان موقّع |
 | `openface verify` | تحقق تشفيري دون اتصال لملف `.torrent` والبيان وشهادات شهود Ed25519 وبصمات SHA-256 للملفات |
 | `openface worker` | تشغيل عقدة فهرسة شهادة موزّعة دون قرص تسحب المهام من `/api/v1/archive/jobs/claim` |
 | `openface mirror-sync` | استنساخ ومزامنة `/api/v1/snapshot/catalog.jsonl` وملفات `.torrent` المتحقق منها محلياً |
 | `openface keygen` | توليد زوج مفاتيح شاهد Ed25519 |
 | `openface dht-backfill` | أداة للمشغّلين لتوقيع ورفع مظاريف BEP-44 DHT الموقّعة مسبقاً على دفعات باستخدام مفتاح شاهد محلي |
-| `openface update` | التحقق من التحديثات والترقية الذاتية الذرية عبر إصدارات GitHub المتحقق منها بـ SHA-256 |
+| `openface upgrade` (`update`) | التحقق من التحديثات والترقية الذاتية الذرية عبر إصدارات GitHub الموقّعة بـ Ed25519 (`SHA256SUMS.txt.sig`) والمتحقق منها بـ SHA-256 |
 
 ---
 

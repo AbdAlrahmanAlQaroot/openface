@@ -288,21 +288,24 @@ docker compose up -d --build
 
 ---
 
-## Обновление (`openface update`)
+## Обновление (`openface upgrade` / `openface update`)
 
 OpenFace проверяет GitHub Releases не чаще одного раза в 24 часа (результат кэшируется локально; отключить можно через `OPENFACE_NO_UPDATE_CHECK=1`) и уведомляет о выходе новой версии.
 
 ```bash
 # Проверить наличие новой версии без каких-либо изменений
-openface update --check
+openface upgrade --check
 
-# Скачать, сверить точный SHA-256 по SHA256SUMS.txt и атомарно обновиться
+# Скачать, проверить привязанную к тегу подпись релиза Ed25519 (SHA256SUMS.txt.sig) по закреплённому ключу,
+# сверить точный SHA-256 по SHA256SUMS.txt и атомарно обновиться
 # (также обновляет установленные рядом openface-seeder / openface-api и корректно перезапускает `openface seed`)
-openface update
+openface upgrade
 ```
 
+**Криптографическая подпись релизов:** Начиная с `v0.4.1`, каждый релиз подписывает `SHA256SUMS.txt` → `SHA256SUMS.txt.sig` закреплённым ключом подписи релизов Ed25519 (`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`) и публикует SLSA Build Provenance. Инструкции по проверке см. в [`SECURITY.md`](SECURITY.md).
+
 **Автообновления только по желанию:** OpenFace никогда не запускает неподписанные или скрытые обновления за вашей спиной. Если вам нужны автоматические обновления:
-- **Нативный CLI / macOS / Linux:** добавьте ежедневную задачу cron с командой `openface update --quiet`
+- **Нативный CLI / macOS / Linux:** добавьте ежедневную задачу cron с командой `openface upgrade --quiet`
 - **Docker-сидер:** периодически обновляйте закреплённый тег или `ghcr.io/openface-ai/openface-seeder:latest` (либо используйте вместе с Watchtower).
 
 ---
@@ -325,28 +328,30 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # или переме�
 
 ## Справочник команд CLI
 
-Выполните `openface <command> -h` для просмотра полной справки по флагам.
+Выполните `openface <command> -h` для просмотра полной справки по флагам или откройте пошаговые руководства в [`docs/cli-cookbook.md`](docs/cli-cookbook.md), [`docs/local-ui.md`](docs/local-ui.md), [`docs/node-setup.md`](docs/node-setup.md), [`SECURITY.md`](SECURITY.md) и [openface.co/#guides](https://openface.co/#guides).
 
 | Команда | Назначение |
 | :--- | :--- |
-| `openface pull` | Загрузка проверенных моделей/датасетов через WebSeeds или `--p2p` (`--hf-cache`, `--include`, `--file`, `--dht`, `--verify-hf`, `--seed`, сырые magnet-ссылки/infohash) |
-| `openface cross-seed` | Сопоставление весов из PirateFace, ModelScope, LM Studio, Ollama, ComfyUI, кэша HF или NAS по SHA-256 и раздача с 0 лишнего места (`--auto`, `--seed`, `--daemon`) |
-| `openface status` | Просмотр локального вклада в сохранение и скользящей статистики передач за день/7д/30д/всё время (`--json`, `--markdown`; 100% локально) |
+| `openface ui` | Запуск встроенного строго локального (`127.0.0.1:8787`) браузерного дашборда для скачивания в 1 клик, сканирования кэша ПК и управления сидером |
+| `openface pull` | Загрузка проверенных моделей/датасетов через WebSeeds или `--p2p` (`--hf-cache`, `--include`, `--file`, `--ollama`, `--dht`, `--verify-hf`, `--seed`, сырые magnet-ссылки/infohash) |
+| `openface cross-seed` | Сопоставление весов из PirateFace, ModelScope, LM Studio, Ollama, ComfyUI, кэша HF или NAS по SHA-256 и раздача с 0 лишнего места (`--auto`, `--seed`, `--daemon`, `--qbt-url`, `--transmission-url`) |
+| `openface dedupe` | Безопасное сканирование и объединение хардлинками побайтово идентичных дубликатов весов в `~/.cache/huggingface/hub` или указанных папках (по умолчанию dry-run; `--apply` освобождает ГБ) |
+| `openface status` | Просмотр локального вклада в сохранение, 14-дневной истории отдачи, 9 локальных вех и скользящей статистики передач (`--json`, `--markdown`; 100% локально) |
 | `openface co-sign` | Независимая повторная проверка коммита из каталога (`--from-hf` или `--dir`) и добавление совместной подписи свидетеля Ed25519 v2 |
 | `openface search` | Офлайн-поиск по проверенному Ed25519 снимку каталога OpenFace |
-| `openface find` | Обратная идентификация любого локального файла `.safetensors`/`.gguf` или hex-дайджеста SHA-256 |
+| `openface find` | Пакетная обратная идентификация локальных файлов `.safetensors`/`.gguf`, целых директорий или hex-дайджестов SHA-256 |
 | `openface resolve` | Разрешение проверенной Magnet-ссылки/infohash репозитория через HTTPS-зеркала или строго через бессерверный BEP-44 DHT (`--dht`) |
 | `openface seed` (`daemon`) | Управление фоновым демоном раздачи без копирования (`on`, `off`, `status`, `rm`, `--max-upload`, `--autostart`, `--latency-pad`) |
-| `openface serve` | Запуск локального прозрачного HTTP-прокси `HF_ENDPOINT` на базе проверенных манифестов OpenFace |
+| `openface serve` | Запуск локального прозрачного HTTP-прокси `HF_ENDPOINT` на базе проверенных манифестов OpenFace (fail-closed, проверка SHA-256) |
 | `openface seed-hf-cache` | Сканирование `~/.cache/huggingface/hub`, кросс-сидинг проверенных моделей и опциональная отправка непроиндексированных репозиториев HF |
-| `openface index-hf` | Потоковый индексатор Hugging Face без записи на диск (`--include-prefix`, `--subset`, `--max-archive-size`, `--sign-key`) |
+| `openface index-hf` | Потоковый индексатор Hugging Face без записи на диск (`--hashing-threads`, `--checkpoint-dir`, `--include-prefix`, `--subset`, `--max-archive-size`, `--sign-key`) |
 | `openface pack` | Детерминированная упаковка локальной директории в гибридный BEP-52 `.torrent` + подписанный манифест |
 | `openface verify` | Офлайн-криптографическая проверка `.torrent`, манифеста, аттестаций свидетелей Ed25519 и файловых SHA-256 |
 | `openface worker` | Запуск распределённого воркера-свидетеля без диска с опросом `/api/v1/archive/jobs/claim` |
 | `openface mirror-sync` | Локальное клонирование/синхронизация `/api/v1/snapshot/catalog.jsonl` и проверенных `.torrent`-файлов |
 | `openface keygen` | Генерация пары ключей свидетеля Ed25519 |
 | `openface dht-backfill` | Утилита оператора для пакетной подписи и загрузки заранее подписанных конвертов BEP-44 DHT локальным ключом свидетеля |
-| `openface update` | Проверка обновлений и атомарное самообновление через проверенные по SHA-256 релизы GitHub |
+| `openface upgrade` (`update`) | Проверка обновлений и атомарное самообновление через подписанные Ed25519 (`SHA256SUMS.txt.sig`) и проверенные по SHA-256 релизы GitHub |
 
 ---
 

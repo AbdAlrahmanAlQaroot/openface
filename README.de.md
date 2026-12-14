@@ -288,21 +288,24 @@ docker compose up -d --build
 
 ---
 
-## Aktuell bleiben (`openface update`)
+## Aktuell bleiben (`openface upgrade` / `openface update`)
 
 OpenFace prüft GitHub Releases höchstens einmal alle 24 Stunden (lokal zwischengespeichert; jederzeit deaktivierbar via `OPENFACE_NO_UPDATE_CHECK=1`) und weist dich auf neue Versionen hin.
 
 ```bash
 # Prüfen, ob ein neueres Release verfügbar ist, ohne etwas zu verändern
-openface update --check
+openface upgrade --check
 
-# Herunterladen, exakte SHA-256 gegen SHA256SUMS.txt prüfen und atomar aktualisieren
+# Herunterladen, Tag-gebundene Ed25519-Release-Signatur (SHA256SUMS.txt.sig) gegen fixierten Schlüssel prüfen,
+# exakte SHA-256 gegen SHA256SUMS.txt prüfen und atomar aktualisieren
 # (aktualisiert auch openface-seeder / openface-api, falls mitinstalliert, und startet `openface seed` sauber neu)
-openface update
+openface upgrade
 ```
 
+**Kryptografische Release-Signierung:** Ab `v0.4.1` signiert jedes Release `SHA256SUMS.txt` → `SHA256SUMS.txt.sig` mit einem fixierten Ed25519-Release-Signaturschlüssel (`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`) und veröffentlicht SLSA-Build-Provenance. Siehe [`SECURITY.md`](SECURITY.md) für Prüfanleitungen.
+
 **Opt-in-Auto-Updates:** OpenFace führt niemals unsignierte oder stillschweigende Updates hinter deinem Rücken aus. Wenn du automatische Aktualisierungen möchtest:
-- **Natives CLI / macOS / Linux:** richte einen täglichen Cronjob für `openface update --quiet` ein
+- **Natives CLI / macOS / Linux:** richte einen täglichen Cronjob für `openface upgrade --quiet` ein
 - **Docker-Seeder:** ziehe regelmäßig einen neueren gepinnten Tag oder `ghcr.io/openface-ai/openface-seeder:latest` (oder kombiniere es mit Watchtower).
 
 ---
@@ -325,28 +328,30 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # oder Env-Var: LATENC
 
 ## CLI-Befehlsreferenz
 
-Führe `openface <command> -h` aus, um die vollständige Flag-Dokumentation anzuzeigen.
+Führe `openface <command> -h` aus, um die vollständige Flag-Dokumentation anzuzeigen, oder lies die Schritt-für-Schritt-Anleitungen in [`docs/cli-cookbook.md`](docs/cli-cookbook.md), [`docs/local-ui.md`](docs/local-ui.md), [`docs/node-setup.md`](docs/node-setup.md), [`SECURITY.md`](SECURITY.md) und [openface.co/#guides](https://openface.co/#guides).
 
 | Befehl | Zweck |
 | :--- | :--- |
-| `openface pull` | Verifizierte Modelle/Datensätze über WebSeeds oder `--p2p` laden (`--hf-cache`, `--include`, `--file`, `--dht`, `--verify-hf`, `--seed`, rohe Magnets/Infohashes) |
-| `openface cross-seed` | Gewichte aus PirateFace, ModelScope, LM Studio, Ollama, ComfyUI, HF-Cache oder NAS per SHA-256 zuordnen & mit 0 Zusatzspeicher seeden (`--auto`, `--seed`, `--daemon`) |
-| `openface status` | Lokalen Archivierungsbeitrag & rollierende Tages-/7T-/30T-/Gesamt-Transfermengen prüfen (`--json`, `--markdown`; 100 % lokal) |
+| `openface ui` | Eingebettetes, rein lokales (`127.0.0.1:8787`) Browser-Dashboard für 1-Klick-Downloads, PC-Cache-Scan und Seeder-Steuerung starten |
+| `openface pull` | Verifizierte Modelle/Datensätze über WebSeeds oder `--p2p` laden (`--hf-cache`, `--include`, `--file`, `--ollama`, `--dht`, `--verify-hf`, `--seed`, rohe Magnets/Infohashes) |
+| `openface cross-seed` | Gewichte aus PirateFace, ModelScope, LM Studio, Ollama, ComfyUI, HF-Cache oder NAS per SHA-256 zuordnen & mit 0 Zusatzspeicher seeden (`--auto`, `--seed`, `--daemon`, `--qbt-url`, `--transmission-url`) |
+| `openface dedupe` | Byte-identische doppelte Gewichts-Blobs in `~/.cache/huggingface/hub` oder eigenen Ordnern sicher scannen & per Hardlink verknüpfen (standardmäßig Probelauf; `--apply` gibt GB frei) |
+| `openface status` | Lokalen Archivierungsbeitrag, 14-Tage-Upload-Verlauf, 9 lokale Meilensteine & rollierende Transfermengen prüfen (`--json`, `--markdown`; 100 % lokal) |
 | `openface co-sign` | Einen Katalog-Commit unabhängig neu prüfen (`--from-hf` oder `--dir`) und eine Ed25519-v2-Witness-Co-Signatur anhängen |
 | `openface search` | Offline-fähige Suche im Ed25519-verifizierten OpenFace-Katalog-Snapshot |
-| `openface find` | Beliebige lokale `.safetensors`- / `.gguf`-Datei oder SHA-256-Hex-Prüfsumme rückwärts identifizieren |
+| `openface find` | Lokale `.safetensors`- / `.gguf`-Dateien, ganze Verzeichnisse oder SHA-256-Hex-Prüfsummen im Batch rückwärts identifizieren |
 | `openface resolve` | Verifizierten Magnet/Infohash eines Repos über HTTPS-Spiegel oder strikt über serverloses BEP-44-DHT auflösen (`--dht`) |
 | `openface seed` (`daemon`) | Zero-Copy-Hintergrund-Seeder-Daemon verwalten (`on`, `off`, `status`, `rm`, `--max-upload`, `--autostart`, `--latency-pad`) |
-| `openface serve` | Lokalen Drop-in-`HF_ENDPOINT`-HTTP-Proxy auf Basis verifizierter OpenFace-Manifeste betreiben |
+| `openface serve` | Lokalen Drop-in-`HF_ENDPOINT`-HTTP-Proxy auf Basis verifizierter OpenFace-Manifeste betreiben (Fail-Closed, SHA-256-verifiziert) |
 | `openface seed-hf-cache` | `~/.cache/huggingface/hub` scannen, verifizierte Modelle cross-seeden und unindexierte HF-Repos optional einreichen |
-| `openface index-hf` | Zero-Disk-Streaming-Indexer für Hugging Face (`--include-prefix`, `--subset`, `--max-archive-size`, `--sign-key`) |
+| `openface index-hf` | Zero-Disk-Streaming-Indexer für Hugging Face (`--hashing-threads`, `--checkpoint-dir`, `--include-prefix`, `--subset`, `--max-archive-size`, `--sign-key`) |
 | `openface pack` | Ein lokales Verzeichnis deterministisch in Hybrid-BEP-52-`.torrent` + signiertes Manifest packen |
 | `openface verify` | Kryptografische Offline-Verifizierung von `.torrent`, Manifest, Ed25519-Witness-Attestierungen und Datei-SHA-256s |
 | `openface worker` | Verteilten Zero-Disk-Witness-Indexer-Worker betreiben, der `/api/v1/archive/jobs/claim` abfragt |
 | `openface mirror-sync` | `/api/v1/snapshot/catalog.jsonl` und verifizierte `.torrent`-Blobs lokal klonen/synchronisieren |
 | `openface keygen` | Ein Ed25519-Witness-Schlüsselpaar erzeugen |
 | `openface dht-backfill` | Betreiber-Werkzeug zum Batch-Signieren und Hochladen vorsignierter BEP-44-DHT-Umschläge mit lokalem Witness-Schlüssel |
-| `openface update` | Nach Updates suchen und atomar über SHA-256-verifizierte GitHub Releases selbst aktualisieren |
+| `openface upgrade` (`update`) | Nach Updates suchen und atomar über Ed25519-signierte (`SHA256SUMS.txt.sig`) & SHA-256-verifizierte GitHub Releases selbst aktualisieren |
 
 ---
 

@@ -288,21 +288,24 @@ docker compose up -d --build
 
 ---
 
-## 保持更新（`openface update`）
+## 保持更新（`openface upgrade` / `openface update`）
 
 OpenFace 每 24 小时最多检查一次 GitHub Releases，结果缓存在本地，发现新版时会提醒你。可随时设置 `OPENFACE_NO_UPDATE_CHECK=1` 关闭检查。
 
 ```bash
 # 只检查是否有新版本，不做改动
-openface update --check
+openface upgrade --check
 
-# 下载后与 SHA256SUMS.txt 精确核对 SHA-256，再以原子方式升级
-# 同时升级同目录下已安装的 openface-seeder 和 openface-api，并有序重启 openface seed
-openface update
+# 下载后使用内置固定公钥验证绑定标签的 Ed25519 发布签名（SHA256SUMS.txt.sig），
+# 与 SHA256SUMS.txt 精确核对 SHA-256，再以原子方式升级
+# （同时升级同目录下已安装的 openface-seeder 和 openface-api，并有序重启 `openface seed`）
+openface upgrade
 ```
 
+**密码学发布签名：** 从 `v0.4.1` 起，每个版本都会使用内置固定的 Ed25519 发布签名公钥（`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`）对 `SHA256SUMS.txt` 签名生成 `SHA256SUMS.txt.sig`，并发布 SLSA 构建溯源（SLSA Build Provenance）。验证方法请参阅 [`SECURITY.md`](SECURITY.md)。
+
 **自动更新需自行启用：** OpenFace 不会擅自执行未经签名的更新或静默更新。要实现无人值守升级，可以按以下方式配置：
-- **原生 CLI、macOS 或 Linux：** 添加每天运行 `openface update --quiet` 的 cron 任务。
+- **原生 CLI、macOS 或 Linux：** 添加每天运行 `openface upgrade --quiet` 的 cron 任务。
 - **Docker 做种节点：** 定期拉取指定的新版本标签或 `ghcr.io/openface-ai/openface-seeder:latest`，也可配合 Watchtower 使用。
 
 ---
@@ -325,28 +328,30 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # 或设置环境变�
 
 ## CLI 命令参考
 
-运行 `openface <command> -h` 查看完整的参数说明。
+运行 `openface <command> -h` 查看完整的参数说明，或参阅分步教程：[`docs/cli-cookbook.md`](docs/cli-cookbook.md)、[`docs/local-ui.md`](docs/local-ui.md)、[`docs/node-setup.md`](docs/node-setup.md)、[`SECURITY.md`](SECURITY.md) 以及 [openface.co/#guides](https://openface.co/#guides)。
 
 | 命令 | 用途 |
 | :--- | :--- |
-| `openface pull` | 通过 WebSeed 或 `--p2p` 下载已验证的模型和数据集（`--hf-cache`、`--include`、`--file`、`--dht`、`--verify-hf`、`--seed`、原始磁力链接/infohash） |
-| `openface cross-seed` | 按 SHA-256 匹配 PirateFace、ModelScope、LM Studio、Ollama、ComfyUI、HF 缓存或 NAS 中的权重，不占额外空间做种（`--auto`、`--seed`、`--daemon`） |
-| `openface status` | 查看本地保护贡献与滚动日/7天/30天/累计传输统计及里程碑（`--json`、`--markdown`；100% 本地） |
+| `openface ui` | 启动内置的仅限本机（`127.0.0.1:8787`）浏览器仪表盘，支持一键下载、本机缓存扫描与做种控制 |
+| `openface pull` | 通过 WebSeed 或 `--p2p` 下载已验证的模型和数据集（`--hf-cache`、`--include`、`--file`、`--ollama`、`--dht`、`--verify-hf`、`--seed`、原始磁力链接/infohash） |
+| `openface cross-seed` | 按 SHA-256 匹配 PirateFace、ModelScope、LM Studio、Ollama、ComfyUI、HF 缓存或 NAS 中的权重，不占额外空间做种（`--auto`、`--seed`、`--daemon`、`--qbt-url`、`--transmission-url`） |
+| `openface dedupe` | 安全扫描 `~/.cache/huggingface/hub` 或自定义目录中字节完全相同的重复权重文件并硬链接去重（默认试运行；加 `--apply` 释放空间） |
+| `openface status` | 查看本地保护贡献、14 天上传历史、9 项本地里程碑及滚动传输总量（`--json`、`--markdown`；100% 本地） |
 | `openface co-sign` | 独立核验目录中的仓库提交（`--from-hf` 或 `--dir`）并追加 Ed25519 v2 联合见证签名 |
 | `openface search` | 在经 Ed25519 验证的 OpenFace 目录快照中搜索，支持离线使用 |
-| `openface find` | 根据本地 `.safetensors`、`.gguf` 文件或十六进制 SHA-256 摘要反查来源 |
+| `openface find` | 批量反查本地 `.safetensors`/`.gguf` 文件、整个目录或十六进制 SHA-256 摘要的原始来源 |
 | `openface resolve` | 通过 HTTPS 镜像或仅通过无服务器 BEP-44 DHT（`--dht`）解析仓库已验证的磁力链接或 infohash |
 | `openface seed` (`daemon`) | 管理零拷贝后台做种进程（`on`、`off`、`status`、`rm`、`--max-upload`、`--autostart`、`--latency-pad`） |
-| `openface serve` | 基于 OpenFace 已验证的清单运行可直接接入的本地 `HF_ENDPOINT` HTTP 代理 |
+| `openface serve` | 基于 OpenFace 已验证的清单运行可直接接入的本地 `HF_ENDPOINT` HTTP 代理（默认安全拒绝、强制 SHA-256 校验） |
 | `openface seed-hf-cache` | 扫描 `~/.cache/huggingface/hub`，为已验证的模型跨源做种，可选择提交未索引的 HF 仓库 |
-| `openface index-hf` | 流式索引 Hugging Face 仓库，不写入磁盘（`--include-prefix`、`--subset`、`--max-archive-size`、`--sign-key`） |
+| `openface index-hf` | 零磁盘流式 Hugging Face 索引器（`--hashing-threads`、`--checkpoint-dir`、`--include-prefix`、`--subset`、`--max-archive-size`、`--sign-key`） |
 | `openface pack` | 将本地目录按确定性规则打包为混合 BEP-52 `.torrent` 和已签名的清单 |
 | `openface verify` | 离线验证 `.torrent`、清单、Ed25519 见证证明和文件 SHA-256 |
 | `openface worker` | 运行不占磁盘的分布式见证索引工作进程，轮询 `/api/v1/archive/jobs/claim` |
 | `openface mirror-sync` | 将 `/api/v1/snapshot/catalog.jsonl` 和已验证的 `.torrent` 文件克隆或同步到本地 |
 | `openface keygen` | 生成 Ed25519 见证者密钥对 |
 | `openface dht-backfill` | 运维工具，使用本地见证者密钥批量签名并上传预签名的 BEP-44 DHT 信封 |
-| `openface update` | 检查更新，校验 GitHub Releases 文件的 SHA-256 后以原子方式自升级 |
+| `openface upgrade` (`update`) | 检查更新，经 Ed25519 签名（`SHA256SUMS.txt.sig`）与 SHA-256 校验 GitHub Releases 后以原子方式自升级 |
 
 ---
 

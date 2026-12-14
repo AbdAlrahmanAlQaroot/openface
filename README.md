@@ -286,21 +286,24 @@ docker compose up -d --build
 
 ---
 
-## Staying Up to Date (`openface update`)
+## Staying Up to Date (`openface upgrade` / `openface update`)
 
 OpenFace checks GitHub Releases at most once every 24 hours (cached locally; disable anytime with `OPENFACE_NO_UPDATE_CHECK=1`) and alerts you when a newer release ships.
 
 ```bash
 # Check if a newer release is available without modifying anything
-openface update --check
+openface upgrade --check
 
-# Download, verify exact SHA-256 against SHA256SUMS.txt, and atomically upgrade
+# Download, verify tag-bound Ed25519 release signature (SHA256SUMS.txt.sig) against pinned key,
+# verify exact SHA-256 against SHA256SUMS.txt, and atomically upgrade
 # (also upgrades openface-seeder / openface-api if installed alongside, and restarts `openface seed` cleanly)
-openface update
+openface upgrade
 ```
 
+**Cryptographic release signing:** Starting in `v0.4.1`, every release signs `SHA256SUMS.txt` → `SHA256SUMS.txt.sig` with a pinned Ed25519 release signing key (`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`) and publishes SLSA Build Provenance. See [`SECURITY.md`](SECURITY.md) for verification instructions.
+
 **Opt-in auto-updates:** OpenFace never executes unsigned or silent updates behind your back. If you want hands-off upgrades:
-- **Native CLI / macOS / Linux:** add a daily cron entry running `openface update --quiet`
+- **Native CLI / macOS / Linux:** add a daily cron entry running `openface upgrade --quiet`
 - **Docker seeder:** pull a newer pinned tag or `ghcr.io/openface-ai/openface-seeder:latest` periodically (or pair with Watchtower).
 
 ---
@@ -323,28 +326,30 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # or env: LATENCY_PAD_
 
 ## CLI Command Reference
 
-Run `openface <command> -h` for full flag documentation.
+Run `openface <command> -h` for full flag documentation, or see the step-by-step guides in [`docs/cli-cookbook.md`](docs/cli-cookbook.md), [`docs/local-ui.md`](docs/local-ui.md), [`docs/node-setup.md`](docs/node-setup.md), [`SECURITY.md`](SECURITY.md), and [openface.co/#guides](https://openface.co/#guides).
 
 | Command | Purpose |
 | :--- | :--- |
-| `openface pull` | Download verified models/datasets via WebSeeds or `--p2p` (`--hf-cache`, `--include`, `--file`, `--dht`, `--verify-hf`, `--seed`, raw magnets/infohashes) |
-| `openface cross-seed` | Match PirateFace, ModelScope, LM Studio, Ollama, ComfyUI, HF Cache, or NAS weights by SHA-256 & seed with 0 extra disk (`--auto`, `--seed`, `--daemon`) |
-| `openface status` | Inspect local preservation impact & rolling daily/7d/30d/lifetime transfer totals (`--json`, `--markdown`; 100% local) |
+| `openface ui` | Launch the embedded localhost-only (`127.0.0.1:8787`) local browser dashboard for 1-click downloads, PC cache scan, and seeder controls |
+| `openface pull` | Download verified models/datasets via WebSeeds or `--p2p` (`--hf-cache`, `--include`, `--file`, `--ollama`, `--dht`, `--verify-hf`, `--seed`, raw magnets/infohashes) |
+| `openface cross-seed` | Match PirateFace, ModelScope, LM Studio, Ollama, ComfyUI, HF Cache, or NAS weights by SHA-256 & seed with 0 extra disk (`--auto`, `--seed`, `--daemon`, `--qbt-url`, `--transmission-url`) |
+| `openface dedupe` | Safely scan and hardlink byte-identical duplicate weight blobs across `~/.cache/huggingface/hub` or custom folders (dry-run default; `--apply` to reclaim GBs) |
+| `openface status` | Inspect local preservation impact, 14-day delivery history, 9 local milestones & rolling transfer totals (`--json`, `--markdown`; 100% local) |
 | `openface co-sign` | Independently re-verify a catalog commit (`--from-hf` or `--dir`) and append an Ed25519 v2 witness co-signature |
 | `openface search` | Offline-capable search over the Ed25519-verified OpenFace catalog snapshot |
-| `openface find` | Reverse-identify any local `.safetensors`/`.gguf` file or SHA-256 hex digest |
+| `openface find` | Batch reverse-identify local `.safetensors`/`.gguf` files, entire directories, or SHA-256 hex digests |
 | `openface resolve` | Resolve a repo's verified Magnet/infohash via HTTPS mirrors or strictly over serverless BEP-44 DHT (`--dht`) |
 | `openface seed` (`daemon`) | Manage zero-copy background seeder daemon (`on`, `off`, `status`, `rm`, `--max-upload`, `--autostart`, `--latency-pad`) |
-| `openface serve` | Run a local drop-in `HF_ENDPOINT` HTTP proxy backed by OpenFace verified manifests |
+| `openface serve` | Run a local drop-in `HF_ENDPOINT` HTTP proxy backed by OpenFace verified manifests (fail-closed, SHA-256 verified) |
 | `openface seed-hf-cache` | Scan `~/.cache/huggingface/hub`, cross-seed verified models, and optionally submit unindexed HF repos |
-| `openface index-hf` | Zero-disk streaming Hugging Face indexer (`--include-prefix`, `--subset`, `--max-archive-size`, `--sign-key`) |
+| `openface index-hf` | Zero-disk streaming Hugging Face indexer (`--hashing-threads`, `--checkpoint-dir`, `--include-prefix`, `--subset`, `--max-archive-size`, `--sign-key`) |
 | `openface pack` | Deterministically pack a local directory into Hybrid BEP-52 `.torrent` + signed manifest |
 | `openface verify` | Offline cryptographic verification of `.torrent`, manifest, Ed25519 witness attestations, and file SHA-256s |
 | `openface worker` | Run a distributed zero-disk witness indexer worker polling `/api/v1/archive/jobs/claim` |
 | `openface mirror-sync` | Clone/sync `/api/v1/snapshot/catalog.jsonl` and verified `.torrent` blobs locally |
 | `openface keygen` | Generate an Ed25519 witness keypair |
 | `openface dht-backfill` | Operator utility to batch-sign and upload pre-signed BEP-44 DHT envelopes from a local witness key |
-| `openface update` | Check for updates and atomically self-upgrade via SHA-256 verified GitHub Releases |
+| `openface upgrade` (`update`) | Check for updates and atomically self-upgrade via Ed25519-signed (`SHA256SUMS.txt.sig`) & SHA-256 verified GitHub Releases |
 
 ---
 
@@ -375,7 +380,9 @@ All read endpoints are public, unauthenticated, and replicated across all offici
 ```text
 openface/
 ├── spec/                  # Canonical Packing Spec v1+v2, Manifest JSON Schema, Tier-0 Noah's Ark targets
-├── docs/                  # Git-auditable contributor & operator setup documentation (node-setup.md)
+├── docs/                  # Setup & reference docs (local-ui.md, cli-cookbook.md, node-setup.md)
+├── SECURITY.md            # Release signing key, SLSA verification, threat model & private disclosure policy
+├── CONTRIBUTING.md        # Dev/test workflow, adding languages, and PR checklist
 ├── pkg/
 │   ├── bencode/           # Deterministic Bencode encoder/decoder with depth & memory bounds
 │   ├── torrentpack/       # Streaming O(numPieces) BEP-52 SHA-256 Merkle tree + Hybrid v1+v2 + BEP-47 padding
@@ -383,11 +390,13 @@ openface/
 │   ├── dhtkeep/           # Serverless BEP-44 Ed25519 mutable DHT pointer signing, verification & keyless refresh
 │   ├── snapshotcache/     # Gzip/ETag snapshot client with strict Ed25519 verification & local offline cache
 │   ├── crossseed/         # Universal zero-copy SHA-256 cross-seeder (HF, PirateFace, ModelScope, LM Studio, Ollama, NAS)
-│   ├── hfclient/          # Zero-disk streaming HF indexer (prefix/subset/chunking), HF cache scanner & native cache writer
-│   ├── fastfetch/         # Parallel multi-range HTTP/WebSeed fetcher with mandatory SHA-256 verification
+│   ├── btclient/          # Direct qBittorrent Web UI & Transmission RPC clients for zero-copy cross-seeding
+│   ├── localui/           # Embedded loopback-only browser dashboard (`openface ui`) with CSRF & Origin isolation
+│   ├── hfclient/          # Zero-disk streaming HF indexer (parallel hashing, checkpoints), cache scanner & native writer
+│   ├── fastfetch/         # Parallel multi-range HTTP/WebSeed fetcher with SafeDialContext & mandatory SHA-256 checks
 │   ├── p2p/               # Pure-Go BitTorrent/DHT/WebSeed engine (slice seeding, --include filters, upload cap, RTT padding)
 │   ├── mirror/            # Multi-mirror HTTPS failover client with official gateway defaults
-│   ├── updater/           # 24h cached release awareness & SHA-256 verified atomic binary self-updater
+│   ├── updater/           # 24h cached release awareness & Ed25519-signed + SHA-256 verified atomic binary self-updater
 │   ├── catalog/           # Persistent Catalog, full & slice-level Swarm Health, job queue, gzipped JSONL snapshot
 │   ├── hfproxy/           # Drop-in HF_ENDPOINT local HTTP proxy
 │   ├── tracker/           # Native BEP-15 UDP tracker scraper
@@ -418,6 +427,6 @@ make build
 
 ## Contributing & License
 
-Open-source AI is a shared public good. Contributions are welcome—run a seeder node, cross-seed weights already on disk, mirror the catalog snapshot, witness model hashes, or open a pull request on [GitHub](https://github.com/openface-ai/openface).
+Open-source AI is a shared public good. Contributions are welcome—see [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`SECURITY.md`](SECURITY.md), run a seeder node, cross-seed weights already on disk, mirror the catalog snapshot, witness model hashes, or open a pull request on [GitHub](https://github.com/openface-ai/openface).
 
 Released under the [MIT License](LICENSE).

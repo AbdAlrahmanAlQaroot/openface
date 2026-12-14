@@ -288,21 +288,24 @@ docker compose up -d --build
 
 ---
 
-## 最新版への更新（`openface update`）
+## 最新版への更新（`openface upgrade` / `openface update`）
 
 OpenFace は最大 24 時間に 1 回 GitHub Releases を確認し（ローカルキャッシュあり、`OPENFACE_NO_UPDATE_CHECK=1` でいつでも無効化可能）、新しいリリースが出ると通知します。
 
 ```bash
 # 何も変更せずに新しいリリースの有無を確認
-openface update --check
+openface upgrade --check
 
-# SHA256SUMS.txt で正確な SHA-256 を検証してダウンロードし、アトミックにアップグレード
+# 固定公開鍵に対してタグに紐づく Ed25519 リリース署名（SHA256SUMS.txt.sig）を検証し、
+# SHA256SUMS.txt で正確な SHA-256 を検証してダウンロード、アトミックにアップグレード
 # （併設の openface-seeder / openface-api も更新し、`openface seed` を安全に再起動します）
-openface update
+openface upgrade
 ```
 
+**暗号リリース署名:** `v0.4.1` 以降、すべてのリリースは固定の Ed25519 リリース署名鍵（`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`）で `SHA256SUMS.txt` → `SHA256SUMS.txt.sig` に署名し、SLSA Build Provenance を公開します。検証手順は [`SECURITY.md`](SECURITY.md) を参照してください。
+
 **オプトイン自動更新:** OpenFace が未署名あるいは無断の自動更新を実行することはありません。自動で最新化したい場合は以下をご利用ください：
-- **ネイティブ CLI / macOS / Linux:** `openface update --quiet` を日次 cron に登録
+- **ネイティブ CLI / macOS / Linux:** `openface upgrade --quiet` を日次 cron に登録
 - **Docker シーダー:** 新しい固定タグまたは `ghcr.io/openface-ai/openface-seeder:latest` を定期的にプル（または Watchtower と併用）。
 
 ---
@@ -325,28 +328,30 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # または環境変�
 
 ## CLI コマンドリファレンス
 
-各フラグの詳細ドキュメントは `openface <command> -h` で確認できます。
+各フラグの詳細ドキュメントは `openface <command> -h` で確認できるほか、ステップバイステップの手順は [`docs/cli-cookbook.md`](docs/cli-cookbook.md)、[`docs/local-ui.md`](docs/local-ui.md)、[`docs/node-setup.md`](docs/node-setup.md)、[`SECURITY.md`](SECURITY.md)、および [openface.co/#guides](https://openface.co/#guides) を参照してください。
 
 | コマンド | 用途 |
 | :--- | :--- |
-| `openface pull` | WebSeed または `--p2p` 経由で検証済みモデル／データセットを取得（`--hf-cache`、`--include`、`--file`、`--dht`、`--verify-hf`、`--seed`、生マグネット／インフォハッシュ対応） |
-| `openface cross-seed` | PirateFace・ModelScope・LM Studio・Ollama・ComfyUI・HF キャッシュ・NAS の重みを SHA-256 照合し、追加ディスク 0 でシード（`--auto`、`--seed`、`--daemon`） |
-| `openface status` | ローカルの保全貢献度と日次／7 日／30 日／累計転送量を確認（`--json`、`--markdown`、100% ローカル） |
+| `openface ui` | 内蔵のローカルホスト専用（`127.0.0.1:8787`）ブラウザダッシュボードを起動（ワンクリック取得・PC キャッシュスキャン・シーダー操作） |
+| `openface pull` | WebSeed または `--p2p` 経由で検証済みモデル／データセットを取得（`--hf-cache`、`--include`、`--file`、`--ollama`、`--dht`、`--verify-hf`、`--seed`、生マグネット／インフォハッシュ対応） |
+| `openface cross-seed` | PirateFace・ModelScope・LM Studio・Ollama・ComfyUI・HF キャッシュ・NAS の重みを SHA-256 照合し、追加ディスク 0 でシード（`--auto`、`--seed`、`--daemon`、`--qbt-url`、`--transmission-url`） |
+| `openface dedupe` | `~/.cache/huggingface/hub` やカスタムフォルダ内のバイト一致重複 Blob を安全にスキャンしてハードリンク化（デフォルトはドライラン、`--apply` で数 GB を節約） |
+| `openface status` | ローカルの保全貢献度、14 日間の配信履歴、9 つのローカルマイルストーン、累計転送量を確認（`--json`、`--markdown`、100% ローカル） |
 | `openface co-sign` | カタログ上のコミットを独立再検証（`--from-hf` または `--dir`）し、Ed25519 v2 ウィットネス共同署名を追加 |
 | `openface search` | Ed25519 検証済みの OpenFace カタログスナップショットに対するオフライン対応検索 |
-| `openface find` | ローカルの `.safetensors`/`.gguf` ファイルまたは SHA-256 16 進ダイジェストから元リポジトリを逆引き特定 |
+| `openface find` | ローカルの `.safetensors`/`.gguf` ファイル、ディレクトリ全体、または SHA-256 16 進ダイジェストから元リポジトリを一括逆引き特定 |
 | `openface resolve` | HTTPS ミラーまたは純粋なサーバーレス BEP-44 DHT（`--dht`）経由でリポジトリの検証済みマグネット／インフォハッシュを解決 |
 | `openface seed` (`daemon`) | ゼロコピー・バックグラウンドシーダーデーモンを管理（`on`、`off`、`status`、`rm`、`--max-upload`、`--autostart`、`--latency-pad`） |
-| `openface serve` | OpenFace 検証済みマニフェストをバックエンドとするローカルドロップイン `HF_ENDPOINT` HTTP プロキシを起動 |
+| `openface serve` | OpenFace 検証済みマニフェストをバックエンドとするローカルドロップイン `HF_ENDPOINT` HTTP プロキシを起動（フェイルクローズ、SHA-256 検証付き） |
 | `openface seed-hf-cache` | `~/.cache/huggingface/hub` をスキャンして検証済みモデルをクロスシードし、任意で未索引 HF リポジトリを送信 |
-| `openface index-hf` | ゼロディスク・ストリーミング Hugging Face インデクサー（`--include-prefix`、`--subset`、`--max-archive-size`、`--sign-key`） |
+| `openface index-hf` | ゼロディスク・ストリーミング Hugging Face インデクサー（`--hashing-threads`、`--checkpoint-dir`、`--include-prefix`、`--subset`、`--max-archive-size`、`--sign-key`） |
 | `openface pack` | ローカルディレクトリをハイブリッド BEP-52 `.torrent` ＋ 署名済みマニフェストへ決定論的にパッキング |
 | `openface verify` | `.torrent`、マニフェスト、Ed25519 ウィットネス証明、ファイル SHA-256 のオフライン暗号検証 |
 | `openface worker` | `/api/v1/archive/jobs/claim` をポーリングする分散ゼロディスク・ウィットネスインデクサーワーカーを起動 |
 | `openface mirror-sync` | `/api/v1/snapshot/catalog.jsonl` と検証済み `.torrent` データをローカルへクローン／同期 |
 | `openface keygen` | Ed25519 ウィットネス鍵ペアを生成 |
 | `openface dht-backfill` | ローカルのウィットネス鍵から事前署名済み BEP-44 DHT エンベロープを一括署名・アップロードする運用ツール |
-| `openface update` | アップデートを確認し、SHA-256 検証済みの GitHub Releases からアトミックに自己アップグレード |
+| `openface upgrade` (`update`) | アップデートを確認し、Ed25519 署名（`SHA256SUMS.txt.sig`）および SHA-256 で検証された GitHub Releases からアトミックに自己アップグレード |
 
 ---
 

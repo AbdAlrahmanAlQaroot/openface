@@ -184,6 +184,48 @@
         <figcaption>${_rt("guides.ol.figCap")}</figcaption>
       </figure>`,
 
+    "local-ui": () => `
+      <figure class="guide-visual guide-visual-photo">
+        <div class="guide-browser-bar">
+          <span class="gb-dots"><i></i><i></i><i></i></span>
+          <span class="gb-url">http://127.0.0.1:8787 · openface.local · v0.4.1 (100% local · zero accounts)</span>
+        </div>
+        <img src="/assets/guide-openface-ui.png" alt="${_ht("guides.ui.figAria")}" loading="lazy" />
+        <figcaption>${_rt("guides.ui.figCap")}</figcaption>
+      </figure>`,
+
+    "mirror-seedbox": () => `
+      <figure class="guide-visual">
+        <svg viewBox="0 0 820 205" role="img" aria-label="${_ht("guides.ms.figAria")}">
+          <rect x="1" y="1" width="818" height="203" rx="12" fill="var(--code-bg)" stroke="var(--border-strong)" />
+
+          <rect x="20" y="24" width="244" height="156" rx="10" fill="var(--surface)" stroke="var(--safe)" stroke-width="1.5" />
+          <text x="36" y="49" fill="var(--safe-text)" font-size="10.5" font-weight="700">1 · SEEDBOX RPC</text>
+          <text x="36" y="73" fill="var(--text)" font-size="13.5" font-weight="700">qBittorrent &amp; Transmission</text>
+          <text x="36" y="97" fill="var(--text-secondary)" font-size="11">Direct Web UI / RPC push</text>
+          <text x="36" y="116" fill="var(--accent)" font-family="var(--mono)" font-size="9.2">--qbt-url · --transmission-url</text>
+          <text x="36" y="137" fill="var(--text-secondary)" font-size="11">Add paused + hash recheck</text>
+          <text x="36" y="160" fill="var(--safe-text)" font-size="10.5">0 bytes copied · existing disks</text>
+
+          <rect x="288" y="24" width="244" height="156" rx="10" fill="var(--surface)" stroke="var(--accent)" stroke-width="1.5" />
+          <text x="304" y="49" fill="var(--accent)" font-size="10.5" font-weight="700">2 · ZERO-DISK WORKER</text>
+          <text x="304" y="73" fill="var(--text)" font-size="13.5" font-weight="700">Parallel Streaming Indexer</text>
+          <text x="304" y="97" fill="var(--text-secondary)" font-size="11">Hashes multi-shard repos in RAM</text>
+          <text x="304" y="116" fill="var(--accent)" font-family="var(--mono)" font-size="9.2">--hashing-threads · --checkpoint-dir</text>
+          <text x="304" y="137" fill="var(--text-secondary)" font-size="11">Signs Ed25519 v2 attestations</text>
+          <text x="304" y="160" fill="var(--accent)" font-size="10.5">Resumes cleanly on disconnect</text>
+
+          <rect x="556" y="24" width="244" height="156" rx="10" fill="var(--surface)" stroke="var(--border-strong)" />
+          <text x="572" y="49" fill="var(--safe-text)" font-size="10.5" font-weight="700">3 · INDEPENDENT MIRROR</text>
+          <text x="572" y="73" fill="var(--text)" font-size="13.5" font-weight="700">Read-Only API + Tor .onion</text>
+          <text x="572" y="97" fill="var(--text-secondary)" font-size="11">Syncs catalog.jsonl + .torrents</text>
+          <text x="572" y="116" fill="var(--accent)" font-family="var(--mono)" font-size="9.2">--read-only · --trusted-witnesses</text>
+          <text x="572" y="137" fill="var(--text-secondary)" font-size="11">Keyless BEP-44 DHT republish</text>
+          <text x="572" y="160" fill="var(--safe-text)" font-size="10.5">Zero private keys on mirror</text>
+        </svg>
+        <figcaption>${_rt("guides.ms.figCap")}</figcaption>
+      </figure>`,
+
     verify: () => `
       <figure class="guide-visual">
         <svg viewBox="0 0 820 205" role="img" aria-label="${_ht("guides.vr.figAria")}">
@@ -288,6 +330,49 @@
             <div class="guide-step-head"><span class="guide-step-num">3</span><h3>${_rt("guides.qs.s3Title")}</h3></div>
             <p class="muted">${_rt("guides.qs.s3Body")}</p>
             ${renderCmdBlock('openface ui\n# Or pull any direct magnet / bare infohash:\nopenface pull "magnet:?xt=urn:btmh:1220..."')}
+          </div>
+        `;
+      },
+    },
+    {
+      slug: "local-ui",
+      category: "download",
+      tagKey: "guides.ui.tag",
+      timeKey: "guides.time2m",
+      titleKey: "guides.ui.title",
+      summaryKey: "guides.ui.summary",
+      highlightKeys: ["guides.ui.h1", "guides.ui.h2", "guides.ui.h3"],
+      cta: { labelKey: "guides.ui.cta", nav: "models" },
+      renderBody() {
+        return `
+          ${DIAGRAMS["local-ui"]()}
+
+          <div class="guide-step">
+            <div class="guide-step-head"><span class="guide-step-num">1</span><h3>${_ht("guides.ui.s1Title")}</h3></div>
+            <p class="muted">${_rt("guides.ui.s1Body")}</p>
+            ${renderCmdBlock(
+              "openface ui",
+              _t("guides.ui.s1Note")
+            )}
+          </div>
+
+          <div class="guide-step">
+            <div class="guide-step-head"><span class="guide-step-num">2</span><h3>${_ht("guides.ui.s2Title")}</h3></div>
+            <p class="muted">${_rt("guides.ui.s2Body")}</p>
+            <div class="guide-env-grid">
+              <div class="guide-env-card"><code>Discover &amp; Download</code><span>${_rt("guides.ui.tabDiscover")}</span></div>
+              <div class="guide-env-card"><code>Scan My PC</code><span>${_rt("guides.ui.tabScan")}</span></div>
+              <div class="guide-env-card"><code>My Seeder &amp; Impact</code><span>${_rt("guides.ui.tabImpact")}</span></div>
+            </div>
+          </div>
+
+          <div class="guide-step">
+            <div class="guide-step-head"><span class="guide-step-num">3</span><h3>${_ht("guides.ui.s3Title")}</h3></div>
+            <p class="muted">${_rt("guides.ui.s3Body")}</p>
+            ${renderCmdBlock(
+              "openface ui --addr 127.0.0.1:8787 --no-open",
+              _t("guides.ui.s3Note")
+            )}
           </div>
         `;
       },
@@ -545,6 +630,77 @@ llama-server -m ./qwen4-q4/Qwen4-35B-A3B-Q4_K_M.gguf --port 8080 -ngl 99`
 `openface verify --manifest ./openface.manifest.v1.json --dir ./Qwen--Qwen3-0.6B-FP8
 openface co-sign --repo Qwen/Qwen3-0.6B-FP8 --from-hf --sign-key ./witness.key --witness-id my-lab`
             )}
+          </div>
+        `;
+      },
+    },
+    {
+      slug: "mirror-seedbox",
+      category: "seeding",
+      tagKey: "guides.ms.tag",
+      timeKey: "guides.time3m",
+      titleKey: "guides.ms.title",
+      summaryKey: "guides.ms.summary",
+      highlightKeys: ["guides.ms.h1", "guides.ms.h2", "guides.ms.h3"],
+      cta: { labelKey: "guides.ms.cta", nav: "node" },
+      renderBody() {
+        return `
+          ${DIAGRAMS["mirror-seedbox"]()}
+
+          <div class="guide-step">
+            <div class="guide-step-head"><span class="guide-step-num">1</span><h3>${_ht("guides.ms.s1Title")}</h3></div>
+            <p class="muted">${_rt("guides.ms.s1Body")}</p>
+            ${renderTabGroup("ms-rpc", [
+              {
+                id: "qbt",
+                label: "qBittorrent Web UI",
+                html: renderCmdBlock(
+`OPENFACE_QBT_PASS="your-password" openface cross-seed --auto \\
+  --qbt-url http://127.0.0.1:8080 --qbt-user admin`,
+                  _t("guides.ms.s1QbtNote")
+                ),
+              },
+              {
+                id: "tr",
+                label: "Transmission RPC",
+                html: renderCmdBlock(
+`OPENFACE_TRANSMISSION_PASS="your-password" openface cross-seed --auto \\
+  --transmission-url http://127.0.0.1:9091 --transmission-user transmission`,
+                  _t("guides.ms.s1TrNote")
+                ),
+              },
+            ])}
+          </div>
+
+          <div class="guide-step">
+            <div class="guide-step-head"><span class="guide-step-num">2</span><h3>${_ht("guides.ms.s2Title")}</h3></div>
+            <p class="muted">${_rt("guides.ms.s2Body")}</p>
+            ${renderCmdBlock(
+`openface index-hf --repo Qwen/Qwen4-35B-A3B \\
+  --hashing-threads 4 --checkpoint-dir /tmp/openface-ckpt \\
+  --sign-key ./witness.key --witness-id my-lab`,
+              _t("guides.ms.s2Note")
+            )}
+          </div>
+
+          <div class="guide-step">
+            <div class="guide-step-head"><span class="guide-step-num">3</span><h3>${_ht("guides.ms.s3Title")}</h3></div>
+            <p class="muted">${_rt("guides.ms.s3Body")}</p>
+            ${renderCmdBlock(
+`docker run -d --name openface-mirror --restart unless-stopped \\
+  -p 8080:8080 -v openface-mirror-data:/data \\
+  -e OPENFACE_READ_ONLY=true \\
+  -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \\
+  -e OPENFACE_TRUSTED_WITNESSES="<pinned-ed25519-hex>" \\
+  -e OPENFACE_DHT_REPUBLISH=true \\
+  ghcr.io/openface-ai/openface-api:latest`,
+              _t("guides.ms.s3Note")
+            )}
+            <div class="guide-env-grid" style="margin-top:12px;">
+              <div class="guide-env-card"><code>OPENFACE_QBT_PASS</code><span>${_ht("guides.ms.envQbt")}</span></div>
+              <div class="guide-env-card"><code>OPENFACE_TRUSTED_PROXY_CIDRS</code><span>${_ht("guides.ms.envProxy")}</span></div>
+              <div class="guide-env-card"><code>OPENFACE_ADMIN_TOKEN</code><span>${_ht("guides.ms.envAdmin")}</span></div>
+            </div>
           </div>
         `;
       },

@@ -288,21 +288,24 @@ docker compose up -d --build
 
 ---
 
-## 최신 버전 유지 (`openface update`)
+## 최신 버전 유지 (`openface upgrade` / `openface update`)
 
 OpenFace는 최대 24시간마다 한 번 GitHub Releases를 확인하며(로컬 캐시 사용, `OPENFACE_NO_UPDATE_CHECK=1`로 언제든 비활성화 가능), 새 릴리스가 출시되면 알려줍니다.
 
 ```bash
 # 아무것도 변경하지 않고 새 릴리스 여부만 확인
-openface update --check
+openface upgrade --check
 
-# 다운로드 후 SHA256SUMS.txt로 정확한 SHA-256을 검증하고 원자적으로 업그레이드
+# 다운로드 후 고정 공개 키로 태그 바인딩된 Ed25519 릴리스 서명(SHA256SUMS.txt.sig)을 검증하고,
+# SHA256SUMS.txt로 정확한 SHA-256을 검증한 뒤 원자적으로 업그레이드
 # (함께 설치된 openface-seeder / openface-api도 업그레이드하고 `openface seed`를 깔끔하게 재시작)
-openface update
+openface upgrade
 ```
 
+**암호화 릴리스 서명:** `v0.4.1`부터 모든 릴리스는 고정된 Ed25519 릴리스 서명 키(`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`)로 `SHA256SUMS.txt` → `SHA256SUMS.txt.sig`에 서명하고 SLSA Build Provenance를 게시합니다. 검증 방법은 [`SECURITY.md`](SECURITY.md)를 참고하세요.
+
 **옵트인 자동 업데이트:** OpenFace는 서명되지 않았거나 사용자 동의 없는 조용한 업데이트를 절대 실행하지 않습니다. 자동 업그레이드를 원한다면:
-- **네이티브 CLI / macOS / Linux:** `openface update --quiet`를 실행하는 일일 cron 작업 등록
+- **네이티브 CLI / macOS / Linux:** `openface upgrade --quiet`를 실행하는 일일 cron 작업 등록
 - **Docker 시더:** 새 고정 태그 또는 `ghcr.io/openface-ai/openface-seeder:latest`를 주기적으로 풀(또는 Watchtower와 병행).
 
 ---
@@ -325,28 +328,30 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # 또는 환경 변수
 
 ## CLI 명령어 레퍼런스
 
-전체 플래그 설명은 `openface <command> -h`를 실행해 확인하세요.
+전체 플래그 설명은 `openface <command> -h`를 실행해 확인하거나, 단계별 가이드인 [`docs/cli-cookbook.md`](docs/cli-cookbook.md), [`docs/local-ui.md`](docs/local-ui.md), [`docs/node-setup.md`](docs/node-setup.md), [`SECURITY.md`](SECURITY.md) 및 [openface.co/#guides](https://openface.co/#guides)를 참고하세요.
 
 | 명령어 | 용도 |
 | :--- | :--- |
-| `openface pull` | WebSeed 또는 `--p2p`로 검증된 모델/데이터셋 다운로드 (`--hf-cache`, `--include`, `--file`, `--dht`, `--verify-hf`, `--seed`, 원시 마그넷/인포해시 지원) |
-| `openface cross-seed` | PirateFace, ModelScope, LM Studio, Ollama, ComfyUI, HF 캐시 또는 NAS 가중치를 SHA-256으로 매칭해 추가 디스크 0으로 시딩 (`--auto`, `--seed`, `--daemon`) |
-| `openface status` | 로컬 보존 기여도 및 일일/7일/30일/누적 전송량 확인 (`--json`, `--markdown`, 100% 로컬) |
+| `openface ui` | 원클릭 다운로드, PC 캐시 스캔 및 시더 제어를 위한 내장 로컬호스트 전용(`127.0.0.1:8787`) 브라우저 대시보드 실행 |
+| `openface pull` | WebSeed 또는 `--p2p`로 검증된 모델/데이터셋 다운로드 (`--hf-cache`, `--include`, `--file`, `--ollama`, `--dht`, `--verify-hf`, `--seed`, 원시 마그넷/인포해시 지원) |
+| `openface cross-seed` | PirateFace, ModelScope, LM Studio, Ollama, ComfyUI, HF 캐시 또는 NAS 가중치를 SHA-256으로 매칭해 추가 디스크 0으로 시딩 (`--auto`, `--seed`, `--daemon`, `--qbt-url`, `--transmission-url`) |
+| `openface dedupe` | `~/.cache/huggingface/hub` 또는 커스텀 폴더에서 바이트가 동일한 중복 가중치 블롭을 안전하게 스캔하고 하드링크로 중복 제거 (기본값 드라이런, `--apply`로 수 GB 회수) |
+| `openface status` | 로컬 보존 기여도, 14일 전송 이력, 9개 로컬 마일스톤 및 누적 전송량 확인 (`--json`, `--markdown`, 100% 로컬) |
 | `openface co-sign` | 카탈로그 커밋을 독립적으로 재검증(`--from-hf` 또는 `--dir`)하고 Ed25519 v2 위트니스 공동 서명 추가 |
 | `openface search` | Ed25519로 검증된 OpenFace 카탈로그 스냅샷에 대한 오프라인 지원 검색 |
-| `openface find` | 로컬 `.safetensors`/`.gguf` 파일 또는 SHA-256 16진수 다이제스트로 원본 저장소 역방향 식별 |
+| `openface find` | 로컬 `.safetensors`/`.gguf` 파일, 전체 디렉터리 또는 SHA-256 16진수 다이제스트로 원본 저장소 일괄 역방향 식별 |
 | `openface resolve` | HTTPS 미러 또는 순수 서버리스 BEP-44 DHT(`--dht`)를 통해 저장소의 검증된 마그넷/인포해시 조회 |
 | `openface seed` (`daemon`) | 제로 카피 백그라운드 시더 데몬 관리 (`on`, `off`, `status`, `rm`, `--max-upload`, `--autostart`, `--latency-pad`) |
-| `openface serve` | OpenFace 검증 매니페스트 기반 로컬 드롭인 `HF_ENDPOINT` HTTP 프록시 실행 |
+| `openface serve` | OpenFace 검증 매니페스트 기반 로컬 드롭인 `HF_ENDPOINT` HTTP 프록시 실행 (fail-closed, SHA-256 검증) |
 | `openface seed-hf-cache` | `~/.cache/huggingface/hub`를 스캔해 검증된 모델을 크로스 시딩하고 선택적으로 미인덱싱 HF 저장소 제출 |
-| `openface index-hf` | 제로 디스크 스트리밍 Hugging Face 인덱서 (`--include-prefix`, `--subset`, `--max-archive-size`, `--sign-key`) |
+| `openface index-hf` | 제로 디스크 스트리밍 Hugging Face 인덱서 (`--hashing-threads`, `--checkpoint-dir`, `--include-prefix`, `--subset`, `--max-archive-size`, `--sign-key`) |
 | `openface pack` | 로컬 디렉터리를 하이브리드 BEP-52 `.torrent` + 서명된 매니페스트로 결정론적 패킹 |
 | `openface verify` | `.torrent`, 매니페스트, Ed25519 위트니스 증명 및 파일 SHA-256 오프라인 암호화 검증 |
 | `openface worker` | `/api/v1/archive/jobs/claim`을 폴링하는 분산 제로 디스크 위트니스 인덱서 워커 실행 |
 | `openface mirror-sync` | `/api/v1/snapshot/catalog.jsonl`과 검증된 `.torrent` 블롭을 로컬에 복제/동기화 |
 | `openface keygen` | Ed25519 위트니스 키 쌍 생성 |
 | `openface dht-backfill` | 로컬 위트니스 키로 사전 서명된 BEP-44 DHT 엔벨로프를 일괄 서명 및 업로드하는 운영자 유틸리티 |
-| `openface update` | 업데이트를 확인하고 SHA-256 검증된 GitHub Releases로 원자적 자체 업그레이드 |
+| `openface upgrade` (`update`) | 업데이트를 확인하고 Ed25519 서명(`SHA256SUMS.txt.sig`) 및 SHA-256이 검증된 GitHub Releases로 원자적 자체 업그레이드 |
 
 ---
 
