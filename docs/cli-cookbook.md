@@ -158,11 +158,11 @@ openface status --markdown
 openface status --json
 ```
 
-### Check & Apply Signed Self-Upgrades (`openface upgrade` / `openface update`)
-Verifies the tag-bound Ed25519 release signature (`SHA256SUMS.txt.sig`) against the pinned release public key and checks the binary SHA-256 before replacing any file:
+### Check & Apply Signed Self-Upgrades (`openface update`)
+Verifies the tag-bound Ed25519 release signature (`SHA256SUMS.txt.sig`) against the pinned release public key and checks the binary SHA-256 before replacing any file (`openface update` works on `v0.4.1`; `openface upgrade` is accepted as an alias starting in `v0.4.2`):
 ```bash
-openface upgrade --check
-openface upgrade
+openface update --check
+openface update
 ```
 
 ---

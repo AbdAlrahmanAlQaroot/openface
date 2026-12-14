@@ -288,24 +288,24 @@ docker compose up -d --build
 
 ---
 
-## البقاء محدّثاً (`openface upgrade` / `openface update`)
+## البقاء محدّثاً (`openface update`)
 
-يتحقق OpenFace من إصدارات GitHub مرة واحدة على الأكثر كل 24 ساعة (مخزّنة محلياً؛ يمكنك التعطيل في أي وقت عبر `OPENFACE_NO_UPDATE_CHECK=1`) وينبّهك عند صدور نسخة أحدث.
+يتحقق OpenFace من إصدارات GitHub مرة واحدة على الأكثر كل 24 ساعة (مخزّنة محلياً؛ يمكنك التعطيل في أي وقت عبر `OPENFACE_NO_UPDATE_CHECK=1`) وينبّهك عند صدور نسخة أحدث. استخدم `openface update` (يعمل على `v0.4.1`؛ ويُقبل الاسم المستعار `openface upgrade` بدءاً من `v0.4.2`):
 
 ```bash
 # التحقق من توفر إصدار أحدث دون إجراء أي تعديل
-openface upgrade --check
+openface update --check
 
 # التنزيل والتحقق من توقيع الإصدار Ed25519 المرتبط بالوسم (SHA256SUMS.txt.sig) مقابل المفتاح المثبّت،
 # والتحقق الدقيق من SHA-256 مقابل SHA256SUMS.txt، ثم الترقية الذرية
 # (يرقّي أيضاً openface-seeder وopenface-api إذا كانا مثبّتين معاً، ويعيد تشغيل `openface seed` بسلاسة)
-openface upgrade
+openface update
 ```
 
 **التوقيع التشفيري للإصدارات:** بدءاً من `v0.4.1`، يوقّع كل إصدار ملف `SHA256SUMS.txt` ← `SHA256SUMS.txt.sig` بمفتاح توقيع إصدارات Ed25519 مثبّت (`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`) وينشر إثبات بناء SLSA (SLSA Build Provenance). راجع [`SECURITY.md`](SECURITY.md) للاطلاع على تعليمات التحقق.
 
 **تحديثات تلقائية طوعية:** لا ينفّذ OpenFace أبداً تحديثات غير موقّعة أو صامتة دون علمك. وإذا رغبت في ترقيات تلقائية:
-- **CLI الأصلي / macOS / Linux:** أضف مهمة cron يومية لتشغيل `openface upgrade --quiet`
+- **CLI الأصلي / macOS / Linux:** أضف مهمة cron يومية لتشغيل `openface update --quiet`
 - **ناشر Docker:** اسحب وسماً مثبّتاً أحدث أو `ghcr.io/openface-ai/openface-seeder:latest` دورياً (أو اربطه مع Watchtower).
 
 ---
@@ -351,7 +351,7 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # أو متغير ال
 | `openface mirror-sync` | استنساخ ومزامنة `/api/v1/snapshot/catalog.jsonl` وملفات `.torrent` المتحقق منها محلياً |
 | `openface keygen` | توليد زوج مفاتيح شاهد Ed25519 |
 | `openface dht-backfill` | أداة للمشغّلين لتوقيع ورفع مظاريف BEP-44 DHT الموقّعة مسبقاً على دفعات باستخدام مفتاح شاهد محلي |
-| `openface upgrade` (`update`) | التحقق من التحديثات والترقية الذاتية الذرية عبر إصدارات GitHub الموقّعة بـ Ed25519 (`SHA256SUMS.txt.sig`) والمتحقق منها بـ SHA-256 |
+| `openface update` (`upgrade` بدءاً من `v0.4.2`) | التحقق من التحديثات والترقية الذاتية الذرية عبر إصدارات GitHub الموقّعة بـ Ed25519 (`SHA256SUMS.txt.sig`) والمتحقق منها بـ SHA-256 |
 
 ---
 

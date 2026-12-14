@@ -288,24 +288,24 @@ docker compose up -d --build
 
 ---
 
-## 最新版への更新（`openface upgrade` / `openface update`）
+## 最新版への更新（`openface update`）
 
-OpenFace は最大 24 時間に 1 回 GitHub Releases を確認し（ローカルキャッシュあり、`OPENFACE_NO_UPDATE_CHECK=1` でいつでも無効化可能）、新しいリリースが出ると通知します。
+OpenFace は最大 24 時間に 1 回 GitHub Releases を確認し（ローカルキャッシュあり、`OPENFACE_NO_UPDATE_CHECK=1` でいつでも無効化可能）、新しいリリースが出ると通知します。`openface update` を使用してください（`v0.4.1` で動作し、`v0.4.2` 以降ではエイリアス `openface upgrade` も利用可能です）：
 
 ```bash
 # 何も変更せずに新しいリリースの有無を確認
-openface upgrade --check
+openface update --check
 
 # 固定公開鍵に対してタグに紐づく Ed25519 リリース署名（SHA256SUMS.txt.sig）を検証し、
 # SHA256SUMS.txt で正確な SHA-256 を検証してダウンロード、アトミックにアップグレード
 # （併設の openface-seeder / openface-api も更新し、`openface seed` を安全に再起動します）
-openface upgrade
+openface update
 ```
 
 **暗号リリース署名:** `v0.4.1` 以降、すべてのリリースは固定の Ed25519 リリース署名鍵（`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`）で `SHA256SUMS.txt` → `SHA256SUMS.txt.sig` に署名し、SLSA Build Provenance を公開します。検証手順は [`SECURITY.md`](SECURITY.md) を参照してください。
 
 **オプトイン自動更新:** OpenFace が未署名あるいは無断の自動更新を実行することはありません。自動で最新化したい場合は以下をご利用ください：
-- **ネイティブ CLI / macOS / Linux:** `openface upgrade --quiet` を日次 cron に登録
+- **ネイティブ CLI / macOS / Linux:** `openface update --quiet` を日次 cron に登録
 - **Docker シーダー:** 新しい固定タグまたは `ghcr.io/openface-ai/openface-seeder:latest` を定期的にプル（または Watchtower と併用）。
 
 ---
@@ -351,7 +351,7 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # または環境変�
 | `openface mirror-sync` | `/api/v1/snapshot/catalog.jsonl` と検証済み `.torrent` データをローカルへクローン／同期 |
 | `openface keygen` | Ed25519 ウィットネス鍵ペアを生成 |
 | `openface dht-backfill` | ローカルのウィットネス鍵から事前署名済み BEP-44 DHT エンベロープを一括署名・アップロードする運用ツール |
-| `openface upgrade` (`update`) | アップデートを確認し、Ed25519 署名（`SHA256SUMS.txt.sig`）および SHA-256 で検証された GitHub Releases からアトミックに自己アップグレード |
+| `openface update`（`v0.4.2` 以降は `upgrade` も可） | アップデートを確認し、Ed25519 署名（`SHA256SUMS.txt.sig`）および SHA-256 で検証された GitHub Releases からアトミックに自己アップグレード |
 
 ---
 

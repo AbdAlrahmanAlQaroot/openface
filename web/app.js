@@ -1,6 +1,7 @@
 const state = {
-  view: "home", // "home", "models", "datasets", "repo", "swarm", "archive", "node", "guides"
-  type: "model", // "model" or "dataset" when in Explore
+  view: "home", // "home", "explore", "models", "datasets", "repo", "swarm", "archive", "node", "guides"
+  type: "model", // "", "model", or "dataset" when in Explore
+  prevExploreView: "models",
   openGuide: "",
   q: "",
   status: "",
@@ -33,6 +34,7 @@ const state = {
   homeFeatured: null,
   homeEndangered: null,
   allEntries: [],
+  plannerPicked: [],
   plannerLoaded: false,
   plannerFailed: false,
   plannerLoading: false,
@@ -43,8 +45,12 @@ const state = {
   selectedEntry: null,
   repoTab: "overview",
   repoPullSubtab: "pull",
+  repoPullP2P: true,
   repoPullSeed: true,
   repoPullHFCache: false,
+  repoPullQuant: "",
+  repoPullOllama: false,
+  repoQuantUserPicked: false,
   repoFileShowAll: false,
   fullEntryCache: new Map(),
   budget: "500GB",
@@ -225,12 +231,16 @@ function safeUpdateHistoryURL(nextURL, push = false) {
   } catch {}
 }
 
+function isExploreView(v) {
+  return v === "explore" || v === "models" || v === "datasets";
+}
+
 function updateDocumentTitle() {
   const base = "OpenFace";
   if (state.view === "repo" && state.selectedEntry?.manifest?.repo_id) {
     const m = state.selectedEntry.manifest;
     document.title = `${m.repo_id}${m.subset ? ` [${m.subset}]` : ""} — ${base}`;
-  } else if (state.view === "models" || state.view === "datasets") {
+  } else if (isExploreView(state.view)) {
     document.title = `${state.q ? state.q + " · " : ""}${catalogTitle()} — ${base}`;
   } else if (state.view === "swarm") {
     document.title = `${t("swarm.page")} — ${base}`;
@@ -251,11 +261,12 @@ function writeURLState(push = false) {
   if (state.view === "repo" && state.openRepo) {
     params.set("repo", state.openRepo);
     if (state.openSubset) params.set("subset", state.openSubset);
-  } else if (state.view === "models" || state.view === "datasets") {
+  } else if (isExploreView(state.view)) {
     if (state.q) params.set("q", state.q);
     if (state.status) params.set("status", state.status);
     if (state.official === "1") params.set("official", "1");
     if (state.type === "dataset") params.set("type", "dataset");
+    else if (state.type === "model") params.set("type", "model");
     if (state.tier !== "-1") params.set("tier", state.tier);
     if (state.license) params.set("license", state.license);
     if (state.health) params.set("health", state.health);
@@ -283,7 +294,7 @@ function readInitialURLState() {
   const off = (params.get("official") || "").toLowerCase();
   state.official = (off === "1" || off === "true") ? "1" : "";
   const tp = (params.get("type") || "").toLowerCase();
-  state.type = tp === "dataset" ? "dataset" : "model";
+  state.type = tp === "dataset" ? "dataset" : (tp === "model" ? "model" : "");
   const tr = params.get("tier");
   state.tier = tr === "0" || tr === "1" || tr === "2" ? tr : "-1";
   state.license = (params.get("license") || "").trim();
@@ -315,11 +326,14 @@ function readInitialURLState() {
   const rawHash = (window.location.hash || "").replace(/^#/, "").toLowerCase();
   if (state.openRepo) {
     state.view = "repo";
-  } else if (rawHash === "models" || rawHash === "explore") {
-    state.view = state.type === "dataset" ? "datasets" : "models";
+  } else if (rawHash === "models") {
+    state.view = "models";
+    state.type = "model";
   } else if (rawHash === "datasets") {
     state.view = "datasets";
     state.type = "dataset";
+  } else if (rawHash === "explore") {
+    state.view = state.type === "dataset" ? "datasets" : (state.type === "model" ? "models" : "explore");
   } else if (rawHash === "swarm") {
     state.view = "swarm";
   } else if (rawHash === "archive") {
@@ -330,7 +344,7 @@ function readInitialURLState() {
     state.view = "guides";
     state.openGuide = rawHash.startsWith("guides/") ? rawHash.slice("guides/".length) : "";
   } else if (hasExploreParams(params)) {
-    state.view = state.type === "dataset" ? "datasets" : "models";
+    state.view = state.type === "dataset" ? "datasets" : (state.type === "model" ? "models" : "explore");
   } else {
     state.view = "home";
   }
@@ -344,14 +358,21 @@ function hasExploreParams(params) {
 }
 
 function navigate(view, opts = {}) {
-  if (view === "explore") view = "models";
   if (view === "contribute") view = "node";
-  if (!["home", "models", "datasets", "repo", "swarm", "archive", "node", "guides"].includes(view)) view = "home";
+  if (!["home", "explore", "models", "datasets", "repo", "swarm", "archive", "node", "guides"].includes(view)) view = "home";
 
   const prevType = state.type;
   state.view = view;
-  if (view === "models") state.type = "model";
-  if (view === "datasets") state.type = "dataset";
+  if (view === "explore") {
+    state.type = "";
+    state.prevExploreView = "explore";
+  } else if (view === "models") {
+    state.type = "model";
+    state.prevExploreView = "models";
+  } else if (view === "datasets") {
+    state.type = "dataset";
+    state.prevExploreView = "datasets";
+  }
   if (opts.role) state.nodeRole = opts.role;
   if (view === "guides" && opts.guide !== undefined) {
     state.openGuide = opts.guide;
@@ -362,7 +383,7 @@ function navigate(view, opts = {}) {
     state.openRepo = "";
     state.openSubset = "";
   }
-  if ((view === "models" || view === "datasets") && prevType !== state.type) {
+  if (isExploreView(view) && prevType !== state.type) {
     state.page = 1;
     state.lastFacetsKey = "";
     if (!opts.keepFilters && state.health) state.health = "";
@@ -371,7 +392,7 @@ function navigate(view, opts = {}) {
   }
 
   $$(".view").forEach((el) => el.classList.remove("active"));
-  const targetId = (view === "models" || view === "datasets") ? "view-explore" : `view-${view}`;
+  const targetId = isExploreView(view) ? "view-explore" : `view-${view}`;
   $(`#${targetId}`)?.classList.add("active");
 
   $$(".nav-link").forEach((btn) => {
@@ -390,7 +411,7 @@ function navigate(view, opts = {}) {
     window.scrollTo({ top: 0, behavior: "instant" });
   }
 
-  if (view === "models" || view === "datasets") {
+  if (isExploreView(view)) {
     syncExploreUI();
     fetchRepos(false, true, false);
   } else if (view === "repo") {
@@ -647,7 +668,7 @@ async function ensurePlannerEntries() {
   state.plannerLoading = true;
   state.plannerFailed = false;
   try {
-    const res = await fetch("/api/v1/repos?sort=endangered&limit=200&slim=1&include_slices=1");
+    const res = await fetch("/api/v1/swarm/endangered?limit=500&verified=true&slim=1");
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     state.allEntries = data.items || [];
@@ -753,14 +774,68 @@ function isOversizedForPublicWorker(m) {
   return (m.total_size_bytes || 0) > 250e9;
 }
 
-function buildPullCommand(m, origin, withSeed = true, withHFCache = false) {
+function defaultRepoPullP2P(entry) {
+  if (!entry) return false;
+  if (entry.upstream_status === "deleted" || entry.upstream_status === "gated") return true;
+  return Boolean(entry.has_torrent_blob && (Number(entry.seeder_count) || 0) > 0);
+}
+
+function getGGUFQuantOptions(files) {
+  const ggufs = (Array.isArray(files) ? files : []).filter((f) => String(f.path || "").toLowerCase().endsWith(".gguf"));
+  if (!ggufs.length) return [];
+  const splitGroups = new Map();
+  const singles = [];
+  for (const f of ggufs) {
+    const p = String(f.path || "");
+    const match = p.match(/^(.+)-(\d{5})-of-(\d{5})\.gguf$/i);
+    if (match) {
+      const prefix = match[1];
+      const key = prefix.toLowerCase();
+      if (!splitGroups.has(key)) splitGroups.set(key, { prefix, count: 0, totalSize: 0 });
+      const g = splitGroups.get(key);
+      g.count += 1;
+      g.totalSize += Number(f.size_bytes) || 0;
+    } else {
+      singles.push(f);
+    }
+  }
+  const opts = [];
+  for (const f of singles) {
+    const base = String(f.path).split("/").pop();
+    opts.push({ value: "exact:" + f.path, label: `${base} (${formatBytes(f.size_bytes)})`, testStr: f.path });
+  }
+  for (const g of splitGroups.values()) {
+    const base = g.prefix.split("/").pop();
+    const glob = g.prefix + "-*-of-*.gguf";
+    opts.push({ value: "glob:" + glob, label: `${base} (${g.count} shards, ${formatBytes(g.totalSize)})`, testStr: g.prefix });
+  }
+  return opts;
+}
+
+function buildPullCommand(m, origin, seedOrOpts = true, withHFCache = false) {
+  const opts = (typeof seedOrOpts === "object" && seedOrOpts !== null)
+    ? seedOrOpts
+    : { seed: Boolean(seedOrOpts), hfCache: Boolean(withHFCache) };
   const rType = m?.repo_type === "dataset" ? "dataset" : "model";
+  const p2pFlag = opts.p2p ? "--p2p " : "";
+  const hfFlag = opts.hfCache ? "--hf-cache " : "";
   const typeFlag = rType !== "model" ? `--type ${rType} ` : "";
-  const hfFlag = withHFCache ? "--hf-cache " : "";
   const subFlag = m?.subset ? ` --subset ${shellQuote(m.subset)}` : "";
-  const seedFlag = withSeed ? " --seed" : "";
+  let fileFlag = "";
+  const quant = String(opts.quant || "");
+  if (opts.exactFile) {
+    fileFlag = ` --file ${shellQuote(opts.exactFile)}`;
+  } else if (opts.include) {
+    fileFlag = ` --include ${shellQuote(opts.include)}`;
+  } else if (quant.startsWith("exact:")) {
+    fileFlag = ` --file ${shellQuote(quant.slice(6))}`;
+  } else if (quant.startsWith("glob:")) {
+    fileFlag = ` --include ${shellQuote(quant.slice(5))}`;
+  }
+  const ollamaFlag = opts.ollama ? " --ollama" : "";
+  const seedFlag = opts.seed ? " --seed" : "";
   const catFlag = origin && origin !== "https://openface.co" ? ` --catalog ${shellQuote(origin)}` : "";
-  return `openface pull ${hfFlag}${typeFlag}${shellQuote(m?.repo_id || "")}${subFlag}${seedFlag}${catFlag}`;
+  return `openface pull ${p2pFlag}${hfFlag}${typeFlag}${shellQuote(m?.repo_id || "")}${subFlag}${fileFlag}${ollamaFlag}${seedFlag}${catFlag}`;
 }
 
 function buildCLIIndexCommand(m, origin) {
@@ -955,11 +1030,14 @@ function renderQuietRow(entry, source, idx) {
 
 /* ==================== EXPLORE VIEW (HF-STYLE) ==================== */
 function catalogTitle() {
-  return state.type === "dataset" ? t("nav.datasets") : t("nav.models");
+  if (state.type === "dataset") return t("nav.datasets");
+  if (state.type === "model") return t("nav.models");
+  return t("explore.allArchives");
 }
 
 function syncExploreUI() {
   $("#explore-heading").textContent = catalogTitle();
+  $$("#explore-type-tabs .seg").forEach((b) => b.classList.toggle("active", b.dataset.etype === state.type));
   const input = $("#hero-search");
   if (input && input.value !== state.q) input.value = state.q;
   $("#search-clear-btn")?.classList.toggle("hidden", !state.q);
@@ -1108,6 +1186,22 @@ function entryCacheKey(m) {
   return `${m.repo_type || "model"}/${m.repo_id}${m.subset ? "::" + m.subset : ""}`;
 }
 
+function initRepoPullState(entry, preserveUserChoice = false) {
+  if (!preserveUserChoice) {
+    state.repoPullP2P = defaultRepoPullP2P(entry);
+    state.repoPullQuant = "";
+    state.repoPullOllama = false;
+    state.repoQuantUserPicked = false;
+  }
+  const files = Array.isArray(entry?.manifest?.files) ? entry.manifest.files : [];
+  const quants = getGGUFQuantOptions(files);
+  if (!state.repoQuantUserPicked && quants.length > 0 && !state.repoPullQuant) {
+    const q4 = quants.find((q) => /q4_k_m/i.test(q.testStr));
+    if (q4) state.repoPullQuant = q4.value;
+    else if (quants.length === 1) state.repoPullQuant = quants[0].value;
+  }
+}
+
 function openEntryDetail(entry, syncURL = true) {
   if (state.repoFetchAbort) {
     state.repoFetchAbort.abort();
@@ -1120,12 +1214,16 @@ function openEntryDetail(entry, syncURL = true) {
   }
   state.selectedEntry = entry;
   state.repoMessage = null;
+  if (!isExploreView(state.view)) {
+    state.prevExploreView = entry.manifest.repo_type === "dataset" ? "datasets" : "models";
+  }
   state.openRepo = `${entry.manifest.repo_type || "model"}/${entry.manifest.repo_id}`;
   state.openSubset = entry.manifest.subset || "";
   state.type = entry.manifest.repo_type === "dataset" ? "dataset" : "model";
   state.repoTab = "overview";
   state.repoPullSubtab = "pull";
   state.repoFileShowAll = false;
+  initRepoPullState(entry, false);
   navigate("repo", { skipURL: !syncURL });
 
   // Lazily hydrate full files[] + slice_health.slices[] + subsets[] when opened from a slim list entry
@@ -1152,6 +1250,7 @@ function openEntryDetail(entry, syncURL = true) {
         state.fullEntryCache.set(key, full);
         if (state.view === "repo" && state.openRepo === wantRepo && state.openSubset === wantSub) {
           state.selectedEntry = full;
+          initRepoPullState(full, true);
           renderRepoDetail();
         }
       })
@@ -1181,6 +1280,7 @@ async function openRepoFromURL() {
       state.openSubset = cached.manifest.subset || "";
       state.type = cached.manifest.repo_type === "dataset" ? "dataset" : "model";
       state.repoFileShowAll = false;
+      initRepoPullState(cached, false);
       renderRepoDetail();
       updateDocumentTitle();
       return;
@@ -1221,6 +1321,7 @@ async function openRepoFromURL() {
       state.openSubset = resolvedSub;
       state.type = entry.manifest.repo_type === "dataset" ? "dataset" : "model";
       state.repoFileShowAll = false;
+      initRepoPullState(entry, false);
     }
   } catch (err) {
     if (err && err.name === "AbortError") return;
@@ -1251,15 +1352,18 @@ function renderRepoFilesTable(m, files, query, showAll, upstreamStatus = "") {
   const limit = showAll ? matched.length : 60;
   const slice = matched.slice(0, limit);
   const hideUpstreamDL = upstreamStatus === "deleted";
+  const origin = window.location.origin;
   const rows = slice.map((f) => {
     const sha = String(f.sha256 || "");
     const dl = hideUpstreamDL ? "" : buildFileDownloadURL(m, f.path);
+    const pullFileCmd = buildPullCommand(m, origin, { p2p: true, seed: false, hfCache: false, exactFile: f.path });
     return `
       <tr>
         <td class="mono-sm">${escapeHTML(f.path)}</td>
         <td class="mono-sm muted sha-col">${sha ? escapeHTML(sha.slice(0, 16)) + "…" : "—"}</td>
         <td class="mono-sm">${formatBytes(f.size_bytes)}</td>
         <td style="white-space:nowrap;">
+          <button type="button" class="copy-inline" data-copy="${escapeHTML(pullFileCmd)}">${ht("repo.copyPull")}</button>
           ${sha ? `<button type="button" class="copy-inline" data-copy="${escapeHTML(sha)}">SHA</button>` : ""}
           ${dl ? `<a class="copy-inline" href="${escapeHTML(dl)}" target="_blank" rel="noopener">${ht("repo.dl")}</a>` : ""}
         </td>
@@ -1278,8 +1382,52 @@ function moreFilesLabel(n) {
   return t("repo.moreFiles", { count: n });
 }
 
+function currentRepoPullCommand(e) {
+  if (!e?.manifest) return "";
+  const files = Array.isArray(e.manifest.files) ? e.manifest.files : [];
+  const quants = getGGUFQuantOptions(files);
+  const multiGGUF = quants.length > 1;
+  const ollamaAllowed = quants.length > 0 && !(multiGGUF && !state.repoPullQuant);
+  return buildPullCommand(e.manifest, window.location.origin, {
+    p2p: state.repoPullP2P,
+    hfCache: state.repoPullHFCache,
+    seed: state.repoPullSeed,
+    quant: state.repoPullQuant,
+    ollama: ollamaAllowed && state.repoPullOllama,
+  });
+}
+
+function updateRepoPullCommandDOM() {
+  const e = state.selectedEntry;
+  if (!e?.manifest) return;
+  const files = Array.isArray(e.manifest.files) ? e.manifest.files : [];
+  const quants = getGGUFQuantOptions(files);
+  const multiGGUF = quants.length > 1;
+  const ollamaDisabled = multiGGUF && !state.repoPullQuant;
+  const ollamaCb = $("#repo-ollama-cb");
+  const ollamaLbl = $("#repo-ollama-lbl");
+  if (ollamaCb) {
+    ollamaCb.disabled = ollamaDisabled;
+    if (ollamaDisabled) {
+      ollamaCb.checked = false;
+      state.repoPullOllama = false;
+    }
+  }
+  if (ollamaLbl) {
+    ollamaLbl.classList.toggle("disabled", ollamaDisabled);
+    ollamaLbl.title = ollamaDisabled ? t("repo.ollamaNeedSingle") : "";
+  }
+  const cmd = currentRepoPullCommand(e);
+  const pre = $("#repo-pull-cmd");
+  const copyBtn = $("#repo-pull-copy");
+  if (pre) pre.textContent = cmd;
+  if (copyBtn) copyBtn.dataset.copy = cmd;
+}
+
 function renderRepoDetail(fileFilter = "") {
-  $("#repo-back-btn").textContent = state.type === "dataset" ? t("repo.datasets") : t("repo.models");
+  $("#repo-back-btn").textContent = state.prevExploreView === "explore"
+    ? t("repo.allBack")
+    : (state.type === "dataset" ? t("repo.datasets") : t("repo.models"));
   if (state.repoMessage) {
     $("#repo-detail-root").innerHTML = `<div class="panel muted">${escapeHTML(state.repoMessage())}</div>`;
     return;
@@ -1291,7 +1439,13 @@ function renderRepoDetail(fileFilter = "") {
 
   const files = Array.isArray(m.files) ? m.files : [];
   const fCount = Math.max(files.length, Number(e.file_count || 0));
-  const pullCmd = buildPullCommand(m, origin, state.repoPullSeed, state.repoPullHFCache);
+  const quants = getGGUFQuantOptions(files);
+  const hasGGUF = quants.length > 0;
+  const multiGGUF = quants.length > 1;
+  const ollamaDisabled = multiGGUF && !state.repoPullQuant;
+  if (ollamaDisabled && state.repoPullOllama) state.repoPullOllama = false;
+
+  const pullCmd = currentRepoPullCommand(e);
   const dhtCmd = `openface pull --dht ${m.repo_type === "dataset" ? "--type dataset " : ""}${shellQuote(m.repo_id || "")}${m.subset ? " --subset " + shellQuote(m.subset) : ""}`;
   const hfCmd = `# 1. Start local P2P + WebSeed proxy\nopenface serve --p2p --addr 127.0.0.1:8081 --catalog ${shellQuote(origin)}\n# 2. Point transformers / vllm / diffusers at your proxy\nexport HF_ENDPOINT=http://127.0.0.1:8081`;
   const indexCmd = buildCLIIndexCommand(m, origin);
@@ -1338,17 +1492,29 @@ function renderRepoDetail(fileFilter = "") {
           <p class="muted" style="font-size:0.78rem;margin:10px 0 0;">${richText("repo.recommend")}</p>
         `;
       } else {
+        const quantSelectHTML = hasGGUF ? `
+          <div class="repo-quant-row">
+            <label for="repo-quant-select">${ht("repo.quantLabel")}</label>
+            <select id="repo-quant-select" class="select-input repo-quant-select">
+              <option value=""${state.repoPullQuant === "" ? " selected" : ""}>${escapeHTML(t("repo.quantFull", { count: fCount, size: formatBytes(m.total_size_bytes) }))}</option>
+              ${quants.map((q) => `<option value="${escapeHTML(q.value)}"${state.repoPullQuant === q.value ? " selected" : ""}>${escapeHTML(q.label)}</option>`).join("")}
+            </select>
+          </div>
+        ` : "";
         boxHTML = `
           <div class="code-box">
             <div class="code-box-head">
               <span>${ht("repo.verifiedPull")}</span>
-              <div style="display:inline-flex;align-items:center;gap:12px;flex-wrap:wrap;">
-                <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="repo-hfcache-cb" ${state.repoPullHFCache ? "checked" : ""}/>${ht("repo.hfCache")}<code>--hf-cache</code>)</label>
-                <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="repo-seed-cb" ${state.repoPullSeed ? "checked" : ""}/>${ht("repo.autoSeed")}<code>--seed</code>)</label>
-                <button type="button" class="copy-btn" data-copy="${escapeHTML(pullCmd)}">${ht("start.copy")}</button>
+              <div class="repo-pull-flags">
+                <label class="repo-flag-lbl"><input type="checkbox" id="repo-p2p-cb" ${state.repoPullP2P ? "checked" : ""}/>${ht("repo.p2pFlag")}<code>--p2p</code>)</label>
+                <label class="repo-flag-lbl"><input type="checkbox" id="repo-hfcache-cb" ${state.repoPullHFCache ? "checked" : ""}/>${ht("repo.hfCache")}<code>--hf-cache</code>)</label>
+                <label class="repo-flag-lbl"><input type="checkbox" id="repo-seed-cb" ${state.repoPullSeed ? "checked" : ""}/>${ht("repo.autoSeed")}<code>--seed</code>)</label>
+                ${hasGGUF ? `<label class="repo-flag-lbl${ollamaDisabled ? " disabled" : ""}" id="repo-ollama-lbl" title="${ollamaDisabled ? ht("repo.ollamaNeedSingle") : ""}"><input type="checkbox" id="repo-ollama-cb" ${state.repoPullOllama ? "checked" : ""}${ollamaDisabled ? " disabled" : ""}/>${ht("repo.ollamaFlag")}<code>--ollama</code>)</label>` : ""}
+                <button type="button" class="copy-btn" id="repo-pull-copy" data-copy="${escapeHTML(pullCmd)}">${ht("start.copy")}</button>
               </div>
             </div>
-            <pre>${escapeHTML(pullCmd)}</pre>
+            ${quantSelectHTML}
+            <pre id="repo-pull-cmd">${escapeHTML(pullCmd)}</pre>
           </div>
           ${e.dht_record ? `<p class="muted" style="font-size:0.78rem;margin:10px 0 0;">${ht("repo.fallback")}<code>${escapeHTML(dhtCmd)}</code>${ht("repo.resolve")}</p>` : ""}
         `;
@@ -1384,6 +1550,7 @@ function renderRepoDetail(fileFilter = "") {
       `;
     }
 
+    const revFull = m.revision || "main";
     tabBody = `
       <div class="repo-overview-grid">
         <div>
@@ -1405,10 +1572,10 @@ function renderRepoDetail(fileFilter = "") {
             <tr><td>${ht("filter.license")}</td><td>${escapeHTML(m.license || t("card.unknown"))}</td></tr>
             <tr><td>${ht("repo.files")}</td><td>${fCount} ${fCount === 1 ? ht("repo.fileUnitOne") : ht("repo.fileUnit")}</td></tr>
             ${m.subset ? `<tr><td>${ht("repo.subset")}</td><td>${escapeHTML(m.subset)}</td></tr>` : ""}
-            <tr><td>${ht("repo.commit")}</td><td>${escapeHTML((m.revision || "main").slice(0, 14))}</td></tr>
+            <tr><td>${ht("repo.commit")}</td><td><span class="kv-copy-cell"><span title="${escapeHTML(revFull)}">${escapeHTML(revFull.slice(0, 14))}</span><button type="button" class="copy-inline" data-copy="${escapeHTML(revFull)}">${ht("start.copy")}</button></span></td></tr>
             <tr><td>${ht("repo.witnesses")}</td><td>${Number(e.verified_witnesses) || 0} ${ht("repo.verifiedCount")}</td></tr>
-            ${m.infohash_v2 ? `<tr><td>InfoHash v2</td><td title="${escapeHTML(m.infohash_v2)}">${escapeHTML(m.infohash_v2.slice(0, 16))}…</td></tr>` : ""}
-            ${m.infohash_v1 ? `<tr><td>InfoHash v1</td><td title="${escapeHTML(m.infohash_v1)}">${escapeHTML(m.infohash_v1.slice(0, 16))}…</td></tr>` : ""}
+            ${m.infohash_v2 ? `<tr><td>InfoHash v2</td><td><span class="kv-copy-cell"><span title="${escapeHTML(m.infohash_v2)}">${escapeHTML(m.infohash_v2.slice(0, 16))}…</span><button type="button" class="copy-inline" data-copy="${escapeHTML(m.infohash_v2)}">${ht("start.copy")}</button></span></td></tr>` : ""}
+            ${m.infohash_v1 ? `<tr><td>InfoHash v1</td><td><span class="kv-copy-cell"><span title="${escapeHTML(m.infohash_v1)}">${escapeHTML(m.infohash_v1.slice(0, 16))}…</span><button type="button" class="copy-inline" data-copy="${escapeHTML(m.infohash_v1)}">${ht("start.copy")}</button></span></td></tr>` : ""}
           </table>
         </div>
       </div>
@@ -1481,10 +1648,10 @@ function renderRepoDetail(fileFilter = "") {
           <pre style="max-height:460px;">${escapeHTML(JSON.stringify(m, null, 2))}</pre>
         </div>
         ${e.has_torrent_blob ? `
-          <h3 style="margin:20px 0 6px;">Independently Verify &amp; Co-Sign (Multi-Witness Trust)</h3>
-          <p class="muted" style="font-size:0.84rem;margin:0 0 8px;">Independent labs and organizations can stream-verify this exact commit zero-disk from Hugging Face (or <code>--dir</code> locally) and append a v2 Ed25519 witness co-signature:</p>
+          <h3 style="margin:20px 0 6px;">${ht("repo.cosignTitle")}</h3>
+          <p class="muted" style="font-size:0.84rem;margin:0 0 8px;">${richText("repo.cosignDesc")}</p>
           <div class="code-box">
-            <div class="code-box-head"><span>Zero-Disk Witness Co-Sign Command</span><button type="button" class="copy-btn" data-copy="${escapeHTML(cosignCmd)}">Copy</button></div>
+            <div class="code-box-head"><span>${ht("repo.cosignCmdLabel")}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(cosignCmd)}">${ht("start.copy")}</button></div>
             <pre>${escapeHTML(cosignCmd)}</pre>
           </div>
         ` : ""}
@@ -1556,7 +1723,7 @@ function buildSeederCommand(budgetLabel, runtime, region = "global") {
   if (runtime === "native") {
     return {
       label: t("node.nativeLabel"),
-      cmd: `curl -fsSL ${api}/install.sh | OPENFACE_BINS="openface openface-seeder" sh\nopenface-seeder --api ${api} --data-dir ~/.openface-seeder --budget ${budget} --strategy ${strategy} --region ${reg}`,
+      cmd: `curl -fsSL ${api}/install.sh | OPENFACE_BINS="openface openface-seeder" sh\nopenface-seeder --api ${api} --data-dir ~/.openface-seeder --budget ${budget} --strategy ${strategy} --region ${reg} --metrics-addr 127.0.0.1:9090`,
     };
   }
   if (runtime === "watchdir") {
@@ -1567,7 +1734,7 @@ function buildSeederCommand(budgetLabel, runtime, region = "global") {
   }
   return {
     label: t("node.dockerLabel"),
-    cmd: `docker run -d --name openface-seeder --restart unless-stopped \\\n  --security-opt no-new-privileges:true \\\n  -v openface-data:/data -p 6881:6881/tcp -p 6881:6881/udp \\\n  -e OPENFACE_API=${api} -e STORAGE_BUDGET=${budget} \\\n  -e STRATEGY=${strategy} -e OPENFACE_REGION=${reg} -e ENABLE_REBALANCE=true ${image}`,
+    cmd: `docker run -d --name openface-seeder --restart unless-stopped \\\n  --security-opt no-new-privileges:true \\\n  -v openface-data:/data -p 6881:6881/tcp -p 6881:6881/udp -p 127.0.0.1:9090:9090 \\\n  -e OPENFACE_API=${api} -e STORAGE_BUDGET=${budget} \\\n  -e STRATEGY=${strategy} -e OPENFACE_REGION=${reg} -e ENABLE_REBALANCE=true -e OPENFACE_METRICS_ADDR=0.0.0.0:9090 ${image}`,
   };
 }
 
@@ -1582,6 +1749,7 @@ function renderRescuePlanner() {
   if (cmdLabel) cmdLabel.textContent = built.label;
   if (cmdPre) cmdPre.textContent = built.cmd;
   if ($("#copy-docker-cmd")) $("#copy-docker-cmd").dataset.copy = built.cmd;
+  $("#planner-tier0-note")?.classList.toggle("hidden", strategy !== "tier0-only");
 
   if (!state.plannerLoaded) {
     $("#planner-summary").textContent = state.plannerFailed ? t("swarm.error") : t("swarm.loadingArchives");
@@ -1620,6 +1788,7 @@ function renderRescuePlanner() {
     }
   }
 
+  state.plannerPicked = picked.map((p) => p.entry);
   const fullCount = picked.filter((p) => p.mode === "full").length;
   const sliceCount = picked.filter((p) => p.mode === "slice").length;
   const summaryEl = $("#planner-summary");
@@ -1638,15 +1807,15 @@ function renderRescuePlanner() {
     listEl.innerHTML = `<div class="muted" style="padding:18px 0;">${ht("swarm.empty")}</div>`;
     return;
   }
-  listEl.innerHTML = picked.map(({ entry: e, mode, bytes, totalBytes, sliceCount: sc, totalSlices }) => {
+  listEl.innerHTML = picked.map(({ entry: e, mode, bytes, totalBytes, sliceCount: sc, totalSlices }, idx) => {
     const label = e.manifest.subset ? `${e.manifest.repo_id} [${e.manifest.subset}]` : e.manifest.repo_id;
     const sizeText = mode === "slice" ? t("swarm.sliceOf", { slice: formatBytes(bytes), total: formatBytes(totalBytes) }) : formatBytes(bytes);
     const statusTxt = mode === "slice" ? `${sc}/${totalSlices} ${t("card.slices")}` : seederLabel(e.seeder_count || 0);
     return `
-      <div class="rescue-row">
+      <button type="button" class="rescue-row" data-open-src="planner" data-open-idx="${idx}">
         <span class="mono-sm" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"><i class="dot ${healthDotClass(e)}"></i> ${escapeHTML(label)}</span>
         <span class="mono-sm muted" style="flex-shrink:0;">${escapeHTML(sizeText)} · ${escapeHTML(statusTxt)}</span>
-      </div>
+      </button>
     `;
   }).join("");
 }
@@ -1851,7 +2020,7 @@ function renderNodeRole() {
       </div>
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:14px;">
         <div class="pledge-pills" style="margin:0;">
-          ${["100GB", "250GB", "500GB", "2TB", "20TB"].map((b) => `<button type="button" class="pill-btn${budget === b ? " active" : ""}" data-nbudget="${b}">${b}</button>`).join("")}
+          ${["50GB", "100GB", "250GB", "500GB", "2TB", "20TB"].map((b) => `<button type="button" class="pill-btn${budget === b ? " active" : ""}" data-nbudget="${b}">${b}</button>`).join("")}
         </div>
         <div class="segmented">
           <button type="button" class="seg${state.nodeRuntime === "docker" ? " active" : ""}" data-nruntime="docker">Docker</button>
@@ -1870,6 +2039,7 @@ function lookupEntry(source, idx) {
   const i = Number(idx);
   if (source === "home-feat") return state.homeFeatured[i];
   if (source === "home-end") return state.homeEndangered[i];
+  if (source === "planner") return state.plannerPicked[i];
   return state.filteredEntries[i];
 }
 
@@ -1882,9 +2052,27 @@ function wireEvents() {
   $("#crypto-backdrop")?.addEventListener("click", closeCryptoModal);
 
   document.addEventListener("keydown", (e) => {
+    const cryptoModal = $("#crypto-modal");
+    if (e.key === "Tab" && cryptoModal && !cryptoModal.classList.contains("hidden")) {
+      const focusable = Array.from(cryptoModal.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'));
+      if (focusable.length) {
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (e.shiftKey) {
+          if (document.activeElement === first || !cryptoModal.contains(document.activeElement)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (document.activeElement === last || !cryptoModal.contains(document.activeElement)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+      return;
+    }
     if (e.key === "/" && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) {
       e.preventDefault();
-      navigate("models");
+      navigate("explore");
       setTimeout(() => $("#hero-search")?.focus(), 20);
     } else if (e.key === "Escape") {
       closeCryptoModal();
@@ -1898,7 +2086,7 @@ function wireEvents() {
   });
 
   $("#nav-search-trigger")?.addEventListener("click", () => {
-    navigate("models");
+    navigate("explore");
     setTimeout(() => $("#hero-search")?.focus(), 20);
   });
 
@@ -1908,11 +2096,22 @@ function wireEvents() {
     clearExploreFiltersState();
     state.q = val;
     state.sort = val ? "relevance" : "endangered";
-    navigate("models");
+    navigate("explore");
+  });
+
+  $("#explore-type-tabs")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-etype]");
+    if (!btn) return;
+    const nextType = btn.dataset.etype || "";
+    const targetView = nextType === "dataset" ? "datasets" : (nextType === "model" ? "models" : "explore");
+    navigate(targetView, { keepFilters: true });
   });
 
   $("#mobile-filter-toggle")?.addEventListener("click", () => $("#filter-sidebar")?.classList.toggle("open"));
-  $("#repo-back-btn")?.addEventListener("click", () => navigate(state.type === "dataset" ? "datasets" : "models"));
+  $("#repo-back-btn")?.addEventListener("click", () => {
+    const back = isExploreView(state.prevExploreView) ? state.prevExploreView : (state.type === "dataset" ? "datasets" : "models");
+    navigate(back, { keepFilters: true });
+  });
 
   // Bulletproof debounced search with no-op guard & AbortController
   $("#hero-search")?.addEventListener("input", (e) => {
@@ -2009,16 +2208,46 @@ function wireEvents() {
     $$("#budget-buttons .pill-btn").forEach((b) => b.classList.remove("active"));
     btn.classList.add("active");
     state.budget = btn.dataset.budget;
-    if ($("#custom-budget-input")) $("#custom-budget-input").value = "";
+    const customInput = $("#custom-budget-input");
+    if (customInput) {
+      customInput.value = "";
+      customInput.removeAttribute("aria-invalid");
+    }
+    const errEl = $("#custom-budget-error");
+    if (errEl) {
+      errEl.textContent = "";
+      errEl.classList.add("hidden");
+    }
     renderRescuePlanner();
   });
 
   $("#custom-budget-input")?.addEventListener("input", (e) => {
     const val = e.target.value.trim();
+    const errEl = $("#custom-budget-error");
+    if (!val) {
+      e.target.removeAttribute("aria-invalid");
+      if (errEl) {
+        errEl.textContent = "";
+        errEl.classList.add("hidden");
+      }
+      return;
+    }
     if (parseBudgetBytes(val) > 0) {
+      e.target.removeAttribute("aria-invalid");
+      if (errEl) {
+        errEl.textContent = "";
+        errEl.classList.add("hidden");
+      }
       $$("#budget-buttons .pill-btn").forEach((b) => b.classList.remove("active"));
       state.budget = normalizeBudgetLabel(val);
       renderRescuePlanner();
+    } else {
+      e.target.setAttribute("aria-invalid", "true");
+      if (errEl) {
+        errEl.style.color = "var(--danger-text)";
+        errEl.textContent = t("swarm.invalidBudget");
+        errEl.classList.remove("hidden");
+      }
     }
   });
 
@@ -2095,13 +2324,13 @@ function wireEvents() {
       e.stopPropagation();
       const org = orgBtn.dataset.org || "";
       const targetType = orgBtn.dataset.repoType === "dataset" ? "dataset" : (orgBtn.dataset.repoType === "model" ? "model" : state.type);
-      const sameOrg = state.org.toLowerCase() === org.toLowerCase() && (state.view === "models" || state.view === "datasets") && state.type === targetType;
-      if (state.view !== "models" && state.view !== "datasets") {
+      const sameOrg = state.org.toLowerCase() === org.toLowerCase() && isExploreView(state.view) && state.type === targetType;
+      if (!isExploreView(state.view)) {
         clearExploreFiltersState();
       }
       state.org = sameOrg ? "" : org;
       state.page = 1;
-      navigate(targetType === "dataset" ? "datasets" : "models");
+      navigate(targetType === "dataset" ? "datasets" : (targetType === "model" ? "models" : "explore"));
       return;
     }
     const openLink = e.target.closest("a[data-open-link]");
@@ -2148,7 +2377,7 @@ function wireEvents() {
     if (jumpHealth) {
       clearExploreFiltersState();
       state.health = jumpHealth.dataset.jumpHealth;
-      navigate("models");
+      navigate("explore", { keepFilters: true });
       return;
     }
     const switchSub = e.target.closest("button[data-switch-subset]");
@@ -2202,12 +2431,22 @@ function wireEvents() {
   });
 
   document.addEventListener("change", (e) => {
-    if (e.target.id === "repo-seed-cb") {
+    if (e.target.id === "repo-p2p-cb") {
+      state.repoPullP2P = e.target.checked;
+      updateRepoPullCommandDOM();
+    } else if (e.target.id === "repo-seed-cb") {
       state.repoPullSeed = e.target.checked;
-      renderRepoDetail();
+      updateRepoPullCommandDOM();
     } else if (e.target.id === "repo-hfcache-cb") {
       state.repoPullHFCache = e.target.checked;
-      renderRepoDetail();
+      updateRepoPullCommandDOM();
+    } else if (e.target.id === "repo-ollama-cb") {
+      state.repoPullOllama = e.target.checked;
+      updateRepoPullCommandDOM();
+    } else if (e.target.id === "repo-quant-select") {
+      state.repoPullQuant = e.target.value || "";
+      state.repoQuantUserPicked = true;
+      updateRepoPullCommandDOM();
     }
   });
 

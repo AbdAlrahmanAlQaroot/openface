@@ -288,24 +288,24 @@ docker compose up -d --build
 
 ---
 
-## Rester à jour (`openface upgrade` / `openface update`)
+## Rester à jour (`openface update`)
 
-OpenFace vérifie GitHub Releases au plus une fois toutes les 24 heures (mis en cache localement ; désactivable à tout moment avec `OPENFACE_NO_UPDATE_CHECK=1`) et vous avertit lorsqu'une nouvelle version est disponible.
+OpenFace vérifie GitHub Releases au plus une fois toutes les 24 heures (mis en cache localement ; désactivable à tout moment avec `OPENFACE_NO_UPDATE_CHECK=1`) et vous avertit lorsqu'une nouvelle version est disponible. Utilisez `openface update` (fonctionne sur `v0.4.1` ; l'alias `openface upgrade` est accepté à partir de `v0.4.2`) :
 
 ```bash
 # Vérifier si une nouvelle version est disponible sans rien modifier
-openface upgrade --check
+openface update --check
 
 # Télécharger, vérifier la signature de release Ed25519 liée au tag (SHA256SUMS.txt.sig) avec la clé épinglée,
 # vérifier le SHA-256 exact contre SHA256SUMS.txt et mettre à jour atomiquement
 # (met aussi à jour openface-seeder / openface-api s'ils sont installés ensemble, et redémarre proprement `openface seed`)
-openface upgrade
+openface update
 ```
 
 **Signature cryptographique des releases :** Depuis `v0.4.1`, chaque release signe `SHA256SUMS.txt` → `SHA256SUMS.txt.sig` avec une clé de signature de release Ed25519 épinglée (`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`) et publie une provenance de build SLSA. Consultez [`SECURITY.md`](SECURITY.md) pour les instructions de vérification.
 
 **Mises à jour automatiques volontaires :** OpenFace n'exécute jamais de mises à jour non signées ou silencieuses à votre insu. Si vous souhaitez des mises à niveau automatisées :
-- **CLI native / macOS / Linux :** ajoutez une tâche cron quotidienne exécutant `openface upgrade --quiet`
+- **CLI native / macOS / Linux :** ajoutez une tâche cron quotidienne exécutant `openface update --quiet`
 - **Seeder Docker :** récupérez régulièrement un nouveau tag épinglé ou `ghcr.io/openface-ai/openface-seeder:latest` (ou associez-le à Watchtower).
 
 ---
@@ -351,7 +351,7 @@ Exécutez `openface <command> -h` pour la documentation complète des options, o
 | `openface mirror-sync` | Cloner/synchroniser localement `/api/v1/snapshot/catalog.jsonl` et les blobs `.torrent` vérifiés |
 | `openface keygen` | Générer une paire de clés témoins Ed25519 |
 | `openface dht-backfill` | Utilitaire opérateur pour signer par lots et publier des enveloppes DHT BEP-44 présignées depuis une clé témoin locale |
-| `openface upgrade` (`update`) | Vérifier les mises à jour et se mettre à niveau atomiquement via GitHub Releases signé par Ed25519 (`SHA256SUMS.txt.sig`) et vérifié par SHA-256 |
+| `openface update` (`upgrade` dès `v0.4.2`) | Vérifier les mises à jour et se mettre à niveau atomiquement via GitHub Releases signé par Ed25519 (`SHA256SUMS.txt.sig`) et vérifié par SHA-256 |
 
 ---
 

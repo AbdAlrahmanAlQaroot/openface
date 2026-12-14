@@ -286,24 +286,24 @@ docker compose up -d --build
 
 ---
 
-## Staying Up to Date (`openface upgrade` / `openface update`)
+## Staying Up to Date (`openface update`)
 
-OpenFace checks GitHub Releases at most once every 24 hours (cached locally; disable anytime with `OPENFACE_NO_UPDATE_CHECK=1`) and alerts you when a newer release ships.
+OpenFace checks GitHub Releases at most once every 24 hours (cached locally; disable anytime with `OPENFACE_NO_UPDATE_CHECK=1`) and alerts you when a newer release ships. Use `openface update` (works on `v0.4.1`; `openface upgrade` is accepted as an alias starting in `v0.4.2`):
 
 ```bash
 # Check if a newer release is available without modifying anything
-openface upgrade --check
+openface update --check
 
 # Download, verify tag-bound Ed25519 release signature (SHA256SUMS.txt.sig) against pinned key,
 # verify exact SHA-256 against SHA256SUMS.txt, and atomically upgrade
 # (also upgrades openface-seeder / openface-api if installed alongside, and restarts `openface seed` cleanly)
-openface upgrade
+openface update
 ```
 
 **Cryptographic release signing:** Starting in `v0.4.1`, every release signs `SHA256SUMS.txt` → `SHA256SUMS.txt.sig` with a pinned Ed25519 release signing key (`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`) and publishes SLSA Build Provenance. See [`SECURITY.md`](SECURITY.md) for verification instructions.
 
 **Opt-in auto-updates:** OpenFace never executes unsigned or silent updates behind your back. If you want hands-off upgrades:
-- **Native CLI / macOS / Linux:** add a daily cron entry running `openface upgrade --quiet`
+- **Native CLI / macOS / Linux:** add a daily cron entry running `openface update --quiet`
 - **Docker seeder:** pull a newer pinned tag or `ghcr.io/openface-ai/openface-seeder:latest` periodically (or pair with Watchtower).
 
 ---
@@ -349,7 +349,7 @@ Run `openface <command> -h` for full flag documentation, or see the step-by-step
 | `openface mirror-sync` | Clone/sync `/api/v1/snapshot/catalog.jsonl` and verified `.torrent` blobs locally |
 | `openface keygen` | Generate an Ed25519 witness keypair |
 | `openface dht-backfill` | Operator utility to batch-sign and upload pre-signed BEP-44 DHT envelopes from a local witness key |
-| `openface upgrade` (`update`) | Check for updates and atomically self-upgrade via Ed25519-signed (`SHA256SUMS.txt.sig`) & SHA-256 verified GitHub Releases |
+| `openface update` (`upgrade` in `v0.4.2`+) | Check for updates and atomically self-upgrade via Ed25519-signed (`SHA256SUMS.txt.sig`) & SHA-256 verified GitHub Releases |
 
 ---
 

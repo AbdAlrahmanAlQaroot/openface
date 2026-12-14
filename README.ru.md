@@ -288,24 +288,24 @@ docker compose up -d --build
 
 ---
 
-## Обновление (`openface upgrade` / `openface update`)
+## Обновление (`openface update`)
 
-OpenFace проверяет GitHub Releases не чаще одного раза в 24 часа (результат кэшируется локально; отключить можно через `OPENFACE_NO_UPDATE_CHECK=1`) и уведомляет о выходе новой версии.
+OpenFace проверяет GitHub Releases не чаще одного раза в 24 часа (результат кэшируется локально; отключить можно через `OPENFACE_NO_UPDATE_CHECK=1`) и уведомляет о выходе новой версии. Используйте `openface update` (работает в `v0.4.1`; псевдоним `openface upgrade` поддерживается начиная с `v0.4.2`):
 
 ```bash
 # Проверить наличие новой версии без каких-либо изменений
-openface upgrade --check
+openface update --check
 
 # Скачать, проверить привязанную к тегу подпись релиза Ed25519 (SHA256SUMS.txt.sig) по закреплённому ключу,
 # сверить точный SHA-256 по SHA256SUMS.txt и атомарно обновиться
 # (также обновляет установленные рядом openface-seeder / openface-api и корректно перезапускает `openface seed`)
-openface upgrade
+openface update
 ```
 
 **Криптографическая подпись релизов:** Начиная с `v0.4.1`, каждый релиз подписывает `SHA256SUMS.txt` → `SHA256SUMS.txt.sig` закреплённым ключом подписи релизов Ed25519 (`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`) и публикует SLSA Build Provenance. Инструкции по проверке см. в [`SECURITY.md`](SECURITY.md).
 
 **Автообновления только по желанию:** OpenFace никогда не запускает неподписанные или скрытые обновления за вашей спиной. Если вам нужны автоматические обновления:
-- **Нативный CLI / macOS / Linux:** добавьте ежедневную задачу cron с командой `openface upgrade --quiet`
+- **Нативный CLI / macOS / Linux:** добавьте ежедневную задачу cron с командой `openface update --quiet`
 - **Docker-сидер:** периодически обновляйте закреплённый тег или `ghcr.io/openface-ai/openface-seeder:latest` (либо используйте вместе с Watchtower).
 
 ---
@@ -351,7 +351,7 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # или переме�
 | `openface mirror-sync` | Локальное клонирование/синхронизация `/api/v1/snapshot/catalog.jsonl` и проверенных `.torrent`-файлов |
 | `openface keygen` | Генерация пары ключей свидетеля Ed25519 |
 | `openface dht-backfill` | Утилита оператора для пакетной подписи и загрузки заранее подписанных конвертов BEP-44 DHT локальным ключом свидетеля |
-| `openface upgrade` (`update`) | Проверка обновлений и атомарное самообновление через подписанные Ed25519 (`SHA256SUMS.txt.sig`) и проверенные по SHA-256 релизы GitHub |
+| `openface update` (`upgrade` с `v0.4.2`) | Проверка обновлений и атомарное самообновление через подписанные Ed25519 (`SHA256SUMS.txt.sig`) и проверенные по SHA-256 релизы GitHub |
 
 ---
 

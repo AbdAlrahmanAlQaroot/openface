@@ -266,3 +266,191 @@ func TestCatalogProxyAndStatusEndpoints(t *testing.T) {
 		t.Fatalf("expected 403 for foreign Origin GET, got %d", recOrig.Code)
 	}
 }
+
+func TestSeedRemoveAndDedupeEndpoints(t *testing.T) {
+	srv, err := NewServer(Config{
+		ListenAddr:     "127.0.0.1:8787",
+		CatalogAPI:     "https://openface.co",
+		SeedHome:       "/tmp/openface-seed-test",
+		ExecutablePath: "/bin/echo",
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+	h := srv.Handler()
+
+	postJSON := func(path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787"+path, strings.NewReader(body))
+		req.Host = "127.0.0.1:8787"
+		req.Header.Set("X-OpenFace-Token", srv.CSRFToken())
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. /api/seed/rm accepts valid repo_id and 64-char hex infohash, passing --home
+	for _, repo := range []string{"Qwen/Qwen3-0.6B-FP8", strings.Repeat("a1", 32)} {
+		rec := postJSON("/api/seed/rm", `{"repo":"`+repo+`"}`)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("seed/rm %q: expected 202, got %d (%s)", repo, rec.Code, rec.Body.String())
+		}
+		var job Job
+		if err := json.Unmarshal(rec.Body.Bytes(), &job); err != nil {
+			t.Fatalf("unmarshal seed/rm job: %v", err)
+		}
+		if len(job.Logs) == 0 || !strings.Contains(job.Logs[0], "seed rm --home /tmp/openface-seed-test "+repo) {
+			t.Fatalf("unexpected seed/rm command line: %v", job.Logs)
+		}
+	}
+
+	// Reject invalid/injection repo arguments on /api/seed/rm
+	for _, bad := range []string{`{"repo":""}`, `{"repo":"--help"}`, `{"repo":"../etc/passwd"}`, `{"repo":"Qwen/foo;id"}`, `{"repo":"not-a-repo"}`} {
+		rec := postJSON("/api/seed/rm", bad)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("seed/rm bad %s: expected 400, got %d", bad, rec.Code)
+		}
+	}
+
+	// 2. /api/dedupe supports dry-run (default & explicit) and --apply
+	recDry := postJSON("/api/dedupe", `{"dry_run":true,"apply":true,"dirs":["/tmp/hf-cache"],"min_size":"10MB"}`)
+	if recDry.Code != http.StatusAccepted {
+		t.Fatalf("dedupe dry_run: expected 202, got %d (%s)", recDry.Code, recDry.Body.String())
+	}
+	var dryJob Job
+	if err := json.Unmarshal(recDry.Body.Bytes(), &dryJob); err != nil {
+		t.Fatalf("unmarshal dryJob: %v", err)
+	}
+	if len(dryJob.Logs) == 0 || strings.Contains(dryJob.Logs[0], "--apply") || !strings.Contains(dryJob.Logs[0], "dedupe --dir /tmp/hf-cache --min-size 10MB") {
+		t.Fatalf("unexpected dedupe dry-run args: %v", dryJob.Logs)
+	}
+
+	recApply := postJSON("/api/dedupe", `{"apply":true,"dry_run":false,"dirs":["/tmp/hf-cache"]}`)
+	if recApply.Code != http.StatusAccepted {
+		t.Fatalf("dedupe apply: expected 202, got %d (%s)", recApply.Code, recApply.Body.String())
+	}
+	var applyJob Job
+	if err := json.Unmarshal(recApply.Body.Bytes(), &applyJob); err != nil {
+		t.Fatalf("unmarshal applyJob: %v", err)
+	}
+	if len(applyJob.Logs) == 0 || !strings.Contains(applyJob.Logs[0], "--apply") {
+		t.Fatalf("expected --apply in dedupe job logs, got %v", applyJob.Logs)
+	}
+
+	for _, bad := range []string{
+		`{"dirs":["-flag"]}`,
+		`{"min_size":"0"}`,
+		`{"min_size":"5MB;id"}`,
+	} {
+		rec := postJSON("/api/dedupe", bad)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("dedupe bad %s: expected 400, got %d", bad, rec.Code)
+		}
+	}
+}
+
+func TestRelaxedGlobAndOutDirValidation(t *testing.T) {
+	srv, err := NewServer(Config{
+		ListenAddr:     "127.0.0.1:8787",
+		CatalogAPI:     "https://openface.co",
+		ExecutablePath: "/bin/echo",
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+	h := srv.Handler()
+
+	postPull := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787/api/jobs/pull", strings.NewReader(body))
+		req.Host = "127.0.0.1:8787"
+		req.Header.Set("X-OpenFace-Token", srv.CSRFToken())
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Relaxed validGlobRe allows spaces, parentheses, +, @
+	rec := postPull(`{"repo_id":"Qwen/Qwen3-GGUF","include":"Model (v2) +Q4@1-*.gguf","hf_cache":false,"out_dir":"./weights/qwen3 (v2)"}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 for relaxed glob + valid out_dir, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var job Job
+	if err := json.Unmarshal(rec.Body.Bytes(), &job); err != nil {
+		t.Fatalf("unmarshal pull job: %v", err)
+	}
+	if len(job.Logs) == 0 || !strings.Contains(job.Logs[0], "--include Model (v2) +Q4@1-*.gguf") || !strings.Contains(job.Logs[0], "--out weights/qwen3 (v2)") {
+		t.Fatalf("unexpected pull args: %v", job.Logs)
+	}
+
+	// Shell metacharacters in glob or out_dir and traversal in out_dir must still be rejected
+	for _, bad := range []string{
+		`{"repo_id":"Qwen/Qwen3-GGUF","include":"foo;rm -rf /"}`,
+		`{"repo_id":"Qwen/Qwen3-GGUF","include":"$(id)*.gguf"}`,
+		`{"repo_id":"Qwen/Qwen3-GGUF","include":"../secret*.gguf"}`,
+		`{"repo_id":"Qwen/Qwen3-GGUF","include":"-weird*.gguf"}`,
+		`{"repo_id":"Qwen/Qwen3-GGUF","hf_cache":false,"out_dir":"../../etc/cron.d"}`,
+		`{"repo_id":"Qwen/Qwen3-GGUF","hf_cache":false,"out_dir":"-bad-flag"}`,
+		`{"repo_id":"Qwen/Qwen3-GGUF","hf_cache":false,"out_dir":"/tmp/ok;whoami"}`,
+		`{"repo_id":"Qwen/Qwen3-GGUF","hf_cache":false,"out_dir":"/tmp/$(id)"}`,
+	} {
+		r := postPull(bad)
+		if r.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d (%s)", bad, r.Code, r.Body.String())
+		}
+	}
+}
+
+func TestAsyncScanCancelAndSearchOffsetForwarding(t *testing.T) {
+	var seenQuery string
+	mockClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			seenQuery = r.URL.RawQuery
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/json")
+			_, _ = rec.WriteString(`{"total":40,"items":[]}`)
+			return rec.Result(), nil
+		}),
+	}
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:8787",
+		CatalogAPI: "https://openface.co",
+		HTTPClient: mockClient,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+	h := srv.Handler()
+
+	// Verify offset and health params are forwarded to upstream catalog
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/catalog/search?offset=18&health=rescued&type=dataset", nil)
+	req.Host = "127.0.0.1:8787"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("search with offset/health failed: %d", rec.Code)
+	}
+	if !strings.Contains(seenQuery, "offset=18") || !strings.Contains(seenQuery, "health=rescued") || !strings.Contains(seenQuery, "type=dataset") {
+		t.Fatalf("expected offset/health/type forwarded, got %q", seenQuery)
+	}
+
+	// Verify async scan starts non-blocking (202) and cancel clears scanning cleanly
+	scanReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787/api/cross-seed/scan", strings.NewReader(`{"auto":false,"dirs":["/nonexistent-openface-scan-dir"]}`))
+	scanReq.Host = "127.0.0.1:8787"
+	scanReq.Header.Set("X-OpenFace-Token", srv.CSRFToken())
+	scanRec := httptest.NewRecorder()
+	h.ServeHTTP(scanRec, scanReq)
+	if scanRec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 for async scan, got %d (%s)", scanRec.Code, scanRec.Body.String())
+	}
+
+	cancelReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787/api/cross-seed/scan/cancel", strings.NewReader(`{}`))
+	cancelReq.Host = "127.0.0.1:8787"
+	cancelReq.Header.Set("X-OpenFace-Token", srv.CSRFToken())
+	cancelRec := httptest.NewRecorder()
+	h.ServeHTTP(cancelRec, cancelReq)
+	if cancelRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for scan cancel, got %d", cancelRec.Code)
+	}
+}

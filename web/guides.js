@@ -286,6 +286,22 @@
             <p class="muted">${_rt("guides.qs.s1Body")}</p>
             ${renderTabGroup("qs-install", [
               {
+                id: "brew",
+                label: "Homebrew / PyPI",
+                html: renderCmdBlock(
+                  "pip install openface-ai   # or: uvx openface-ai version\n# macOS / Linux Homebrew:\nbrew install openface-ai/tap/openface",
+                  _t("guides.qs.s1BrewNote")
+                ),
+              },
+              {
+                id: "verify",
+                label: _t("guides.qs.s1VerifyTab"),
+                html: renderCmdBlock(
+                  "curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.1/web/install.sh -o install.sh\nless install.sh   # inspect before running\nOPENFACE_VERSION=v0.4.1 sh install.sh",
+                  _t("guides.qs.s1VerifyNote")
+                ),
+              },
+              {
                 id: "unix",
                 label: "macOS / Linux",
                 html: renderCmdBlock(
@@ -299,14 +315,6 @@
                 html: renderCmdBlock(
                   "irm https://openface.co/install.ps1 | iex",
                   _t("guides.qs.s1WinNote")
-                ),
-              },
-              {
-                id: "brew",
-                label: "Homebrew / Python",
-                html: renderCmdBlock(
-                  "pip install openface-ai   # or: uvx openface-ai version",
-                  _t("guides.qs.s1BrewNote")
                 ),
               },
             ])}

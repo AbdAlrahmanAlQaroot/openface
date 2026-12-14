@@ -288,24 +288,24 @@ docker compose up -d --build
 
 ---
 
-## 保持更新（`openface upgrade` / `openface update`）
+## 保持更新（`openface update`）
 
-OpenFace 每 24 小时最多检查一次 GitHub Releases，结果缓存在本地，发现新版时会提醒你。可随时设置 `OPENFACE_NO_UPDATE_CHECK=1` 关闭检查。
+OpenFace 每 24 小时最多检查一次 GitHub Releases，结果缓存在本地，发现新版时会提醒你。请使用 `openface update`（适用于 `v0.4.1`；从 `v0.4.2` 起同时接受 `openface upgrade` 别名）：
 
 ```bash
 # 只检查是否有新版本，不做改动
-openface upgrade --check
+openface update --check
 
 # 下载后使用内置固定公钥验证绑定标签的 Ed25519 发布签名（SHA256SUMS.txt.sig），
 # 与 SHA256SUMS.txt 精确核对 SHA-256，再以原子方式升级
 # （同时升级同目录下已安装的 openface-seeder 和 openface-api，并有序重启 `openface seed`）
-openface upgrade
+openface update
 ```
 
 **密码学发布签名：** 从 `v0.4.1` 起，每个版本都会使用内置固定的 Ed25519 发布签名公钥（`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`）对 `SHA256SUMS.txt` 签名生成 `SHA256SUMS.txt.sig`，并发布 SLSA 构建溯源（SLSA Build Provenance）。验证方法请参阅 [`SECURITY.md`](SECURITY.md)。
 
 **自动更新需自行启用：** OpenFace 不会擅自执行未经签名的更新或静默更新。要实现无人值守升级，可以按以下方式配置：
-- **原生 CLI、macOS 或 Linux：** 添加每天运行 `openface upgrade --quiet` 的 cron 任务。
+- **原生 CLI、macOS 或 Linux：** 添加每天运行 `openface update --quiet` 的 cron 任务。
 - **Docker 做种节点：** 定期拉取指定的新版本标签或 `ghcr.io/openface-ai/openface-seeder:latest`，也可配合 Watchtower 使用。
 
 ---
@@ -351,7 +351,7 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # 或设置环境变�
 | `openface mirror-sync` | 将 `/api/v1/snapshot/catalog.jsonl` 和已验证的 `.torrent` 文件克隆或同步到本地 |
 | `openface keygen` | 生成 Ed25519 见证者密钥对 |
 | `openface dht-backfill` | 运维工具，使用本地见证者密钥批量签名并上传预签名的 BEP-44 DHT 信封 |
-| `openface upgrade` (`update`) | 检查更新，经 Ed25519 签名（`SHA256SUMS.txt.sig`）与 SHA-256 校验 GitHub Releases 后以原子方式自升级 |
+| `openface update`（`v0.4.2`+ 支持 `upgrade`） | 检查更新，经 Ed25519 签名（`SHA256SUMS.txt.sig`）与 SHA-256 校验 GitHub Releases 后以原子方式自升级 |
 
 ---
 

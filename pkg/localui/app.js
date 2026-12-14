@@ -5,15 +5,24 @@
   const $ = (sel) => document.querySelector(sel);
   const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
+  const PAGE_LIMIT = 18;
   const state = {
     q: "",
+    repoType: "", // "", "model", "dataset"
     official: true,
     gguf: false,
     tier0: false,
+    rescued: false,
+    offset: 0,
+    total: 0,
     items: [],
     selectedRepo: null,
     modalSeq: 0,
+    lastModalFocus: null,
     jobs: [],
+    scanning: false,
+    scanPollTimer: null,
+    autostartTouched: false,
   };
 
   function esc(s) {
@@ -64,6 +73,17 @@
     return data;
   }
 
+  function applyPreferredTheme() {
+    let saved = "";
+    try { saved = localStorage.getItem("openface-local-theme") || ""; } catch {}
+    if (saved === "light" || saved === "dark") {
+      document.documentElement.setAttribute("data-theme", saved);
+      return;
+    }
+    const prefersLight = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
+    document.documentElement.setAttribute("data-theme", prefersLight ? "light" : "dark");
+  }
+
   function switchTab(tab) {
     $$(".tab-btn").forEach((b) => {
       const on = b.dataset.tab === tab;
@@ -71,37 +91,65 @@
       b.setAttribute("aria-selected", String(on));
     });
     $$(".pane").forEach((p) => p.classList.toggle("active", p.id === `pane-${tab}`));
-    if (tab === "seeder") loadLocalStatus();
+    if (tab === "seeder" || tab === "scan") loadLocalStatus();
+  }
+
+  function syncDiscoverPills() {
+    $("#pill-models")?.classList.toggle("active", state.repoType === "model");
+    $("#pill-datasets")?.classList.toggle("active", state.repoType === "dataset");
+    $("#pill-official")?.classList.toggle("active", state.official);
+    $("#pill-gguf")?.classList.toggle("active", state.gguf);
+    $("#pill-tier0")?.classList.toggle("active", state.tier0);
+    $("#pill-rescued")?.classList.toggle("active", state.rescued);
   }
 
   async function searchCatalog() {
     const status = $("#catalog-status");
     const grid = $("#catalog-grid");
+    const pager = $("#catalog-pager");
     status.textContent = "Searching verified OpenFace catalog…";
     const params = new URLSearchParams();
     params.set("status", "verified");
-    params.set("limit", "18");
+    params.set("limit", String(PAGE_LIMIT));
+    if (state.offset > 0) params.set("offset", String(state.offset));
     if (state.q) params.set("q", state.q);
+    if (state.repoType) params.set("type", state.repoType);
     if (state.official) params.set("official", "1");
     if (state.gguf) params.set("format", "gguf");
     if (state.tier0) params.set("tier", "0");
+    if (state.rescued) params.set("health", "rescued");
     try {
       const data = await apiGet("/api/catalog/search?" + params.toString());
       state.items = data.items || [];
-      status.textContent = `Showing ${state.items.length} of ${(data.total || state.items.length).toLocaleString()} hash-indexed archives`;
+      state.total = Number(data.total ?? state.items.length) || 0;
+      const start = state.total > 0 ? state.offset + 1 : 0;
+      const end = state.offset + state.items.length;
+      status.textContent = state.total > 0
+        ? `Showing ${start}–${end} of ${state.total.toLocaleString()} hash-indexed archives`
+        : "0 matching hash-indexed archives";
+
       if (!state.items.length) {
-        grid.innerHTML = `<div class="muted" style="grid-column:1/-1;padding:24px 0;">No matching archives. Try clearing a filter or searching another model.</div>`;
+        const allPubsBtn = state.official
+          ? `<button type="button" class="btn btn-primary btn-sm" id="btn-search-all-pubs">Search all publishers</button>`
+          : "";
+        grid.innerHTML = `<div class="empty-state muted"><div>No matching archives${state.official ? " under Official Orgs Only" : ""}. Try clearing a filter or searching another model.</div>${allPubsBtn}</div>`;
+        pager?.classList.add("hidden");
         return;
       }
+
       grid.innerHTML = state.items.map((entry, idx) => {
         const m = entry.manifest || {};
         const seeders = Number(entry.seeder_count) || 0;
         const badge = entry.verified_org ? `<span class="badge badge-safe">Official ✓</span>` : `<span class="badge">Community</span>`;
+        const typeBadge = m.repo_type === "dataset" ? `<span class="badge">Dataset</span>` : "";
         const tBadge = m.tier === 0 ? `<span class="badge badge-accent">Tier 0</span>` : "";
+        const rescuedBadge = (entry.upstream_status === "deleted" || entry.upstream_status === "gated")
+          ? `<span class="badge badge-safe">Rescued</span>`
+          : "";
         const peerTxt = seeders > 0 ? `${seeders} P2P ${seeders === 1 ? "seeder" : "seeders"}` : "WebSeed active";
         return `
           <article class="card">
-            <div style="display:flex;gap:6px;flex-wrap:wrap;">${badge}${tBadge}</div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">${badge}${typeBadge}${tBadge}${rescuedBadge}</div>
             <div class="card-title">${esc(m.repo_id)}</div>
             <div class="card-meta">
               <span>${fmtBytes(m.total_size_bytes)}</span>
@@ -114,26 +162,82 @@
           </article>
         `;
       }).join("");
+
+      if (pager) {
+        const hasPrev = state.offset > 0;
+        const hasNext = state.offset + state.items.length < state.total;
+        pager.classList.toggle("hidden", !hasPrev && !hasNext);
+        const curPage = Math.floor(state.offset / PAGE_LIMIT) + 1;
+        const totalPages = Math.max(1, Math.ceil(state.total / PAGE_LIMIT));
+        $("#catalog-page-info").textContent = `Page ${curPage} of ${totalPages}`;
+        $("#btn-page-prev").disabled = !hasPrev;
+        $("#btn-page-next").disabled = !hasNext;
+      }
     } catch (err) {
       status.textContent = `Could not reach catalog: ${err.message}`;
       grid.innerHTML = "";
+      pager?.classList.add("hidden");
     }
   }
 
-  async function openPullModal(idx) {
+  function syncPullModalOptions() {
+    const repo = state.selectedRepo;
+    const hfChecked = $("#pull-hf-cache").checked;
+    $("#pull-outdir-wrap").classList.toggle("hidden", hfChecked);
+
+    const hasGGUF = Boolean(repo && repo.ggufOptionCount > 0);
+    const multiGGUF = Boolean(repo && repo.ggufOptionCount > 1);
+    const selVal = $("#pull-quant-select").value || "";
+    const ollamaRow = $("#pull-ollama-row");
+    const ollamaCb = $("#pull-ollama");
+    const ollamaHint = $("#pull-ollama-hint");
+    const ollamaNameWrap = $("#pull-ollama-name-wrap");
+    const ollamaCacheNote = $("#pull-ollama-cache-note");
+
+    ollamaRow.classList.toggle("hidden", !hasGGUF);
+    if (!hasGGUF) {
+      ollamaCb.checked = false;
+      ollamaCb.disabled = false;
+      ollamaRow.classList.remove("disabled");
+      ollamaHint.classList.add("hidden");
+      ollamaNameWrap.classList.add("hidden");
+      ollamaCacheNote.classList.add("hidden");
+      return;
+    }
+
+    const disableOllama = multiGGUF && selVal === "";
+    ollamaCb.disabled = disableOllama;
+    ollamaRow.classList.toggle("disabled", disableOllama);
+    if (disableOllama) {
+      ollamaCb.checked = false;
+      ollamaHint.classList.remove("hidden");
+    } else {
+      ollamaHint.classList.add("hidden");
+    }
+
+    const showOllamaExtras = ollamaCb.checked && !disableOllama;
+    ollamaNameWrap.classList.toggle("hidden", !showOllamaExtras);
+    ollamaCacheNote.classList.toggle("hidden", !(showOllamaExtras && hfChecked));
+  }
+
+  async function openPullModal(idx, triggerEl) {
     const entry = state.items[idx];
     if (!entry || !entry.manifest) return;
     const m = entry.manifest;
     const seq = ++state.modalSeq;
-    state.selectedRepo = { repo_id: m.repo_id, repo_type: m.repo_type || "model", files: [] };
+    state.lastModalFocus = triggerEl || document.activeElement;
+    state.selectedRepo = { repo_id: m.repo_id, repo_type: m.repo_type || "model", files: [], ggufOptionCount: 0 };
 
     $("#pull-modal-title").textContent = m.repo_id;
     $("#pull-modal-sub").textContent = `${fmtBytes(m.total_size_bytes)} · ${m.license || "open weights"} · loading file list…`;
     const sel = $("#pull-quant-select");
     sel.innerHTML = `<option value="">Full repository (${fmtBytes(m.total_size_bytes)})</option>`;
-    $("#pull-ollama-row").classList.add("hidden");
+    $("#pull-out-dir").value = "";
+    $("#pull-ollama-name").value = "";
     $("#pull-ollama").checked = false;
+    syncPullModalOptions();
     $("#pull-modal-backdrop").classList.add("open");
+    $("#pull-quant-select")?.focus();
 
     try {
       const full = await apiGet(`/api/catalog/repo?type=${encodeURIComponent(m.repo_type || "model")}&repo=${encodeURIComponent(m.repo_id)}`);
@@ -143,7 +247,6 @@
       const ggufs = files.filter((f) => String(f.path || "").toLowerCase().endsWith(".gguf"));
       $("#pull-modal-sub").textContent = `${fmtBytes(m.total_size_bytes)} · ${files.length} files · Ed25519 verified`;
       if (ggufs.length > 0) {
-        $("#pull-ollama-row").classList.remove("hidden");
         const opts = [`<option value="">Full repository (${files.length} files, ${fmtBytes(m.total_size_bytes)})</option>`];
         // Group split multi-part GGUF shards (*-00001-of-00004.gguf) into a single selectable quant glob
         // so selecting a split quant pulls ALL shards and imports cleanly into Ollama.
@@ -165,6 +268,7 @@
             singles.push(f);
           }
         });
+        state.selectedRepo.ggufOptionCount = singles.length + splitGroups.size;
         let defaultVal = "";
         singles.forEach((f) => {
           const base = String(f.path).split("/").pop();
@@ -182,15 +286,23 @@
         sel.innerHTML = opts.join("");
         if (defaultVal) sel.value = defaultVal;
       }
+      syncPullModalOptions();
     } catch {
       if (seq !== state.modalSeq) return;
       $("#pull-modal-sub").textContent = `${fmtBytes(m.total_size_bytes)} · Ed25519 verified`;
+      syncPullModalOptions();
     }
   }
 
   function closePullModal() {
+    const backdrop = $("#pull-modal-backdrop");
+    const wasOpen = backdrop && backdrop.classList.contains("open");
     state.modalSeq++;
-    $("#pull-modal-backdrop").classList.remove("open");
+    backdrop?.classList.remove("open");
+    if (wasOpen && state.lastModalFocus && typeof state.lastModalFocus.focus === "function") {
+      try { state.lastModalFocus.focus(); } catch {}
+      state.lastModalFocus = null;
+    }
   }
 
   async function startPull() {
@@ -205,17 +317,22 @@
     } else if (rawSel) {
       exactFile = rawSel;
     }
-    const ollama = $("#pull-ollama").checked;
+    const hfCache = $("#pull-hf-cache").checked;
+    const outDir = hfCache ? "" : ($("#pull-out-dir").value || "").trim();
+    const ollama = $("#pull-ollama").checked && !$("#pull-ollama").disabled;
+    const ollamaName = ollama ? ($("#pull-ollama-name").value || "").trim() : "";
     try {
       await apiPost("/api/jobs/pull", {
         repo_id: state.selectedRepo.repo_id,
         repo_type: state.selectedRepo.repo_type,
         exact_file: exactFile,
         include,
+        out_dir: outDir,
         p2p: $("#pull-p2p").checked,
-        hf_cache: $("#pull-hf-cache").checked,
+        hf_cache: hfCache,
         seed: $("#pull-seed").checked,
         ollama,
+        ollama_name: ollamaName,
       });
       closePullModal();
       toast(`Started download: ${state.selectedRepo.repo_id}`);
@@ -225,28 +342,136 @@
     }
   }
 
-  function renderJobsInto(el) {
+  function parseJobProgress(job) {
+    if (job.status === "completed") {
+      return { pct: 100, label: "Completed", detail: "100%", fillClass: "done" };
+    }
+    if (job.status === "failed") {
+      return { pct: 100, label: "Failed", detail: job.error ? "Error" : "Failed", fillClass: "err" };
+    }
+    if (job.status === "canceled") {
+      return { pct: 100, label: "Canceled", detail: "Canceled", fillClass: "warn" };
+    }
+    const logs = job.logs || [];
+    for (let i = logs.length - 1; i >= 0; i--) {
+      const line = String(logs[i] || "");
+      // Match P2P progress: [p2p] 42.3% (120 / 285 MB) | 18.4 MB/s | 6 peers
+      const p2p = line.match(/(\d+(?:\.\d+)?)%\s*\(([^)]+)\)(?:\s*\|\s*([^|]+))?(?:\s*\|\s*(.+))?/i);
+      if (p2p) {
+        const pct = Math.max(0, Math.min(100, parseFloat(p2p[1])));
+        const rate = (p2p[3] || "").trim();
+        const peers = (p2p[4] || "").trim();
+        const parts = [p2p[2].trim(), rate, peers].filter(Boolean);
+        return { pct, label: parts.join(" · "), detail: `${pct.toFixed(1)}%`, fillClass: "" };
+      }
+      // Generic percentage + optional speed
+      const pctMatch = line.match(/(\d+(?:\.\d+)?)%/);
+      const spdMatch = line.match(/(\d+(?:\.\d+)?\s*(?:[KMGT]i?B|B)\/s)/i);
+      if (pctMatch) {
+        const pct = Math.max(0, Math.min(100, parseFloat(pctMatch[1])));
+        return { pct, label: spdMatch ? spdMatch[1] : "Downloading…", detail: `${pct.toFixed(1)}%`, fillClass: "" };
+      }
+      // HTTP multi-file progress: [3/10] filename ... (42.1 MB/s, ...)
+      const fileFrac = line.match(/\[(\d+)\/(\d+)\]/);
+      if (fileFrac) {
+        const cur = Number(fileFrac[1]) || 0;
+        const tot = Math.max(1, Number(fileFrac[2]) || 1);
+        const pct = Math.max(0, Math.min(100, (cur / tot) * 100));
+        return {
+          pct,
+          label: `File ${cur}/${tot}${spdMatch ? " · " + spdMatch[1] : ""}`,
+          detail: `${Math.round(pct)}%`,
+          fillClass: "",
+        };
+      }
+    }
+    return { pct: null, label: "Running…", detail: "working", fillClass: "indet" };
+  }
+
+  // Update job cards incrementally so scrolling inside logs never resets during live polling.
+  function renderJobsInto(el, filterKinds = null) {
     if (!el) return;
-    if (!state.jobs.length) {
-      el.innerHTML = `<p class="muted" style="margin:10px 0 0;font-size:0.84rem;">No local tasks started in this session yet.</p>`;
+    const jobs = filterKinds ? state.jobs.filter((j) => filterKinds.includes(j.kind)) : state.jobs;
+    if (!jobs.length) {
+      if (!el.dataset.empty) {
+        el.innerHTML = `<p class="muted" style="margin:10px 0 0;font-size:0.84rem;">No local tasks started in this session yet.</p>`;
+        el.dataset.empty = "1";
+      }
       return;
     }
-    el.innerHTML = state.jobs.map((j) => {
-      const cls = j.status === "completed" ? "badge-safe" : j.status === "failed" ? "badge-danger" : j.status === "canceled" ? "badge-warn" : "badge-accent";
-      const cancelBtn = j.status === "running"
-        ? `<button type="button" class="btn btn-sm btn-danger" data-cancel-job="${esc(j.id)}">Cancel</button>`
-        : "";
-      const logTail = (j.logs || []).slice(-18).join("\n") + (j.error ? `\nERROR: ${j.error}` : "");
-      return `
-        <div class="job-item">
+    if (el.dataset.empty) {
+      el.innerHTML = "";
+      delete el.dataset.empty;
+    }
+
+    const wanted = new Set(jobs.map((j) => j.id));
+    Array.from(el.children).forEach((child) => {
+      if (!wanted.has(child.dataset.jobId)) child.remove();
+    });
+
+    jobs.forEach((j, idx) => {
+      const badgeCls = j.status === "completed" ? "badge-safe" : j.status === "failed" ? "badge-danger" : j.status === "canceled" ? "badge-warn" : "badge-accent";
+      const prog = parseJobProgress(j);
+      const logTail = (j.logs || []).slice(-24).join("\n") + (j.error ? `\nERROR: ${j.error}` : "");
+
+      let node = el.querySelector(`.job-item[data-job-id="${CSS.escape(j.id)}"]`);
+      if (!node) {
+        node = document.createElement("div");
+        node.className = "job-item";
+        node.dataset.jobId = j.id;
+        node.innerHTML = `
           <div class="job-head">
-            <div><strong>${esc(j.title)}</strong> <span class="badge ${cls}">${esc(j.status)}</span></div>
-            ${cancelBtn}
+            <div><strong class="job-title"></strong> <span class="badge job-badge"></span></div>
+            <button type="button" class="btn btn-sm btn-danger job-cancel hidden"></button>
           </div>
-          <pre class="job-log">${esc(logTail)}</pre>
-        </div>
-      `;
-    }).join("");
+          <div class="job-progress">
+            <div class="job-progress-meta"><span class="job-prog-lbl"></span><span class="job-prog-val"></span></div>
+            <div class="job-progress-track"><div class="job-progress-fill"></div></div>
+          </div>
+          <pre class="job-log"></pre>
+        `;
+        el.appendChild(node);
+      }
+
+      // Preserve exact order without tearing down existing nodes
+      const expectedAt = el.children[idx];
+      if (expectedAt !== node) {
+        el.insertBefore(node, expectedAt || null);
+      }
+
+      const titleEl = node.querySelector(".job-title");
+      if (titleEl.textContent !== j.title) titleEl.textContent = j.title;
+
+      const badgeEl = node.querySelector(".job-badge");
+      badgeEl.className = `badge job-badge ${badgeCls}`;
+      if (badgeEl.textContent !== j.status) badgeEl.textContent = j.status;
+
+      const cancelEl = node.querySelector(".job-cancel");
+      if (j.status === "running") {
+        cancelEl.classList.remove("hidden");
+        cancelEl.dataset.cancelJob = j.id;
+        cancelEl.textContent = "Cancel";
+      } else {
+        cancelEl.classList.add("hidden");
+      }
+
+      const progLbl = node.querySelector(".job-prog-lbl");
+      const progVal = node.querySelector(".job-prog-val");
+      const progFill = node.querySelector(".job-progress-fill");
+      if (progLbl.textContent !== prog.label) progLbl.textContent = prog.label;
+      if (progVal.textContent !== prog.detail) progVal.textContent = prog.detail;
+      progFill.className = "job-progress-fill" + (prog.fillClass ? " " + prog.fillClass : "");
+      progFill.style.width = prog.pct === null ? "38%" : `${prog.pct}%`;
+
+      const pre = node.querySelector(".job-log");
+      if (pre.textContent !== logTail) {
+        const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 28;
+        const prevTop = pre.scrollTop;
+        pre.textContent = logTail;
+        if (atBottom) pre.scrollTop = pre.scrollHeight;
+        else pre.scrollTop = prevTop;
+      }
+    });
   }
 
   async function loadJobs() {
@@ -258,8 +483,35 @@
         ? `${running} running · ${state.jobs.length} total`
         : "No jobs yet";
       renderJobsInto($("#jobs-list-discover"));
+      renderJobsInto($("#jobs-list-scan"), ["dedupe", "cross-seed"]);
       renderJobsInto($("#jobs-list-seeder"));
     } catch {}
+  }
+
+  function syncScanControls(scanning, scanStatus, scanError) {
+    state.scanning = Boolean(scanning);
+    const btn = $("#btn-scan-pc");
+    const cancelBtn = $("#btn-scan-cancel");
+    const progWrap = $("#scan-progress-wrap");
+    if (btn) btn.disabled = state.scanning;
+    cancelBtn?.classList.toggle("hidden", !state.scanning);
+    progWrap?.classList.toggle("hidden", !state.scanning);
+    if (state.scanning) {
+      $("#scan-status").textContent = scanStatus || "Scanning local model caches by size + SHA-256 (read-only, 0 bytes copied)…";
+      if (!state.scanPollTimer) {
+        state.scanPollTimer = setInterval(loadLocalStatus, 1200);
+      }
+    } else {
+      if (state.scanPollTimer) {
+        clearInterval(state.scanPollTimer);
+        state.scanPollTimer = null;
+      }
+      if (scanError) {
+        $("#scan-status").textContent = `Scan failed: ${scanError}`;
+      } else if (scanStatus === "Scan canceled") {
+        $("#scan-status").textContent = "Local scan canceled. Click Scan My PC anytime to run again.";
+      }
+    }
   }
 
   function renderScanSummary(sum) {
@@ -273,7 +525,9 @@
     const res = sum.result;
     const matches = res.matches || [];
     const discovered = sum.discovered_sources || [];
-    $("#scan-status").textContent = `Scanned ${res.stats?.files_visited || 0} files across ${(sum.dirs_scanned || []).length} folder(s) → matched ${matches.length} verified archive(s) (${fmtBytes(res.stats?.matched_bytes || 0)}, 0 extra disk).`;
+    if (!state.scanning) {
+      $("#scan-status").textContent = `Scanned ${res.stats?.files_visited || 0} files across ${(sum.dirs_scanned || []).length} folder(s) → matched ${matches.length} verified archive(s) (${fmtBytes(res.stats?.matched_bytes || 0)}, 0 extra disk).`;
+    }
     seedBtn.classList.toggle("hidden", matches.length === 0);
 
     const srcHtml = discovered.length
@@ -293,21 +547,43 @@
   }
 
   async function scanMyPC() {
-    const btn = $("#btn-scan-pc");
-    btn.disabled = true;
-    $("#scan-status").textContent = "Scanning local model caches by size + SHA-256 (read-only, 0 bytes copied)…";
     const extra = $("#scan-extra-dir").value.trim();
+    syncScanControls(true, "Starting background scan (read-only, 0 bytes copied)…", "");
     try {
-      const sum = await apiPost("/api/cross-seed/scan", {
+      const resp = await apiPost("/api/cross-seed/scan", {
         auto: true,
         dirs: extra ? [extra] : [],
       });
-      renderScanSummary(sum);
-      toast("Local scan complete");
+      syncScanControls(Boolean(resp.scanning), resp.scan_status, "");
+      toast("Background PC scan started");
     } catch (err) {
-      $("#scan-status").textContent = `Scan failed: ${err.message}`;
-    } finally {
-      btn.disabled = false;
+      syncScanControls(false, "", err.message);
+      toast(`Scan failed: ${err.message}`);
+    }
+  }
+
+  async function cancelScan() {
+    try {
+      await apiPost("/api/cross-seed/scan/cancel", {});
+      syncScanControls(false, "Scan canceled", "");
+      toast("Local scan canceled");
+    } catch (err) {
+      toast(err.message);
+    }
+  }
+
+  async function runDedupe(apply) {
+    const dir = ($("#dedupe-dir")?.value || "").trim();
+    try {
+      await apiPost("/api/dedupe", {
+        apply: Boolean(apply),
+        dry_run: !apply,
+        dirs: dir ? [dir] : [],
+      });
+      toast(apply ? "Applying safe deduplication hardlinks…" : "Running deduplication dry-run scan…");
+      loadJobs();
+    } catch (err) {
+      toast(`Dedupe failed: ${err.message}`);
     }
   }
 
@@ -326,10 +602,57 @@
     }
   }
 
+  function renderSeededArchives(archives) {
+    const list = $("#seeded-archives-list");
+    const countEl = $("#seeded-archives-count");
+    if (!list) return;
+    const rows = Array.isArray(archives) ? archives : [];
+    if (countEl) {
+      countEl.textContent = `${rows.length} ${rows.length === 1 ? "archive" : "archives"}`;
+    }
+    if (!rows.length) {
+      list.innerHTML = `<p class="muted" style="margin:4px 0 0;font-size:0.84rem;">No seeded archives registered yet. Pull a model with <code>--seed</code> or use <strong>Scan My PC</strong>.</p>`;
+      return;
+    }
+    list.innerHTML = rows.map((a) => {
+      const label = a.subset ? `${a.repo_id} [${a.subset}]` : (a.repo_id || a.infohash_v2);
+      const target = (a.subset && a.infohash_v2) ? a.infohash_v2 : (a.repo_id || a.infohash_v2);
+      const pills = [];
+      if (a.tier === 0) pills.push(`<span class="badge badge-accent">Tier-0</span>`);
+      if (a.endangered) pills.push(`<span class="badge badge-danger">Endangered</span>`);
+      if (a.rescued) pills.push(`<span class="badge badge-safe">Rescued</span>`);
+      if (a.source === "openface-seeder") pills.push(`<span class="badge">openface-seeder</span>`);
+      const rmBtn = a.source !== "openface-seeder" && target
+        ? `<button type="button" class="btn btn-sm btn-danger" data-seed-rm="${esc(target)}" data-seed-label="${esc(label)}">Remove</button>`
+        : "";
+      return `
+        <div class="archive-row">
+          <div class="archive-main">
+            <div class="archive-head">
+              <strong class="mono" style="font-size:0.84rem;word-break:break-word;">${esc(label)}</strong>
+              ${pills.join("")}
+            </div>
+            ${a.path ? `<div class="archive-path" title="${esc(a.path)}">${esc(a.path)}</div>` : ""}
+          </div>
+          <div class="archive-right">
+            <span class="muted mono" style="font-size:0.78rem;">${fmtBytes(a.size_bytes)}</span>
+            ${rmBtn}
+          </div>
+        </div>
+      `;
+    }).join("");
+  }
+
   async function loadLocalStatus() {
     try {
+      const wasScanning = state.scanning;
       const payload = await apiGet("/api/local/status");
+      syncScanControls(Boolean(payload.scanning), payload.scan_status, payload.scan_error);
       if (payload.last_scan) renderScanSummary(payload.last_scan);
+      if (wasScanning && !payload.scanning && !payload.scan_error && payload.scan_status !== "Scan canceled") {
+        toast("Local scan complete");
+      }
+
       const st = payload.status || {};
       $("#st-today").textContent = fmtBytes(st.uploaded_today_bytes || 0);
       $("#st-7d").textContent = `7d: ${fmtBytes(st.uploaded_7d_bytes || 0)} · 30d: ${fmtBytes(st.uploaded_30d_bytes || 0)}`;
@@ -342,12 +665,18 @@
       $("#st-daemon").className = "stat-val" + (st.daemon_running ? " green" : "");
       $("#st-cap").textContent = st.upload_cap_bytes > 0 ? `Cap: ${fmtBytes(st.upload_cap_bytes)}/s` : "Cap: Unlimited";
 
+      if (!state.autostartTouched && $("#seed-autostart")) {
+        $("#seed-autostart").checked = Boolean(st.autostart);
+      }
+
       const capBytes = Number(st.upload_cap_bytes) || 0;
       const capMap = { "2MB": 2_000_000, "5MB": 5_000_000, "25MB": 25_000_000, "0": 0 };
       $$("[data-cap]").forEach((btn) => {
         const expected = capMap[btn.dataset.cap];
         btn.classList.toggle("active", expected !== undefined && expected === capBytes);
       });
+
+      renderSeededArchives(st.archives || []);
 
       const days = st.last_14_days || [];
       const maxVal = Math.max(1, ...days.map((d) => Number(d.uploaded_bytes) || 0));
@@ -371,43 +700,94 @@
   function wire() {
     $$(".tab-btn").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
 
+    applyPreferredTheme();
     $("#theme-btn").addEventListener("click", () => {
       const next = document.documentElement.getAttribute("data-theme") === "light" ? "dark" : "light";
       document.documentElement.setAttribute("data-theme", next);
       try { localStorage.setItem("openface-local-theme", next); } catch {}
     });
-    try {
-      if (localStorage.getItem("openface-local-theme") === "light") {
-        document.documentElement.setAttribute("data-theme", "light");
-      }
-    } catch {}
+    if (window.matchMedia) {
+      const mq = window.matchMedia("(prefers-color-scheme: light)");
+      mq.addEventListener?.("change", () => applyPreferredTheme());
+    }
 
     $("#search-form").addEventListener("submit", (e) => {
       e.preventDefault();
       state.q = $("#search-input").value.trim();
+      state.offset = 0;
       searchCatalog();
     });
 
-    $("#pill-official").addEventListener("click", (e) => {
+    $("#pill-models").addEventListener("click", () => {
+      state.repoType = state.repoType === "model" ? "" : "model";
+      state.offset = 0;
+      syncDiscoverPills();
+      searchCatalog();
+    });
+    $("#pill-datasets").addEventListener("click", () => {
+      state.repoType = state.repoType === "dataset" ? "" : "dataset";
+      state.offset = 0;
+      syncDiscoverPills();
+      searchCatalog();
+    });
+    $("#pill-official").addEventListener("click", () => {
       state.official = !state.official;
-      e.currentTarget.classList.toggle("active", state.official);
+      state.offset = 0;
+      syncDiscoverPills();
       searchCatalog();
     });
-    $("#pill-gguf").addEventListener("click", (e) => {
+    $("#pill-gguf").addEventListener("click", () => {
       state.gguf = !state.gguf;
-      e.currentTarget.classList.toggle("active", state.gguf);
+      state.offset = 0;
+      syncDiscoverPills();
       searchCatalog();
     });
-    $("#pill-tier0").addEventListener("click", (e) => {
+    $("#pill-tier0").addEventListener("click", () => {
       state.tier0 = !state.tier0;
-      e.currentTarget.classList.toggle("active", state.tier0);
+      state.offset = 0;
+      syncDiscoverPills();
       searchCatalog();
+    });
+    $("#pill-rescued").addEventListener("click", () => {
+      state.rescued = !state.rescued;
+      state.offset = 0;
+      syncDiscoverPills();
+      searchCatalog();
+    });
+
+    $("#btn-page-prev")?.addEventListener("click", () => {
+      if (state.offset <= 0) return;
+      state.offset = Math.max(0, state.offset - PAGE_LIMIT);
+      searchCatalog();
+    });
+    $("#btn-page-next")?.addEventListener("click", () => {
+      if (state.offset + state.items.length >= state.total) return;
+      state.offset += PAGE_LIMIT;
+      searchCatalog();
+    });
+
+    $("#pull-quant-select")?.addEventListener("change", syncPullModalOptions);
+    $("#pull-hf-cache")?.addEventListener("change", syncPullModalOptions);
+    $("#pull-ollama")?.addEventListener("change", syncPullModalOptions);
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && $("#pull-modal-backdrop")?.classList.contains("open")) {
+        e.preventDefault();
+        closePullModal();
+      }
     });
 
     document.addEventListener("click", async (e) => {
+      if (e.target.id === "btn-search-all-pubs") {
+        state.official = false;
+        state.offset = 0;
+        syncDiscoverPills();
+        searchCatalog();
+        return;
+      }
       const pullBtn = e.target.closest("[data-open-pull]");
       if (pullBtn) {
-        openPullModal(Number(pullBtn.dataset.openPull));
+        openPullModal(Number(pullBtn.dataset.openPull), pullBtn);
         return;
       }
       const cancelBtn = e.target.closest("[data-cancel-job]");
@@ -416,6 +796,20 @@
           await apiPost("/api/jobs/cancel", { id: cancelBtn.dataset.cancelJob });
           toast("Job canceled");
           loadJobs();
+        } catch (err) {
+          toast(err.message);
+        }
+        return;
+      }
+      const rmBtn = e.target.closest("[data-seed-rm]");
+      if (rmBtn) {
+        const repo = rmBtn.dataset.seedRm;
+        const label = rmBtn.dataset.seedLabel || repo;
+        try {
+          await apiPost("/api/seed/rm", { repo });
+          toast(`Removing ${label} from background seeder (files kept on disk)…`);
+          loadJobs();
+          setTimeout(loadLocalStatus, 1200);
         } catch (err) {
           toast(err.message);
         }
@@ -441,11 +835,31 @@
     });
     $("#pull-modal-go").addEventListener("click", startPull);
     $("#btn-scan-pc").addEventListener("click", scanMyPC);
+    $("#btn-scan-cancel").addEventListener("click", cancelScan);
     $("#btn-seed-matched").addEventListener("click", seedMatched);
+    $("#btn-dedupe-dry").addEventListener("click", () => runDedupe(false));
+    $("#btn-dedupe-apply").addEventListener("click", () => runDedupe(true));
+
+    $("#seed-autostart").addEventListener("change", async (e) => {
+      state.autostartTouched = true;
+      if (e.target.checked) {
+        try {
+          await apiPost("/api/seed/control", { action: "on", autostart: true });
+          toast("Enabling login autostart & background seeder…");
+          loadJobs();
+          setTimeout(loadLocalStatus, 1500);
+        } catch (err) {
+          toast(err.message);
+        }
+      }
+    });
 
     $("#btn-seed-on").addEventListener("click", async () => {
       try {
-        await apiPost("/api/seed/control", { action: "on" });
+        await apiPost("/api/seed/control", {
+          action: "on",
+          autostart: Boolean($("#seed-autostart")?.checked),
+        });
         toast("Starting background seeder…");
         loadJobs();
         setTimeout(loadLocalStatus, 1500);
@@ -463,6 +877,7 @@
 
   document.addEventListener("DOMContentLoaded", () => {
     wire();
+    syncDiscoverPills();
     searchCatalog();
     loadLocalStatus();
     loadJobs();

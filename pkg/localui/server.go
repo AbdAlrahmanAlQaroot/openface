@@ -42,7 +42,8 @@ const (
 
 var (
 	validRepoIDRe   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
-	validGlobRe     = regexp.MustCompile(`^[A-Za-z0-9._/*?\-\[\]]{1,128}$`)
+	validHex64Re    = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+	validGlobRe     = regexp.MustCompile(`^[A-Za-z0-9._/*? +@()\[\]-]{1,256}$`)
 	validUploadCap  = regexp.MustCompile(`^(?i)(0|[1-9][0-9]{0,5}(B|KB|KIB|MB|MIB|GB|GIB|TB|TIB)?)$`)
 	validOllamaName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$`)
 )
@@ -85,11 +86,15 @@ type Server struct {
 	baseCancel context.CancelFunc
 	jobWG      sync.WaitGroup
 
-	mu       sync.Mutex
-	jobs     map[string]*Job
-	jobOrder []string
-	lastScan *scanSummary
-	scanning bool
+	mu         sync.Mutex
+	jobs       map[string]*Job
+	jobOrder   []string
+	lastScan   *scanSummary
+	scanning   bool
+	scanSeq    uint64
+	scanStatus string
+	scanError  string
+	scanCancel context.CancelFunc
 }
 
 type scanSummary struct {
@@ -229,8 +234,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/jobs/pull", s.handlePullJob)
 	mux.HandleFunc("/api/jobs/cancel", s.handleCancelJob)
 	mux.HandleFunc("/api/cross-seed/scan", s.handleCrossSeedScan)
+	mux.HandleFunc("/api/cross-seed/scan/cancel", s.handleCrossSeedScanCancel)
 	mux.HandleFunc("/api/cross-seed/seed", s.handleCrossSeedSeed)
 	mux.HandleFunc("/api/seed/control", s.handleSeedControl)
+	mux.HandleFunc("/api/seed/rm", s.handleSeedRemove)
+	mux.HandleFunc("/api/dedupe", s.handleDedupe)
 	return s.withSecurityMiddleware(mux)
 }
 
@@ -363,6 +371,8 @@ func (s *Server) handleLocalStatus(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	scan := s.lastScan
 	scanning := s.scanning
+	scanStatus := s.scanStatus
+	scanError := s.scanError
 	s.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -371,6 +381,8 @@ func (s *Server) handleLocalStatus(w http.ResponseWriter, r *http.Request) {
 		"status":      st,
 		"last_scan":   scan,
 		"scanning":    scanning,
+		"scan_status": scanStatus,
+		"scan_error":  scanError,
 	})
 }
 
@@ -380,7 +392,7 @@ func (s *Server) handleCatalogSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := url.Values{}
-	for _, k := range []string{"q", "type", "format", "official", "tier", "status", "limit", "page", "sort"} {
+	for _, k := range []string{"q", "type", "format", "official", "tier", "status", "health", "limit", "offset", "page", "sort"} {
 		if v := strings.TrimSpace(r.URL.Query().Get(k)); v != "" {
 			q.Set(k, v)
 		}
@@ -466,6 +478,7 @@ func (s *Server) handlePullJob(w http.ResponseWriter, r *http.Request) {
 		RepoType   string `json:"repo_type"`
 		Include    string `json:"include"`
 		ExactFile  string `json:"exact_file"`
+		OutDir     string `json:"out_dir"`
 		UseP2P     bool   `json:"p2p"`
 		HFCache    bool   `json:"hf_cache"`
 		SeedAfter  bool   `json:"seed"`
@@ -495,6 +508,15 @@ func (s *Server) handlePullJob(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "include and exact_file are mutually exclusive"})
 		return
 	}
+	var outDir string
+	if strings.TrimSpace(req.OutDir) != "" {
+		cleaned, ok := cleanOutDir(req.OutDir)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid out_dir path"})
+			return
+		}
+		outDir = cleaned
+	}
 	args := []string{"pull", "--catalog", s.cfg.CatalogAPI, "--type", repoType, "--repo", repoID}
 	if strings.TrimSpace(s.cfg.TrustedWitnesses) != "" {
 		args = append(args, "--trusted-witnesses", strings.TrimSpace(s.cfg.TrustedWitnesses))
@@ -507,6 +529,8 @@ func (s *Server) handlePullJob(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.HFCache {
 		args = append(args, "--hf-cache")
+	} else if outDir != "" {
+		args = append(args, "--out", outDir)
 	}
 	if exactFile != "" {
 		if len(exactFile) > 256 || strings.Contains(exactFile, "..") || strings.ContainsAny(exactFile, "\\\x00\r\n:") || strings.HasPrefix(exactFile, "-") {
@@ -580,7 +604,7 @@ func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request) {
 
 func cleanExtraDir(raw string) (string, bool) {
 	p := strings.TrimSpace(raw)
-	if p == "" || strings.ContainsAny(p, "\r\n\x00") {
+	if p == "" || len(p) > 512 || strings.ContainsAny(p, "\r\n\x00") {
 		return "", false
 	}
 	if strings.HasPrefix(p, "~/") {
@@ -593,6 +617,52 @@ func cleanExtraDir(raw string) (string, bool) {
 		return "", false
 	}
 	return cleaned, true
+}
+
+func cleanOutDir(raw string) (string, bool) {
+	p := strings.TrimSpace(raw)
+	if p == "" || len(p) > 512 {
+		return "", false
+	}
+	if strings.ContainsAny(p, "\r\n\x00;|&$`<>\"'") {
+		return "", false
+	}
+	for _, seg := range strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return "", false
+		}
+	}
+	if strings.HasPrefix(p, "-") {
+		return "", false
+	}
+	if p == "~" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			p = home
+		}
+	} else if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, "~\\") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			p = filepath.Join(home, p[2:])
+		}
+	}
+	cleaned := filepath.Clean(p)
+	if cleaned == "" || strings.HasPrefix(cleaned, "-") {
+		return "", false
+	}
+	return cleaned, true
+}
+
+func formatScanBytes(n int64) string {
+	if n < 1000 {
+		return fmt.Sprintf("%d B", n)
+	}
+	units := []string{"KB", "MB", "GB", "TB"}
+	val := float64(n)
+	idx := -1
+	for val >= 1000 && idx < len(units)-1 {
+		val /= 1000
+		idx++
+	}
+	return fmt.Sprintf("%.1f %s", val, units[idx])
 }
 
 func (s *Server) handleCrossSeedScan(w http.ResponseWriter, r *http.Request) {
@@ -613,81 +683,187 @@ func (s *Server) handleCrossSeedScan(w http.ResponseWriter, r *http.Request) {
 		req.Auto = true
 	}
 
-	s.mu.Lock()
-	if s.scanning {
-		s.mu.Unlock()
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "a local scan is already in progress"})
-		return
-	}
-	s.scanning = true
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		s.scanning = false
-		s.mu.Unlock()
-	}()
-
-	var dirs []string
-	var discovered []crossseed.DiscoveredSource
-	if req.Auto {
-		discovered = crossseed.DiscoverDefaultModelDirs()
-		for _, src := range discovered {
-			dirs = append(dirs, src.Path)
-		}
-	}
+	var validExtra []string
 	for _, raw := range req.ExtraDirs {
 		if cleaned, ok := cleanExtraDir(raw); ok {
-			dirs = append(dirs, cleaned)
+			validExtra = append(validExtra, cleaned)
 		} else if strings.TrimSpace(raw) != "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid directory path"})
 			return
 		}
 	}
 
-	if len(dirs) == 0 {
+	s.mu.Lock()
+	if s.scanning {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "a local scan is already in progress"})
+		return
+	}
+	scanCtx, scanCancel := context.WithCancel(s.baseCtx)
+	s.scanSeq++
+	mySeq := s.scanSeq
+	s.scanning = true
+	s.scanCancel = scanCancel
+	s.scanStatus = "Discovering local model caches…"
+	s.scanError = ""
+	s.mu.Unlock()
+
+	s.jobWG.Add(1)
+	go func() {
+		defer s.jobWG.Done()
+		defer scanCancel()
+		defer func() {
+			if rec := recover(); rec != nil {
+				s.mu.Lock()
+				if s.scanSeq == mySeq {
+					s.scanError = fmt.Sprintf("scan panicked: %v", rec)
+					s.scanStatus = "Scan failed"
+					s.scanning = false
+					s.scanCancel = nil
+				}
+				s.mu.Unlock()
+				return
+			}
+			s.mu.Lock()
+			if s.scanSeq == mySeq {
+				s.scanning = false
+				s.scanCancel = nil
+			}
+			s.mu.Unlock()
+		}()
+
+		setStatus := func(msg string) {
+			s.mu.Lock()
+			if s.scanSeq == mySeq {
+				s.scanStatus = msg
+			}
+			s.mu.Unlock()
+		}
+		setErr := func(msg string) {
+			s.mu.Lock()
+			if s.scanSeq == mySeq {
+				s.scanError = msg
+				s.scanStatus = "Scan failed"
+			}
+			s.mu.Unlock()
+		}
+
+		var dirs []string
+		var discovered []crossseed.DiscoveredSource
+		if req.Auto {
+			discovered = crossseed.DiscoverDefaultModelDirs()
+			for _, src := range discovered {
+				dirs = append(dirs, src.Path)
+			}
+		}
+		dirs = append(dirs, validExtra...)
+
+		if scanCtx.Err() != nil {
+			return
+		}
+		if len(dirs) == 0 {
+			sum := &scanSummary{
+				ScannedAt:   time.Now().UTC(),
+				Discovered:  discovered,
+				DirsScanned: []string{},
+				Result:      &crossseed.ScanResult{},
+			}
+			s.mu.Lock()
+			if s.scanSeq == mySeq {
+				s.lastScan = sum
+				s.scanStatus = "Scan complete (no local model folders found)"
+			}
+			s.mu.Unlock()
+			return
+		}
+
+		setStatus("Loading Ed25519-verified catalog snapshot…")
+		entries, _, err := snapshotcache.Load(scanCtx, snapshotcache.Options{
+			APIURL:              s.cfg.CatalogAPI,
+			ForceRefresh:        req.Refresh,
+			TrustedWitnessesCSV: s.cfg.TrustedWitnesses,
+			AllowUnverified:     s.cfg.AllowUnverified,
+		})
+		if err != nil {
+			if scanCtx.Err() != nil {
+				return
+			}
+			setErr("load verified catalog snapshot: " + err.Error())
+			return
+		}
+		if scanCtx.Err() != nil {
+			return
+		}
+
+		setStatus(fmt.Sprintf("Scanning %d folder(s) by exact size + SHA-256…", len(dirs)))
+		idx := snapshotcache.BuildFileIndex(entries)
+		res, err := crossseed.ScanContext(scanCtx, idx, crossseed.ScanOptions{
+			Dirs:          dirs,
+			HashCachePath: crossseed.DefaultHashCachePath(),
+			OnProgress: func(hashedFiles int, hashedBytes int64, currentPath string) {
+				if scanCtx.Err() != nil {
+					return
+				}
+				base := filepath.Base(currentPath)
+				setStatus(fmt.Sprintf("Hashed %d candidate(s) (%s) · %s", hashedFiles, formatScanBytes(hashedBytes), base))
+			},
+		})
+		if err != nil {
+			if scanCtx.Err() != nil {
+				return
+			}
+			setErr(err.Error())
+			return
+		}
+		if scanCtx.Err() != nil {
+			return
+		}
+
 		sum := &scanSummary{
 			ScannedAt:   time.Now().UTC(),
 			Discovered:  discovered,
-			DirsScanned: []string{},
-			Result:      &crossseed.ScanResult{},
+			DirsScanned: dirs,
+			Result:      res,
 		}
 		s.mu.Lock()
-		s.lastScan = sum
+		if s.scanSeq == mySeq {
+			s.lastScan = sum
+			s.scanStatus = fmt.Sprintf("Scan complete · %d archive(s) matched", len(res.Matches))
+			s.scanError = ""
+		}
 		s.mu.Unlock()
-		writeJSON(w, http.StatusOK, sum)
-		return
-	}
+	}()
 
-	entries, _, err := snapshotcache.Load(r.Context(), snapshotcache.Options{
-		APIURL:              s.cfg.CatalogAPI,
-		ForceRefresh:        req.Refresh,
-		TrustedWitnessesCSV: s.cfg.TrustedWitnesses,
-		AllowUnverified:     s.cfg.AllowUnverified,
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"scanning":    true,
+		"scan_status": "Discovering local model caches…",
 	})
-	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "load verified catalog snapshot: " + err.Error()})
-		return
-	}
-	idx := snapshotcache.BuildFileIndex(entries)
-	res, err := crossseed.Scan(idx, crossseed.ScanOptions{
-		Dirs:          dirs,
-		HashCachePath: crossseed.DefaultHashCachePath(),
-	})
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
+}
 
-	sum := &scanSummary{
-		ScannedAt:   time.Now().UTC(),
-		Discovered:  discovered,
-		DirsScanned: dirs,
-		Result:      res,
+func (s *Server) handleCrossSeedScanCancel(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
 	}
 	s.mu.Lock()
-	s.lastScan = sum
+	wasScanning := s.scanning
+	cancel := s.scanCancel
+	if wasScanning {
+		s.scanSeq++
+		s.scanning = false
+		s.scanCancel = nil
+		s.scanStatus = "Scan canceled"
+		s.scanError = ""
+	}
 	s.mu.Unlock()
-	writeJSON(w, http.StatusOK, sum)
+	if cancel != nil {
+		cancel()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"canceled":    wasScanning,
+		"scanning":    false,
+		"scan_status": "Scan canceled",
+	})
 }
 
 func (s *Server) handleCrossSeedSeed(w http.ResponseWriter, r *http.Request) {
@@ -795,6 +971,84 @@ func (s *Server) handleSeedControl(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	job, err := s.startSubprocessJob("seed", title, args)
+	if err != nil {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusAccepted, job)
+}
+
+func (s *Server) handleSeedRemove(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	var req struct {
+		Repo string `json:"repo"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	target := strings.TrimSpace(req.Repo)
+	if !validRepoIDRe.MatchString(target) && !validHex64Re.MatchString(target) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid repo identifier (expected org/repo or 64-char hex infohash)"})
+		return
+	}
+	args := []string{"seed", "rm"}
+	if strings.TrimSpace(s.cfg.SeedHome) != "" {
+		args = append(args, "--home", filepath.Clean(s.cfg.SeedHome))
+	}
+	args = append(args, target)
+	job, err := s.startSubprocessJob("seed", "Remove Seeded Archive ("+target+")", args)
+	if err != nil {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusAccepted, job)
+}
+
+func (s *Server) handleDedupe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	var req struct {
+		Apply   bool     `json:"apply"`
+		DryRun  *bool    `json:"dry_run"`
+		Dirs    []string `json:"dirs"`
+		MinSize string   `json:"min_size"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	apply := req.Apply
+	if req.DryRun != nil && *req.DryRun {
+		apply = false
+	}
+	args := []string{"dedupe"}
+	for _, raw := range req.Dirs {
+		if cleaned, ok := cleanExtraDir(raw); ok {
+			args = append(args, "--dir", cleaned)
+		} else if strings.TrimSpace(raw) != "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid directory path"})
+			return
+		}
+	}
+	if ms := strings.TrimSpace(req.MinSize); ms != "" {
+		if ms == "0" || !validUploadCap.MatchString(ms) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid min_size value (e.g. 1MB, 10MB)"})
+			return
+		}
+		args = append(args, "--min-size", ms)
+	}
+	title := "Reclaim Disk — Dedupe Dry-Run Scan"
+	if apply {
+		args = append(args, "--apply")
+		title = "Reclaim Disk — Apply Dedupe Hardlinks"
+	}
+	job, err := s.startSubprocessJob("dedupe", title, args)
 	if err != nil {
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": err.Error()})
 		return

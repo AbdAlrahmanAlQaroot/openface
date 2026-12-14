@@ -28,7 +28,7 @@
   <meta name="twitter:image" content="https://openface.co/og-card.png?v=3" />
   <meta name="twitter:image:alt" content="OpenFace — The permanent archive for open-source AI." />
   <script src="/theme-init.js?v=41"></script>
-  <link rel="stylesheet" href="/styles.css?v=47" />
+  <link rel="stylesheet" href="/styles.css?v=48" />
 </head>
 <body>
   <!-- Clean Top Navigation -->
@@ -95,6 +95,8 @@
             <button type="button" class="quick-pill" data-jump-format="gguf" data-i18n="home.gguf">GGUF Quants</button>
             <button type="button" class="quick-pill" data-jump-health="rescued" id="home-pill-rescued" data-i18n="home.rescued">Rescued</button>
             <button type="button" class="quick-pill" data-nav="swarm" data-i18n="home.endangered">Endangered Tier-0</button>
+            <button type="button" class="quick-pill" data-nav="guides" data-guide="local-ui" data-i18n="home.localAppLink">Local App (openface ui)</button>
+            <button type="button" class="quick-pill" data-nav="guides" data-i18n="home.guidesLink">Visual Guides</button>
           </div>
         </div>
       </div>
@@ -160,6 +162,7 @@
               <h2 data-i18n="start.title">Get Started in Seconds</h2>
               <p class="muted" data-i18n="start.info">Use OpenFace as a verified pull client, volunteer seeder, or independent mirror.</p>
             </div>
+            <button type="button" class="text-link" data-nav="guides" data-i18n="start.allGuides">All visual guides &amp; openface ui →</button>
           </div>
           <div class="card-grid-3">
             <div class="start-card">
@@ -284,6 +287,11 @@
             <div class="explore-title-row">
               <h1 id="explore-heading" data-i18n="nav.models">Models</h1>
               <span class="count-badge" id="explore-count">—</span>
+              <div class="segmented explore-type-tabs" id="explore-type-tabs" role="group" data-i18n-aria-label="archive.type" aria-label="Asset type">
+                <button type="button" class="seg" data-etype="" data-i18n="filter.all">All</button>
+                <button type="button" class="seg active" data-etype="model" data-i18n="nav.models">Models</button>
+                <button type="button" class="seg" data-etype="dataset" data-i18n="nav.datasets">Datasets</button>
+              </div>
             </div>
 
             <div class="explore-controls">
@@ -407,6 +415,7 @@
             <p class="muted" data-i18n="swarm.simInfo">Pick how much spare disk to dedicate. See which endangered verified archives your node adopts immediately.</p>
 
             <div class="pledge-pills" id="budget-buttons">
+              <button type="button" class="pill-btn" data-budget="50GB">50 GB</button>
               <button type="button" class="pill-btn" data-budget="100GB">100 GB</button>
               <button type="button" class="pill-btn" data-budget="250GB">250 GB</button>
               <button type="button" class="pill-btn active" data-budget="500GB">500 GB</button>
@@ -425,6 +434,7 @@
                 <option value="ap-east">ap-east</option>
               </select>
             </div>
+            <div class="form-note hidden" id="custom-budget-error" role="status"></div>
 
             <div class="segmented" id="planner-runtime-tabs" style="margin-top:12px;">
               <button type="button" class="seg active" data-runtime="docker">Docker</button>
@@ -433,6 +443,7 @@
             </div>
 
             <p class="muted" id="planner-summary" style="font-size:0.83rem;margin:12px 0 0;" data-i18n="swarm.calculating">Calculating priority slice…</p>
+            <p class="muted hidden" id="planner-tier0-note" style="font-size:0.79rem;margin:6px 0 0;" data-i18n-rich="swarm.tier0Note">Budgets &gt;= 15 TB automatically switch to <code>tier0-only</code> strategy to prioritize Noah's Ark flagship preservation.</p>
 
             <div class="code-box">
               <div class="code-box-head">
@@ -490,9 +501,12 @@
     <!-- ==================== VIEW 6: RUN A NODE (ROLE-BASED) ==================== -->
     <section class="view" id="view-node">
       <div class="shell page-narrow">
-        <div class="page-header">
-          <h1 data-i18n="node.title">Run an OpenFace Node</h1>
-          <p class="muted" data-i18n="node.intro">Pick how you want to participate — one focused guide at a time.</p>
+        <div class="page-header" style="display:flex;justify-content:space-between;align-items:flex-end;gap:12px;flex-wrap:wrap;">
+          <div>
+            <h1 data-i18n="node.title">Run an OpenFace Node</h1>
+            <p class="muted" data-i18n="node.intro">Pick how you want to participate — one focused guide at a time.</p>
+          </div>
+          <button type="button" class="text-link" data-nav="guides" data-i18n="node.guidesLink">Step-by-step visual guides &amp; openface ui →</button>
         </div>
 
         <div class="role-tabs" id="node-role-tabs">
@@ -574,8 +588,8 @@
   </div>
 
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
-  <script src="/i18n.js?v=47"></script>
-  <script src="/guides.js?v=47"></script>
-  <script src="/app.js?v=47"></script>
+  <script src="/i18n.js?v=48"></script>
+  <script src="/guides.js?v=48"></script>
+  <script src="/app.js?v=48"></script>
 </body>
 </html>

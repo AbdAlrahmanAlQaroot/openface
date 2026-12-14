@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -33,23 +34,37 @@ type uiMilestone struct {
 	Earned      bool   `json:"earned"`
 }
 
+type uiArchiveItem struct {
+	RepoID     string `json:"repo_id"`
+	RepoType   string `json:"repo_type,omitempty"`
+	Subset     string `json:"subset,omitempty"`
+	InfoHashV2 string `json:"infohash_v2"`
+	SizeBytes  int64  `json:"size_bytes"`
+	Source     string `json:"source"`
+	Path       string `json:"path,omitempty"`
+	Tier       *int   `json:"tier,omitempty"`
+	Rescued    bool   `json:"rescued,omitempty"`
+	Endangered bool   `json:"endangered,omitempty"`
+}
+
 type uiLocalStatus struct {
-	DaemonRunning         bool                `json:"daemon_running"`
-	DaemonPID             int                 `json:"daemon_pid,omitempty"`
-	UploadCapBytes        int64               `json:"upload_cap_bytes"`
-	SeededArchiveCount    int                 `json:"seeded_archive_count"`
-	TotalSeededBytes      int64               `json:"total_seeded_bytes"`
-	Tier0Count            int                 `json:"tier0_count"`
-	EndangeredCount       int                 `json:"endangered_count"`
-	RescuedCount          int                 `json:"rescued_count"`
-	UploadedTodayBytes    int64               `json:"uploaded_today_bytes"`
-	Uploaded7dBytes       int64               `json:"uploaded_7d_bytes"`
-	Uploaded30dBytes      int64               `json:"uploaded_30d_bytes"`
-	LifetimeUploadedBytes int64               `json:"lifetime_uploaded_bytes"`
-	ActiveDays            int                 `json:"active_days"`
-	Last14Days            []uiDayPoint        `json:"last_14_days"`
-	Milestones            []uiMilestone       `json:"milestones"`
-	Archives              []statusArchiveItem `json:"archives"`
+	DaemonRunning         bool            `json:"daemon_running"`
+	DaemonPID             int             `json:"daemon_pid,omitempty"`
+	Autostart             bool            `json:"autostart"`
+	UploadCapBytes        int64           `json:"upload_cap_bytes"`
+	SeededArchiveCount    int             `json:"seeded_archive_count"`
+	TotalSeededBytes      int64           `json:"total_seeded_bytes"`
+	Tier0Count            int             `json:"tier0_count"`
+	EndangeredCount       int             `json:"endangered_count"`
+	RescuedCount          int             `json:"rescued_count"`
+	UploadedTodayBytes    int64           `json:"uploaded_today_bytes"`
+	Uploaded7dBytes       int64           `json:"uploaded_7d_bytes"`
+	Uploaded30dBytes      int64           `json:"uploaded_30d_bytes"`
+	LifetimeUploadedBytes int64           `json:"lifetime_uploaded_bytes"`
+	ActiveDays            int             `json:"active_days"`
+	Last14Days            []uiDayPoint    `json:"last_14_days"`
+	Milestones            []uiMilestone   `json:"milestones"`
+	Archives              []uiArchiveItem `json:"archives"`
 }
 
 func resolveSeederDataDir(explicit string) string {
@@ -109,9 +124,52 @@ func buildLocalUIStatus(seedHome, seederDir string, now time.Time) uiLocalStatus
 		})
 	}
 
+	regPaths := make(map[string]string)
+	for _, entry := range loadSeedRegistry(seedHome) {
+		lh := strings.ToLower(strings.TrimSpace(entry.InfoHashV2))
+		if lh == "" {
+			continue
+		}
+		p := strings.TrimSpace(entry.SourceDir)
+		if p == "" && len(entry.FileMap) > 0 {
+			keys := make([]string, 0, len(entry.FileMap))
+			for k := range entry.FileMap {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			if first := strings.TrimSpace(entry.FileMap[keys[0]]); first != "" {
+				p = filepath.Dir(first)
+			}
+		}
+		if p != "" {
+			regPaths[lh] = p
+		}
+	}
+
+	archives := make([]uiArchiveItem, 0, len(report.Archives))
+	for _, a := range report.Archives {
+		p := regPaths[strings.ToLower(strings.TrimSpace(a.InfoHashV2))]
+		if p == "" && a.Source == "openface-seeder" && seederDir != "" {
+			p = seederDir
+		}
+		archives = append(archives, uiArchiveItem{
+			RepoID:     a.RepoID,
+			RepoType:   a.RepoType,
+			Subset:     a.Subset,
+			InfoHashV2: a.InfoHashV2,
+			SizeBytes:  a.SizeBytes,
+			Source:     a.Source,
+			Path:       p,
+			Tier:       a.Tier,
+			Rescued:    a.Rescued,
+			Endangered: a.Endangered,
+		})
+	}
+
 	return uiLocalStatus{
 		DaemonRunning:         report.SeedDaemonRunning,
 		DaemonPID:             report.SeedDaemonPID,
+		Autostart:             seedCfg.Autostart,
 		UploadCapBytes:        seedCfg.MaxUploadBytesPerS,
 		SeededArchiveCount:    report.ArchivesSeeded,
 		TotalSeededBytes:      report.TotalSeededBytes,
@@ -125,7 +183,7 @@ func buildLocalUIStatus(seedHome, seederDir string, now time.Time) uiLocalStatus
 		ActiveDays:            report.Transfer.ActiveDays,
 		Last14Days:            days,
 		Milestones:            ms,
-		Archives:              report.Archives,
+		Archives:              archives,
 	}
 }
 

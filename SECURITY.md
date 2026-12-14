@@ -7,7 +7,7 @@ OpenFace is built as a zero-trust, censorship-resistant distribution layer for o
 | Version | Supported | Notes |
 | :--- | :--- | :--- |
 | **`0.4.1`+** | ✅ Yes | Ed25519-signed releases, fail-closed witness pinning, DNS-rebinding/SSRF transport hardening, `localui` CSRF isolation, hardened `dedupe` |
-| `<= 0.4.0` | ❌ No | Please upgrade immediately via `openface upgrade` or [GitHub Releases](https://github.com/openface-ai/openface/releases/latest) |
+| `<= 0.4.0` | ❌ No | Please upgrade immediately via `openface update` or [GitHub Releases](https://github.com/openface-ai/openface/releases/latest) |
 
 ## Reporting a Vulnerability
 
@@ -42,7 +42,7 @@ Starting in **v0.4.1**, every GitHub Release includes:
 73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a
 ```
 
-This key is pinned directly inside [`pkg/updater/updater.go`](pkg/updater/updater.go) (`DefaultReleaseSigningKeys`). Running `openface upgrade` (or `openface update`) automatically verifies `SHA256SUMS.txt.sig` against the pinned key and target tag **and** verifies the downloaded binary's SHA-256 before replacing any file on disk.
+This key is pinned directly inside [`pkg/updater/updater.go`](pkg/updater/updater.go) (`DefaultReleaseSigningKeys`). Running `openface update` (also aliased as `openface upgrade` starting in `v0.4.2`) automatically verifies `SHA256SUMS.txt.sig` against the pinned key and target tag **and** verifies the downloaded binary's SHA-256 before replacing any file on disk.
 
 ### Verify SLSA Build Provenance (GitHub CLI)
 

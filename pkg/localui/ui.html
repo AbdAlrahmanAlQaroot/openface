@@ -17,7 +17,7 @@
       --border-strong: rgba(255, 255, 255, 0.16);
       --text: #f4f4f5;
       --muted: #a1a1aa;
-      --dim: #7c7c88;
+      --dim: #9494a3;
       --code-bg: #0c0c0f;
       --safe: #22c55e;
       --safe-text: #86efac;
@@ -43,19 +43,22 @@
       --border-strong: rgba(15, 23, 42, 0.18);
       --text: #111318;
       --muted: #4b5563;
-      --dim: #64748b;
+      --dim: #525e70;
       --code-bg: #f3f5f8;
-      --safe: #16a34a;
-      --safe-text: #15803d;
-      --safe-bg: rgba(22, 163, 74, 0.1);
+      --safe: #15803d;
+      --safe-text: #166534;
+      --safe-bg: rgba(21, 128, 61, 0.11);
       --accent: #0369a1;
       --accent-bg: rgba(3, 105, 161, 0.1);
-      --warn-text: #b45309;
-      --warn-bg: rgba(217, 119, 6, 0.1);
+      --warn: #b45309;
+      --warn-text: #92400e;
+      --warn-bg: rgba(180, 83, 9, 0.11);
+      --danger: #dc2626;
       --danger-text: #b91c1c;
       --danger-bg: rgba(220, 38, 38, 0.09);
     }
     * { box-sizing: border-box; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     body {
       margin: 0;
       font-family: var(--sans);
@@ -92,7 +95,7 @@
     }
     .tab-btn:hover { color: var(--text); background: var(--surface-2); }
     .tab-btn.active { color: var(--text); background: var(--surface); border-color: var(--border-strong); }
-    .top-actions { display: flex; align-items: center; gap: 8px; }
+    .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .btn {
       display: inline-flex; align-items: center; justify-content: center; gap: 6px;
       padding: 7px 13px; border-radius: 8px; border: 1px solid var(--border-strong);
@@ -123,6 +126,7 @@
     h1 { margin: 0 0 6px; font-size: 1.45rem; letter-spacing: -0.025em; }
     h2 { margin: 0 0 10px; font-size: 1.04rem; letter-spacing: -0.015em; }
     .muted { color: var(--muted); }
+    .dim { color: var(--dim); }
     .mono { font-family: var(--mono); }
 
     /* Search bar & catalog grid */
@@ -139,6 +143,7 @@
       padding: 5px 11px; border-radius: 999px; font-size: 0.78rem; font-weight: 600;
       background: var(--surface); border: 1px solid var(--border); color: var(--muted); cursor: pointer;
     }
+    .pill:hover { color: var(--text); border-color: var(--border-strong); }
     .pill.active { background: var(--accent-bg); border-color: var(--accent); color: var(--accent); }
     .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
     .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
@@ -159,6 +164,16 @@
     .badge-accent { background: var(--accent-bg); color: var(--accent); }
     .badge-warn { background: var(--warn-bg); color: var(--warn-text); }
     .badge-danger { background: var(--danger-bg); color: var(--danger-text); }
+
+    .pager {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 12px; flex-wrap: wrap; margin-top: 16px; padding-top: 12px;
+      border-top: 1px solid var(--border);
+    }
+    .empty-state {
+      grid-column: 1 / -1; padding: 26px 12px; text-align: center;
+      display: flex; flex-direction: column; align-items: center; gap: 10px;
+    }
 
     /* Stat cards & 14-day chart */
     .stat-card {
@@ -183,12 +198,51 @@
     }
     .ms-pill.earned { background: var(--safe-bg); color: var(--safe-text); border-color: rgba(34, 197, 94, 0.35); }
 
-    /* Jobs & logs */
+    /* Seeded archives table */
+    .archive-list { display: flex; flex-direction: column; gap: 8px; }
+    .archive-row {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 12px; flex-wrap: wrap; padding: 11px 14px;
+      border: 1px solid var(--border); border-radius: 10px; background: var(--code-bg);
+    }
+    .archive-main { min-width: 0; flex: 1 1 280px; display: flex; flex-direction: column; gap: 4px; }
+    .archive-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .archive-path {
+      font-family: var(--mono); font-size: 0.74rem; color: var(--dim);
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%;
+    }
+    .archive-right { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+
+    /* Jobs, progress bars & logs */
     .job-item {
       border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px;
       background: var(--code-bg); margin-top: 10px;
     }
     .job-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .job-progress { margin-top: 8px; }
+    .job-progress-meta {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      font-size: 0.74rem; font-family: var(--mono); color: var(--muted); margin-bottom: 4px;
+    }
+    .job-progress-track {
+      width: 100%; height: 7px; border-radius: 999px;
+      background: var(--surface-2); overflow: hidden;
+    }
+    .job-progress-fill {
+      height: 100%; width: 0%; border-radius: 999px;
+      background: var(--accent); transition: width 0.25s ease;
+    }
+    .job-progress-fill.done { background: var(--safe); }
+    .job-progress-fill.err { background: var(--danger); }
+    .job-progress-fill.warn { background: var(--warn); }
+    .job-progress-fill.indet {
+      width: 38% !important;
+      animation: indeterminate 1.4s ease-in-out infinite;
+    }
+    @keyframes indeterminate {
+      0% { transform: translateX(-100%); }
+      100% { transform: translateX(300%); }
+    }
     .job-log {
       margin: 8px 0 0; padding: 10px; border-radius: 8px;
       background: var(--bg); border: 1px solid var(--border);
@@ -211,6 +265,9 @@
     .field { margin-bottom: 12px; }
     .field label { display: block; font-size: 0.82rem; font-weight: 600; margin-bottom: 5px; }
     .check-row { display: flex; align-items: center; gap: 8px; font-size: 0.85rem; margin: 7px 0; cursor: pointer; }
+    .check-row.disabled { opacity: 0.6; cursor: not-allowed; }
+    .helper-note { font-size: 0.76rem; color: var(--dim); margin: 4px 0 6px 22px; }
+    .helper-warn { font-size: 0.76rem; color: var(--warn-text); margin: 4px 0 6px 22px; }
     .select {
       width: 100%; padding: 8px 10px; border-radius: 8px;
       border: 1px solid var(--border-strong); background: var(--code-bg); color: var(--text); font-size: 0.86rem;
@@ -263,16 +320,26 @@
         <h1>Search &amp; Download Verified AI Weights</h1>
         <p class="muted" style="margin:0;">Every pull verifies pinned Ed25519 witness keys and per-file SHA-256 hashes locally — zero proxy setup needed.</p>
         <form class="search-row" id="search-form">
-          <input type="text" class="input" id="search-input" placeholder="Search models &amp; datasets (e.g. Qwen, DeepSeek, Gemma, GGUF)…" />
+          <input type="text" class="input" id="search-input" placeholder="Search models &amp; datasets (e.g. Qwen, DeepSeek, Gemma, FineWeb, GGUF)…" />
           <button type="submit" class="btn btn-primary">Search</button>
         </form>
         <div class="filter-pills">
+          <button type="button" class="pill" id="pill-models">Models</button>
+          <button type="button" class="pill" id="pill-datasets">Datasets</button>
           <button type="button" class="pill active" id="pill-official">Official Orgs Only</button>
           <button type="button" class="pill" id="pill-gguf">GGUF Quants</button>
           <button type="button" class="pill" id="pill-tier0">Tier-0 Flagships</button>
+          <button type="button" class="pill" id="pill-rescued">Rescued</button>
         </div>
         <div id="catalog-status" class="muted" style="font-size:0.82rem;margin-bottom:10px;">Loading verified catalog…</div>
         <div class="grid-3" id="catalog-grid"></div>
+        <div class="pager hidden" id="catalog-pager">
+          <span class="muted mono" style="font-size:0.78rem;" id="catalog-page-info"></span>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="btn btn-sm" id="btn-page-prev">← Prev</button>
+            <button type="button" class="btn btn-sm" id="btn-page-next">Next →</button>
+          </div>
+        </div>
       </div>
 
       <div class="panel">
@@ -284,7 +351,7 @@
       </div>
     </section>
 
-    <!-- TAB 2: SCAN MY PC (CROSS-SEED) -->
+    <!-- TAB 2: SCAN MY PC (CROSS-SEED + DEDUPE) -->
     <section class="pane" id="pane-scan">
       <div class="panel">
         <h1>Scan My PC — Seed Existing Weights (0 Extra Disk)</h1>
@@ -292,11 +359,30 @@
         <div class="search-row">
           <input type="text" class="input" id="scan-extra-dir" placeholder="Optional extra folder path (e.g. /mnt/nas/models or ~/Downloads/pirateface)" />
           <button type="button" class="btn btn-primary" id="btn-scan-pc">Scan My PC</button>
+          <button type="button" class="btn btn-danger hidden" id="btn-scan-cancel">Cancel Scan</button>
           <button type="button" class="btn btn-safe hidden" id="btn-seed-matched">Seed Matched (0 Extra Disk)</button>
+        </div>
+        <div id="scan-progress-wrap" class="job-progress hidden" style="max-width:460px;margin-bottom:6px;">
+          <div class="job-progress-track"><div class="job-progress-fill indet"></div></div>
         </div>
         <div id="scan-status" class="muted" style="font-size:0.84rem;margin-top:8px;">Click <strong>Scan My PC</strong> to inspect local model folders without copying any bytes.</div>
       </div>
       <div id="scan-results"></div>
+
+      <div class="panel">
+        <div class="job-head">
+          <div>
+            <h2 style="margin-bottom:4px;">Reclaim Disk (Dedupe)</h2>
+            <p class="muted" style="margin:0;font-size:0.84rem;">Safely find byte-identical duplicate weight blobs across your Hugging Face cache (or a custom folder) and replace copies with atomic same-filesystem hardlinks. Dry-run never modifies disk.</p>
+          </div>
+        </div>
+        <div class="search-row" style="margin-bottom:8px;">
+          <input type="text" class="input" id="dedupe-dir" placeholder="Optional folder to dedupe (defaults to ~/.cache/huggingface/hub)" />
+          <button type="button" class="btn" id="btn-dedupe-dry">Dry-Run Scan</button>
+          <button type="button" class="btn btn-safe" id="btn-dedupe-apply">Apply Hardlinks</button>
+        </div>
+        <div id="jobs-list-scan"></div>
+      </div>
     </section>
 
     <!-- TAB 3: MY SEEDER & IMPACT -->
@@ -312,12 +398,18 @@
             <button type="button" class="btn btn-danger" id="btn-seed-off">Pause / Stop</button>
           </div>
         </div>
-        <div style="margin-top:14px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <span class="muted" style="font-size:0.8rem;font-weight:600;">Upload Bandwidth Cap:</span>
-          <button type="button" class="pill" data-cap="2MB">2 MB/s</button>
-          <button type="button" class="pill" data-cap="5MB">5 MB/s (polite)</button>
-          <button type="button" class="pill" data-cap="25MB">25 MB/s</button>
-          <button type="button" class="pill" data-cap="0">Unlimited</button>
+        <div style="margin-top:14px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="muted" style="font-size:0.8rem;font-weight:600;">Upload Bandwidth Cap:</span>
+            <button type="button" class="pill" data-cap="2MB">2 MB/s</button>
+            <button type="button" class="pill" data-cap="5MB">5 MB/s (polite)</button>
+            <button type="button" class="pill" data-cap="25MB">25 MB/s</button>
+            <button type="button" class="pill" data-cap="0">Unlimited</button>
+          </div>
+          <label class="check-row" style="margin:0;font-size:0.82rem;">
+            <input type="checkbox" id="seed-autostart" />
+            <span>Autostart on login (<code>--autostart</code>)</span>
+          </label>
         </div>
       </div>
 
@@ -326,6 +418,16 @@
         <div class="stat-card"><div class="stat-label">Lifetime Uploaded</div><div class="stat-val" id="st-up">0 B</div><div class="stat-sub" id="st-days">0 active days</div></div>
         <div class="stat-card"><div class="stat-label">Seeded Archives</div><div class="stat-val" id="st-repos">0</div><div class="stat-sub" id="st-tier">0 Tier-0 · 0 Rescued</div></div>
         <div class="stat-card"><div class="stat-label">Background Daemon</div><div class="stat-val" id="st-daemon">Stopped</div><div class="stat-sub" id="st-cap">Cap: default</div></div>
+      </div>
+
+      <div class="panel">
+        <div class="job-head" style="margin-bottom:8px;">
+          <h2 style="margin:0;">Currently Seeded Archives</h2>
+          <span class="muted mono" style="font-size:0.76rem;" id="seeded-archives-count">0 archives</span>
+        </div>
+        <div class="archive-list" id="seeded-archives-list">
+          <p class="muted" style="margin:4px 0 0;font-size:0.84rem;">No seeded archives registered yet. Pull a model with <code>--seed</code> or use <strong>Scan My PC</strong>.</p>
+        </div>
       </div>
 
       <div class="grid-2">
@@ -366,8 +468,18 @@
       <div class="field">
         <label class="check-row"><input type="checkbox" id="pull-p2p" checked /> Download via BitTorrent v2 P2P + WebSeed (<code>--p2p</code>)</label>
         <label class="check-row"><input type="checkbox" id="pull-hf-cache" checked /> Write directly to Hugging Face cache (<code>--hf-cache</code>)</label>
+        <div class="field hidden" id="pull-outdir-wrap" style="margin:6px 0 8px 22px;">
+          <label for="pull-out-dir" style="font-size:0.78rem;margin-bottom:4px;">Destination folder (optional <code>--out</code>)</label>
+          <input type="text" class="input" id="pull-out-dir" style="width:100%;padding:7px 10px;font-size:0.84rem;" placeholder="Defaults to ./<repo-name> (e.g. ~/models/qwen)" />
+        </div>
         <label class="check-row"><input type="checkbox" id="pull-seed" /> Zero-copy seed in background after download (<code>--seed</code>)</label>
         <label class="check-row hidden" id="pull-ollama-row"><input type="checkbox" id="pull-ollama" /> Auto-import pulled GGUF into local Ollama (<code>--ollama</code>)</label>
+        <div class="helper-note hidden" id="pull-ollama-hint">Pick a single GGUF quant to auto-import into Ollama.</div>
+        <div class="field hidden" id="pull-ollama-name-wrap" style="margin:6px 0 8px 22px;">
+          <label for="pull-ollama-name" style="font-size:0.78rem;margin-bottom:4px;">Ollama model name (optional <code>--ollama-name</code>)</label>
+          <input type="text" class="input" id="pull-ollama-name" style="width:100%;padding:7px 10px;font-size:0.84rem;" placeholder="Auto-derived if blank (e.g. qwen3-q4)" />
+        </div>
+        <div class="helper-warn hidden" id="pull-ollama-cache-note">Note: Ollama copies GGUF weights into its own store in addition to the HF cache.</div>
       </div>
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px;">
         <button type="button" class="btn" id="pull-modal-cancel">Cancel</button>

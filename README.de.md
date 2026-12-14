@@ -288,24 +288,24 @@ docker compose up -d --build
 
 ---
 
-## Aktuell bleiben (`openface upgrade` / `openface update`)
+## Aktuell bleiben (`openface update`)
 
-OpenFace prüft GitHub Releases höchstens einmal alle 24 Stunden (lokal zwischengespeichert; jederzeit deaktivierbar via `OPENFACE_NO_UPDATE_CHECK=1`) und weist dich auf neue Versionen hin.
+OpenFace prüft GitHub Releases höchstens einmal alle 24 Stunden (lokal zwischengespeichert; jederzeit deaktivierbar via `OPENFACE_NO_UPDATE_CHECK=1`) und weist dich auf neue Versionen hin. Nutze `openface update` (funktioniert unter `v0.4.1`; der Alias `openface upgrade` wird ab `v0.4.2` unterstützt):
 
 ```bash
 # Prüfen, ob ein neueres Release verfügbar ist, ohne etwas zu verändern
-openface upgrade --check
+openface update --check
 
 # Herunterladen, Tag-gebundene Ed25519-Release-Signatur (SHA256SUMS.txt.sig) gegen fixierten Schlüssel prüfen,
 # exakte SHA-256 gegen SHA256SUMS.txt prüfen und atomar aktualisieren
 # (aktualisiert auch openface-seeder / openface-api, falls mitinstalliert, und startet `openface seed` sauber neu)
-openface upgrade
+openface update
 ```
 
 **Kryptografische Release-Signierung:** Ab `v0.4.1` signiert jedes Release `SHA256SUMS.txt` → `SHA256SUMS.txt.sig` mit einem fixierten Ed25519-Release-Signaturschlüssel (`73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a`) und veröffentlicht SLSA-Build-Provenance. Siehe [`SECURITY.md`](SECURITY.md) für Prüfanleitungen.
 
 **Opt-in-Auto-Updates:** OpenFace führt niemals unsignierte oder stillschweigende Updates hinter deinem Rücken aus. Wenn du automatische Aktualisierungen möchtest:
-- **Natives CLI / macOS / Linux:** richte einen täglichen Cronjob für `openface upgrade --quiet` ein
+- **Natives CLI / macOS / Linux:** richte einen täglichen Cronjob für `openface update --quiet` ein
 - **Docker-Seeder:** ziehe regelmäßig einen neueren gepinnten Tag oder `ghcr.io/openface-ai/openface-seeder:latest` (oder kombiniere es mit Watchtower).
 
 ---
@@ -351,7 +351,7 @@ Führe `openface <command> -h` aus, um die vollständige Flag-Dokumentation anzu
 | `openface mirror-sync` | `/api/v1/snapshot/catalog.jsonl` und verifizierte `.torrent`-Blobs lokal klonen/synchronisieren |
 | `openface keygen` | Ein Ed25519-Witness-Schlüsselpaar erzeugen |
 | `openface dht-backfill` | Betreiber-Werkzeug zum Batch-Signieren und Hochladen vorsignierter BEP-44-DHT-Umschläge mit lokalem Witness-Schlüssel |
-| `openface upgrade` (`update`) | Nach Updates suchen und atomar über Ed25519-signierte (`SHA256SUMS.txt.sig`) & SHA-256-verifizierte GitHub Releases selbst aktualisieren |
+| `openface update` (`upgrade` ab `v0.4.2`) | Nach Updates suchen und atomar über Ed25519-signierte (`SHA256SUMS.txt.sig`) & SHA-256-verifizierte GitHub Releases selbst aktualisieren |
 
 ---
 
