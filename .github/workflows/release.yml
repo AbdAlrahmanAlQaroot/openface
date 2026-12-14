@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -79,6 +79,12 @@ jobs:
           CGO_ENABLED=0 go build ./cmd/openface
           CGO_ENABLED=0 go build ./cmd/openface-api
           CGO_ENABLED=0 go build ./cmd/openface-seeder
+          for arch in amd64 arm64; do
+            GOOS=darwin GOARCH="$arch" CGO_ENABLED=0 go build -o /dev/null ./cmd/openface
+            GOOS=darwin GOARCH="$arch" CGO_ENABLED=0 go build -o /dev/null ./cmd/openface-api
+            GOOS=darwin GOARCH="$arch" CGO_ENABLED=0 go build -o /dev/null ./cmd/openface-seeder
+            GOOS=darwin GOARCH="$arch" CGO_ENABLED=0 go test -c -o /dev/null ./cmd/openface
+          done
           node --check web/i18n.js
           node --check web/app.js
           node --check web/guides.js
@@ -88,6 +94,28 @@ jobs:
           python3 -c "import xml.etree.ElementTree as ET, json; ET.parse('deploy/nas/unraid-openface-seeder.xml'); json.load(open('spec/test_vectors.json')); json.load(open('spec/manifest.v1.schema.json'))"
           docker build -f deploy/Dockerfile.seeder -t openface-seeder:ci-test .
           docker build -f deploy/Dockerfile.api -t openface-api:ci-test .
+
+  test-macos:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Run Go Vet & Tests (macOS)
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+      - name: Verify Spec Packing Vectors & Python Hook/Wheel Tests
+        run: |
+          python spec/verify_packing.py
+          python -m unittest discover -s python/tests -v
 
   release-binaries:
     needs: test
