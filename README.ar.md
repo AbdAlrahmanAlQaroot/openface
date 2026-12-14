@@ -56,9 +56,9 @@ uvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8
 هل تفضّل فحص السكربت أو تثبيت إصدار محدّد؟
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.1/web/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.2/web/install.sh -o install.sh
 less install.sh
-OPENFACE_VERSION=v0.4.1 sh install.sh
+OPENFACE_VERSION=v0.4.2 sh install.sh
 ```
 
 أو نزّل الملفات التنفيذية الساكنة الجاهزة (`linux/amd64` و`linux/arm64` و`darwin/arm64` و`darwin/amd64` و`windows/amd64` و`windows/arm64`) مع `SHA256SUMS.txt` وإثبات SLSA من [إصدارات GitHub](https://github.com/openface-ai/openface/releases). مرّر `OPENFACE_INSTALL_ALL=1` لتثبيت `openface` و`openface-seeder` و`openface-api` معاً.
@@ -190,7 +190,7 @@ docker run -d --name openface-seeder --restart unless-stopped \
   -e STRATEGY=endangered-first \
   -e ENABLE_P2P=true \
   -e ENABLE_REBALANCE=true \
-  ghcr.io/openface-ai/openface-seeder:v0.4.1
+  ghcr.io/openface-ai/openface-seeder:v0.4.2
 ```
 
 هل تعمل على **Unraid أو TrueNAS أو Synology أو CasaOS أو Docker Compose**؟ احصل على قالب مُحصّن جاهز من [`deploy/nas/`](deploy/nas/). وفعّل `-e OPENFACE_METRICS_ADDR=:9090` (مع ربطه على `127.0.0.1:9090`، أو عبر `--metrics-addr 127.0.0.1:9090` في الوضع الأصلي) للحصول على لوحة حالة محلية 100% تضم مخطط رفع يومي لـ 14 يوماً، وإنجازات بداية محلية دائمة، ونقطة `/api/stats`، ومقاييس Prometheus عبر `/metrics` — أو نفّذ `openface status` في الطرفية في أي وقت.
@@ -265,7 +265,7 @@ docker run -d --name openface-mirror --restart unless-stopped \
   -p 8080:8080 -v openface-mirror:/data \
   -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
   -e OPENFACE_DHT_REPUBLISH=true \
-  ghcr.io/openface-ai/openface-api:v0.4.1
+  ghcr.io/openface-ai/openface-api:v0.4.2
 ```
 
 تستنسخ تلقائياً وتزامن باستمرار كلّاً من `catalog.jsonl` وملفات `.torrent` المتحقق منها بـ Ed25519 كل 5 دقائق، وتجدّد بهدوء مؤشرات BEP-44 DHT الموقّعة مسبقاً عبر Mainline DHT دون وجود أي مفاتيح خاصة على الخادم.

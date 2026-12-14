@@ -56,9 +56,9 @@ uvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8
 想先检查安装脚本，或者指定版本？
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.1/web/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.2/web/install.sh -o install.sh
 less install.sh
-OPENFACE_VERSION=v0.4.1 sh install.sh
+OPENFACE_VERSION=v0.4.2 sh install.sh
 ```
 
 也可以从 [GitHub Releases](https://github.com/openface-ai/openface/releases) 下载预编译的静态二进制文件（`linux/amd64`、`linux/arm64`、`darwin/arm64`、`darwin/amd64`、`windows/amd64`、`windows/arm64`）、`SHA256SUMS.txt` 及 SLSA 构建溯源证明。设置 `OPENFACE_INSTALL_ALL=1` 即可同时安装 `openface`、`openface-seeder` 和 `openface-api`。
@@ -190,7 +190,7 @@ docker run -d --name openface-seeder --restart unless-stopped \
   -e STRATEGY=endangered-first \
   -e ENABLE_P2P=true \
   -e ENABLE_REBALANCE=true \
-  ghcr.io/openface-ai/openface-seeder:v0.4.1
+  ghcr.io/openface-ai/openface-seeder:v0.4.2
 ```
 
 在 **Unraid、TrueNAS、Synology、CasaOS 或 Docker Compose** 上部署？可直接使用 [`deploy/nas/`](deploy/nas/) 中加固好的现成模板。设置 `-e OPENFACE_METRICS_ADDR=:9090`（映射至 `127.0.0.1:9090`，原生运行用 `--metrics-addr 127.0.0.1:9090`）即可开启 100% 本地仪表板（含 14 天上传柱状图、持久本地里程碑、`/api/stats` 和 Prometheus `/metrics`），或随时在终端运行 `openface status`。
@@ -265,7 +265,7 @@ docker run -d --name openface-mirror --restart unless-stopped \
   -p 8080:8080 -v openface-mirror:/data \
   -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
   -e OPENFACE_DHT_REPUBLISH=true \
-  ghcr.io/openface-ai/openface-api:v0.4.1
+  ghcr.io/openface-ai/openface-api:v0.4.2
 ```
 
 镜像会自动克隆 `catalog.jsonl` 和经 Ed25519 验证的 `.torrent` 文件，之后每 5 分钟同步一次，并以较低频率在 Mainline DHT 上刷新预签名的 BEP-44 DHT 指针。主机无需存储私钥。

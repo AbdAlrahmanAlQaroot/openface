@@ -1,4 +1,4 @@
-# OpenFace CLI Cookbook (`v0.4.1`)
+# OpenFace CLI Cookbook (`v0.4.2`)
 
 Copy-paste recipes for every OpenFace CLI command and workflow. Run `openface <command> -h` anytime for complete flag help.
 
@@ -158,8 +158,8 @@ openface status --markdown
 openface status --json
 ```
 
-### Check & Apply Signed Self-Upgrades (`openface update`)
-Verifies the tag-bound Ed25519 release signature (`SHA256SUMS.txt.sig`) against the pinned release public key and checks the binary SHA-256 before replacing any file (`openface update` works on `v0.4.1`; `openface upgrade` is accepted as an alias starting in `v0.4.2`):
+### Check & Apply Signed Self-Upgrades (`openface update` / `openface upgrade`)
+Verifies the tag-bound Ed25519 release signature (`SHA256SUMS.txt.sig`) against the pinned release public key and checks the binary SHA-256 before replacing any file (`openface upgrade` is accepted as an alias for `openface update` in `v0.4.2+`):
 ```bash
 openface update --check
 openface update
@@ -169,7 +169,7 @@ openface update
 
 ## 6. Operator Hardening (`openface-api`)
 
-See [`docs/node-setup.md`](node-setup.md) and [`SECURITY.md`](../SECURITY.md) for full mirror/seeder deployment steps. Key `v0.4.1` operator flags & env vars:
+See [`docs/node-setup.md`](node-setup.md) and [`SECURITY.md`](../SECURITY.md) for full mirror/seeder deployment steps. Key `v0.4.1`+ operator flags & env vars:
 - `OPENFACE_ADMIN_TOKEN`: Distinct bearer token required for admin `PATCH` / `DELETE` endpoints (kept disabled/fail-closed when unset; never reuse `OPENFACE_PUBLISH_TOKEN`).
-- `--trusted-proxy-cidrs` / `OPENFACE_TRUSTED_PROXY_CIDRS`: Comma-separated CIDRs trusted for `X-Forwarded-For` / `X-Real-IP` client IP extraction (defaults to loopback + RFC 1918 private subnets).
+- `--trusted-proxy-cidrs` / `OPENFACE_TRUSTED_PROXY_CIDRS`: Comma-separated CIDRs trusted for `X-Forwarded-For` / `X-Real-IP` client IP extraction (defaults to `127.0.0.0/8,::1/128,172.16.0.0/12` — loopback + Docker Compose bridge; empty list fails closed).
 - `--trusted-witnesses` / `OPENFACE_TRUSTED_WITNESSES`: Required when running `--upstream-mirror` (fail-closed unless explicitly overridden with `--allow-unverified`).

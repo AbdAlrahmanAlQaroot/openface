@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [हिन्दी](README.hi.md) | [العربية](README.ar.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Bahasa Indonesia](README.id.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | Polski | [فارسی](README.fa.md)
 
-> Tłumaczenie zsynchronizowane z [English v0.4.1](README.md), która stanowi źródło kanoniczne w razie rozbieżności.
+> Tłumaczenie zsynchronizowane z [English v0.4.2](README.md), która stanowi źródło kanoniczne w razie rozbieżności.
 
 **Trwała, odporna na cenzurę warstwa archiwizacji dla otwartej sztucznej inteligencji.**
 
@@ -56,9 +56,9 @@ uvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8
 Wolisz najpierw przejrzeć skrypt lub przypiąć konkretną wersję?
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.1/web/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.2/web/install.sh -o install.sh
 less install.sh
-OPENFACE_VERSION=v0.4.1 sh install.sh
+OPENFACE_VERSION=v0.4.2 sh install.sh
 ```
 
 Możesz też pobrać gotowe statyczne pliki binarne (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`, `windows/amd64`, `windows/arm64`) wraz z `SHA256SUMS.txt` i proweniencją SLSA z [GitHub Releases](https://github.com/openface-ai/openface/releases). Ustaw `OPENFACE_INSTALL_ALL=1`, aby zainstalować jednocześnie `openface`, `openface-seeder` i `openface-api`.
@@ -190,7 +190,7 @@ docker run -d --name openface-seeder --restart unless-stopped \
   -e STRATEGY=endangered-first \
   -e ENABLE_P2P=true \
   -e ENABLE_REBALANCE=true \
-  ghcr.io/openface-ai/openface-seeder:v0.4.1
+  ghcr.io/openface-ai/openface-seeder:v0.4.2
 ```
 
 Używasz **Unraid, TrueNAS, Synology, CasaOS lub Docker Compose**? Pobierz gotowy utwardzony szablon z [`deploy/nas/`](deploy/nas/). Włącz `-e OPENFACE_METRICS_ADDR=:9090` (zmapowane na `127.0.0.1:9090`, lub natywnie `--metrics-addr 127.0.0.1:9090`), aby uzyskać w 100% lokalny panel stanu z 14-dniowym wykresem dziennego wysyłania, trwałymi lokalnymi kamieniami milowymi, `/api/stats` oraz metrykami Prometheus `/metrics` — albo w dowolnym momencie uruchom `openface status` w terminalu.
@@ -265,7 +265,7 @@ docker run -d --name openface-mirror --restart unless-stopped \
   -p 8080:8080 -v openface-mirror:/data \
   -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
   -e OPENFACE_DHT_REPUBLISH=true \
-  ghcr.io/openface-ai/openface-api:v0.4.1
+  ghcr.io/openface-ai/openface-api:v0.4.2
 ```
 
 Automatycznie klonuje i stale synchronizuje zarówno `catalog.jsonl`, jak i zweryfikowane przez Ed25519 pliki `.torrent` co 5 minut, oraz delikatnie odświeża wstępnie podpisane wskaźniki BEP-44 DHT w Mainline DHT bez żadnych kluczy prywatnych na hoście.

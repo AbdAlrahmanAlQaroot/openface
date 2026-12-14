@@ -56,9 +56,9 @@ uvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8
 ترجیح می‌دهید اسکریپت را پیش از اجرا بررسی یا نسخه خاصی را تثبیت کنید؟
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.1/web/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.2/web/install.sh -o install.sh
 less install.sh
-OPENFACE_VERSION=v0.4.1 sh install.sh
+OPENFACE_VERSION=v0.4.2 sh install.sh
 ```
 
 یا باینری‌های ایستای از پیش ساخته‌شده (`linux/amd64`، `linux/arm64`، `darwin/arm64`، `darwin/amd64`، `windows/amd64`، `windows/arm64`) را همراه با `SHA256SUMS.txt` و گواهی SLSA از [انتشارهای GitHub](https://github.com/openface-ai/openface/releases) دانلود کنید. برای نصب هم‌زمان `openface`، `openface-seeder` و `openface-api`، متغیر `OPENFACE_INSTALL_ALL=1` را تنظیم کنید.
@@ -190,7 +190,7 @@ docker run -d --name openface-seeder --restart unless-stopped \
   -e STRATEGY=endangered-first \
   -e ENABLE_P2P=true \
   -e ENABLE_REBALANCE=true \
-  ghcr.io/openface-ai/openface-seeder:v0.4.1
+  ghcr.io/openface-ai/openface-seeder:v0.4.2
 ```
 
 روی **Unraid، TrueNAS، Synology، CasaOS یا Docker Compose** اجرا می‌کنید؟ قالب‌های آماده و ایمن‌سازی‌شده را از [`deploy/nas/`](deploy/nas/) بردارید. متغیر `-e OPENFACE_METRICS_ADDR=:9090` (نگاشت‌شده به `127.0.0.1:9090`، یا گزینه بومی `--metrics-addr 127.0.0.1:9090`) را فعال کنید تا یک داشبورد وضعیت 100% محلی شامل نمودار آپلود روزانه 14 روزه، دستاوردهای اولیه محلی، `/api/stats` و خروجی Prometheus در `/metrics` داشته باشید — یا هر زمان `openface status` را در ترمینال اجرا کنید.
@@ -265,7 +265,7 @@ docker run -d --name openface-mirror --restart unless-stopped \
   -p 8080:8080 -v openface-mirror:/data \
   -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
   -e OPENFACE_DHT_REPUBLISH=true \
-  ghcr.io/openface-ai/openface-api:v0.4.1
+  ghcr.io/openface-ai/openface-api:v0.4.2
 ```
 
 به‌طور خودکار هم `catalog.jsonl` و هم فایل‌های `.torrent` تأییدشده با Ed25519 را هر 5 دقیقه کپی و همگام‌سازی می‌کند و اشاره‌گرهای پیش‌امضاشده BEP-44 DHT را بدون نیاز به هیچ کلید خصوصی روی میزبان در Mainline DHT تازه‌سازی می‌نماید.

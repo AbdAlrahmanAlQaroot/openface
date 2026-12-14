@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [हिन्दी](README.hi.md) | [العربية](README.ar.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | 日本語 | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Bahasa Indonesia](README.id.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
 
-> 本ドキュメントは [English v0.4.1](README.md) を正本（正規版）とする日本語訳です。差異がある場合は英語版を参照してください。
+> 本ドキュメントは [English v0.4.2](README.md) を正本（正規版）とする日本語訳です。差異がある場合は英語版を参照してください。
 
 **オープンソース AI のための、検閲耐性を備えた永久アーカイブ基盤。**
 
@@ -56,9 +56,9 @@ uvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8
 スクリプトを事前に確認したい場合や、バージョンを固定してインストールしたい場合：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.1/web/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.2/web/install.sh -o install.sh
 less install.sh
-OPENFACE_VERSION=v0.4.1 sh install.sh
+OPENFACE_VERSION=v0.4.2 sh install.sh
 ```
 
 または [GitHub Releases](https://github.com/openface-ai/openface/releases) から、ビルド済み静的バイナリ（`linux/amd64`、`linux/arm64`、`darwin/arm64`、`darwin/amd64`、`windows/amd64`、`windows/arm64`）を `SHA256SUMS.txt` および SLSA プロベナンスとともに直接ダウンロードできます。`OPENFACE_INSTALL_ALL=1` を指定すると、`openface`、`openface-seeder`、`openface-api` をまとめてインストールします。
@@ -190,7 +190,7 @@ docker run -d --name openface-seeder --restart unless-stopped \
   -e STRATEGY=endangered-first \
   -e ENABLE_P2P=true \
   -e ENABLE_REBALANCE=true \
-  ghcr.io/openface-ai/openface-seeder:v0.4.1
+  ghcr.io/openface-ai/openface-seeder:v0.4.2
 ```
 
 **Unraid、TrueNAS、Synology、CasaOS、Docker Compose** で運用していますか？[`deploy/nas/`](deploy/nas/) にセキュリティ強化済みの既製テンプレートを用意しています。`-e OPENFACE_METRICS_ADDR=:9090`（`127.0.0.1:9090` にマップ、ネイティブ版では `--metrics-addr 127.0.0.1:9090`）を有効にすると、14 日間の日次アップロードグラフ、永続ローカル初期マイルストーン、`/api/stats`、Prometheus `/metrics` を備えた 100% ローカルステータスダッシュボードを利用できます。ターミナルからはいつでも `openface status` で確認可能です。
@@ -265,7 +265,7 @@ docker run -d --name openface-mirror --restart unless-stopped \
   -p 8080:8080 -v openface-mirror:/data \
   -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
   -e OPENFACE_DHT_REPUBLISH=true \
-  ghcr.io/openface-ai/openface-api:v0.4.1
+  ghcr.io/openface-ai/openface-api:v0.4.2
 ```
 
 `catalog.jsonl` と Ed25519 検証済み `.torrent` データの両方を 5 分ごとに自動クローン・継続同期し、ホスト上に秘密鍵を一切持たずに事前署名済み BEP-44 DHT ポインタを Mainline DHT 上で穏やかに更新し続けます。

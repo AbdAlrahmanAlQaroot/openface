@@ -39,7 +39,7 @@ import (
 	"github.com/openface-ai/openface/pkg/tracker"
 )
 
-var version = "0.4.1"
+var version = "0.4.2"
 
 type apiConfig struct {
 	trustedWitnesses  map[string]bool

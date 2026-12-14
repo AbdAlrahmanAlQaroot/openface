@@ -144,7 +144,7 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 
 	if cfg.Version == "" {
-		cfg.Version = "0.4.1"
+		cfg.Version = "0.4.2"
 	}
 	if cfg.ExecutablePath == "" {
 		if exe, err := os.Executable(); err == nil {

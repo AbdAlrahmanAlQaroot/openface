@@ -56,9 +56,9 @@ uvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8
 偏好先檢視安裝指令碼或鎖定特定版本？
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.1/web/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.2/web/install.sh -o install.sh
 less install.sh
-OPENFACE_VERSION=v0.4.1 sh install.sh
+OPENFACE_VERSION=v0.4.2 sh install.sh
 ```
 
 或者直接從 [GitHub Releases](https://github.com/openface-ai/openface/releases) 下載預先建置的靜態執行檔（`linux/amd64`、`linux/arm64`、`darwin/arm64`、`darwin/amd64`、`windows/amd64`、`windows/arm64`）、`SHA256SUMS.txt` 與 SLSA 建置來源證明。設定 `OPENFACE_INSTALL_ALL=1` 即可一併安裝 `openface`、`openface-seeder` 與 `openface-api`。
@@ -190,7 +190,7 @@ docker run -d --name openface-seeder --restart unless-stopped \
   -e STRATEGY=endangered-first \
   -e ENABLE_P2P=true \
   -e ENABLE_REBALANCE=true \
-  ghcr.io/openface-ai/openface-seeder:v0.4.1
+  ghcr.io/openface-ai/openface-seeder:v0.4.2
 ```
 
 在 **Unraid、TrueNAS、Synology、CasaOS 或 Docker Compose** 上部署？請直接取用 [`deploy/nas/`](deploy/nas/) 內安全強化的現成範本。啟用 `-e OPENFACE_METRICS_ADDR=:9090`（對應至 `127.0.0.1:9090`，原生執行則用 `--metrics-addr 127.0.0.1:9090`）即可開啟 100% 本機狀態儀表板，包含 14 天每日上傳圖表、永續本機新手里程碑、`/api/stats` 與 Prometheus `/metrics`——或隨時在終端機執行 `openface status`。
@@ -265,7 +265,7 @@ docker run -d --name openface-mirror --restart unless-stopped \
   -p 8080:8080 -v openface-mirror:/data \
   -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
   -e OPENFACE_DHT_REPUBLISH=true \
-  ghcr.io/openface-ai/openface-api:v0.4.1
+  ghcr.io/openface-ai/openface-api:v0.4.2
 ```
 
 每 5 分鐘自動複製並持續同步 `catalog.jsonl` 與通過 Ed25519 驗證的 `.torrent` 檔案，並在主機完全不存放私鑰的情況下，平緩更新 Mainline DHT 上預先簽署的 BEP-44 指標。

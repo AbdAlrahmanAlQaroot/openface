@@ -4,6 +4,24 @@ All notable releases and features shipped in **OpenFace** (`https://openface.co`
 
 ---
 
+## [v0.4.2] — 18 Languages, Seeder/Worker Fleet Hardening, CLI & `openface ui` Polish, Ed25519 Installers & Python Hook Fixes
+
+- **18-Language Web UI, Visual Guides & Repository Docs (+8 World Languages):** Expanded full 611-key localization, visual `#guides`, and native `README.<lang>.md` docs from 10 to **18 languages**, adding **Turkish (`tr`)**, **Hindi (`hi`)**, **Indonesian (`id`)**, **Traditional Chinese (`zh-TW`)**, **Vietnamese (`vi`)**, **Persian (`fa`, RTL with LRI/PDI isolation)**, **Italian (`it`)**, and **Polish (`pl`)** alongside `en`, `zh-CN`, `es`, `ar` (RTL), `pt-BR`, `ru`, `ja`, `de`, `fr`, and `ko`.
+- **CLI & Python `huggingface_hub` Hook Upgrades:**
+  - Added `openface upgrade` alias for `openface update`, grouped `--help` output, flexible flag ordering (`parseFlagsFlexible`), `--mode auto|p2p|http` (with smart gated + `HF_TOKEN` routing), live TTY progress bars with ETA cap across HTTP downloads (`fastfetch.downloadSingleStream` + Chunk-0 HTTP 200 fix + 401/403 fast-fail), `openface doctor` diagnostics, and `openface completion bash|zsh|fish|powershell`.
+  - Hardened `openface dedupe` for multi-hardlink groups and Windows drive/volume handling; added mutex safety and qBittorrent recheck polling to `btclient`; added context cancellation to `crossseed.ScanContext`.
+  - Hardened Python `openface_ai` (`hf_hook.py`): fast-caches missing catalog repos via CLI exit code `44` (preventing repeated retries on optional files), adds stall timeouts, debug logging, `openface_ai.status()`, `KeyboardInterrupt` child-process cleanup, and raw unbuffered incremental UTF-8 pipe reading.
+- **Interactive Local App (`openface ui`) & Web UI Upgrades:**
+  - `openface ui` adds live seeded archive list + 1-click remove (`/api/seed/rm`), synced `--autostart` login toggle, interactive `openface dedupe` disk-reclaim tab (`/api/dedupe`), `--out` folder picker, multi-GGUF `--ollama` guard, download progress bars, async cancellable `Scan My PC`, pagination + Datasets/Rescued filters, and explicit `--http` emission when P2P is unchecked.
+  - Web UI (`openface.co`) includes Datasets in global search, adds GGUF quant selector + `--p2p`/`--http`/`--ollama` toggles + copyable hashes, fixes the Swarm pledge simulator slice opt-in (`&include_slices=1`) and `32 MiB` dust-slice parity, adds `50 GB` pledge preset, improves WCAG AA contrast & mobile nav, and fixes RTL layout alignment in Arabic and Persian.
+- **Seeder, Worker, P2P & API Fleet Reliability:**
+  - Fixed `TrustRecordedCompletion` stale BoltDB bypass (`p2p.ClearRecordedCompletion` + strict post-verification fingerprint matching) so modified local files are always re-verified before seeding.
+  - Tuned `anacrolix/torrent` memory footprint (reducing primary seeder RAM >10×), fixed `p2p` goroutine/`ownedStorages` leaks, disabled `.part` files on read-only seeded data, added startup `<32 MiB` dust-slice self-healing, and fixed >500-repo rebalancing via heartbeat `held_meta`.
+  - Hardened indexing workers (5× publish retry, detached shutdown reporting, 24h failed-job cooldown, random `job.ID`, `ClaimedBy` tracking), added `active_seed_nodes` sync across mirrors, added rate limiting + `?slim=1` + deterministic LRU eviction on `/api/v1/swarm/endangered`, blocked CGNAT `100.64.0.0/10` in SSRF socket guard, and hardened `hfproxy` with singleflight dedup + atomic `.sha256` writes.
+- **Ed25519-Verifying Installers (`install.sh` & `install.ps1`):** Both installers pin OpenFace's Ed25519 release signing key (`73f6fd27...6cc53a`) and verify `SHA256SUMS.txt.sig` prior to installing (pure Python 3 RFC 8032 verifier with multi-key OpenSSL fallback on Unix, plus PowerShell cryptographic verification on Windows).
+
+---
+
 ## [v0.4.1] — Interactive Local Desktop App (`openface ui`), Parallel Checkpointed Indexing, qBittorrent/Transmission RPC, `dedupe`, `pull --ollama`, Windows Scoop/WinGet & Fleet Priority Hardening
 
 - **Interactive Local Desktop Web App (`openface ui`):** Launches an embedded, zero-dependency, loopback-only (`127.0.0.1:8787`) desktop app directly inside the single static Go CLI binary — protected by DNS-rebinding `Host` guards, per-session 256-bit `X-OpenFace-Token` CSRF tokens, strict `script-src 'self'` CSP, and cross-host redirect blocks. Includes **Discover & Download** (live verified catalog search + 1-click single & split GGUF quant picker with `Q4_K_M` auto-selection + `--ollama` toggle + live streaming job logs), **Scan My PC** (`cross-seed --auto` + 1-click Seed Matched), and **My Seeder & Impact** (Start/Stop daemon, upload bandwidth cap selector, 14-day UTC upload chart, and 9 local milestones).

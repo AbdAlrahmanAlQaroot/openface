@@ -56,7 +56,7 @@ PATH A: DOCKER AUTO-HEALING SEEDER
      mkdir -p /path/to/openface-seeder
      chown -R 10001:10001 /path/to/openface-seeder   # Linux host bind mount
 
-2. Start the container (pin a release tag like `v0.4.1` or build from source):
+2. Start the container (pin a release tag like `v0.4.2` or build from source):
      docker run -d \
        --name openface-seeder \
        --restart unless-stopped \
@@ -72,7 +72,7 @@ PATH A: DOCKER AUTO-HEALING SEEDER
        -e ENABLE_P2P=true \
        -e ENABLE_REBALANCE=true \
        -e OPENFACE_METRICS_ADDR=:9090 \
-       ghcr.io/openface-ai/openface-seeder:v0.4.1
+       ghcr.io/openface-ai/openface-seeder:v0.4.2
 
    Optional environment variables:
    - STORAGE_BUDGET: 50GB, 100GB, 250GB, 500GB, 2TB, 20TB
@@ -86,9 +86,9 @@ PATH A: DOCKER AUTO-HEALING SEEDER
    - TORRENT_PORT: default 6881 (TCP + UDP)
 
    Build from tagged source instead of pulling a prebuilt image:
-     git clone --branch v0.4.1 --depth 1 https://github.com/openface-ai/openface.git
+     git clone --branch v0.4.2 --depth 1 https://github.com/openface-ai/openface.git
      cd openface
-     docker build -f deploy/Dockerfile.seeder -t openface-seeder:v0.4.1 .
+     docker build -f deploy/Dockerfile.seeder -t openface-seeder:v0.4.2 .
 
    Homelab / NAS templates (Docker Compose, Unraid XML, CasaOS): deploy/nas/
 
@@ -96,16 +96,16 @@ PATH A: DOCKER AUTO-HEALING SEEDER
 PATH B: NATIVE STATIC BINARY (NO DOCKER)
 ===============================================================================
 Option 1 — Build from tagged source (Go 1.27+, pure Go, zero CGO):
-  git clone --branch v0.4.1 --depth 1 https://github.com/openface-ai/openface.git
+  git clone --branch v0.4.2 --depth 1 https://github.com/openface-ai/openface.git
   cd openface
   CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/openface ./cmd/openface
   CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/openface-seeder ./cmd/openface-seeder
 
 Option 2 — Download, inspect, and run pinned SHA-256 verified installer:
   # macOS / Linux:
-  curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.1/web/install.sh -o install.sh
+  curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.2/web/install.sh -o install.sh
   less install.sh
-  OPENFACE_VERSION=v0.4.1 OPENFACE_BINS="openface openface-seeder" sh install.sh
+  OPENFACE_VERSION=v0.4.2 OPENFACE_BINS="openface openface-seeder" sh install.sh
   openface version
   # Windows PowerShell:
   irm https://openface.co/install.ps1 | iex
@@ -183,7 +183,7 @@ For hosts already running qBittorrent, Transmission, Deluge, or aria2c:
     -e OPENFACE_API=https://openface.co \
     -e STORAGE_BUDGET=500GB \
     -e ENABLE_P2P=false \
-    ghcr.io/openface-ai/openface-seeder:v0.4.1
+    ghcr.io/openface-ai/openface-seeder:v0.4.2
 
 In watch-dir mode, only whole-archive .torrent files fitting within
 STORAGE_BUDGET are written to /data/watch, and heartbeats report syncing until
@@ -216,7 +216,7 @@ PATH E: ZERO-DISK INDEXING, LOCAL HF_ENDPOINT, AND MIRRORING
       -p 8080:8080 -v openface-mirror:/data \
       -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
       -e OPENFACE_DHT_REPUBLISH=true \
-      ghcr.io/openface-ai/openface-api:v0.4.1
+      ghcr.io/openface-ai/openface-api:v0.4.2
 
 ===============================================================================
 POST-SETUP HEALTH CHECKS & MANAGEMENT

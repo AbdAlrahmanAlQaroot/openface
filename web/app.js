@@ -1935,13 +1935,13 @@ function renderNodeRole() {
     let cmd = `curl -fsSL ${origin}/install.sh | sh`;
     let lbl = t("node.installQuickUnix");
     let auditLbl = t("node.installAuditUnix");
-    let auditCmd = `curl -fsSL https://raw.githubusercontent.com/${ghRepo}/v0.4.1/web/install.sh -o install.sh\nless install.sh   # review before running\nOPENFACE_VERSION=v0.4.1 sh install.sh`;
+    let auditCmd = `curl -fsSL https://raw.githubusercontent.com/${ghRepo}/v0.4.2/web/install.sh -o install.sh\nless install.sh   # review before running\nOPENFACE_VERSION=v0.4.2 sh install.sh`;
 
     if (state.installMode === "windows") {
       lbl = t("node.installQuickWin");
       cmd = `irm ${origin}/install.ps1 | iex`;
       auditLbl = t("node.installAuditWin");
-      auditCmd = `irm https://raw.githubusercontent.com/${ghRepo}/v0.4.1/web/install.ps1 -OutFile install.ps1\nnotepad install.ps1   # review before running\n$env:OPENFACE_VERSION="v0.4.1"; .\\install.ps1`;
+      auditCmd = `irm https://raw.githubusercontent.com/${ghRepo}/v0.4.2/web/install.ps1 -OutFile install.ps1\nnotepad install.ps1   # review before running\n$env:OPENFACE_VERSION="v0.4.2"; .\\install.ps1`;
     } else if (state.installMode === "python") {
       lbl = t("node.installPythonLbl");
       cmd = `pip install openface-ai\n# Or run without installing:\nuvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8`;
@@ -1951,7 +1951,7 @@ function renderNodeRole() {
       lbl = t("node.installQuickAll");
       cmd = `curl -fsSL ${origin}/install.sh | OPENFACE_INSTALL_ALL=1 sh`;
       auditLbl = t("node.installAuditAll");
-      auditCmd = `curl -fsSL https://raw.githubusercontent.com/${ghRepo}/v0.4.1/web/install.sh -o install.sh\nless install.sh   # review before running\nOPENFACE_VERSION=v0.4.1 OPENFACE_INSTALL_ALL=1 sh install.sh`;
+      auditCmd = `curl -fsSL https://raw.githubusercontent.com/${ghRepo}/v0.4.2/web/install.sh -o install.sh\nless install.sh   # review before running\nOPENFACE_VERSION=v0.4.2 OPENFACE_INSTALL_ALL=1 sh install.sh`;
     }
     const auditBox = auditCmd
       ? `<div class="code-box" style="margin-top:12px;"><div class="code-box-head"><span>${escapeHTML(auditLbl)}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(auditCmd)}">${ht("start.copy")}</button></div><pre>${escapeHTML(auditCmd)}</pre></div>`

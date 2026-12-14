@@ -38,7 +38,7 @@ func TestSecurityMiddlewareHostOriginCSRFAndCSP(t *testing.T) {
 	srv, err := NewServer(Config{
 		ListenAddr: "127.0.0.1:8787",
 		CatalogAPI: "https://openface.co",
-		Version:    "0.4.1",
+		Version:    "0.4.2",
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
@@ -187,7 +187,7 @@ func TestCatalogProxyAndStatusEndpoints(t *testing.T) {
 	srv, err := NewServer(Config{
 		ListenAddr: "127.0.0.1:8787",
 		CatalogAPI: "https://openface.co",
-		Version:    "0.4.1",
+		Version:    "0.4.2",
 		HTTPClient: mockClient,
 		StatusProvider: func() any {
 			return map[string]any{
@@ -241,8 +241,8 @@ func TestCatalogProxyAndStatusEndpoints(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("unmarshal local status: %v", err)
 	}
-	if payload["version"] != "0.4.1" {
-		t.Fatalf("expected version 0.4.1, got %v", payload["version"])
+	if payload["version"] != "0.4.2" {
+		t.Fatalf("expected version 0.4.2, got %v", payload["version"])
 	}
 	if rec.Header().Get("Cross-Origin-Resource-Policy") != "same-origin" {
 		t.Fatalf("expected CORP same-origin header, got %q", rec.Header().Get("Cross-Origin-Resource-Policy"))
