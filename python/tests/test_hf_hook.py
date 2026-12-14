@@ -1102,12 +1102,13 @@ class TestHFHook(unittest.TestCase):
             os.environ["job"] = "SHOULD_NOT_EXPAND"
 
             want_tilde = os.path.expanduser("~/my-cache")
+            want_tilde_path = os.path.expanduser(os.fspath(pathlib.Path("~/my-cache")))
             self.assertTrue(os.path.isabs(want_tilde))
             self.assertFalse(want_tilde.startswith("~"))
 
             # _resolve_cache_dir expands ~ (both str and PathLike) cleanly.
             self.assertEqual(hf_hook._resolve_cache_dir(None, {"cache_dir": "~/my-cache"}), want_tilde)
-            self.assertEqual(hf_hook._resolve_cache_dir(None, {"cache_dir": pathlib.Path("~/my-cache")}), want_tilde)
+            self.assertEqual(hf_hook._resolve_cache_dir(None, {"cache_dir": pathlib.Path("~/my-cache")}), want_tilde_path)
 
             # Literal /tmp/$job/hub must NOT be expanded by expandvars anywhere!
             literal_dollar = "/tmp/$job/hub"
