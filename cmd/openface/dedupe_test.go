@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -91,11 +92,20 @@ func TestRunDedupeSymlinkedRootPermBoundaryAndTOCTOU(t *testing.T) {
 	p1 := filepath.Join(realRoot, "a.bin")
 	p2 := filepath.Join(realRoot, "b.bin")
 	pPriv := filepath.Join(realRoot, "priv.bin")
+	privPerm := os.FileMode(0o600)
+	if runtime.GOOS == "windows" {
+		// On Windows, FileInfo.Mode().Perm() only distinguishes read-only (0444) vs writable (0666).
+		privPerm = 0o444
+	}
 	_ = os.WriteFile(p1, payload, 0o644)
 	_ = os.WriteFile(p2, payload, 0o644)
-	_ = os.WriteFile(pPriv, payload, 0o600)
+	_ = os.WriteFile(pPriv, payload, 0o644)
+	if err := os.Chmod(pPriv, privPerm); err != nil {
+		t.Fatalf("chmod priv file: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(pPriv, 0o644) })
 
-	// Symlinked root must scan normally and must NOT merge 0600 file with 0644 keeper.
+	// Symlinked root must scan normally and must NOT merge distinct-permission file with 0644 keeper.
 	rep, err := runDedupe(dedupeOptions{Dirs: []string{linkRoot}, MinSizeBytes: 1024, Apply: true})
 	if err != nil {
 		t.Fatalf("dedupe on symlinked root failed: %v", err)
