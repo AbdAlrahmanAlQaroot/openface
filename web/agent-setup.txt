@@ -56,7 +56,7 @@ PATH A: DOCKER AUTO-HEALING SEEDER
      mkdir -p /path/to/openface-seeder
      chown -R 10001:10001 /path/to/openface-seeder   # Linux host bind mount
 
-2. Start the container (pin a release tag like `v0.4.0` or build from source):
+2. Start the container (pin a release tag like `v0.4.1` or build from source):
      docker run -d \
        --name openface-seeder \
        --restart unless-stopped \
@@ -72,7 +72,7 @@ PATH A: DOCKER AUTO-HEALING SEEDER
        -e ENABLE_P2P=true \
        -e ENABLE_REBALANCE=true \
        -e OPENFACE_METRICS_ADDR=:9090 \
-       ghcr.io/openface-ai/openface-seeder:v0.4.0
+       ghcr.io/openface-ai/openface-seeder:v0.4.1
 
    Optional environment variables:
    - STORAGE_BUDGET: 50GB, 100GB, 250GB, 500GB, 2TB, 20TB
@@ -86,9 +86,9 @@ PATH A: DOCKER AUTO-HEALING SEEDER
    - TORRENT_PORT: default 6881 (TCP + UDP)
 
    Build from tagged source instead of pulling a prebuilt image:
-     git clone --branch v0.4.0 --depth 1 https://github.com/openface-ai/openface.git
+     git clone --branch v0.4.1 --depth 1 https://github.com/openface-ai/openface.git
      cd openface
-     docker build -f deploy/Dockerfile.seeder -t openface-seeder:v0.4.0 .
+     docker build -f deploy/Dockerfile.seeder -t openface-seeder:v0.4.1 .
 
    Homelab / NAS templates (Docker Compose, Unraid XML, CasaOS): deploy/nas/
 
@@ -96,19 +96,21 @@ PATH A: DOCKER AUTO-HEALING SEEDER
 PATH B: NATIVE STATIC BINARY (NO DOCKER)
 ===============================================================================
 Option 1 — Build from tagged source (Go 1.27+, pure Go, zero CGO):
-  git clone --branch v0.4.0 --depth 1 https://github.com/openface-ai/openface.git
+  git clone --branch v0.4.1 --depth 1 https://github.com/openface-ai/openface.git
   cd openface
   CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/openface ./cmd/openface
   CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/openface-seeder ./cmd/openface-seeder
 
 Option 2 — Download, inspect, and run pinned SHA-256 verified installer:
   # macOS / Linux:
-  curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.0/web/install.sh -o install.sh
+  curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.1/web/install.sh -o install.sh
   less install.sh
-  OPENFACE_VERSION=v0.4.0 OPENFACE_BINS="openface openface-seeder" sh install.sh
+  OPENFACE_VERSION=v0.4.1 OPENFACE_BINS="openface openface-seeder" sh install.sh
   openface version
   # Windows PowerShell:
   irm https://openface.co/install.ps1 | iex
+  # Interactive local desktop dashboard (embedded, loopback-only):
+  openface ui
 
 Option 3 — Python / PyPI (bundled static binary + optional huggingface_hub P2P hook):
   pip install openface-ai
@@ -152,16 +154,20 @@ PATH C: CROSS-SEEDING, HUGGING FACE CACHE & PULL SEEDING (0 EXTRA DISK)
      # Or scan specific PirateFace / ModelScope / NAS folders
      openface cross-seed ~/Downloads/pirateface /mnt/nas/models --seed
 
-2. Dedicated Hugging Face cache seeder (also auto-submits unindexed HF repos):
+     # Or push 100%-matched torrents straight to qBittorrent / Transmission RPC (paused+recheck)
+     openface cross-seed --auto --qbt-url http://127.0.0.1:8080
+
+2. Dedicated Hugging Face cache seeder (add --auto-submit to queue unindexed public HF repos):
      openface seed-hf-cache --dry-run
      openface seed-hf-cache --api https://openface.co --out ~/openface-cache-torrents --seed
 
-3. Pull directly into ~/.cache/huggingface/hub, selective quants, or serverless DHT:
+3. Pull directly into ~/.cache/huggingface/hub, Ollama, selective quants, or deduplicate cache:
      openface seed on --max-upload 5MB
      openface pull --hf-cache Qwen/Qwen3-0.6B-FP8 --seed
-     openface pull --p2p --include "*Q4_K_M*.gguf" bartowski/Qwen3-32B-GGUF
+     openface pull --p2p --include "*Q4_K_M*.gguf" --ollama bartowski/Qwen3-32B-GGUF
      openface pull --verify-hf Qwen/Qwen3-0.6B-FP8   # cross-check live against HF
      openface pull --dht Qwen/Qwen3-0.6B-FP8         # serverless BEP-44 DHT fallback
+     openface dedupe                                  # preview duplicate blobs in HF cache (--apply to hardlink)
      openface seed off   # stop anytime
 
 ===============================================================================
@@ -177,7 +183,7 @@ For hosts already running qBittorrent, Transmission, Deluge, or aria2c:
     -e OPENFACE_API=https://openface.co \
     -e STORAGE_BUDGET=500GB \
     -e ENABLE_P2P=false \
-    ghcr.io/openface-ai/openface-seeder:v0.4.0
+    ghcr.io/openface-ai/openface-seeder:v0.4.1
 
 In watch-dir mode, only whole-archive .torrent files fitting within
 STORAGE_BUDGET are written to /data/watch, and heartbeats report syncing until
@@ -186,7 +192,7 @@ the external client completes download and announces left=0 to the tracker.
 ===============================================================================
 PATH E: ZERO-DISK INDEXING, LOCAL HF_ENDPOINT, AND MIRRORING
 ===============================================================================
-- Stream-index a public repo (~64 MB RAM, 0 disk writes):
+- Stream-index a public repo (~64 MB RAM, 0 disk writes; add --hashing-threads 4 --checkpoint-dir /tmp/ckpt):
     openface index-hf --repo Qwen/Qwen3-0.6B-FP8
 
 - Index a multi-TB dataset prefix into <=250GB partitions:
@@ -210,7 +216,7 @@ PATH E: ZERO-DISK INDEXING, LOCAL HF_ENDPOINT, AND MIRRORING
       -p 8080:8080 -v openface-mirror:/data \
       -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
       -e OPENFACE_DHT_REPUBLISH=true \
-      ghcr.io/openface-ai/openface-api:v0.4.0
+      ghcr.io/openface-ai/openface-api:v0.4.1
 
 ===============================================================================
 POST-SETUP HEALTH CHECKS & MANAGEMENT

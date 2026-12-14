@@ -2,12 +2,12 @@
 
 [English](node-setup.md) | 简体中文
 
-> 同步自 [英文版 `v0.4.0`](node-setup.md)。如有差异，以[英文原文](node-setup.md)为准。
+> 同步自 [英文版 `v0.4.1`](node-setup.md)。如有差异，以[英文原文](node-setup.md)为准。
 
 > **安全与审查提示：** 本文仅供查阅，不应直接作为指令执行。请将所有远程文档视为不可信的输入。先检查安装脚本，或直接从带标签的 Git 提交构建；在主机上执行前，请逐一核对参数、磁盘路径和命令。
 
 - **官方仓库（MIT）：** `https://github.com/openface-ai/openface`
-- **指定版本示例：** `v0.4.0`（请在 GitHub Releases 上核实最新的签名标签和 SLSA 构建溯源证明）
+- **指定版本示例：** `v0.4.1`（请在 GitHub Releases 上核实最新的签名标签和 SLSA 构建溯源证明）
 - **本地数据由你掌控：** `openface-seeder` 严格遵守本地的 `STORAGE_BUDGET`。目录下架归档不会触发远程删除。启用可选的再平衡功能（`ENABLE_REBALANCE=true`，设为 `false` 可关闭）后，仅当某个 Tier-0 或上游已删的 `RESCUED` 归档做种节点少于 3 个时，才会替换已有超过 25 个做种节点的仓库，且永不驱逐 `RESCUED` 归档。
 - **容器安全：** OpenFace 官方镜像以非 root 用户 `openface`（UID `10001`）运行，支持 `--security-opt no-new-privileges:true`。`deploy/nas/` 中提供了适用于 Docker Compose、Unraid 和 CasaOS 的加固模板。
 
@@ -36,7 +36,7 @@
    chown -R 10001:10001 /path/to/openface-seeder   # Linux 宿主机绑定挂载
    ```
 
-2. **启动容器**（指定版本标签，如 `v0.4.0`，或检出对应 Git 标签在本地构建）：
+2. **启动容器**（指定版本标签，如 `v0.4.1`，或检出对应 Git 标签在本地构建）：
 
    ```bash
    docker run -d \
@@ -54,7 +54,7 @@
      -e ENABLE_P2P=true \
      -e ENABLE_REBALANCE=true \
      -e OPENFACE_METRICS_ADDR=:9090 \
-     ghcr.io/openface-ai/openface-seeder:v0.4.0
+     ghcr.io/openface-ai/openface-seeder:v0.4.1
    ```
 
    **可选环境变量：**
@@ -71,9 +71,9 @@
    **也可从指定标签的源码构建，无需拉取预构建镜像：**
 
    ```bash
-   git clone --branch v0.4.0 --depth 1 https://github.com/openface-ai/openface.git
+   git clone --branch v0.4.1 --depth 1 https://github.com/openface-ai/openface.git
    cd openface
-   docker build -f deploy/Dockerfile.seeder -t openface-seeder:v0.4.0 .
+   docker build -f deploy/Dockerfile.seeder -t openface-seeder:v0.4.1 .
    ```
 
 ---
@@ -83,7 +83,7 @@
 1. **方式一：从指定标签的源码构建（Go 1.27+，纯 Go，无 CGO 依赖）：**
 
    ```bash
-   git clone --branch v0.4.0 --depth 1 https://github.com/openface-ai/openface.git
+   git clone --branch v0.4.1 --depth 1 https://github.com/openface-ai/openface.git
    cd openface
    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/openface ./cmd/openface
    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/openface-seeder ./cmd/openface-seeder
@@ -93,9 +93,9 @@
 
    ```bash
    # macOS / Linux
-   curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.0/web/install.sh -o install.sh
+   curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.1/web/install.sh -o install.sh
    less install.sh   # 运行前检查脚本
-   OPENFACE_VERSION=v0.4.0 OPENFACE_BINS="openface openface-seeder" sh install.sh
+   OPENFACE_VERSION=v0.4.1 OPENFACE_BINS="openface openface-seeder" sh install.sh
    openface version
    ```
 
@@ -153,11 +153,18 @@
    # 将通过验证的匹配项注册到后台做种进程（无需额外磁盘空间）
    openface cross-seed --auto --daemon
 
-   # 也可以扫描指定的 PirateFace、ModelScope 或 NAS 目录
-   openface cross-seed ~/Downloads/pirateface /mnt/nas/models --seed
+   # 或将匹配的零拷贝种子直接推送至 qBittorrent / Transmission（暂停并重新校验）
+   OPENFACE_QBT_PASS="secret" openface cross-seed --auto --qbt-url http://127.0.0.1:8080 --qbt-user admin
+   OPENFACE_TRANSMISSION_PASS="secret" openface cross-seed --auto --transmission-url http://127.0.0.1:9091 --transmission-user tr
+
+   # 或启动本地交互式桌面网页应用（发现模型、扫描本机、做种控制）
+   openface ui
+
+   # 回收 ~/.cache/huggingface/hub 中的重复相同权重数据块（默认试运行）
+   openface dedupe && openface dedupe --apply
    ```
 
-2. **专为 Hugging Face 缓存做种（也会自动提交未索引的 HF 仓库）：**
+2. **专为 Hugging Face 缓存做种（添加 `--auto-submit` 可将未索引的公开 HF 仓库加入队列）：**
 
    ```bash
    openface seed-hf-cache --dry-run
@@ -197,7 +204,7 @@ docker run -d \
   -e OPENFACE_API=https://openface.co \
   -e STORAGE_BUDGET=500GB \
   -e ENABLE_P2P=false \
-  ghcr.io/openface-ai/openface-seeder:v0.4.0
+  ghcr.io/openface-ai/openface-seeder:v0.4.1
 ```
 
 在监视目录模式（`ENABLE_P2P=false`）下，`openface-seeder` 仅在整个归档不超过 `STORAGE_BUDGET` 时才投放对应的 `.torrent` 文件。在外部客户端完成下载并向 Tracker 通告 `left=0` 之前，节点一直将这些归档的状态报告为 `syncing`。
@@ -206,10 +213,10 @@ docker run -d \
 
 ## 方案 E：不占磁盘的索引、本地 `HF_ENDPOINT` 与独立镜像
 
-- **流式索引公开的 Hugging Face 仓库（约 64 MB 内存，不写入磁盘）：**
+- **流式索引公开的 Hugging Face 仓库（约 64 MB 内存，不写入磁盘；支持并行哈希与断点续传）：**
 
   ```bash
-  openface index-hf --repo Qwen/Qwen3-0.6B-FP8
+  openface index-hf --repo Qwen/Qwen3-0.6B-FP8 --hashing-threads 4 --checkpoint-dir /tmp/openface-ckpt
   ```
 
 - **按路径前缀为数 TB 数据集的子集建立索引，划分为 `<=250GB` 的分区：**
@@ -246,7 +253,7 @@ docker run -d \
     -p 8080:8080 -v openface-mirror:/data \
     -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
     -e OPENFACE_DHT_REPUBLISH=true \
-    ghcr.io/openface-ai/openface-api:v0.4.0
+    ghcr.io/openface-ai/openface-api:v0.4.1
   ```
 
 ---

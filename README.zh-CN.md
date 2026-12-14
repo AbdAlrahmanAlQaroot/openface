@@ -1,8 +1,8 @@
 # OpenFace
 
-[English](README.md) | 简体中文
+[English](README.md) | 简体中文 | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Français](README.fr.md) | [Deutsch](README.de.md) | [Русский](README.ru.md) | [Português](README.pt-BR.md)
 
-> 同步自 [英文版 `v0.4.0`](README.md)。如有差异，以[英文原文](README.md)为准。
+> 同步自 [英文版 `v0.4.1`](README.md)。如有差异，以[英文原文](README.md)为准。
 
 **为开源 AI 提供抗审查的永久归档层。**
 
@@ -21,8 +21,8 @@ OpenFace 采用 MIT 许可证，包含归档协议、命令行工具（CLI）、
 - **通用零拷贝跨源做种（`v0.3.6`）：** 除了用 `openface seed-hf-cache` 为 Hugging Face 缓存做种，还可以用 `openface cross-seed` 按 SHA-256 精确匹配 **PirateFace、ModelScope、LM Studio、Ollama、llama.cpp、ComfyUI、Hugging Face 缓存或任意 NAS** 中的权重，直接做种，**无需额外磁盘空间**。
 - **直接写入 HF 原生缓存，按需下载量化版本（`v0.3.6`）：** `openface pull --hf-cache` 将通过 SHA-256 校验的权重直接写入 `~/.cache/huggingface/hub`，让 `transformers`、`vllm` 和 `diffusers` 无需代理就能离线加载。用 `--include "*Q4_K_M*.gguf"` 即可从数百 GB 的量化仓库中只下载需要的文件。
 - **无服务器的 BEP-44 签名 DHT 备用通道（`v0.3.6`）：** 镜像和做种节点无需持有密钥，即可在 Mainline BitTorrent DHT 上刷新已用 Ed25519 预签名的 BEP-44 可变指针。即使所有域名、镜像和 `.onion` 服务均离线，`openface pull` 和 `openface resolve --dht` 仍可解析已验证的归档。
-- **零信任安全加固（`v0.3.0` 至 `v0.4.0`）：** 内置 Ed25519 见证者（Witness）公钥固定机制（验证失败即拒绝），支持采用域分离的 v2 证明，拒绝非规范编码和小阶密钥，并支持独立多方联合见证（`openface co-sign`）。自动审计 `trust_remote_code`（`.py`）和 Pickle 权重，为白名单内的官方组织显示标识，拒绝仿冒名称，提供 SLSA 构建溯源，并可用 `--verify-hf` 在线交叉核验。
-- **上游删除监控（`RESCUED`）与本地统计（`v0.4.0`）：** 具备防抖滞后机制的上游存活监控可将已遭删除或设限的仓库提升至最高抢救优先级、防止再平衡误删，并让 `openface pull` 自动切换至 BitTorrent P2P；`openface status` 与可选 `--metrics-addr` 提供 100% 本地化的日/7天/30天/累计传输统计与里程碑，无任何中心化追踪。
+- **零信任安全加固（`v0.3.0` 至 `v0.4.1`）：** 内置 Ed25519 见证者（Witness）公钥固定机制（验证失败即拒绝），支持采用域分离的 v2 证明，拒绝非规范编码和小阶密钥，并支持独立多方联合见证（`openface co-sign`）。自动审计 `trust_remote_code`（`.py`）和 Pickle 权重，为白名单内的官方组织显示标识，拒绝仿冒名称，提供 SLSA 构建溯源，并可用 `--verify-hf` 在线交叉核验。
+- **上游删除监控（`RESCUED`）、本地桌面应用（`openface ui`）与本地统计（`v0.4.0` 至 `v0.4.1`）：** 具备防抖滞后机制的上游存活监控可将已遭删除或设限的仓库提升至最高抢救优先级、防止再平衡误删，并让 `openface pull` 自动切换至 BitTorrent P2P；`openface ui` 可启动内置的仅限本机访问（`127.0.0.1:8787`）的桌面应用，支持一键下载 GGUF/Ollama、扫描本机缓存与控制做种；`openface status` 与可选 `--metrics-addr` 提供 100% 本地化的日/7天/30天/累计传输统计，无任何中心化追踪。
 - **可完整复刻的多镜像网络：** 支持 HTTPS 镜像自动故障切换（`openface.co`、`us`、`nl`、`se`，包含 HTTP `451`/`403` 封锁自动切换），提供无需 DNS 的欧洲 Tor v3 `.onion` 镜像、独立的 BEP-15 UDP Tracker，以及采用 gzip 压缩和 ETag 缓存的[目录快照](https://openface.co/api/v1/snapshot/catalog.jsonl)。
 
 ---
@@ -51,14 +51,14 @@ uvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8
 
 *可随时通过 `OPENFACE_DISABLE=1` 或 `OPENFACE_HF_FIRST=1` 关闭或调整 Python 钩子；携带认证 `token` 的受限仓库请求会直接透传至 Hugging Face，不做拦截。*
 
-**Homebrew（macOS / Linux）：** 每个带标签的 [GitHub Release](https://github.com/openface-ai/openface/releases) 均附带含 SHA-256 校验的 `openface.rb` 公式文件（`brew install ./openface.rb`）。
+**Homebrew（macOS / Linux）与 Scoop / WinGet（Windows）：** 每个带标签的 [GitHub Release](https://github.com/openface-ai/openface/releases) 均附带开箱即用、经 SHA-256 校验的清单文件：`openface.rb`（Homebrew）、`openface.json`（Scoop）和 `OpenFace.OpenFace*.yaml`（WinGet 1.6.0）。
 
 想先检查安装脚本，或者指定版本？
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.0/web/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.1/web/install.sh -o install.sh
 less install.sh
-OPENFACE_VERSION=v0.4.0 sh install.sh
+OPENFACE_VERSION=v0.4.1 sh install.sh
 ```
 
 也可以从 [GitHub Releases](https://github.com/openface-ai/openface/releases) 下载预编译的静态二进制文件（`linux/amd64`、`linux/arm64`、`darwin/arm64`、`darwin/amd64`、`windows/amd64`、`windows/arm64`）、`SHA256SUMS.txt` 及 SLSA 构建溯源证明。设置 `OPENFACE_INSTALL_ALL=1` 即可同时安装 `openface`、`openface-seeder` 和 `openface-api`。
@@ -70,11 +70,18 @@ OPENFACE_VERSION=v0.4.0 sh install.sh
 ### 1. 下载已验证的模型和数据集
 
 ```bash
+# 启动内置的本地交互式桌面网页应用（http://127.0.0.1:8787）
+openface ui
+
 # 直接下载到 ~/.cache/huggingface/hub，供 transformers、vllm 和 diffusers 离线加载，无需代理
 openface pull --hf-cache Qwen/Qwen3-0.6B-FP8 --seed
 
-# 通过 BitTorrent v2 P2P 从多个量化版本中只下载一个 GGUF 文件
-openface pull --p2p --include "*Q4_K_M*.gguf" bartowski/Qwen3-32B-GGUF
+# 通过 BitTorrent v2 P2P 仅下载单个 GGUF 量化文件，并自动导入本地 Ollama
+openface pull --p2p --include "*Q4_K_M*.gguf" --ollama bartowski/Qwen3-32B-GGUF
+
+# 查找并安全硬链接 ~/.cache/huggingface/hub 中的重复相同数据块（默认试运行）
+openface dedupe
+openface dedupe --apply
 
 # 从数 TB 的数据集中下载指定子集
 openface pull --type dataset --subset eng_Latn HuggingFaceFW/fineweb-2
@@ -146,7 +153,11 @@ openface cross-seed --auto --daemon
 # 也可以直接扫描指定的 PirateFace、ModelScope 或 NAS 目录
 openface cross-seed ~/Downloads/pirateface ~/.cache/lm-studio/models /mnt/nas/models --seed
 
-# 专用 Hugging Face Hub 缓存做种工具（也会自动将未索引的 HF 仓库提交给见证工作进程）
+# 或将匹配的零拷贝种子直接推送至 qBittorrent / Transmission（暂停并重新校验）
+OPENFACE_QBT_PASS="secret" openface cross-seed --auto --qbt-url http://127.0.0.1:8080 --qbt-user admin
+OPENFACE_TRANSMISSION_PASS="secret" openface cross-seed --auto --transmission-url http://127.0.0.1:9091 --transmission-user tr
+
+# 专用 Hugging Face Hub 缓存做种工具（添加 --auto-submit 可将未索引的公开 HF 仓库加入见证队列）
 openface seed-hf-cache --seed
 ```
 
@@ -156,7 +167,7 @@ openface seed-hf-cache --seed
 
 OpenFace 的设计目标是让你安全地替代 `hf download`，无需依赖任何单个镜像或网站的可信度：
 
-- **客户端固定 Ed25519 见证者公钥（验证失败即拒绝）：** 访问 `openface.co`、`*.openface.co` 和官方 Tor `.onion` 镜像时，`openface pull`、`openface cross-seed`、`openface search`、`openface resolve` 和 `openface-seeder` 均固定使用 OpenFace 官方见证者公钥。下载数据前就会拒绝遭篡改的清单、被调换的仓库或不可信的 `.torrent`。可用 `--trusted-witnesses <hex,...>` 或 `OPENFACE_TRUSTED_WITNESSES` 指定其他公钥，或显式传入 `--allow-unverified` 跳过验证。自定义网关和 localhost 默认不固定公钥，除非提供 `--trusted-witnesses`。
+- **客户端固定 Ed25519 见证者公钥（验证失败即拒绝）：** `openface pull`、`openface cross-seed`、`openface search`、`openface resolve`、`openface serve`、`openface ui` 和 `openface-seeder` 默认对所有目录地址（包括自定义镜像、Docker Compose 和 localhost 网关）强制固定 OpenFace 官方见证者公钥。下载数据前就会拒绝遭篡改的清单、被调换的仓库或不可信的 `.torrent`。自建目录可通过 `--trusted-witnesses <hex,...>` 或 `OPENFACE_TRUSTED_WITNESSES` 指定公钥，或显式传入 `--allow-unverified` 跳过验证。
 - **严格的 Ed25519 校验与 v2 证明绑定（`v0.3.5`）：** 所有见证验证都会拒绝非规范的点编码、全部 8 个小阶扭点和格式错误的 `R` 分量。采用域分离的 v2 证明（`signature_v2_hex`）通过签名绑定 `witness_id`、`signed_at` 和 `CanonicalDigest()`。对于旧版 v1 证明，界面显示预先固定的见证者标签，不信任未经签名的标签字段。
 - **在线核验上游（`--verify-hf`）：** 当上游可访问时，运行 `openface pull --verify-hf <repo>`，直接对照 `huggingface.co` 核验清单中的提交 SHA 和每个 LFS 文件的 SHA-256。
 - **`trust_remote_code`（`.py`）与 Pickle 权重安全审计：** 每份清单都会检查 Pickle 权重格式（`.pkl`、`.pt`、`.pth`、`.bin`、`.ckpt`、`.joblib`）和自定义 Python 可执行文件（`.py`、`.pyc`、`.pyo`）。网页、CLI（`[SECURITY WARNING]`），甚至精简的 BEP-44 DHT 指针（`sc` 位掩码）都会标记风险。
@@ -179,7 +190,7 @@ docker run -d --name openface-seeder --restart unless-stopped \
   -e STRATEGY=endangered-first \
   -e ENABLE_P2P=true \
   -e ENABLE_REBALANCE=true \
-  ghcr.io/openface-ai/openface-seeder:v0.4.0
+  ghcr.io/openface-ai/openface-seeder:v0.4.1
 ```
 
 在 **Unraid、TrueNAS、Synology、CasaOS 或 Docker Compose** 上部署？可直接使用 [`deploy/nas/`](deploy/nas/) 中加固好的现成模板。设置 `-e OPENFACE_METRICS_ADDR=:9090`（映射至 `127.0.0.1:9090`，原生运行用 `--metrics-addr 127.0.0.1:9090`）即可开启 100% 本地仪表板（含 14 天上传柱状图、持久本地里程碑、`/api/stats` 和 Prometheus `/metrics`），或随时在终端运行 `openface status`。
@@ -199,8 +210,8 @@ docker run -d --name openface-seeder --restart unless-stopped \
 直接从 Hugging Face 生成符合规范的 `.torrent` 和 SHA-256 清单，内存占用固定在约 64 MB，不写入磁盘：
 
 ```bash
-# 为整个模型或数据集建立索引
-openface index-hf --repo Qwen/Qwen3-0.6B-FP8
+# 使用并行哈希和按文件边界断点续传为大型分片模型建立索引（v0.4.1）
+openface index-hf --repo Qwen/Qwen4-35B-A3B --hashing-threads 4 --checkpoint-dir /tmp/openface-ckpt
 
 # 按语言或路径前缀为数 TB 数据集中的指定子集建立索引（v0.2）
 openface index-hf \
@@ -254,7 +265,7 @@ docker run -d --name openface-mirror --restart unless-stopped \
   -p 8080:8080 -v openface-mirror:/data \
   -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
   -e OPENFACE_DHT_REPUBLISH=true \
-  ghcr.io/openface-ai/openface-api:v0.4.0
+  ghcr.io/openface-ai/openface-api:v0.4.1
 ```
 
 镜像会自动克隆 `catalog.jsonl` 和经 Ed25519 验证的 `.torrent` 文件，之后每 5 分钟同步一次，并以较低频率在 Mainline DHT 上刷新预签名的 BEP-44 DHT 指针。主机无需存储私钥。

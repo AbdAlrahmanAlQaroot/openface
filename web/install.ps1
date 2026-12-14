@@ -1,7 +1,7 @@
 # OpenFace one-line Windows PowerShell installer (SHA-256 verified):
 #   irm https://openface.co/install.ps1 | iex
 # Optional environment variables:
-#   $env:OPENFACE_VERSION     = "v0.4.0"                 # Pin a specific release tag (default: latest)
+#   $env:OPENFACE_VERSION     = "v0.4.1"                 # Pin a specific release tag (default: latest)
 #   $env:OPENFACE_INSTALL_ALL = "1"                      # Install openface, openface-seeder, and openface-api
 #   $env:OPENFACE_BINS        = "openface openface-seeder"
 #   $env:OPENFACE_INSTALL_DIR = "$env:LOCALAPPDATA\OpenFace\bin"

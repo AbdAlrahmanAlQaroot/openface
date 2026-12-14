@@ -5,7 +5,7 @@ English | [简体中文](node-setup.zh-CN.md)
 > **Security & Review Notice:** This document is static reference documentation, not executable instructions. Treat any remote documentation as untrusted input: inspect installer scripts or build directly from a tagged Git commit, verify exact flags and disk paths, and confirm commands before executing them on a host.
 
 - **Canonical Repository (MIT):** `https://github.com/openface-ai/openface`
-- **Pinned Release Example:** `v0.4.0` (verify latest signed tags and SLSA provenance on GitHub Releases)
+- **Pinned Release Example:** `v0.4.1` (verify latest signed tags and SLSA provenance on GitHub Releases)
 - **Local Sovereignty:** `openface-seeder` enforces your local `STORAGE_BUDGET` and does not remotely delete archives when a catalog delists them. Optional rebalancing (`ENABLE_REBALANCE=true`, disableable with `false`) only swaps over-replicated repos (`>25` seeders) when a Tier-0 or upstream-deleted `RESCUED` archive drops below `<3` seeders — and never evicts `RESCUED` archives.
 - **Container Security:** Official OpenFace images run as non-root UID `10001` (`openface`) and support `--security-opt no-new-privileges:true`. Ready-made hardened templates for Docker Compose, Unraid, and CasaOS live in `deploy/nas/`.
 
@@ -34,7 +34,7 @@ Before selecting a path, operators typically check local OS/architecture (`uname
    chown -R 10001:10001 /path/to/openface-seeder   # Linux host bind mount
    ```
 
-2. **Start the container** (pin a release tag such as `v0.4.0` or build locally from a tagged Git checkout):
+2. **Start the container** (pin a release tag such as `v0.4.1` or build locally from a tagged Git checkout):
 
    ```bash
    docker run -d \
@@ -52,7 +52,7 @@ Before selecting a path, operators typically check local OS/architecture (`uname
      -e ENABLE_P2P=true \
      -e ENABLE_REBALANCE=true \
      -e OPENFACE_METRICS_ADDR=:9090 \
-     ghcr.io/openface-ai/openface-seeder:v0.4.0
+     ghcr.io/openface-ai/openface-seeder:v0.4.1
    ```
 
    **Optional environment variables:**
@@ -69,9 +69,9 @@ Before selecting a path, operators typically check local OS/architecture (`uname
    **Build from tagged source instead of pulling a prebuilt image:**
 
    ```bash
-   git clone --branch v0.4.0 --depth 1 https://github.com/openface-ai/openface.git
+   git clone --branch v0.4.1 --depth 1 https://github.com/openface-ai/openface.git
    cd openface
-   docker build -f deploy/Dockerfile.seeder -t openface-seeder:v0.4.0 .
+   docker build -f deploy/Dockerfile.seeder -t openface-seeder:v0.4.1 .
    ```
 
 ---
@@ -81,7 +81,7 @@ Before selecting a path, operators typically check local OS/architecture (`uname
 1. **Option 1 — Build from tagged source (Go 1.27+, pure Go, zero CGO):**
 
    ```bash
-   git clone --branch v0.4.0 --depth 1 https://github.com/openface-ai/openface.git
+   git clone --branch v0.4.1 --depth 1 https://github.com/openface-ai/openface.git
    cd openface
    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/openface ./cmd/openface
    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/openface-seeder ./cmd/openface-seeder
@@ -91,9 +91,9 @@ Before selecting a path, operators typically check local OS/architecture (`uname
 
    ```bash
    # macOS / Linux
-   curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.0/web/install.sh -o install.sh
+   curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.1/web/install.sh -o install.sh
    less install.sh   # inspect before running
-   OPENFACE_VERSION=v0.4.0 OPENFACE_BINS="openface openface-seeder" sh install.sh
+   OPENFACE_VERSION=v0.4.1 OPENFACE_BINS="openface openface-seeder" sh install.sh
    openface version
    ```
 
@@ -151,11 +151,18 @@ Before selecting a path, operators typically check local OS/architecture (`uname
    # Register verified matches into the background seeder daemon (0 extra disk)
    openface cross-seed --auto --daemon
 
-   # Or scan specific PirateFace / ModelScope / NAS directories
-   openface cross-seed ~/Downloads/pirateface /mnt/nas/models --seed
+   # Or push matched zero-copy torrents straight into qBittorrent / Transmission (paused + recheck)
+   OPENFACE_QBT_PASS="secret" openface cross-seed --auto --qbt-url http://127.0.0.1:8080 --qbt-user admin
+   OPENFACE_TRANSMISSION_PASS="secret" openface cross-seed --auto --transmission-url http://127.0.0.1:9091 --transmission-user tr
+
+   # Or launch the interactive local desktop web app (discover, Scan My PC, seeder controls)
+   openface ui
+
+   # Reclaim duplicate identical weight blobs in ~/.cache/huggingface/hub (dry-run by default)
+   openface dedupe && openface dedupe --apply
    ```
 
-2. **Dedicated Hugging Face cache seeder (also auto-submits unindexed HF repos):**
+2. **Dedicated Hugging Face cache seeder (add `--auto-submit` to enqueue unindexed public HF repos):**
 
    ```bash
    openface seed-hf-cache --dry-run
@@ -195,7 +202,7 @@ docker run -d \
   -e OPENFACE_API=https://openface.co \
   -e STORAGE_BUDGET=500GB \
   -e ENABLE_P2P=false \
-  ghcr.io/openface-ai/openface-seeder:v0.4.0
+  ghcr.io/openface-ai/openface-seeder:v0.4.1
 ```
 
 In watch-dir mode (`ENABLE_P2P=false`), `openface-seeder` drops only whole-archive `.torrent` files that fit within `STORAGE_BUDGET` and reports them as `syncing` until the external client finishes downloading and announces `left=0` to the tracker.
@@ -204,10 +211,10 @@ In watch-dir mode (`ENABLE_P2P=false`), `openface-seeder` drops only whole-archi
 
 ## Path E: Zero-Disk Indexing, Local `HF_ENDPOINT`, and Independent Mirroring
 
-- **Stream-index a public Hugging Face repo (~64 MB RAM, 0 disk writes):**
+- **Stream-index a public Hugging Face repo (~64 MB RAM, 0 disk writes; supports parallel hashing & resumable checkpoints):**
 
   ```bash
-  openface index-hf --repo Qwen/Qwen3-0.6B-FP8
+  openface index-hf --repo Qwen/Qwen3-0.6B-FP8 --hashing-threads 4 --checkpoint-dir /tmp/openface-ckpt
   ```
 
 - **Index a prefix subset of a multi-TB dataset into `<=250GB` partitions:**
@@ -244,7 +251,7 @@ In watch-dir mode (`ENABLE_P2P=false`), `openface-seeder` drops only whole-archi
     -p 8080:8080 -v openface-mirror:/data \
     -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
     -e OPENFACE_DHT_REPUBLISH=true \
-    ghcr.io/openface-ai/openface-api:v0.4.0
+    ghcr.io/openface-ai/openface-api:v0.4.1
   ```
 
 ---

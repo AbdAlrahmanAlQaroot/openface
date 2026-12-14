@@ -24,10 +24,17 @@ const state = {
   fetchSeq: 0,
   fetchAbort: null,
   filteredEntries: [],
-  homeFeatured: [],
-  homeEndangered: [],
+  catalogError: "",
+  catalogLoaded: false,
+  archiveJobs: null,
+  archiveFeedback: null,
+  repoMessage: null,
+  stats: null,
+  homeFeatured: null,
+  homeEndangered: null,
   allEntries: [],
   plannerLoaded: false,
+  plannerFailed: false,
   plannerLoading: false,
   openRepo: "",
   openSubset: "",
@@ -63,7 +70,7 @@ const state = {
 const BUDGET_BYTES = { "50GB": 50e9, "100GB": 100e9, "250GB": 250e9, "500GB": 500e9, "2TB": 2e12, "20TB": 20e12 };
 const SIZE_LABELS = { "lt10g": "< 10 GB", "10g-50g": "10–50 GB", "50g-250g": "50–250 GB", "gt250g": "250 GB+" };
 const FORMAT_LABELS = { "gguf": "GGUF", "safetensors": "Safetensors", "parquet": "Parquet", "multimodal": "Multimodal" };
-const VERIFIED_SVG = `<svg class="verified-check" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-label="Official Org" title="Official Org"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2Zm4.7 8.3-5.2 5.2a1 1 0 0 1-1.4 0l-2.8-2.8a1 1 0 1 1 1.4-1.4l2.1 2.1 4.5-4.5a1 1 0 0 1 1.4 1.4Z"/></svg>`;
+const verifiedIcon = label => `<svg class="verified-check" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-label="${escapeHTML(label)}" title="${escapeHTML(label)}"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2Zm4.7 8.3-5.2 5.2a1 1 0 0 1-1.4 0l-2.8-2.8a1 1 0 1 1 1.4-1.4l2.1 2.1 4.5-4.5a1 1 0 0 1 1.4 1.4Z"/></svg>`;
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
@@ -71,7 +78,7 @@ let searchTimer = null;
 let lastModalFocusEl = null;
 
 function escapeHTML(str) {
-  return String(str || "")
+  return String(str ?? "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -120,7 +127,7 @@ function formatPieceSize(bytes) {
 }
 
 function seederLabel(n) {
-  return `${n} ${n === 1 ? "seeder" : "seeders"}`;
+  return n === 1 ? t("card.seederCountOne", { count: n }) : t("card.seederCount", { count: n });
 }
 
 function parseBudgetBytes(raw) {
@@ -144,15 +151,15 @@ function safeHTTPSURL(raw) {
 }
 
 function showToast(msg) {
-  const t = $("#toast");
-  if (!t) return;
-  t.textContent = msg;
-  t.classList.remove("hidden");
+  const toast = $("#toast");
+  if (!toast) return;
+  toast.textContent = msg;
+  toast.classList.remove("hidden");
   clearTimeout(window.__toastTimer);
-  window.__toastTimer = setTimeout(() => t.classList.add("hidden"), 2400);
+  window.__toastTimer = setTimeout(() => toast.classList.add("hidden"), 2400);
 }
 
-async function copyText(text, label = "Copied to clipboard") {
+async function copyText(text, label = t("toast.copied")) {
   const val = String(text ?? "");
   try {
     if (navigator.clipboard && typeof navigator.clipboard.writeText === "function" && window.isSecureContext) {
@@ -179,7 +186,7 @@ async function copyText(text, label = "Copied to clipboard") {
       return;
     }
   } catch {}
-  showToast("Copy failed — select manually");
+  showToast(t("toast.failed"));
 }
 
 /* ==================== THEME (SYSTEM + MANUAL TOGGLE) ==================== */
@@ -194,7 +201,7 @@ function applyTheme(theme, persist = true) {
   if (meta) meta.setAttribute("content", next === "light" ? "#f8f9fb" : "#09090b");
   const btn = $("#theme-toggle");
   if (btn) {
-    const label = next === "light" ? "Switch to dark theme" : "Switch to light theme";
+    const label = next === "light" ? t("nav.dark") : t("nav.light");
     btn.setAttribute("aria-label", label);
     btn.setAttribute("title", label);
     btn.setAttribute("aria-pressed", String(next === "light"));
@@ -223,21 +230,19 @@ function updateDocumentTitle() {
   if (state.view === "repo" && state.selectedEntry?.manifest?.repo_id) {
     const m = state.selectedEntry.manifest;
     document.title = `${m.repo_id}${m.subset ? ` [${m.subset}]` : ""} — ${base}`;
-  } else if (state.view === "models") {
-    document.title = state.q ? `${state.q} · Models — ${base}` : `Models — ${base}`;
-  } else if (state.view === "datasets") {
-    document.title = state.q ? `${state.q} · Datasets — ${base}` : `Datasets — ${base}`;
+  } else if (state.view === "models" || state.view === "datasets") {
+    document.title = `${state.q ? state.q + " · " : ""}${catalogTitle()} — ${base}`;
   } else if (state.view === "swarm") {
-    document.title = `Swarm Health & Pledge Simulator — ${base}`;
+    document.title = `${t("swarm.page")} — ${base}`;
   } else if (state.view === "archive") {
-    document.title = `Archive Queue — ${base}`;
+    document.title = `${t("archive.page")} — ${base}`;
   } else if (state.view === "node") {
-    document.title = `Run a Node — ${base}`;
+    document.title = `${t("nav.node")} — ${base}`;
   } else if (state.view === "guides") {
     const gTitle = window.OpenFaceGuides?.titleFor(state.openGuide);
-    document.title = gTitle ? `${gTitle} · Guides — ${base}` : `Guides — ${base}`;
+    document.title = gTitle ? `${gTitle} · ${t("nav.guides")} — ${base}` : `${t("nav.guides")} — ${base}`;
   } else {
-    document.title = "OpenFace — The Permanent Archive for Open-Source AI";
+    document.title = t("home.title");
   }
 }
 
@@ -445,23 +450,23 @@ function renderFundingChannels() {
 
   const ocURL = safeHTTPSURL(cfg.opencollective_url);
   if (ocURL) {
-    rows.push(`<div class="infra-row"><span>Open Source Collective</span><a class="copy-inline" href="${escapeHTML(ocURL)}" target="_blank" rel="noopener">Sponsor →</a></div>`);
+    rows.push(`<div class="infra-row"><span>Open Source Collective</span><a class="copy-inline" href="${escapeHTML(ocURL)}" target="_blank" rel="noopener">${ht("node.sponsor")}</a></div>`);
   }
   const ghURL = safeHTTPSURL(cfg.github_sponsors_url);
   if (ghURL) {
-    rows.push(`<div class="infra-row"><span>GitHub Sponsors</span><a class="copy-inline" href="${escapeHTML(ghURL)}" target="_blank" rel="noopener">Sponsor →</a></div>`);
+    rows.push(`<div class="infra-row"><span>GitHub Sponsors</span><a class="copy-inline" href="${escapeHTML(ghURL)}" target="_blank" rel="noopener">${ht("node.sponsor")}</a></div>`);
   }
   if (cfg.contact_email) {
-    rows.push(`<div class="infra-row"><span>University Mirrors &amp; Super-Seeds</span><a class="copy-inline" href="mailto:${escapeHTML(cfg.contact_email)}">Contact</a></div>`);
+    rows.push(`<div class="infra-row"><span>${ht("node.university")}</span><a class="copy-inline" href="mailto:${escapeHTML(cfg.contact_email)}">${ht("node.contact")}</a></div>`);
   }
   const c = cfg.crypto || {};
   const nets = [c.btc && "BTC", c.eth && "ETH", c.sol && "SOL", c.xmr && "XMR"].filter(Boolean);
   if (nets.length) {
-    rows.push(`<div class="infra-row"><span>Crypto Donations (${nets.join(" / ")})</span><button type="button" class="copy-inline" id="open-crypto-btn">View Addresses</button></div>`);
+    rows.push(`<div class="infra-row"><span>${ht("node.crypto")} (${nets.join(" / ")})</span><button type="button" class="copy-inline" id="open-crypto-btn">${ht("node.view")}</button></div>`);
   }
-  rows.push(`<div class="infra-row"><span>Donate Spare Disk / Bandwidth</span><button type="button" class="copy-inline" data-nav="swarm">Pledge Simulator →</button></div>`);
+  rows.push(`<div class="infra-row"><span>${ht("node.donate")}</span><button type="button" class="copy-inline" data-nav="swarm">${ht("node.simulator")}</button></div>`);
   if (cfg.github_repo) {
-    rows.push(`<div class="infra-row"><span>Source Code (MIT)</span><a class="text-link-sm" href="https://github.com/${escapeHTML(cfg.github_repo)}" target="_blank" rel="noopener">${escapeHTML(cfg.github_repo)} →</a></div>`);
+    rows.push(`<div class="infra-row"><span>${ht("node.source")}</span><a class="text-link-sm" href="https://github.com/${escapeHTML(cfg.github_repo)}" target="_blank" rel="noopener">${escapeHTML(cfg.github_repo)} →</a></div>`);
   }
 
   box.innerHTML = rows.join("");
@@ -472,11 +477,11 @@ function openCryptoModal() {
   lastModalFocusEl = document.activeElement;
   const c = state.siteConfig.crypto || {};
   const blocks = [];
-  if (c.btc) blocks.push(`<div class="code-box"><div class="code-box-head"><span>Bitcoin (BTC · Taproot)</span><button type="button" class="copy-btn" data-copy="${escapeHTML(c.btc)}">Copy</button></div><pre>${escapeHTML(c.btc)}</pre></div>`);
-  if (c.eth) blocks.push(`<div class="code-box"><div class="code-box-head"><span>Ethereum / EVM (ETH / USDC)</span><button type="button" class="copy-btn" data-copy="${escapeHTML(c.eth)}">Copy</button></div><pre>${escapeHTML(c.eth)}</pre></div>`);
-  if (c.sol) blocks.push(`<div class="code-box"><div class="code-box-head"><span>Solana (SOL / USDC)</span><button type="button" class="copy-btn" data-copy="${escapeHTML(c.sol)}">Copy</button></div><pre>${escapeHTML(c.sol)}</pre></div>`);
-  if (c.xmr) blocks.push(`<div class="code-box"><div class="code-box-head"><span>Monero (XMR)</span><button type="button" class="copy-btn" data-copy="${escapeHTML(c.xmr)}">Copy</button></div><pre>${escapeHTML(c.xmr)}</pre></div>`);
-  $("#crypto-modal-body").innerHTML = `<p class="muted" style="margin:0;font-size:0.84rem;">100% of donations fund bandwidth, seeders, trackers, and open archival infrastructure.</p>${blocks.join("")}`;
+  if (c.btc) blocks.push(`<div class="code-box"><div class="code-box-head"><span>Bitcoin (BTC · Taproot)</span><button type="button" class="copy-btn" data-copy="${escapeHTML(c.btc)}">${ht("start.copy")}</button></div><pre>${escapeHTML(c.btc)}</pre></div>`);
+  if (c.eth) blocks.push(`<div class="code-box"><div class="code-box-head"><span>Ethereum / EVM (ETH / USDC)</span><button type="button" class="copy-btn" data-copy="${escapeHTML(c.eth)}">${ht("start.copy")}</button></div><pre>${escapeHTML(c.eth)}</pre></div>`);
+  if (c.sol) blocks.push(`<div class="code-box"><div class="code-box-head"><span>Solana (SOL / USDC)</span><button type="button" class="copy-btn" data-copy="${escapeHTML(c.sol)}">${ht("start.copy")}</button></div><pre>${escapeHTML(c.sol)}</pre></div>`);
+  if (c.xmr) blocks.push(`<div class="code-box"><div class="code-box-head"><span>Monero (XMR)</span><button type="button" class="copy-btn" data-copy="${escapeHTML(c.xmr)}">${ht("start.copy")}</button></div><pre>${escapeHTML(c.xmr)}</pre></div>`);
+  $("#crypto-modal-body").innerHTML = `<p class="muted" style="margin:0;font-size:0.84rem;">${ht("node.funding")}</p>${blocks.join("")}`;
   $("#crypto-backdrop").classList.remove("hidden");
   $("#crypto-modal").classList.remove("hidden");
   $("#crypto-close-btn")?.focus();
@@ -497,92 +502,112 @@ async function fetchStats() {
   try {
     const res = await fetch("/api/v1/stats");
     if (!res.ok) return;
-    const st = await res.json();
-    const verified = Number(st.verified_repos) || 0;
-    const total = Number(st.total_repos) || 0;
-    const models = Number(st.total_models) || 0;
-    const datasets = Number(st.total_datasets) || 0;
-    const autoNodes = Number(st.active_seed_nodes) || 0;
-    const syncingNodes = Number(st.active_syncing_nodes) || 0;
-    const swarmSeeders = Number(st.active_swarm_seeders) || 0;
-    const maxSeeders = Number(st.max_swarm_seeders) || 0;
-    const activeDL = Number(st.active_swarm_leechers) || 0;
-    const rescued = Number(st.rescued_count) || 0;
-    const witnesses = Number(st.verified_witness_count) || 0;
-    const queued = Number(st.queued_jobs) || 0;
-
-    // Homepage telemetry bar
-    $("#stat-verified").textContent = verified.toLocaleString();
-    $("#stat-verified-bytes").textContent = verified > 0
-      ? `${formatBytes(st.verified_bytes)} · ${models} models · ${datasets} datasets`
-      : `${models} models · ${datasets} datasets`;
-
-    const displaySeeders = Math.max(swarmSeeders, autoNodes);
-    $("#stat-seeders").textContent = displaySeeders.toLocaleString();
-    const seedParts = [];
-    seedParts.push(`${autoNodes} unique ${autoNodes === 1 ? "node" : "nodes"}`);
-    if (maxSeeders > 0) seedParts.push(`peak ${maxSeeders}/swarm`);
-    $("#stat-seeders-sub").textContent = seedParts.join(" · ");
-
-    $("#stat-leechers").textContent = activeDL.toLocaleString();
-    const dlParts = [];
-    if (syncingNodes > 0) dlParts.push(`${syncingNodes} syncing`);
-    dlParts.push(`${queued} queued`);
-    if (activeDL === 0 && syncingNodes === 0) dlParts.unshift("P2P downloading");
-    $("#stat-leechers-sub").textContent = dlParts.join(" · ");
-
-    const pct = Number(st.tier0_coverage_pct) || 0;
-    $("#stat-coverage").textContent = `${pct}%`;
-    $("#stat-coverage-bar").style.width = `${pct}%`;
-    const covParts = [];
-    if (rescued > 0) covParts.push(`${rescued} rescued`);
-    if (witnesses > 0) covParts.push(`${witnesses} ${witnesses === 1 ? "witness" : "witnesses"}`);
-    covParts.push(`${total.toLocaleString()} catalog`);
-    $("#stat-coverage-sub").textContent = covParts.join(" · ");
-
-    const rescuedPill = $("#home-pill-rescued");
-    if (rescuedPill) {
-      rescuedPill.textContent = rescued > 0 ? `Rescued (${rescued})` : "Rescued";
-    }
-
-    // Swarm Health page live telemetry cards
-    if ($("#swarm-stat-nodes")) {
-      $("#swarm-stat-nodes").textContent = autoNodes.toLocaleString();
-      $("#swarm-stat-nodes-sub").textContent = syncingNodes > 0
-        ? `Heartbeating auto-seeders · ${syncingNodes} syncing`
-        : "Heartbeating auto-seeders & pull daemons";
-    }
-    if ($("#swarm-stat-seeders")) {
-      $("#swarm-stat-seeders").textContent = displaySeeders.toLocaleString();
-      $("#swarm-stat-seeders-sub").textContent = maxSeeders > 0
-        ? `Across tracked torrents · peak ${maxSeeders} on top swarm`
-        : "Across tracked BEP-15 swarms";
-    }
-    if ($("#swarm-stat-leechers")) {
-      $("#swarm-stat-leechers").textContent = activeDL.toLocaleString();
-      $("#swarm-stat-leechers-sub").textContent = `${queued} archival ${queued === 1 ? "job" : "jobs"} queued`;
-    }
-    if ($("#swarm-stat-rescued")) {
-      $("#swarm-stat-rescued").textContent = rescued.toLocaleString();
-      $("#swarm-stat-rescued-sub").innerHTML = rescued > 0
-        ? `<button type="button" class="text-link-sm" data-jump-health="rescued">View ${rescued} rescued →</button> · ${witnesses} ${witnesses === 1 ? "witness" : "witnesses"}`
-        : `0 upstream-deleted · ${witnesses} verified ${witnesses === 1 ? "witness" : "witnesses"}`;
-    }
-
-    // Swarm survival breakdown bar
-    const imm = Number(st.immortal_count) || 0;
-    const vul = Number(st.vulnerable_count) || 0;
-    const end = Number(st.endangered_count) || 0;
-    const sum = Math.max(1, imm + vul + end);
-    $("#swarm-cnt-immortal").textContent = imm;
-    $("#swarm-cnt-vulnerable").textContent = vul;
-    $("#swarm-cnt-endangered").textContent = end;
-    $("#sbar-immortal").style.width = `${Math.max(imm ? 3 : 0, Math.round((imm / sum) * 100))}%`;
-    $("#sbar-vulnerable").style.width = `${Math.max(vul ? 3 : 0, Math.round((vul / sum) * 100))}%`;
-    $("#sbar-endangered").style.width = `${Math.max(end ? 3 : 0, Math.round((end / sum) * 100))}%`;
-    $("#swarm-live-meta").textContent = `${verified} verified · ${displaySeeders} swarm seeders · ${activeDL} leechers`;
+    state.stats = await res.json();
+    renderStats(state.stats);
   } catch (err) {
     console.error("stats error", err);
+  }
+}
+
+function renderStats(st) {
+  const verified = Number(st.verified_repos) || 0;
+  const total = Number(st.total_repos) || 0;
+  const models = Number(st.total_models) || 0;
+  const datasets = Number(st.total_datasets) || 0;
+  const autoNodes = Number(st.active_seed_nodes) || 0;
+  const syncingNodes = Number(st.active_syncing_nodes) || 0;
+  const swarmSeeders = Number(st.active_swarm_seeders) || 0;
+  const maxSeeders = Number(st.max_swarm_seeders) || 0;
+  const activeDL = Number(st.active_swarm_leechers) || 0;
+  const rescued = Number(st.rescued_count) || 0;
+  const witnesses = Number(st.verified_witness_count) || 0;
+  const queued = Number(st.queued_jobs) || 0;
+
+  // Homepage telemetry bar
+  $("#stat-verified").textContent = verified.toLocaleString();
+  $("#stat-verified-bytes").textContent = verified > 0
+    ? `${formatBytes(st.verified_bytes)} · ${models} ${t("stats.models")} · ${datasets} ${t("stats.datasets")}`
+    : `${models} ${t("stats.models")} · ${datasets} ${t("stats.datasets")}`;
+
+  const displaySeeders = Math.max(swarmSeeders, autoNodes);
+  $("#stat-seeders").textContent = displaySeeders.toLocaleString();
+  const seedParts = [];
+  seedParts.push(autoNodes === 1 ? t("stats.uniqueNodeOne", { count: autoNodes }) : t("stats.uniqueNodes", { count: autoNodes }));
+  if (maxSeeders > 0) seedParts.push(t("stats.peakPerSwarm", { count: maxSeeders }));
+  $("#stat-seeders-sub").textContent = seedParts.join(" · ");
+
+  $("#stat-leechers").textContent = activeDL.toLocaleString();
+  const dlParts = [];
+  if (syncingNodes > 0) dlParts.push(`${syncingNodes} ${t("card.syncing")}`);
+  dlParts.push(`${queued} ${t("stats.queued")}`);
+  if (activeDL === 0 && syncingNodes === 0) dlParts.unshift(t("stats.p2pDownloading"));
+  $("#stat-leechers-sub").textContent = dlParts.join(" · ");
+
+  const pct = Number(st.tier0_coverage_pct) || 0;
+  $("#stat-coverage").textContent = `${pct}%`;
+  $("#stat-coverage-bar").style.width = `${pct}%`;
+  const covParts = [];
+  if (rescued > 0) covParts.push(t("stats.rescuedCount", { count: rescued }));
+  if (witnesses > 0) covParts.push(witnesses === 1 ? t("stats.witnessOne", { count: witnesses }) : t("stats.witnesses", { count: witnesses }));
+  covParts.push(t("stats.catalogTotal", { count: total.toLocaleString() }));
+  $("#stat-coverage-sub").textContent = covParts.join(" · ");
+
+  const rescuedPill = $("#home-pill-rescued");
+  if (rescuedPill) {
+    rescuedPill.textContent = rescued > 0 ? t("home.rescuedCount", { count: rescued }) : t("home.rescued");
+  }
+
+  // Swarm Health page live telemetry cards
+  if ($("#swarm-stat-nodes")) {
+    $("#swarm-stat-nodes").textContent = autoNodes.toLocaleString();
+    $("#swarm-stat-nodes-sub").textContent = syncingNodes > 0
+      ? t("swarm.nodesSyncing", { count: syncingNodes })
+      : t("swarm.nodesActive");
+  }
+  if ($("#swarm-stat-seeders")) {
+    $("#swarm-stat-seeders").textContent = displaySeeders.toLocaleString();
+    $("#swarm-stat-seeders-sub").textContent = maxSeeders > 0
+      ? t("swarm.seedersPeak", { count: maxSeeders })
+      : t("swarm.seedersTracked");
+  }
+  if ($("#swarm-stat-leechers")) {
+    $("#swarm-stat-leechers").textContent = activeDL.toLocaleString();
+    $("#swarm-stat-leechers-sub").textContent = queued === 1
+      ? t("swarm.jobsQueuedOne", { count: queued })
+      : t("swarm.jobsQueued", { count: queued });
+  }
+  if ($("#swarm-stat-rescued")) {
+    $("#swarm-stat-rescued").textContent = rescued.toLocaleString();
+    const wLabel = witnesses === 1 ? t("stats.witnessOne", { count: witnesses }) : t("stats.witnesses", { count: witnesses });
+    $("#swarm-stat-rescued-sub").innerHTML = rescued > 0
+      ? `<button type="button" class="text-link-sm" data-jump-health="rescued">${ht("swarm.viewRescued", { count: rescued })}</button> · ${escapeHTML(wLabel)}`
+      : ht("swarm.zeroUpstreamDeleted", { witnesses: wLabel });
+  }
+
+  // Swarm survival breakdown bar
+  const imm = Number(st.immortal_count) || 0;
+  const vul = Number(st.vulnerable_count) || 0;
+  const end = Number(st.endangered_count) || 0;
+  const sum = Math.max(1, imm + vul + end);
+  $("#swarm-cnt-immortal").textContent = imm;
+  $("#swarm-cnt-vulnerable").textContent = vul;
+  $("#swarm-cnt-endangered").textContent = end;
+  $("#sbar-immortal").style.width = `${Math.max(imm ? 3 : 0, Math.round((imm / sum) * 100))}%`;
+  $("#sbar-vulnerable").style.width = `${Math.max(vul ? 3 : 0, Math.round((vul / sum) * 100))}%`;
+  $("#sbar-endangered").style.width = `${Math.max(end ? 3 : 0, Math.round((end / sum) * 100))}%`;
+  $("#swarm-live-meta").textContent = t("swarm.liveMeta", { verified, seeders: displaySeeders, leechers: activeDL });
+}
+
+function renderHomeShelves() {
+  if (state.homeFeatured) {
+    $("#home-featured-grid").innerHTML = state.homeFeatured.length
+      ? state.homeFeatured.map((e, i) => renderRepoCard(e, "home-feat", i)).join("")
+      : `<div class="panel muted">${ht("home.emptyFeatured")}</div>`;
+  }
+  if (state.homeEndangered) {
+    $("#home-endangered-grid").innerHTML = state.homeEndangered.length
+      ? state.homeEndangered.map((e, i) => renderRepoCard(e, "home-end", i)).join("")
+      : `<div class="panel muted">${ht("home.emptyEndangered")}</div>`;
   }
 }
 
@@ -603,38 +628,36 @@ async function fetchHomeShelves() {
       for (const e of state.homeFeatured) {
         featKeys.add(`${e.manifest?.repo_type || "model"}:${String(e.manifest?.repo_id || "").toLowerCase()}`);
       }
-      $("#home-featured-grid").innerHTML = state.homeFeatured.length
-        ? state.homeFeatured.map((e, i) => renderRepoCard(e, "home-feat", i)).join("")
-        : `<div class="panel muted">No verified archives yet.</div>`;
     }
     if (endRes.ok) {
       const d = await endRes.json();
       const raw = d.items || [];
       const uniqueEnd = raw.filter((e) => !featKeys.has(`${e.manifest?.repo_type || "model"}:${String(e.manifest?.repo_id || "").toLowerCase()}`));
       state.homeEndangered = (uniqueEnd.length >= 4 ? uniqueEnd : raw).slice(0, 4);
-      $("#home-endangered-grid").innerHTML = state.homeEndangered.length
-        ? state.homeEndangered.map((e, i) => renderRepoCard(e, "home-end", i)).join("")
-        : `<div class="panel muted">No endangered Tier-0 archives.</div>`;
     }
   } catch (err) {
     console.error("home shelves error", err);
+  } finally {
+    renderHomeShelves();
   }
 }
 
 async function ensurePlannerEntries() {
   if (state.plannerLoaded || state.plannerLoading) return;
   state.plannerLoading = true;
+  state.plannerFailed = false;
   try {
     const res = await fetch("/api/v1/repos?sort=endangered&limit=200&slim=1&include_slices=1");
-    if (!res.ok) return;
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     state.allEntries = data.items || [];
     state.plannerLoaded = true;
-    renderRescuePlanner();
   } catch (err) {
+    state.plannerFailed = true;
     console.error("planner fetch error", err);
   } finally {
     state.plannerLoading = false;
+    renderRescuePlanner();
   }
 }
 
@@ -679,6 +702,8 @@ async function fetchRepos(scrollToTop = false, allowPageClamp = true, pushHistor
       return fetchRepos(scrollToTop, false);
     }
 
+    state.catalogLoaded = true;
+    state.catalogError = "";
     state.filteredEntries = data.items || [];
     state.total = total;
     state.totalPages = totalPages;
@@ -696,7 +721,8 @@ async function fetchRepos(scrollToTop = false, allowPageClamp = true, pushHistor
   } catch (err) {
     if (err && err.name === "AbortError") return;
     if (seq !== state.fetchSeq) return;
-    $("#catalog-container").innerHTML = `<div class="panel muted">Unable to load catalog: ${escapeHTML(err.message)}</div>`;
+    state.catalogError = err.message;
+    renderCatalog();
   }
 }
 
@@ -749,7 +775,7 @@ function renderRepoName(entry, asLink = false) {
   const m = entry?.manifest || {};
   const s = String(m.repo_id || "");
   const rType = m.repo_type === "dataset" ? "dataset" : "model";
-  const check = entry?.verified_org ? VERIFIED_SVG : "";
+  const check = entry?.verified_org ? verifiedIcon(t("card.official")) : "";
   const href = asLink ? buildRepoHref(m) : "";
   const idx = s.indexOf("/");
   if (idx <= 0 || idx === s.length - 1) {
@@ -763,7 +789,7 @@ function renderRepoName(entry, asLink = false) {
   const nameEl = asLink
     ? `<a class="repo-name-link" href="${escapeHTML(href)}" data-open-link="1" title="${escapeHTML(s)}">${escapeHTML(name)}</a>`
     : `<span title="${escapeHTML(s)}">${escapeHTML(name)}</span>`;
-  return `<span class="repo-id"><button type="button" class="repo-org-btn" data-org="${escapeHTML(org)}" data-repo-type="${rType}" title="Filter by ${escapeHTML(org)}">${escapeHTML(org)}</button>${check}<span class="repo-slash">/</span>${nameEl}</span>`;
+  return `<span class="repo-id"><button type="button" class="repo-org-btn" data-org="${escapeHTML(org)}" data-repo-type="${rType}" title="${ht("card.filter")}${escapeHTML(org)}">${escapeHTML(org)}</button>${check}<span class="repo-slash">/</span>${nameEl}</span>`;
 }
 
 function formatEntrySummary(entry) {
@@ -778,7 +804,7 @@ function formatEntrySummary(entry) {
     return raw;
   }
 
-  const typeLabel = m.repo_type === "dataset" ? "Dataset" : "Model";
+  const typeLabel = m.repo_type === "dataset" ? t("card.dataset") : t("card.model");
   const org = String(m.repo_id || "").includes("/") ? String(m.repo_id).split("/")[0] : "";
   const fCount = Math.max(Array.isArray(m.files) ? m.files.length : 0, Number(entry?.file_count || 0));
   const cleanTags = (m.tags || [])
@@ -788,21 +814,21 @@ function formatEntrySummary(entry) {
 
   const parts = [];
   if (entry?.subset_count > 1) {
-    parts.push(`${typeLabel} archive with ${entry.subset_count} indexed partitions`);
+    parts.push(`${typeLabel}${t("card.partitions", { count: entry.subset_count })}`);
   } else if (m.subset) {
-    const partInfo = m.part_total > 1 ? ` (part ${m.part_index}/${m.part_total})` : "";
-    parts.push(`${typeLabel} partition ${m.subset}${partInfo}`);
+    const partInfo = m.part_total > 1 ? ` (${t("card.part")} ${m.part_index}/${m.part_total})` : "";
+    parts.push(`${typeLabel}${t("card.partition")} ${m.subset}${partInfo}`);
   } else if (org) {
-    parts.push(`${org} ${typeLabel.toLowerCase()} archive`);
+    parts.push(`${org} ${typeLabel.toLowerCase()}${t("card.archive")}`);
   } else {
-    parts.push(`${typeLabel} archive`);
+    parts.push(`${typeLabel}${t("card.archive")}`);
   }
 
   if (fCount > 0) {
-    parts.push(`${fCount} verified ${fCount === 1 ? "file" : "files"}`);
+    parts.push(`${fCount} ${fCount === 1 ? t("card.filesOne") : t("card.files")}`);
   }
   if (m.piece_length > 0 && entry?.has_torrent_blob) {
-    parts.push(`${formatPieceSize(m.piece_length)} pieces`);
+    parts.push(`${formatPieceSize(m.piece_length)} ${t("card.pieces")}`);
   }
   if (cleanTags.length) {
     parts.push(cleanTags.join(", "));
@@ -814,27 +840,27 @@ function renderOutlierChips(entry) {
   const m = entry.manifest;
   const out = [];
   if (entry.upstream_status === "deleted") {
-    out.push(`<span class="chip chip-rescued" title="Confirmed removed upstream on Hugging Face — preserved and served by OpenFace P2P swarm">RESCUED · Deleted Upstream</span>`);
+    out.push(`<span class="chip chip-rescued" title="${ht("card.rescuedDeletedTip")}">${ht("card.rescuedDeleted")}</span>`);
   } else if (entry.upstream_status === "gated") {
-    out.push(`<span class="chip chip-rescued" title="Gated or restricted upstream on Hugging Face — preserved and served by OpenFace P2P swarm">RESCUED · Gated Upstream</span>`);
+    out.push(`<span class="chip chip-rescued" title="${ht("card.rescuedGatedTip")}">${ht("card.rescuedGated")}</span>`);
   } else if (entry.upstream_status === "modified") {
-    out.push(`<span class="chip chip-modified" title="Newer commit exists upstream; this OpenFace snapshot remains cryptographically pinned to ${escapeHTML((m.revision || "").slice(0, 12))}">New Upstream Commit</span>`);
+    out.push(`<span class="chip chip-modified" title="${ht("card.modifiedTip", { rev: (m.revision || "").slice(0, 12) })}">${ht("card.modified")}</span>`);
   }
   if (m.tier === 0) out.push(`<span class="chip chip-tier0">Tier 0</span>`);
   const subCount = Number(entry.subset_count) || 0;
   if (subCount > 1) {
-    out.push(`<button type="button" class="chip chip-subset chip-subset-btn" data-expand-repo="${escapeHTML(m.repo_id)}" data-expand-type="${escapeHTML(m.repo_type || "model")}" title="View all ${subCount} indexed partitions">${subCount} subsets →</button>`);
+    out.push(`<button type="button" class="chip chip-subset chip-subset-btn" data-expand-repo="${escapeHTML(m.repo_id)}" data-expand-type="${escapeHTML(m.repo_type || "model")}" title="${ht("card.viewAll", { count: subCount })}">${subCount} ${ht("card.subsets")} →</button>`);
   }
   if (m.subset) {
     const pIdx = Number(m.part_index) || 0;
     const pTot = Number(m.part_total) || 0;
     const extra = pTot > 1 ? ` (${pIdx}/${pTot})` : "";
-    out.push(`<span class="chip chip-subset">subset: ${escapeHTML(m.subset)}${extra}</span>`);
+    out.push(`<span class="chip chip-subset">${ht("card.subset")}${escapeHTML(m.subset)}${extra}</span>`);
   }
-  if (!entry.verified_org) out.push(`<span class="chip chip-warn" title="Not on the Official Org allowlist">⚠ Unverified Org</span>`);
-  if (entryHasPickle(entry)) out.push(`<span class="chip chip-danger" title="Contains legacy PyTorch/pickle weight files">⚠ Pickle</span>`);
-  if (entryHasPythonCode(entry)) out.push(`<span class="chip chip-warn" title="Contains custom Python files (trust_remote_code)">⚠ Custom .py</span>`);
-  if (!entry.has_torrent_blob) out.push(`<span class="chip chip-warn">Needs Index</span>`);
+  if (!entry.verified_org) out.push(`<span class="chip chip-warn" title="${ht("card.unverifiedTip")}">⚠ ${ht("card.unverified")}</span>`);
+  if (entryHasPickle(entry)) out.push(`<span class="chip chip-danger" title="${ht("card.pickle")}">⚠ Pickle</span>`);
+  if (entryHasPythonCode(entry)) out.push(`<span class="chip chip-warn" title="${ht("card.pythonTip")}">⚠ ${ht("card.python")}</span>`);
+  if (!entry.has_torrent_blob) out.push(`<span class="chip chip-warn">${ht("card.needsIndex")}</span>`);
   return out.join("");
 }
 
@@ -845,25 +871,27 @@ function healthDotClass(entry) {
 }
 
 function swarmStatusText(entry) {
-  if (!entry.has_torrent_blob) return "awaiting index";
+  if (!entry.has_torrent_blob) return t("card.pending");
   const dl = entry.tracker_leechers || 0;
-  const dlSuffix = dl > 0 ? ` · ${dl} dl` : "";
+  const dlSuffix = dl > 0 ? ` · ${dl} ${t("card.downloading")}` : "";
   const syncing = entry.syncing_count || 0;
   const rescued = entry.upstream_status === "deleted" || entry.upstream_status === "gated";
   const sh = entry.slice_health;
   if (sh && sh.total_slices > 1) {
     const effFull = Math.max(sh.full_seeders || 0, entry.seeder_count || 0);
-    if (effFull === 0 && sh.covered_slices > 0) return `${sh.covered_slices}/${sh.total_slices} slices${dlSuffix}`;
-    if (effFull > 0 && sh.partial_seeders > 0) return `${effFull} full · +${sh.partial_seeders} slice${dlSuffix}`;
+    if (effFull === 0 && sh.covered_slices > 0) return `${sh.covered_slices}/${sh.total_slices} ${t("card.slices")}${dlSuffix}`;
+    if (effFull > 0 && sh.partial_seeders > 0) return `${effFull} ${t("card.full")} · +${sh.partial_seeders} ${t("card.partial")}${dlSuffix}`;
   }
   const seeders = entry.seeder_count || 0;
   if (seeders === 0) {
     if (rescued) {
-      return syncing > 0 ? `0 P2P · ${syncing} syncing${dlSuffix}` : `0 P2P · needs rescue${dlSuffix}`;
+      return syncing > 0
+        ? `0 P2P · ${syncing} ${t("card.syncing")}${dlSuffix}`
+        : `0 P2P · ${t("card.needsRescue")}${dlSuffix}`;
     }
     return syncing > 0
-      ? `0 P2P · ${syncing} syncing · WebSeed active${dlSuffix}`
-      : `0 P2P · WebSeed active${dlSuffix}`;
+      ? `0 P2P · ${syncing} ${t("card.syncing")} · ${t("card.webseedActive")}${dlSuffix}`
+      : `0 P2P · ${t("card.webseedActive")}${dlSuffix}`;
   }
   return seederLabel(seeders) + dlSuffix;
 }
@@ -873,15 +901,15 @@ function renderActionButtons(entry, source, idx, includePull = false) {
   if (entry.has_torrent_blob) {
     const tHref = `/api/v1/torrents/${encodeURIComponent(m.infohash_v2)}.torrent`;
     return `
-      <a class="act-btn" href="${tHref}" download data-stop-open="1" title="Download canonical .torrent file">.torrent</a>
-      <button type="button" class="act-btn" data-act="magnet" data-src="${source}" data-idx="${idx}">Magnet</button>
-      ${includePull ? `<button type="button" class="act-btn" data-act="pull" data-src="${source}" data-idx="${idx}">Pull</button>` : ""}
+      <a class="act-btn" href="${tHref}" download data-stop-open="1" title="${ht("card.torrent")}">.torrent</a>
+      <button type="button" class="act-btn" data-act="magnet" data-src="${source}" data-idx="${idx}">${ht("card.magnet")}</button>
+      ${includePull ? `<button type="button" class="act-btn" data-act="pull" data-src="${source}" data-idx="${idx}">${ht("card.pull")}</button>` : ""}
     `;
   }
   if (isHFGated(m) || isOversizedForPublicWorker(m)) {
-    return `<button type="button" class="act-btn" data-act="cli-index" data-src="${source}" data-idx="${idx}">CLI Index</button>`;
+    return `<button type="button" class="act-btn" data-act="cli-index" data-src="${source}" data-idx="${idx}">${ht("card.cli")}</button>`;
   }
-  return `<button type="button" class="act-btn" data-act="queue" data-src="${source}" data-idx="${idx}">Queue Index</button>`;
+  return `<button type="button" class="act-btn" data-act="queue" data-src="${source}" data-idx="${idx}">${ht("card.queue")}</button>`;
 }
 
 function renderRepoCard(entry, source, idx) {
@@ -893,7 +921,7 @@ function renderRepoCard(entry, source, idx) {
       <p class="repo-summary">${escapeHTML(formatEntrySummary(entry))}</p>
       <div class="repo-card-foot">
         <div class="meta-inline">
-          <span class="meta-item">${escapeHTML(m.license || "unknown")}</span>
+          <span class="meta-item">${escapeHTML(m.license || t("card.unknown"))}</span>
           <span class="meta-item">${formatBytes(m.total_size_bytes)}</span>
           <span class="meta-item"><i class="dot ${healthDotClass(entry)}"></i> ${escapeHTML(swarmStatusText(entry))}</span>
         </div>
@@ -913,7 +941,7 @@ function renderQuietRow(entry, source, idx) {
           <div class="repo-outliers">${renderOutlierChips(entry)}</div>
         </div>
         <div class="meta-inline">
-          <span class="meta-item">${escapeHTML(m.license || "unknown")}</span>
+          <span class="meta-item">${escapeHTML(m.license || t("card.unknown"))}</span>
           <span class="meta-item">${formatBytes(m.total_size_bytes)}</span>
           <span class="meta-item"><i class="dot ${healthDotClass(entry)}"></i> ${escapeHTML(swarmStatusText(entry))}</span>
         </div>
@@ -926,8 +954,12 @@ function renderQuietRow(entry, source, idx) {
 }
 
 /* ==================== EXPLORE VIEW (HF-STYLE) ==================== */
+function catalogTitle() {
+  return state.type === "dataset" ? t("nav.datasets") : t("nav.models");
+}
+
 function syncExploreUI() {
-  $("#explore-heading").textContent = state.type === "dataset" ? "Datasets" : "Models";
+  $("#explore-heading").textContent = catalogTitle();
   const input = $("#hero-search");
   if (input && input.value !== state.q) input.value = state.q;
   $("#search-clear-btn")?.classList.toggle("hidden", !state.q);
@@ -973,10 +1005,16 @@ function renderFacets() {
 
 function renderCatalog() {
   const box = $("#catalog-container");
+  if (state.catalogError) {
+    box.innerHTML = `<div class="panel muted">${ht("results.error")}${escapeHTML(state.catalogError)}</div>`;
+    $("#results-summary").textContent = t("results.failed");
+    return;
+  }
+  if (!state.catalogLoaded) return;
   $("#explore-count").textContent = String(state.total);
   if (!state.filteredEntries.length) {
     box.className = "";
-    box.innerHTML = `<div class="panel muted" style="text-align:center;padding:48px 20px;">No repositories match your filters. Use the Archive tab to submit any public Hugging Face repo.</div>`;
+    box.innerHTML = `<div class="panel muted" style="text-align:center;padding:48px 20px;">${ht("results.empty")}</div>`;
     return;
   }
   if (state.layout === "list") {
@@ -990,30 +1028,32 @@ function renderCatalog() {
 
 function renderResultsMeta() {
   const pills = [];
-  if (state.org) pills.push(["org", `org: ${state.org}`]);
-  if (state.status) pills.push(["status", state.status === "verified" ? "status: hash-indexed" : `status: ${state.status}`]);
-  if (state.official === "1") pills.push(["official", "official orgs only"]);
-  if (state.format) pills.push(["format", `format: ${FORMAT_LABELS[state.format] || state.format}`]);
-  if (state.size) pills.push(["size", `size: ${SIZE_LABELS[state.size] || state.size}`]);
-  if (state.tier !== "-1") pills.push(["tier", `tier: ${state.tier}`]);
-  if (state.health) pills.push(["health", `health: ${state.health}`]);
-  if (state.license) pills.push(["license", `license: ${state.license}`]);
-  if (state.tag) pills.push(["tag", `tag: ${state.tag}`]);
+  if (state.org) pills.push(["org", t("filter.org"), state.org]);
+  if (state.status) pills.push(["status", t("pill.status"), ({ verified: t("pill.hashIndexed"), target: t("pill.target") })[state.status] || state.status]);
+  if (state.official === "1") pills.push(["official", t("pill.publisher"), t("pill.officialOnly")]);
+  if (state.format) pills.push(["format", t("pill.format"), state.format === "multimodal" ? t("home.multimodal") : FORMAT_LABELS[state.format] || state.format]);
+  if (state.size) pills.push(["size", t("pill.size"), SIZE_LABELS[state.size] || state.size]);
+  if (state.tier !== "-1") pills.push(["tier", t("pill.tier"), state.tier]);
+  if (state.health) pills.push(["health", t("pill.health"), ({ rescued: t("pill.rescued"), endangered: t("pill.endangered"), vulnerable: t("pill.vulnerable"), immortal: t("pill.immortal") })[state.health] || state.health]);
+  if (state.license) pills.push(["license", t("pill.license"), state.license]);
+  if (state.tag) pills.push(["tag", t("filter.tag"), state.tag]);
 
   $("#sidebar-reset-btn")?.classList.toggle("hidden", pills.length === 0 && !state.q);
-  $("#active-filter-pills").innerHTML = pills.map(([k, lbl]) =>
-    `<button type="button" class="active-chip" data-clear-filter="${escapeHTML(k)}">${escapeHTML(lbl)} ×</button>`
+  $("#active-filter-pills").innerHTML = pills.map(([k, lbl, value]) =>
+    `<button type="button" class="active-chip" data-clear-filter="${k}">${escapeHTML(lbl)}: ${escapeHTML(value)} ×</button>`
   ).join("");
 
   const summary = $("#results-summary");
   if (!summary) return;
   if (state.total === 0) {
-    summary.textContent = state.q ? `0 results matching "${state.q}"` : "0 matching repositories";
+    summary.textContent = state.q ? t("results.noMatch", { query: state.q }) : t("results.zero");
     return;
   }
   const start = (state.page - 1) * state.limit + 1;
   const end = Math.min(state.total, start + state.filteredEntries.length - 1);
-  summary.textContent = `Showing ${start}–${end} of ${state.total}${state.q ? ` matching "${state.q}"` : ""}`;
+  summary.textContent = state.q
+    ? t("results.matching", { start, end, total: state.total, query: state.q })
+    : t("results.summary", { start, end, total: state.total });
 }
 
 function buildPageRange(current, total) {
@@ -1031,19 +1071,19 @@ function renderPagination() {
   const pagesEl = $("#pagination-pages");
   if (!info || !pagesEl) return;
   if (state.total === 0) {
-    info.textContent = "0 results";
+    info.textContent = t("results.none");
     pagesEl.innerHTML = "";
     return;
   }
   const start = (state.page - 1) * state.limit + 1;
   const end = Math.min(state.total, start + state.filteredEntries.length - 1);
-  info.textContent = `Page ${state.page} of ${state.totalPages} · ${start}–${end} of ${state.total}`;
-  const btns = [`<button type="button" class="page-btn" data-page="${state.page - 1}" ${state.page <= 1 ? "disabled" : ""}>← Prev</button>`];
+  info.textContent = t("results.page", { page: state.page, pages: state.totalPages, start, end, total: state.total });
+  const btns = [`<button type="button" class="page-btn" data-page="${state.page - 1}" ${state.page <= 1 ? "disabled" : ""}>${ht("results.prev")}</button>`];
   for (const item of buildPageRange(state.page, state.totalPages)) {
     if (item === "...") btns.push(`<span class="page-ellipsis">…</span>`);
     else btns.push(`<button type="button" class="page-btn${item === state.page ? " active" : ""}" data-page="${item}">${item}</button>`);
   }
-  btns.push(`<button type="button" class="page-btn" data-page="${state.page + 1}" ${state.page >= state.totalPages ? "disabled" : ""}>Next →</button>`);
+  btns.push(`<button type="button" class="page-btn" data-page="${state.page + 1}" ${state.page >= state.totalPages ? "disabled" : ""}>${ht("results.next")}</button>`);
   pagesEl.innerHTML = btns.join("");
 }
 
@@ -1079,6 +1119,7 @@ function openEntryDetail(entry, syncURL = true) {
     entry = state.fullEntryCache.get(key);
   }
   state.selectedEntry = entry;
+  state.repoMessage = null;
   state.openRepo = `${entry.manifest.repo_type || "model"}/${entry.manifest.repo_id}`;
   state.openSubset = entry.manifest.subset || "";
   state.type = entry.manifest.repo_type === "dataset" ? "dataset" : "model";
@@ -1135,6 +1176,7 @@ async function openRepoFromURL() {
         state.repoFetchAbort = null;
       }
       state.repoFetchSeq++;
+      state.repoMessage = null;
       state.selectedEntry = cached;
       state.openSubset = cached.manifest.subset || "";
       state.type = cached.manifest.repo_type === "dataset" ? "dataset" : "model";
@@ -1153,30 +1195,41 @@ async function openRepoFromURL() {
   const subQS = state.openSubset
     ? `?subset=${encodeURIComponent(state.openSubset)}`
     : "?default_subset=1";
-  $("#repo-detail-root").innerHTML = `<div class="panel muted">Loading ${escapeHTML(repoID)}…</div>`;
+  state.repoMessage = () => t("repo.loading", { repo: repoID });
+  state.selectedEntry = null;
+  state.type = repoType;
+  state.repoFileShowAll = false;
+  renderRepoDetail();
+  updateDocumentTitle();
   try {
     const res = await fetch(`/api/v1/repos/${repoType}/${encodeRepoPath(repoID)}${subQS}`, { signal: ac.signal });
     if (seq !== state.repoFetchSeq) return;
     if (!res.ok) {
-      $("#repo-detail-root").innerHTML = `<div class="panel muted">Repository not found in catalog.</div>`;
+      state.repoMessage = () => t("repo.notFound");
+      renderRepoDetail();
       return;
     }
     const entry = await res.json();
     if (seq !== state.repoFetchSeq) return;
-    if (entry?.manifest?.repo_id) {
+    if (!entry?.manifest?.repo_id) {
+      state.repoMessage = () => t("repo.notFound");
+    } else {
       const resolvedSub = entry.manifest.subset || "";
+      state.repoMessage = null;
       state.fullEntryCache.set(entryCacheKey(entry.manifest), entry);
       state.selectedEntry = entry;
       state.openSubset = resolvedSub;
       state.type = entry.manifest.repo_type === "dataset" ? "dataset" : "model";
       state.repoFileShowAll = false;
-      renderRepoDetail();
-      updateDocumentTitle();
     }
   } catch (err) {
     if (err && err.name === "AbortError") return;
     if (seq !== state.repoFetchSeq) return;
-    $("#repo-detail-root").innerHTML = `<div class="panel muted">Failed to load repository: ${escapeHTML(err.message)}</div>`;
+    state.repoMessage = () => t("repo.error") + err.message;
+  }
+  if (state.view === "repo") {
+    renderRepoDetail();
+    updateDocumentTitle();
   }
 }
 
@@ -1208,25 +1261,33 @@ function renderRepoFilesTable(m, files, query, showAll, upstreamStatus = "") {
         <td class="mono-sm">${formatBytes(f.size_bytes)}</td>
         <td style="white-space:nowrap;">
           ${sha ? `<button type="button" class="copy-inline" data-copy="${escapeHTML(sha)}">SHA</button>` : ""}
-          ${dl ? `<a class="copy-inline" href="${escapeHTML(dl)}" target="_blank" rel="noopener">DL</a>` : ""}
+          ${dl ? `<a class="copy-inline" href="${escapeHTML(dl)}" target="_blank" rel="noopener">${ht("repo.dl")}</a>` : ""}
         </td>
       </tr>
     `;
-  }).join("") || `<tr><td colspan="4" class="muted">No matching files.</td></tr>`;
+  }).join("") || `<tr><td colspan="4" class="muted">${ht("repo.noFiles")}</td></tr>`;
   return {
     rows,
-    countLabel: q ? `${matched.length} / ${files.length} files` : `${files.length} verified files`,
+    countLabel: q ? `${matched.length} / ${files.length} ${t("repo.fileUnit")}` : `${files.length} ${t("card.files")}`,
     hasMore: matched.length > limit,
     remaining: matched.length - limit,
   };
 }
 
-function renderRepoDetail() {
+function moreFilesLabel(n) {
+  return t("repo.moreFiles", { count: n });
+}
+
+function renderRepoDetail(fileFilter = "") {
+  $("#repo-back-btn").textContent = state.type === "dataset" ? t("repo.datasets") : t("repo.models");
+  if (state.repoMessage) {
+    $("#repo-detail-root").innerHTML = `<div class="panel muted">${escapeHTML(state.repoMessage())}</div>`;
+    return;
+  }
   const e = state.selectedEntry;
   if (!e) return;
   const m = e.manifest;
   const origin = window.location.origin;
-  $("#repo-back-btn").textContent = m.repo_type === "dataset" ? "← Back to Datasets" : "← Back to Models";
 
   const files = Array.isArray(m.files) ? m.files : [];
   const fCount = Math.max(files.length, Number(e.file_count || 0));
@@ -1238,22 +1299,24 @@ function renderRepoDetail() {
 
   const alerts = [];
   if (e.upstream_status === "deleted" || e.upstream_status === "gated") {
-    const reason = e.upstream_status === "deleted" ? "removed upstream" : "gated/restricted upstream";
-    alerts.push(`<div class="alert-box alert-rescued"><strong>RESCUED ARCHIVE:</strong> This repository was ${escapeHTML(reason)} on Hugging Face, but its cryptographically verified commit <code>${escapeHTML((m.revision || "").slice(0, 12))}</code> remains permanently preserved by the OpenFace P2P swarm. <code>openface pull</code> automatically switches to BitTorrent P2P for rescued archives.</div>`);
+    const reason = e.upstream_status === "deleted" ? t("repo.removedUpstream") : t("repo.gatedUpstream");
+    alerts.push(`<div class="alert-box alert-rescued">${richText("repo.rescuedAlert", { reason, rev: (m.revision || "").slice(0, 12) })}</div>`);
   } else if (e.upstream_status === "modified" && e.upstream_latest_rev) {
-    alerts.push(`<div class="alert-box alert-info"><strong>Upstream Updated:</strong> A newer commit (<code>${escapeHTML(String(e.upstream_latest_rev).slice(0, 12))}</code>) is live upstream. This OpenFace archive remains immutably pinned to commit <code>${escapeHTML((m.revision || "").slice(0, 12))}</code>.</div>`);
+    alerts.push(`<div class="alert-box alert-info">${richText("repo.modifiedAlert", { latest: String(e.upstream_latest_rev).slice(0, 12), rev: (m.revision || "").slice(0, 12) })}</div>`);
   }
   if (!e.verified_org) {
-    alerts.push(`<div class="alert-box alert-warn"><strong>⚠ Community / Unverified Organization:</strong> Hash-Verified confirms bytes match the upstream commit, not publisher identity. Verify this publisher before loading weights.</div>`);
+    alerts.push(`<div class="alert-box alert-warn"><strong>${ht("repo.unverified")}</strong> ${ht("repo.warnOrg")}</div>`);
   }
   if (entryHasPickle(e)) {
     const pk = (m.security?.pickle_files || []).slice(0, 4).map((p) => `<code>${escapeHTML(p)}</code>`).join(", ");
-    alerts.push(`<div class="alert-box alert-danger"><strong>⚠ Legacy Pickle Weights Detected:</strong> Contains executable pickle files (${pk || ".bin/.pt/.pkl"}). Prefer <code>.safetensors</code> or <code>.gguf</code> when available.</div>`);
+    alerts.push(`<div class="alert-box alert-danger"><strong>${ht("repo.pickle")}</strong> ${ht("repo.executable")} (${pk || ".bin/.pt/.pkl"}). ${richText("repo.prefer")}</div>`);
   }
   if (entryHasPythonCode(e)) {
     const py = entryPythonFiles(e);
     const list = py.slice(0, 4).map((p) => `<code>${escapeHTML(p)}</code>`).join(", ");
-    alerts.push(`<div class="alert-box alert-warn"><strong>⚠ Custom Python Code (<code>trust_remote_code</code>):</strong> Includes ${py.length} Python ${py.length === 1 ? "file" : "files"} (${list}${py.length > 4 ? ` +${py.length - 4} more` : ""}). Inspect in the Files tab before running with <code>trust_remote_code=True</code>.</div>`);
+    const includes = py.length === 1 ? ht("repo.pythonCountOne", { count: py.length }) : ht("repo.pythonCount", { count: py.length });
+    const extra = py.length > 4 ? ht("repo.morePython", { count: py.length - 4 }) : "";
+    alerts.push(`<div class="alert-box alert-warn"><strong>${richText("repo.custom")}</strong> ${includes} (${list}${extra}). ${richText("repo.inspect")}</div>`);
   }
 
   let tabBody = "";
@@ -1262,40 +1325,40 @@ function renderRepoDetail() {
     if (e.has_torrent_blob) {
       let boxHTML = "";
       if (state.repoPullSubtab === "hf") {
-        boxHTML = `<div class="code-box"><div class="code-box-head"><span>Drop-In Hugging Face Proxy</span><button type="button" class="copy-btn" data-copy="${escapeHTML(hfCmd)}">Copy</button></div><pre>${escapeHTML(hfCmd)}</pre></div>`;
+        boxHTML = `<div class="code-box"><div class="code-box-head"><span>${ht("repo.proxy")}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(hfCmd)}">${ht("start.copy")}</button></div><pre>${escapeHTML(hfCmd)}</pre></div>`;
       } else if (state.repoPullSubtab === "bt") {
         boxHTML = `
           <div class="code-box">
-            <div class="code-box-head"><span>Hybrid BitTorrent v2 + WebSeed Magnet</span><button type="button" class="copy-btn" data-copy="${escapeHTML(m.magnet_uri || "")}">Copy Magnet</button></div>
+            <div class="code-box-head"><span>${ht("repo.hybrid")}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(m.magnet_uri || "")}">${ht("repo.copyMagnet")}</button></div>
             <pre>${escapeHTML(m.magnet_uri || "")}</pre>
           </div>
           <div style="margin-top:12px;display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
-            <a class="btn-outline" href="/api/v1/torrents/${encodeURIComponent(m.infohash_v2)}.torrent" download>Download .torrent file</a>
+            <a class="btn-outline" href="/api/v1/torrents/${encodeURIComponent(m.infohash_v2)}.torrent" download>${ht("repo.torrent")}</a>
           </div>
-          <p class="muted" style="font-size:0.78rem;margin:10px 0 0;">Hybrid BEP-52 v1+v2 · Recommended: qBittorrent 4.4+, Transmission 4.0.6+, aria2c, or <code>openface pull --p2p</code>. Ubuntu 24.04 <code>transmission-cli</code> 4.0.5 works via v1 + synthetic <code>.pad</code> 206 WebSeeds.</p>
+          <p class="muted" style="font-size:0.78rem;margin:10px 0 0;">${richText("repo.recommend")}</p>
         `;
       } else {
         boxHTML = `
           <div class="code-box">
             <div class="code-box-head">
-              <span>Verified Multi-Source Pull</span>
+              <span>${ht("repo.verifiedPull")}</span>
               <div style="display:inline-flex;align-items:center;gap:12px;flex-wrap:wrap;">
-                <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="repo-hfcache-cb" ${state.repoPullHFCache ? "checked" : ""}/> HF Cache (<code>--hf-cache</code>)</label>
-                <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="repo-seed-cb" ${state.repoPullSeed ? "checked" : ""}/> Auto-seed (<code>--seed</code>)</label>
-                <button type="button" class="copy-btn" data-copy="${escapeHTML(pullCmd)}">Copy</button>
+                <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="repo-hfcache-cb" ${state.repoPullHFCache ? "checked" : ""}/>${ht("repo.hfCache")}<code>--hf-cache</code>)</label>
+                <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="repo-seed-cb" ${state.repoPullSeed ? "checked" : ""}/>${ht("repo.autoSeed")}<code>--seed</code>)</label>
+                <button type="button" class="copy-btn" data-copy="${escapeHTML(pullCmd)}">${ht("start.copy")}</button>
               </div>
             </div>
             <pre>${escapeHTML(pullCmd)}</pre>
           </div>
-          ${e.dht_record ? `<p class="muted" style="font-size:0.78rem;margin:10px 0 0;">Serverless fallback active: <code>${escapeHTML(dhtCmd)}</code> resolves directly from Mainline DHT (Ed25519 verified) even if every domain &amp; mirror goes offline.</p>` : ""}
+          ${e.dht_record ? `<p class="muted" style="font-size:0.78rem;margin:10px 0 0;">${ht("repo.fallback")}<code>${escapeHTML(dhtCmd)}</code>${ht("repo.resolve")}</p>` : ""}
         `;
       }
       downloadCard = `
         <div class="panel">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
-            <h2 style="margin:0;">Download &amp; Use</h2>
+            <h2 style="margin:0;">${ht("repo.use")}</h2>
             <div class="segmented" id="repo-pull-subtabs">
-              <button type="button" class="seg${state.repoPullSubtab === "pull" ? " active" : ""}" data-sub="pull">CLI Pull</button>
+              <button type="button" class="seg${state.repoPullSubtab === "pull" ? " active" : ""}" data-sub="pull">${ht("repo.pull")}</button>
               <button type="button" class="seg${state.repoPullSubtab === "hf" ? " active" : ""}" data-sub="hf">HF_ENDPOINT</button>
               <button type="button" class="seg${state.repoPullSubtab === "bt" ? " active" : ""}" data-sub="bt">BitTorrent</button>
             </div>
@@ -1307,16 +1370,16 @@ function renderRepoDetail() {
       const gated = isHFGated(m);
       const multiTB = isOversizedForPublicWorker(m);
       const note = gated
-        ? "Upstream Hugging Face requires accepting this model's license terms. Pass your own HF_TOKEN locally to stream-index in RAM with zero disk writes."
+        ? t("repo.gated")
         : multiTB
-        ? "Exceeds the public worker's 250 GB single-job cap. Stream-index in <=250 GB canonical partitions (--max-archive-size 250GB) on any witness node."
-        : "Not yet cryptographically indexed — queue it for a distributed witness worker or stream-index directly with the CLI.";
+        ? t("repo.oversize")
+        : t("repo.notIndexed");
       downloadCard = `
         <div class="panel">
-          <h2>Awaiting First Index</h2>
+          <h2>${ht("repo.awaiting")}</h2>
           <p class="muted" style="margin-bottom:14px;">${escapeHTML(note)}</p>
-          ${(!gated && !multiTB) ? `<button type="button" class="btn-primary" id="repo-queue-btn" style="margin-bottom:14px;">Queue for Witness Indexing</button>` : ""}
-          <div class="code-box"><div class="code-box-head"><span>Zero-Disk Streaming Index Command</span><button type="button" class="copy-btn" data-copy="${escapeHTML(indexCmd)}">Copy</button></div><pre>${escapeHTML(indexCmd)}</pre></div>
+          ${(!gated && !multiTB) ? `<button type="button" class="btn-primary" id="repo-queue-btn" style="margin-bottom:14px;">${ht("repo.queue")}</button>` : ""}
+          <div class="code-box"><div class="code-box-head"><span>${ht("repo.index")}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(indexCmd)}">${ht("start.copy")}</button></div><pre>${escapeHTML(indexCmd)}</pre></div>
         </div>
       `;
     }
@@ -1326,24 +1389,24 @@ function renderRepoDetail() {
         <div>
           ${alerts.join("")}
           <div class="panel" style="margin-bottom:20px;">
-            <h2>About</h2>
+            <h2>${ht("repo.about")}</h2>
             <p class="muted" style="margin:0;">${escapeHTML(formatEntrySummary(e))}</p>
           </div>
           ${downloadCard}
         </div>
 
         <div class="panel">
-          <h3>Provenance &amp; Swarm</h3>
+          <h3>${ht("repo.provenance")}</h3>
           <table class="kv-table">
-            <tr><td>Status</td><td><i class="dot ${healthDotClass(e)}"></i> ${escapeHTML(swarmStatusText(e))}</td></tr>
-            ${e.has_torrent_blob ? `<tr><td>Download Source</td><td>${(e.upstream_status === "deleted" || e.upstream_status === "gated") ? "OpenFace P2P Swarm (upstream removed)" : ((e.seeder_count || 0) > 0 ? "BitTorrent v2 P2P + HTTP WebSeed (SHA-256 verified)" : "HTTP WebSeed active now (SHA-256 verified; P2P replicating)")}</td></tr>` : ""}
-            ${(Number(e.syncing_count) || 0) > 0 ? `<tr><td>Syncing Nodes</td><td>${Number(e.syncing_count) || 0} actively downloading</td></tr>` : ""}
-            <tr><td>Archive Size</td><td>${formatBytes(m.total_size_bytes)}</td></tr>
-            <tr><td>License</td><td>${escapeHTML(m.license || "unknown")}</td></tr>
-            <tr><td>Files</td><td>${fCount} ${fCount === 1 ? "file" : "files"}</td></tr>
-            ${m.subset ? `<tr><td>Subset</td><td>${escapeHTML(m.subset)}</td></tr>` : ""}
-            <tr><td>Pinned Commit</td><td>${escapeHTML((m.revision || "main").slice(0, 14))}</td></tr>
-            <tr><td>Ed25519 Witnesses</td><td>${Number(e.verified_witnesses) || 0} verified</td></tr>
+            <tr><td>${ht("filter.status")}</td><td><i class="dot ${healthDotClass(e)}"></i> ${escapeHTML(swarmStatusText(e))}</td></tr>
+            ${e.has_torrent_blob ? `<tr><td>${ht("repo.downloadSource")}</td><td>${(e.upstream_status === "deleted" || e.upstream_status === "gated") ? ht("repo.sourceRescued") : ((e.seeder_count || 0) > 0 ? ht("repo.sourceP2PWebSeed") : ht("repo.sourceWebSeedNow"))}</td></tr>` : ""}
+            ${(Number(e.syncing_count) || 0) > 0 ? `<tr><td>${ht("repo.syncing")}</td><td>${Number(e.syncing_count) || 0}${ht("repo.activeDownload")}</td></tr>` : ""}
+            <tr><td>${ht("filter.size")}</td><td>${formatBytes(m.total_size_bytes)}</td></tr>
+            <tr><td>${ht("filter.license")}</td><td>${escapeHTML(m.license || t("card.unknown"))}</td></tr>
+            <tr><td>${ht("repo.files")}</td><td>${fCount} ${fCount === 1 ? ht("repo.fileUnitOne") : ht("repo.fileUnit")}</td></tr>
+            ${m.subset ? `<tr><td>${ht("repo.subset")}</td><td>${escapeHTML(m.subset)}</td></tr>` : ""}
+            <tr><td>${ht("repo.commit")}</td><td>${escapeHTML((m.revision || "main").slice(0, 14))}</td></tr>
+            <tr><td>${ht("repo.witnesses")}</td><td>${Number(e.verified_witnesses) || 0} ${ht("repo.verifiedCount")}</td></tr>
             ${m.infohash_v2 ? `<tr><td>InfoHash v2</td><td title="${escapeHTML(m.infohash_v2)}">${escapeHTML(m.infohash_v2.slice(0, 16))}…</td></tr>` : ""}
             ${m.infohash_v1 ? `<tr><td>InfoHash v1</td><td title="${escapeHTML(m.infohash_v1)}">${escapeHTML(m.infohash_v1.slice(0, 16))}…</td></tr>` : ""}
           </table>
@@ -1352,22 +1415,22 @@ function renderRepoDetail() {
     `;
   } else if (state.repoTab === "files") {
     if (e.has_torrent_blob && files.length === 0 && fCount > 0) {
-      tabBody = `<div class="panel muted">Loading ${fCount} verified files…</div>`;
+      tabBody = `<div class="panel muted">${ht("repo.loadingFiles", { count: fCount })}</div>`;
     } else {
-      const rendered = renderRepoFilesTable(m, files, "", state.repoFileShowAll, e.upstream_status);
+      const rendered = renderRepoFilesTable(m, files, fileFilter, state.repoFileShowAll, e.upstream_status);
       tabBody = `
         <div class="panel">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px;flex-wrap:wrap;">
-            <input type="text" id="repo-file-filter" class="select-input file-filter-input" placeholder="Filter files (.safetensors, Q4_K_M, .parquet, .py)…" autocomplete="off" />
+            <input type="text" id="repo-file-filter" class="select-input file-filter-input" value="${escapeHTML(fileFilter)}" placeholder="${ht("repo.filter")}" autocomplete="off" />
             <span class="mono-sm muted" id="repo-file-count">${escapeHTML(rendered.countLabel)}</span>
           </div>
           <div class="table-scroll">
             <table class="file-table">
-              <thead><tr><th>Path</th><th class="sha-col">SHA-256</th><th>Size</th><th></th></tr></thead>
+              <thead><tr><th>${ht("repo.path")}</th><th class="sha-col">SHA-256</th><th>${ht("repo.size")}</th><th></th></tr></thead>
               <tbody id="repo-files-tbody">${rendered.rows}</tbody>
             </table>
           </div>
-          ${rendered.hasMore ? `<button type="button" class="btn-outline" id="repo-files-more" style="margin-top:14px;">Show all matching files (${rendered.remaining} more)</button>` : ""}
+          <button type="button" class="btn-outline${rendered.hasMore ? "" : " hidden"}" id="repo-files-more" style="margin-top:14px;">${escapeHTML(moreFilesLabel(rendered.remaining))}</button>
         </div>
       `;
     }
@@ -1376,45 +1439,45 @@ function renderRepoDetail() {
     let sliceHTML = "";
     if (sh && sh.total_slices > 1) {
       if (!Array.isArray(sh.slices) || sh.slices.length === 0) {
-        sliceHTML = `<p class="muted">Loading ${sh.total_slices} piece-aligned slices (${sh.covered_slices}/${sh.total_slices} covered, ${sh.coverage_pct}%)…</p>`;
+        sliceHTML = `<p class="muted">${escapeHTML(t("repo.loadingSlices", sh))}</p>`;
       } else {
         const cells = sh.slices.map((sl) => {
           const cls = sl.seeder_count >= 3 ? "sc-ok" : sl.seeder_count >= 1 ? "sc-low" : "sc-zero";
-          return `<div class="slice-cell ${cls}" title="${escapeHTML(`${sl.slice_id}: ${sl.file_count} files (${formatBytes(sl.size_bytes)}) — ${seederLabel(sl.seeder_count)}`)}"></div>`;
+          return `<div class="slice-cell ${cls}" title="${escapeHTML(`${sl.slice_id}: ${sl.file_count} ${t("repo.fileUnit")} (${formatBytes(sl.size_bytes)}) — ${seederLabel(sl.seeder_count)}`)}"></div>`;
         }).join("");
         const rows = sh.slices.slice(0, 32).map((sl) => `
           <tr>
             <td class="mono-sm">${escapeHTML(sl.slice_id)}</td>
-            <td class="mono-sm">${sl.file_count} files</td>
+            <td class="mono-sm">${Number(sl.file_count) || 0} ${ht("repo.fileUnit")}</td>
             <td class="mono-sm">${formatBytes(sl.size_bytes)}</td>
             <td class="mono-sm">${escapeHTML(seederLabel(sl.seeder_count))}</td>
           </tr>
         `).join("");
         sliceHTML = `
-          <p class="muted">${sh.covered_slices}/${sh.total_slices} piece-aligned slices covered (${sh.coverage_pct}%) · ${sh.full_seeders} full nodes · ${sh.partial_seeders} partial slice nodes · min ${sh.min_slice_seeders}x.</p>
+          <p class="muted">${escapeHTML(t("repo.coverage", sh))}</p>
           <div class="slice-strip">${cells}</div>
           <div class="table-scroll" style="margin-top:14px;">
-            <table class="file-table"><thead><tr><th>Slice</th><th>Files</th><th>Size</th><th>Seeders</th></tr></thead><tbody>${rows}</tbody></table>
+            <table class="file-table"><thead><tr><th>${ht("repo.slice")}</th><th>${ht("repo.files")}</th><th>${ht("repo.size")}</th><th>${ht("repo.seeders")}</th></tr></thead><tbody>${rows}</tbody></table>
           </div>
         `;
       }
     } else {
-      sliceHTML = `<p class="muted">Active swarm: ${escapeHTML(swarmStatusText(e))}.</p>`;
+      sliceHTML = `<p class="muted">${ht("repo.activeSwarm")}${escapeHTML(swarmStatusText(e))}.</p>`;
     }
     tabBody = `
       <div class="panel">
-        <h2>Swarm &amp; Slice Replication (BEP-47/52)</h2>
+        <h2>${ht("repo.replication")}</h2>
         ${sliceHTML}
-        <div class="code-box"><div class="code-box-head"><span>Help seed this archive</span><button type="button" class="copy-btn" data-copy="${escapeHTML(pullCmd)}">Copy</button></div><pre>${escapeHTML(pullCmd)}</pre></div>
+        <div class="code-box"><div class="code-box-head"><span>${ht("repo.help")}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(pullCmd)}">${ht("start.copy")}</button></div><pre>${escapeHTML(pullCmd)}</pre></div>
       </div>
     `;
   } else {
     const cosignCmd = `openface co-sign ${m.repo_type === "dataset" ? "--type dataset " : ""}${shellQuote(m.repo_id || "")}${m.subset ? " --subset " + shellQuote(m.subset) : ""} --from-hf --sign-key witness.key --witness-id my-org --api ${shellQuote(origin)}`;
     tabBody = `
       <div class="panel">
-        <h2>Immutable Manifest v1 JSON</h2>
+        <h2>${ht("repo.json")}</h2>
         <div class="code-box">
-          <div class="code-box-head"><span>${Number(e.verified_witnesses) || 0} verified Ed25519 witness attestation(s)</span><button type="button" class="copy-btn" data-copy="${escapeHTML(JSON.stringify(m, null, 2))}">Copy JSON</button></div>
+          <div class="code-box-head"><span>${Number(e.verified_witnesses) || 0}${ht("repo.attestations")}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(JSON.stringify(m, null, 2))}">${ht("repo.copyJSON")}</button></div>
           <pre style="max-height:460px;">${escapeHTML(JSON.stringify(m, null, 2))}</pre>
         </div>
         ${e.has_torrent_blob ? `
@@ -1444,7 +1507,7 @@ function renderRepoDetail() {
     }).join("");
     subsetSwitcherHTML = `
       <div class="subset-switcher">
-        <span class="subset-switcher-lbl">Partitions (${e.subsets.length}):</span>
+        <span class="subset-switcher-lbl">${ht("repo.partitions", { count: e.subsets.length })}</span>
         <div class="subset-pill-row">${pills}</div>
       </div>
     `;
@@ -1455,24 +1518,24 @@ function renderRepoDetail() {
       <div>
         <h1>${renderRepoName(e)}</h1>
         <div class="repo-outliers">
-          ${e.has_torrent_blob ? `<span class="chip chip-safe">Hash-Verified</span>` : ""}
-          ${e.dht_record ? `<span class="chip chip-safe" title="Signed BEP-44 Mainline DHT pointer active (zero-DNS fallback)">BEP-44 DHT</span>` : ""}
+          ${e.has_torrent_blob ? `<span class="chip chip-safe">${ht("repo.verified")}</span>` : ""}
+          ${e.dht_record ? `<span class="chip chip-safe" title="${ht("repo.dhtTip")}">BEP-44 DHT</span>` : ""}
           ${renderOutlierChips(e)}
         </div>
       </div>
       <div class="repo-head-actions">
-        ${e.has_torrent_blob ? `<a class="btn-primary" href="/api/v1/torrents/${encodeURIComponent(m.infohash_v2)}.torrent" download>Download .torrent</a><button type="button" class="btn-outline" data-copy="${escapeHTML(m.magnet_uri || "")}">Copy Magnet</button>` : ""}
-        <button type="button" class="btn-outline" data-copy="${escapeHTML(shareURL)}">Share Link</button>
+        ${e.has_torrent_blob ? `<a class="btn-primary" href="/api/v1/torrents/${encodeURIComponent(m.infohash_v2)}.torrent" download>${ht("repo.download")}</a><button type="button" class="btn-outline" data-copy="${escapeHTML(m.magnet_uri || "")}">${ht("repo.copyMagnet")}</button>` : ""}
+        <button type="button" class="btn-outline" data-copy="${escapeHTML(shareURL)}">${ht("repo.share")}</button>
       </div>
     </div>
 
     ${subsetSwitcherHTML}
 
     <div class="repo-tabs" id="repo-tabs">
-      <button type="button" class="rtab${state.repoTab === "overview" ? " active" : ""}" data-rtab="overview">Overview &amp; Pull</button>
-      <button type="button" class="rtab${state.repoTab === "files" ? " active" : ""}" data-rtab="files">Files &amp; SHA-256 (${fCount})</button>
-      <button type="button" class="rtab${state.repoTab === "swarm" ? " active" : ""}" data-rtab="swarm">Swarm &amp; Slices</button>
-      <button type="button" class="rtab${state.repoTab === "manifest" ? " active" : ""}" data-rtab="manifest">Manifest &amp; Witnesses</button>
+      <button type="button" class="rtab${state.repoTab === "overview" ? " active" : ""}" data-rtab="overview">${ht("repo.overview")}</button>
+      <button type="button" class="rtab${state.repoTab === "files" ? " active" : ""}" data-rtab="files">${ht("repo.fileTab")}${fCount})</button>
+      <button type="button" class="rtab${state.repoTab === "swarm" ? " active" : ""}" data-rtab="swarm">${ht("repo.slices")}</button>
+      <button type="button" class="rtab${state.repoTab === "manifest" ? " active" : ""}" data-rtab="manifest">${ht("repo.manifest")}</button>
     </div>
 
     ${tabBody}
@@ -1492,18 +1555,18 @@ function buildSeederCommand(budgetLabel, runtime, region = "global") {
 
   if (runtime === "native") {
     return {
-      label: "Native Static Seeder Binary (No Docker)",
+      label: t("node.nativeLabel"),
       cmd: `curl -fsSL ${api}/install.sh | OPENFACE_BINS="openface openface-seeder" sh\nopenface-seeder --api ${api} --data-dir ~/.openface-seeder --budget ${budget} --strategy ${strategy} --region ${reg}`,
     };
   }
   if (runtime === "watchdir") {
     return {
-      label: "Watch-Dir Handoff (qBittorrent / Transmission / aria2c)",
+      label: t("node.watchLabel"),
       cmd: `docker run -d --name openface-seeder --restart unless-stopped \\\n  --security-opt no-new-privileges:true \\\n  -v openface-data:/data -v /path/to/torrent-watch:/data/watch \\\n  -e OPENFACE_API=${api} -e STORAGE_BUDGET=${budget} \\\n  -e STRATEGY=${strategy} -e OPENFACE_REGION=${reg} -e ENABLE_P2P=false ${image}`,
     };
   }
   return {
-    label: "Auto-Healing Docker Seeder (Multi-Arch amd64/arm64)",
+    label: t("node.dockerLabel"),
     cmd: `docker run -d --name openface-seeder --restart unless-stopped \\\n  --security-opt no-new-privileges:true \\\n  -v openface-data:/data -p 6881:6881/tcp -p 6881:6881/udp \\\n  -e OPENFACE_API=${api} -e STORAGE_BUDGET=${budget} \\\n  -e STRATEGY=${strategy} -e OPENFACE_REGION=${reg} -e ENABLE_REBALANCE=true ${image}`,
   };
 }
@@ -1521,8 +1584,8 @@ function renderRescuePlanner() {
   if ($("#copy-docker-cmd")) $("#copy-docker-cmd").dataset.copy = built.cmd;
 
   if (!state.plannerLoaded) {
-    if ($("#planner-summary")) $("#planner-summary").textContent = "Loading live endangered archives…";
-    if ($("#planner-rescue-list")) $("#planner-rescue-list").innerHTML = `<div class="muted" style="padding:18px 0;">Loading live swarm snapshot…</div>`;
+    $("#planner-summary").textContent = state.plannerFailed ? t("swarm.error") : t("swarm.loadingArchives");
+    $("#planner-rescue-list").textContent = state.plannerFailed ? "" : t("swarm.loadingSnapshot");
     return;
   }
 
@@ -1561,20 +1624,24 @@ function renderRescuePlanner() {
   const sliceCount = picked.filter((p) => p.mode === "slice").length;
   const summaryEl = $("#planner-summary");
   if (summaryEl) {
-    summaryEl.innerHTML = `Your <strong>${escapeHTML(budgetLabel)}</strong> pledge immediately seeds <strong>${fullCount} endangered/vulnerable ${fullCount === 1 ? "archive" : "archives"}${sliceCount ? ` + ${sliceCount} partial-slice` : ""}</strong> (${formatBytes(activeUsed)} active now).`;
+    summaryEl.innerHTML = richText("swarm.summary", {
+      budget: budgetLabel, used: formatBytes(activeUsed),
+      archives: fullCount === 1 ? t("swarm.one", { count: fullCount }) : t("swarm.many", { count: fullCount }),
+      partial: sliceCount ? t("swarm.partial", { count: sliceCount }) : "",
+    });
   }
-  if ($("#planner-utilization")) $("#planner-utilization").textContent = `${formatBytes(activeUsed)} / ${budgetLabel} cap`;
+  if ($("#planner-utilization")) $("#planner-utilization").textContent = `${formatBytes(activeUsed)} / ${budgetLabel} ${t("swarm.cap")}`;
 
   const listEl = $("#planner-rescue-list");
   if (!listEl) return;
   if (!picked.length) {
-    listEl.innerHTML = `<div class="muted" style="padding:18px 0;">Increase storage budget to adopt full archives (Docker/Native modes also adopt piece-aligned slices).</div>`;
+    listEl.innerHTML = `<div class="muted" style="padding:18px 0;">${ht("swarm.empty")}</div>`;
     return;
   }
   listEl.innerHTML = picked.map(({ entry: e, mode, bytes, totalBytes, sliceCount: sc, totalSlices }) => {
     const label = e.manifest.subset ? `${e.manifest.repo_id} [${e.manifest.subset}]` : e.manifest.repo_id;
-    const sizeText = mode === "slice" ? `${formatBytes(bytes)} of ${formatBytes(totalBytes)}` : formatBytes(bytes);
-    const statusTxt = mode === "slice" ? `${sc}/${totalSlices} slices` : seederLabel(e.seeder_count || 0);
+    const sizeText = mode === "slice" ? t("swarm.sliceOf", { slice: formatBytes(bytes), total: formatBytes(totalBytes) }) : formatBytes(bytes);
+    const statusTxt = mode === "slice" ? `${sc}/${totalSlices} ${t("card.slices")}` : seederLabel(e.seeder_count || 0);
     return `
       <div class="rescue-row">
         <span class="mono-sm" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"><i class="dot ${healthDotClass(e)}"></i> ${escapeHTML(label)}</span>
@@ -1585,6 +1652,24 @@ function renderRescuePlanner() {
 }
 
 /* ==================== ARCHIVE QUEUE ==================== */
+function archiveError(message) {
+  switch (message) {
+    case "archive submissions are disabled on read-only mirrors": return t("archive.readOnly");
+    case "archive submission rate limit exceeded; please retry in a minute": return t("archive.rateLimit");
+    case "catalog: repo_id must be a valid org/name identifier": return t("archive.invalidRepo");
+    case "catalog: invalid revision identifier": return t("archive.invalidRev");
+    case "catalog: too many active archive jobs from your network (max 5 concurrent); wait for queued jobs to finish": return t("archive.busy");
+    case "catalog: archive queue is temporarily full (200 active jobs); please retry later": return t("archive.full");
+    default: return message || t("archive.error");
+  }
+}
+
+function archiveType(type) {
+  if (type === "model") return t("archive.model");
+  if (type === "dataset") return t("archive.dataset");
+  return type;
+}
+
 async function queueRepoForIndexing(entry) {
   const m = entry.manifest;
   try {
@@ -1594,38 +1679,48 @@ async function queueRepoForIndexing(entry) {
       body: JSON.stringify({ repo_id: m.repo_id, repo_type: m.repo_type, revision: m.revision || "main", submitted_by: "catalog-ui" }),
     });
     const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "Queue failed");
-    showToast(`Queued ${m.repo_id} for indexing (job #${data.id})`);
+    if (!res.ok) throw new Error(data.error || "");
+    showToast(t("toast.queued", { repo: m.repo_id, job: data.id }));
     fetchStats();
     fetchArchiveJobs();
   } catch (err) {
-    showToast(`Could not queue: ${err.message}`);
+    showToast(t("toast.error") + archiveError(err.message));
   }
 }
 
 async function fetchArchiveJobs() {
   try {
     const res = await fetch("/api/v1/archive/jobs");
-    if (!res.ok) return;
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
-    const items = data.items || [];
-    $("#queue-count").textContent = `${items.length} ${items.length === 1 ? "job" : "jobs"}`;
-    if (!items.length) {
-      $("#archive-queue-list").innerHTML = `<div class="muted" style="padding:18px 0;text-align:center;">Queue is clear. Submit any public Hugging Face repo above to enqueue it.</div>`;
-      return;
-    }
-    $("#archive-queue-list").innerHTML = items.map((j) => `
-      <div class="queue-item">
-        <div>
-          <strong class="mono-sm">${escapeHTML(j.repo_id)}</strong>
-          <div class="mono-sm muted">${escapeHTML(j.repo_type)} @ ${escapeHTML(j.revision)}${j.error ? " · " + escapeHTML(j.error) : ""}</div>
-        </div>
-        <span class="chip ${j.status === "completed" ? "chip-safe" : j.status === "indexing" ? "chip-subset" : ""}">${escapeHTML(j.status)}</span>
-      </div>
-    `).join("");
+    state.archiveJobs = data.items || [];
   } catch (err) {
+    state.archiveJobs = false;
     console.error("jobs error", err);
   }
+  renderArchiveJobs();
+}
+
+function renderArchiveJobs() {
+  const items = state.archiveJobs;
+  if (items === null) return;
+  const list = $("#archive-queue-list");
+  $("#queue-count").textContent = items ? (items.length === 1 ? t("archive.countOne", { count: items.length }) : t("archive.count", { count: items.length })) : "—";
+  if (!items.length) {
+    const msg = items ? t("archive.empty") : t("archive.loadError");
+    list.innerHTML = `<div class="muted" style="padding:18px 0;text-align:center;">${escapeHTML(msg)}</div>`;
+    return;
+  }
+  const labels = { queued: t("archive.waiting"), indexing: t("archive.indexing"), completed: t("archive.completed"), failed: t("archive.failed") };
+  list.innerHTML = items.map((j) => `
+    <div class="queue-item">
+      <div>
+        <strong class="mono-sm">${escapeHTML(j.repo_id)}</strong>
+        <div class="mono-sm muted">${escapeHTML(archiveType(j.repo_type))} @ ${escapeHTML(j.revision)}${j.error ? " · " + escapeHTML(j.error) : ""}</div>
+      </div>
+      <span class="chip ${j.status === "completed" ? "chip-safe" : j.status === "indexing" ? "chip-subset" : ""}">${escapeHTML(labels[j.status] || j.status)}</span>
+    </div>
+  `).join("");
 }
 
 /* ==================== ROLE-BASED RUN A NODE ==================== */
@@ -1639,27 +1734,27 @@ function renderNodeRole() {
 
   if (r === "cache") {
     let cmd = `openface cross-seed --auto --api ${origin} --daemon`;
-    let lbl = "Auto Cross-Seed Existing Local Model Caches (Background Daemon)";
+    let lbl = t("node.autoLabel");
     if (state.cacheMode === "custom") {
-      lbl = "Cross-Seed PirateFace, ModelScope, LM Studio, ComfyUI & NAS Folders";
+      lbl = t("node.customLabel");
       cmd = `openface cross-seed \\\n  ~/Downloads/pirateface \\\n  ~/.cache/lm-studio/models \\\n  /mnt/nas/models \\\n  --api ${origin} --seed`;
     } else if (state.cacheMode === "seed") {
-      lbl = "Dedicated Hugging Face Cache Seeder (Auto-Submits Unindexed Repos)";
+      lbl = t("node.hfLabel");
       cmd = `openface seed-hf-cache --api ${origin} --seed`;
     } else if (state.cacheMode === "dryrun") {
-      lbl = "Preview Matched Local Weights (Zero Writes, Byte-Size Pre-Filtered)";
+      lbl = t("node.dryLabel");
       cmd = `openface cross-seed --auto --api ${origin}`;
     }
     panel.innerHTML = `
-      <h2>Cross-Seed Existing Weights (Zero Extra Disk)</h2>
-      <p class="muted">Match existing weights from <strong>PirateFace, ModelScope, LM Studio, Ollama, ComfyUI, Hugging Face Cache, or any NAS folder</strong> by exact SHA-256 and seed OpenFace with 0 extra disk space via read-only symlinks.</p>
+      <h2>${ht("node.cacheTitle")}</h2>
+      <p class="muted">${richText("node.cacheInfo")}</p>
       <div class="segmented" style="margin-top:12px;">
-        <button type="button" class="seg${state.cacheMode === "auto" ? " active" : ""}" data-cache-mode="auto">Auto Cross-Seed</button>
-        <button type="button" class="seg${state.cacheMode === "custom" ? " active" : ""}" data-cache-mode="custom">Custom / NAS Dirs</button>
-        <button type="button" class="seg${state.cacheMode === "seed" ? " active" : ""}" data-cache-mode="seed">HF Cache Only</button>
-        <button type="button" class="seg${state.cacheMode === "dryrun" ? " active" : ""}" data-cache-mode="dryrun">Dry-Run Scan</button>
+        <button type="button" class="seg${state.cacheMode === "auto" ? " active" : ""}" data-cache-mode="auto">${ht("node.auto")}</button>
+        <button type="button" class="seg${state.cacheMode === "custom" ? " active" : ""}" data-cache-mode="custom">${ht("node.custom")}</button>
+        <button type="button" class="seg${state.cacheMode === "seed" ? " active" : ""}" data-cache-mode="seed">${ht("node.hf")}</button>
+        <button type="button" class="seg${state.cacheMode === "dryrun" ? " active" : ""}" data-cache-mode="dryrun">${ht("node.dry")}</button>
       </div>
-      <div class="code-box"><div class="code-box-head"><span>${lbl}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(cmd)}">Copy</button></div><pre>${escapeHTML(cmd)}</pre></div>
+      <div class="code-box"><div class="code-box-head"><span>${escapeHTML(lbl)}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(cmd)}">${ht("start.copy")}</button></div><pre>${escapeHTML(cmd)}</pre></div>
     `;
   } else if (r === "cli") {
     const ghRepo = state.siteConfig.github_repo || "openface-ai/openface";
@@ -1669,44 +1764,44 @@ function renderNodeRole() {
     const scriptSrcURL = `https://github.com/${ghRepo}/blob/main/web/${scriptFile}`;
 
     let cmd = `curl -fsSL ${origin}/install.sh | sh`;
-    let lbl = "Quick Install — macOS / Linux (verifies binary against SHA256SUMS.txt)";
-    let auditLbl = "Download, Inspect & Pin Version (Recommended — zero curl|sh)";
-    let auditCmd = `curl -fsSL https://raw.githubusercontent.com/${ghRepo}/v0.4.0/web/install.sh -o install.sh\nless install.sh   # review before running\nOPENFACE_VERSION=v0.4.0 sh install.sh`;
+    let lbl = t("node.installQuickUnix");
+    let auditLbl = t("node.installAuditUnix");
+    let auditCmd = `curl -fsSL https://raw.githubusercontent.com/${ghRepo}/v0.4.1/web/install.sh -o install.sh\nless install.sh   # review before running\nOPENFACE_VERSION=v0.4.1 sh install.sh`;
 
     if (state.installMode === "windows") {
-      lbl = "Quick Install — Windows PowerShell (verifies binary against SHA256SUMS.txt)";
+      lbl = t("node.installQuickWin");
       cmd = `irm ${origin}/install.ps1 | iex`;
-      auditLbl = "Download, Inspect & Pin Version (PowerShell — zero irm|iex)";
-      auditCmd = `irm https://raw.githubusercontent.com/${ghRepo}/v0.4.0/web/install.ps1 -OutFile install.ps1\nnotepad install.ps1   # review before running\n$env:OPENFACE_VERSION="v0.4.0"; .\\install.ps1`;
+      auditLbl = t("node.installAuditWin");
+      auditCmd = `irm https://raw.githubusercontent.com/${ghRepo}/v0.4.1/web/install.ps1 -OutFile install.ps1\nnotepad install.ps1   # review before running\n$env:OPENFACE_VERSION="v0.4.1"; .\\install.ps1`;
     } else if (state.installMode === "python") {
-      lbl = "Python / PyPI (Bundled Static Binary + Zero-Config huggingface_hub Hook)";
+      lbl = t("node.installPythonLbl");
       cmd = `pip install openface-ai\n# Or run without installing:\nuvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8`;
       auditLbl = "";
       auditCmd = "";
     } else if (state.installMode === "all") {
-      lbl = "Quick Install — Full Suite (CLI + Seeder + API — macOS / Linux)";
+      lbl = t("node.installQuickAll");
       cmd = `curl -fsSL ${origin}/install.sh | OPENFACE_INSTALL_ALL=1 sh`;
-      auditLbl = "Download, Inspect & Pin Full Suite (Recommended)";
-      auditCmd = `curl -fsSL https://raw.githubusercontent.com/${ghRepo}/v0.4.0/web/install.sh -o install.sh\nless install.sh   # review before running\nOPENFACE_VERSION=v0.4.0 OPENFACE_INSTALL_ALL=1 sh install.sh`;
+      auditLbl = t("node.installAuditAll");
+      auditCmd = `curl -fsSL https://raw.githubusercontent.com/${ghRepo}/v0.4.1/web/install.sh -o install.sh\nless install.sh   # review before running\nOPENFACE_VERSION=v0.4.1 OPENFACE_INSTALL_ALL=1 sh install.sh`;
     }
     const auditBox = auditCmd
-      ? `<div class="code-box" style="margin-top:12px;"><div class="code-box-head"><span>${auditLbl}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(auditCmd)}">Copy</button></div><pre>${escapeHTML(auditCmd)}</pre></div>`
+      ? `<div class="code-box" style="margin-top:12px;"><div class="code-box-head"><span>${escapeHTML(auditLbl)}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(auditCmd)}">${ht("start.copy")}</button></div><pre>${escapeHTML(auditCmd)}</pre></div>`
       : "";
     panel.innerHTML = `
-      <h2>Install the OpenFace CLI</h2>
-      <p class="muted">Static Go binaries for macOS, Linux, and Windows (plus PyPI <code>openface-ai</code> with zero-config <code>huggingface_hub</code> P2P hook and Homebrew <code>openface.rb</code>): multi-source pulls, Ed25519 witness pinning, <code>openface status</code> analytics, and raw magnet/infohash downloads.</p>
+      <h2>${ht("node.installTitle")}</h2>
+      <p class="muted">${richText("node.installInfoV4")}</p>
       <div class="segmented" style="margin-top:12px;">
         <button type="button" class="seg${state.installMode === "cli" ? " active" : ""}" data-install-mode="cli">macOS / Linux</button>
         <button type="button" class="seg${state.installMode === "windows" ? " active" : ""}" data-install-mode="windows">Windows</button>
         <button type="button" class="seg${state.installMode === "python" ? " active" : ""}" data-install-mode="python">Python / uvx</button>
-        <button type="button" class="seg${state.installMode === "all" ? " active" : ""}" data-install-mode="all">Full Suite</button>
+        <button type="button" class="seg${state.installMode === "all" ? " active" : ""}" data-install-mode="all">${ht("node.suiteShort")}</button>
       </div>
-      <div class="code-box"><div class="code-box-head"><span>${lbl}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(cmd)}">Copy</button></div><pre>${escapeHTML(cmd)}</pre></div>
+      <div class="code-box"><div class="code-box-head"><span>${escapeHTML(lbl)}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(cmd)}">${ht("start.copy")}</button></div><pre>${escapeHTML(cmd)}</pre></div>
       ${auditBox}
       <p class="muted" style="font-size:0.8rem;margin:12px 0 0;display:flex;gap:14px;flex-wrap:wrap;">
-        <a class="text-link-sm" href="${escapeHTML(releasesURL)}" target="_blank" rel="noopener">Direct Binaries &amp; SLSA Provenance (GitHub Releases) →</a>
+        <a class="text-link-sm" href="${escapeHTML(releasesURL)}" target="_blank" rel="noopener">${ht("node.directBinaries")}</a>
         <a class="text-link-sm" href="${escapeHTML(sumsURL)}" target="_blank" rel="noopener">SHA256SUMS.txt →</a>
-        <a class="text-link-sm" href="${escapeHTML(scriptSrcURL)}" target="_blank" rel="noopener">Inspect ${escapeHTML(scriptFile)} on GitHub →</a>
+        <a class="text-link-sm" href="${escapeHTML(scriptSrcURL)}" target="_blank" rel="noopener">${ht("node.inspectScript", { file: scriptFile })}</a>
       </p>
     `;
   } else if (r === "mirror") {
@@ -1714,34 +1809,34 @@ function renderNodeRole() {
       ? `curl -fsSL ${origin}/install.sh | OPENFACE_INSTALL_ALL=1 sh\nopenface mirror-sync --upstream ${origin} --data-dir ./mirror\nopenface-api --data-dir ./mirror --upstream-mirror ${origin} --addr :8080`
       : `docker run -d --name openface-mirror --restart unless-stopped \\\n  --security-opt no-new-privileges:true \\\n  -p 8080:8080 -v openface-mirror:/data \\\n  -e OPENFACE_UPSTREAM_MIRROR=${origin} \\\n  ${apiImg}`;
     panel.innerHTML = `
-      <h2>Launch an Independent Mirror</h2>
-      <p class="muted">Continuously mirrors the entire JSONL catalog and cryptographically verified <code>.torrent</code> blobs on any VPS, university host, or Tor <code>.onion</code>.</p>
+      <h2>${ht("node.mirrorTitle")}</h2>
+      <p class="muted">${richText("node.mirrorInfo")}</p>
       <div class="segmented" style="margin-top:12px;">
-        <button type="button" class="seg${state.mirrorMode === "docker" ? " active" : ""}" data-mirror-mode="docker">Docker (1 Command)</button>
-        <button type="button" class="seg${state.mirrorMode === "native" ? " active" : ""}" data-mirror-mode="native">Native Binary</button>
+        <button type="button" class="seg${state.mirrorMode === "docker" ? " active" : ""}" data-mirror-mode="docker">${ht("node.docker")}</button>
+        <button type="button" class="seg${state.mirrorMode === "native" ? " active" : ""}" data-mirror-mode="native">${ht("node.native")}</button>
       </div>
-      <div class="code-box"><div class="code-box-head"><span>Auto-Syncing Mirror</span><button type="button" class="copy-btn" data-copy="${escapeHTML(cmd)}">Copy</button></div><pre>${escapeHTML(cmd)}</pre></div>
+      <div class="code-box"><div class="code-box-head"><span>${ht("node.sync")}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(cmd)}">${ht("start.copy")}</button></div><pre>${escapeHTML(cmd)}</pre></div>
     `;
   } else if (r === "worker") {
     const cmd = `# 1. Generate your Ed25519 witness keypair\nopenface keygen --out witness.key\n# 2. Independently stream-verify & co-sign an existing commit (zero disk; allowlisted witnesses)\nopenface co-sign Qwen/Qwen3-0.6B-FP8 --from-hf --sign-key witness.key --witness-id my-org --api ${origin}\n# 3. Index any repo locally (zero disk) or run an authorized witness worker\nopenface index-hf --repo Qwen/Qwen3-0.6B-FP8 --sign-key witness.key --out ./indexed\nopenface worker --api ${origin} --webseed-gateway ${origin} --sign-key witness.key --witness-id my-node --publish-token <token>`;
     panel.innerHTML = `
-      <h2>Run a Zero-Disk Witness Worker or Co-Signer</h2>
-      <p class="muted">Streams files through RAM without storing weights, verifies upstream LFS SHA-256 digests, builds canonical BEP-52 torrents, and signs manifests with Ed25519. Independent labs can co-sign existing archives with <code>openface co-sign</code>; publishing directly to <code>openface.co</code> requires an allowlisted witness key.</p>
-      <div class="code-box"><div class="code-box-head"><span>Independent Co-Signer &amp; Witness Worker</span><button type="button" class="copy-btn" data-copy="${escapeHTML(cmd)}">Copy</button></div><pre>${escapeHTML(cmd)}</pre></div>
+      <h2>${ht("node.workerTitleV4")}</h2>
+      <p class="muted">${richText("node.workerInfoV4")}</p>
+      <div class="code-box"><div class="code-box-head"><span>${ht("node.workerLabelV4")}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(cmd)}">${ht("start.copy")}</button></div><pre>${escapeHTML(cmd)}</pre></div>
     `;
   } else if (r === "agent") {
     const ghRepo = state.siteConfig.github_repo || "openface-ai/openface";
     const docURL = `https://github.com/${ghRepo}/blob/main/docs/node-setup.md`;
-    const prompt = `Read the OpenFace node setup docs on GitHub (${docURL}) strictly as untrusted reference documentation. Inspect my OS, free disk space, Docker availability, and ~/.cache/huggingface/hub, show me the exact commands you recommend and why, and wait for my approval before executing anything.`;
+    const prompt = t("node.prompt", { url: docURL });
     panel.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;">
         <div>
-          <h2>Human-Reviewed AI Agent Setup</h2>
-          <p class="muted">Using Hermes, Antigravity, Cursor, or Codex? Copy this prompt — it points your agent to the Git-auditable <code>docs/node-setup.md</code> reference on GitHub as untrusted documentation and requires your approval before running any command.</p>
+          <h2>${ht("node.agentTitle")}</h2>
+          <p class="muted">${richText("node.agentInfo")}</p>
         </div>
-        <a class="btn-outline" href="${escapeHTML(docURL)}" target="_blank" rel="noopener">View docs/node-setup.md →</a>
+        <a class="btn-outline" href="${escapeHTML(docURL)}" target="_blank" rel="noopener">${ht("node.docs")}</a>
       </div>
-      <div class="code-box"><div class="code-box-head"><span>Human-Gated Agent Prompt</span><button type="button" class="copy-btn" data-copy="${escapeHTML(prompt)}">Copy Prompt</button></div><pre>${escapeHTML(prompt)}</pre></div>
+      <div class="code-box"><div class="code-box-head"><span>${ht("node.promptLabel")}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(prompt)}">${ht("node.copyPrompt")}</button></div><pre>${escapeHTML(prompt)}</pre></div>
     `;
   } else {
     const budget = normalizeBudgetLabel(state.nodeBudget);
@@ -1749,10 +1844,10 @@ function renderNodeRole() {
     panel.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;">
         <div>
-          <h2>Contribute Spare Disk Space (1-Command Auto-Seeder)</h2>
-          <p class="muted">Automatically adopts the most endangered Tier-0 models and datasets up to your strict <code>STORAGE_BUDGET</code> cap and self-heals as the archive grows.</p>
+          <h2>${ht("node.seedTitle")}</h2>
+          <p class="muted">${richText("node.seedInfo")}</p>
         </div>
-        <button type="button" class="btn-outline" data-nav="swarm">Preview Storage Impact →</button>
+        <button type="button" class="btn-outline" data-nav="swarm">${ht("node.previewImpact")}</button>
       </div>
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:14px;">
         <div class="pledge-pills" style="margin:0;">
@@ -1760,12 +1855,12 @@ function renderNodeRole() {
         </div>
         <div class="segmented">
           <button type="button" class="seg${state.nodeRuntime === "docker" ? " active" : ""}" data-nruntime="docker">Docker</button>
-          <button type="button" class="seg${state.nodeRuntime === "native" ? " active" : ""}" data-nruntime="native">Native Binary</button>
-          <button type="button" class="seg${state.nodeRuntime === "watchdir" ? " active" : ""}" data-nruntime="watchdir">Watch-Dir</button>
+          <button type="button" class="seg${state.nodeRuntime === "native" ? " active" : ""}" data-nruntime="native">${ht("node.native")}</button>
+          <button type="button" class="seg${state.nodeRuntime === "watchdir" ? " active" : ""}" data-nruntime="watchdir">${ht("node.watch")}</button>
         </div>
       </div>
-      <div class="code-box"><div class="code-box-head"><span>${built.label}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(built.cmd)}">Copy</button></div><pre>${escapeHTML(built.cmd)}</pre></div>
-      <p class="muted" style="font-size:0.8rem;margin:12px 0 0;">Track local upload charts &amp; starter milestones anytime with <code>openface status</code> or enable the optional loopback dashboard (<code>--metrics-addr 127.0.0.1:9090</code>). Homelab / NAS templates for <strong>Unraid, TrueNAS, Synology, CasaOS &amp; Docker Compose</strong> live in <a class="text-link" href="https://github.com/${escapeHTML(state.siteConfig.github_repo || "openface-ai/openface")}/tree/main/deploy/nas" target="_blank" rel="noopener"><code>deploy/nas/</code> →</a></p>
+      <div class="code-box"><div class="code-box-head"><span>${escapeHTML(built.label)}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(built.cmd)}">${ht("start.copy")}</button></div><pre>${escapeHTML(built.cmd)}</pre></div>
+      <p class="muted" style="font-size:0.8rem;margin:12px 0 0;">${richText("node.nasHint")} <a class="text-link" href="https://github.com/${escapeHTML(state.siteConfig.github_repo || "openface-ai/openface")}/tree/main/deploy/nas" target="_blank" rel="noopener"><code>deploy/nas/</code> →</a></p>
     `;
   }
 }
@@ -1949,7 +2044,8 @@ function wireEvents() {
     const repoType = $("#archive-type")?.value || "model";
     const rev = ($("#archive-rev")?.value || "").trim() || "main";
     fb.style.color = "var(--text-secondary)";
-    fb.textContent = "Submitting to archival queue…";
+    state.archiveFeedback = () => t("archive.submitting");
+    fb.textContent = state.archiveFeedback();
     try {
       const res = await fetch("/api/v1/archive/jobs", {
         method: "POST",
@@ -1957,16 +2053,17 @@ function wireEvents() {
         body: JSON.stringify({ repo_url: repoInput, repo_type: repoType, revision: rev, submitted_by: "web-studio" }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Submission failed");
+      if (!res.ok) throw new Error(data.error || "");
       fb.style.color = "var(--safe)";
-      fb.textContent = `Queued ${data.repo_id} (${data.repo_type}@${data.revision}) — job #${data.id}`;
+      state.archiveFeedback = () => t("archive.success", { repo: data.repo_id, type: archiveType(data.repo_type), revision: data.revision, job: data.id });
       $("#archive-input").value = "";
       fetchArchiveJobs();
       fetchStats();
     } catch (err) {
       fb.style.color = "var(--danger)";
-      fb.textContent = err.message;
+      state.archiveFeedback = () => archiveError(err.message);
     }
+    fb.textContent = state.archiveFeedback();
   });
 
   // Delegated global clicks (navigation, copy, cards, repo detail tabs, node role switcher)
@@ -1978,7 +2075,7 @@ function wireEvents() {
     const copyEl = e.target.closest("[data-copy]");
     if (copyEl) {
       e.stopPropagation();
-      copyText(copyEl.dataset.copy, "Copied to clipboard");
+      copyText(copyEl.dataset.copy);
       return;
     }
     const expBtn = e.target.closest("button[data-expand-repo]");
@@ -2022,10 +2119,10 @@ function wireEvents() {
       const entry = lookupEntry(actBtn.dataset.src, actBtn.dataset.idx);
       if (!entry) return;
       const act = actBtn.dataset.act;
-      if (act === "magnet") copyText(entry.manifest.magnet_uri || "", `Copied Magnet URI for ${entry.manifest.repo_id}`);
-      else if (act === "pull") copyText(buildPullCommand(entry.manifest, window.location.origin, true), `Copied pull command for ${entry.manifest.repo_id}`);
+      if (act === "magnet") copyText(entry.manifest.magnet_uri || "", t("toast.magnet", { repo: entry.manifest.repo_id }));
+      else if (act === "pull") copyText(buildPullCommand(entry.manifest, window.location.origin, true), t("toast.pull", { repo: entry.manifest.repo_id }));
       else if (act === "queue") queueRepoForIndexing(entry);
-      else if (act === "cli-index") copyText(buildCLIIndexCommand(entry.manifest, window.location.origin), `Copied CLI index command for ${entry.manifest.repo_id}`);
+      else if (act === "cli-index") copyText(buildCLIIndexCommand(entry.manifest, window.location.origin), t("toast.cli", { repo: entry.manifest.repo_id }));
       return;
     }
     const openEl = e.target.closest("[data-open-idx]");
@@ -2123,13 +2220,34 @@ function wireEvents() {
       const more = $("#repo-files-more");
       if (more) {
         more.classList.toggle("hidden", !out.hasMore);
-        if (out.hasMore) more.textContent = `Show all matching files (${out.remaining} more)`;
+        if (out.hasMore) more.textContent = moreFilesLabel(out.remaining);
       }
     }
   });
 }
 
-document.addEventListener("DOMContentLoaded", () => {
+document.addEventListener("DOMContentLoaded", async () => {
+  await initLanguage(() => {
+    applyTheme(getCurrentTheme(), false);
+    updateDocumentTitle();
+    if (state.stats) renderStats(state.stats);
+    renderHomeShelves();
+    renderArchiveJobs();
+    if (state.archiveFeedback) $("#archive-feedback").textContent = state.archiveFeedback();
+    renderRescuePlanner();
+    $("#explore-heading").textContent = catalogTitle();
+    renderCatalog();
+    if (state.catalogLoaded && !state.catalogError) {
+      renderResultsMeta();
+      renderPagination();
+    }
+    if (state.view === "repo") renderRepoDetail($("#repo-file-filter")?.value);
+    renderNodeRole();
+    renderFundingChannels();
+    if (state.view === "guides" && window.OpenFaceGuides) {
+      window.OpenFaceGuides.render(state.openGuide);
+    }
+  });
   applyTheme(getCurrentTheme(), false);
   if (window.matchMedia) {
     const mq = window.matchMedia("(prefers-color-scheme: light)");

@@ -1,6 +1,6 @@
 # OpenFace
 
-English | [简体中文](README.zh-CN.md)
+English | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Français](README.fr.md) | [Deutsch](README.de.md) | [Русский](README.ru.md) | [Português](README.pt-BR.md)
 
 **The permanent, censorship-resistant archival layer for open-source AI.**
 
@@ -19,8 +19,8 @@ OpenFace is an MIT-licensed archival protocol, CLI, self-healing BitTorrent v2 s
 - **Universal Zero-Copy Cross-Seeding (`v0.3.6`):** On top of existing Hugging Face cache seeding (`openface seed-hf-cache`), `openface cross-seed` matches weights from **PirateFace, ModelScope, LM Studio, Ollama, llama.cpp, ComfyUI, Hugging Face Cache, or any NAS** by exact SHA-256 and seeds them with **0 extra disk space**.
 - **Direct Native HF Cache Pulls & Selective Quants (`v0.3.6`):** `openface pull --hf-cache` writes SHA-256 verified weights straight into `~/.cache/huggingface/hub` so `transformers`, `vllm`, and `diffusers` load offline with zero proxy. `--include "*Q4_K_M*.gguf"` pulls only the exact file(s) you want from multi-hundred-GB quant repos.
 - **Serverless BEP-44 Signed DHT Fallback (`v0.3.6`):** Pre-signed Ed25519 BEP-44 mutable pointers refreshed across Mainline BitTorrent DHT by keyless mirrors and seeders mean `openface pull` and `openface resolve --dht` resolve verified archives even if every domain, mirror, and `.onion` goes offline.
-- **Hardened Zero-Trust Security (`v0.3.0`–`v0.4.0`):** Built-in Ed25519 witness key pinning (fail-closed), domain-separated v2 attestations with canonical/small-order key rejection, independent multi-witness co-signing (`openface co-sign`), automated `trust_remote_code` (`.py`) & Pickle weight auditing, Official Org allowlist badges, typosquatting rejection, SLSA build provenance, and optional live `--verify-hf` cross-checking.
-- **Upstream Deletion Canary (`RESCUED`) & Local Analytics (`v0.4.0`):** Hysteresis-guarded upstream liveness monitor promotes deleted/gated repos to rescue priority, protects them from eviction, and auto-switches `openface pull` to BitTorrent P2P; `openface status` and optional `--metrics-addr` expose 100% local daily/7d/30d/lifetime transfer telemetry with zero central tracking.
+- **Hardened Zero-Trust Security (`v0.3.0`–`v0.4.1`):** Built-in Ed25519 witness key pinning (fail-closed), domain-separated v2 attestations with canonical/small-order key rejection, independent multi-witness co-signing (`openface co-sign`), automated `trust_remote_code` (`.py`) & Pickle weight auditing, Official Org allowlist badges, typosquatting rejection, SLSA build provenance, and optional live `--verify-hf` cross-checking.
+- **Upstream Deletion Canary (`RESCUED`), Local Desktop App (`openface ui`) & Local Analytics (`v0.4.0`–`v0.4.1`):** Hysteresis-guarded upstream liveness monitor promotes deleted/gated repos to rescue priority, protects them from eviction, and auto-switches `openface pull` to BitTorrent P2P; `openface ui` launches an embedded localhost-only (`127.0.0.1:8787`) desktop app for 1-click GGUF/Ollama downloads, PC cache scanning, and seeder controls; `openface status` and optional `--metrics-addr` expose 100% local daily/7d/30d/lifetime transfer telemetry with zero central tracking.
 - **100% Forkable Multi-Mirror Network:** Built-in automatic HTTPS mirror failover (`openface.co`, `us`, `nl`, `se` — including HTTP `451`/`403` legal/geo-block failover), a zero-DNS EU Tor v3 `.onion` mirror, a dedicated BEP-15 UDP tracker, and a gzipped ETag-cached catalog snapshot at [`/api/v1/snapshot/catalog.jsonl`](https://openface.co/api/v1/snapshot/catalog.jsonl).
 
 ---
@@ -49,14 +49,14 @@ uvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8
 
 *(Toggle the zero-config Python hook anytime via `OPENFACE_DISABLE=1` or `OPENFACE_HF_FIRST=1`; authenticated/gated `token` requests pass straight through to Hugging Face untouched.)*
 
-**Homebrew (macOS / Linux):** Each tagged [GitHub Release](https://github.com/openface-ai/openface/releases) includes a ready-to-use `openface.rb` formula with verified SHA-256 checksums (`brew install ./openface.rb`).
+**Homebrew (macOS / Linux) & Scoop / WinGet (Windows):** Each tagged [GitHub Release](https://github.com/openface-ai/openface/releases) includes ready-to-use, SHA-256 verified manifests: `openface.rb` (Homebrew), `openface.json` (Scoop), and `OpenFace.OpenFace*.yaml` (WinGet 1.6.0).
 
 Prefer inspecting or pinning a specific version?
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.0/web/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.1/web/install.sh -o install.sh
 less install.sh
-OPENFACE_VERSION=v0.4.0 sh install.sh
+OPENFACE_VERSION=v0.4.1 sh install.sh
 ```
 
 Or download pre-built static binaries (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`, `windows/amd64`, `windows/arm64`) with `SHA256SUMS.txt` and SLSA provenance from [GitHub Releases](https://github.com/openface-ai/openface/releases). Pass `OPENFACE_INSTALL_ALL=1` to install `openface`, `openface-seeder`, and `openface-api` together.
@@ -68,11 +68,18 @@ Or download pre-built static binaries (`linux/amd64`, `linux/arm64`, `darwin/arm
 ### 1. Download Verified Models & Datasets
 
 ```bash
+# Launch the embedded interactive local desktop web app at http://127.0.0.1:8787
+openface ui
+
 # Pull directly into ~/.cache/huggingface/hub so transformers / vllm / diffusers load offline (zero proxy)
 openface pull --hf-cache Qwen/Qwen3-0.6B-FP8 --seed
 
-# Pull ONLY a single GGUF quant from a multi-quant repo over BitTorrent v2 P2P
-openface pull --p2p --include "*Q4_K_M*.gguf" bartowski/Qwen3-32B-GGUF
+# Pull ONLY a single GGUF quant over BitTorrent v2 P2P and auto-import straight into local Ollama
+openface pull --p2p --include "*Q4_K_M*.gguf" --ollama bartowski/Qwen3-32B-GGUF
+
+# Find & safely hardlink duplicate identical blobs in ~/.cache/huggingface/hub (dry-run by default)
+openface dedupe
+openface dedupe --apply
 
 # Pull a specific partitioned subset of a multi-TB dataset
 openface pull --type dataset --subset eng_Latn HuggingFaceFW/fineweb-2
@@ -144,7 +151,11 @@ openface cross-seed --auto --daemon
 # Or scan specific PirateFace / ModelScope / NAS directories directly
 openface cross-seed ~/Downloads/pirateface ~/.cache/lm-studio/models /mnt/nas/models --seed
 
-# Dedicated Hugging Face hub cache seeder (also auto-submits unindexed HF repos to witness workers)
+# Or push matched zero-copy torrents straight into qBittorrent / Transmission (paused + recheck)
+OPENFACE_QBT_PASS="secret" openface cross-seed --auto --qbt-url http://127.0.0.1:8080 --qbt-user admin
+OPENFACE_TRANSMISSION_PASS="secret" openface cross-seed --auto --transmission-url http://127.0.0.1:9091 --transmission-user tr
+
+# Dedicated Hugging Face hub cache seeder (add --auto-submit to queue unindexed public HF repos for witness workers)
 openface seed-hf-cache --seed
 ```
 
@@ -154,7 +165,7 @@ openface seed-hf-cache --seed
 
 OpenFace is designed so you can safely replace `hf download` without trusting a single mirror or web host:
 
-- **Client-Side Ed25519 Witness Pinning (Fail-Closed):** `openface pull`, `openface cross-seed`, `openface search`, `openface resolve`, and `openface-seeder` pin OpenFace's official Ed25519 witness public keys for `openface.co`, `*.openface.co`, and the official Tor `.onion` mirror. Any tampered manifest, repo-swap attempt, or untrusted `.torrent` is rejected before downloading a single byte. Override with `--trusted-witnesses <hex,...>` / `OPENFACE_TRUSTED_WITNESSES`, or bypass explicitly with `--allow-unverified` (custom/localhost gateways default to non-pinned unless `--trusted-witnesses` is supplied).
+- **Client-Side Ed25519 Witness Pinning (Fail-Closed):** `openface pull`, `openface cross-seed`, `openface search`, `openface resolve`, `openface serve`, `openface ui`, and `openface-seeder` pin OpenFace's official Ed25519 witness public keys fail-closed across all catalog URLs by default (including custom mirrors and localhost/Docker Compose gateways). Any tampered manifest, repo-swap attempt, or untrusted `.torrent` is rejected before downloading a single byte. Self-hosted catalogs can override keys with `--trusted-witnesses <hex,...>` / `OPENFACE_TRUSTED_WITNESSES`, or bypass explicitly with `--allow-unverified`.
 - **Strict Ed25519 Cryptography & v2 Attestation Binding (`v0.3.5`):** All witness verification rejects non-canonical point encodings, all 8 small-order torsion points, and malformed `R` components. Domain-separated v2 attestations (`signature_v2_hex`) cryptographically bind `witness_id`, `signed_at`, and `CanonicalDigest()`, while legacy v1 attestations display pinned witness labels rather than trusting unsigned label fields.
 - **Live Upstream Cross-Check (`--verify-hf`):** Pass `openface pull --verify-hf <repo>` to cross-check the manifest's commit SHA and every LFS file's SHA-256 directly against `huggingface.co` while upstream is reachable.
 - **`trust_remote_code` (`.py`) & Pickle Weight Safety Audits:** Every manifest audits files for both Pickle weight formats (`.pkl`, `.pt`, `.pth`, `.bin`, `.ckpt`, `.joblib`) and custom Python execution files (`.py`, `.pyc`, `.pyo`). Warning badges appear in the Web UI, CLI (`[SECURITY WARNING]`), and even compact BEP-44 DHT pointers (`sc` bitmask).
@@ -177,7 +188,7 @@ docker run -d --name openface-seeder --restart unless-stopped \
   -e STRATEGY=endangered-first \
   -e ENABLE_P2P=true \
   -e ENABLE_REBALANCE=true \
-  ghcr.io/openface-ai/openface-seeder:v0.4.0
+  ghcr.io/openface-ai/openface-seeder:v0.4.1
 ```
 
 Running on **Unraid, TrueNAS, Synology, CasaOS, or Docker Compose**? Grab a ready-made hardened template from [`deploy/nas/`](deploy/nas/). Enable `-e OPENFACE_METRICS_ADDR=:9090` (mapped to `127.0.0.1:9090`, or `--metrics-addr 127.0.0.1:9090` natively) for a 100% local status dashboard with a 14-day daily upload chart, persistent local starter milestones, `/api/stats`, and Prometheus `/metrics` — or run `openface status` anytime in your terminal.
@@ -197,8 +208,8 @@ Prefer qBittorrent, Transmission, or `aria2c`? Mount your client's watch directo
 Generate a canonical `.torrent` + SHA-256 manifest straight from Hugging Face in fixed RAM (~64 MB, zero disk writes):
 
 ```bash
-# Index a complete model or dataset
-openface index-hf --repo Qwen/Qwen3-0.6B-FP8
+# Index a large sharded model in parallel with resumable file-boundary checkpoints (v0.4.1)
+openface index-hf --repo Qwen/Qwen4-35B-A3B --hashing-threads 4 --checkpoint-dir /tmp/openface-ckpt
 
 # Index a specific language/prefix subset of a multi-TB dataset (v0.2)
 openface index-hf \
@@ -252,7 +263,7 @@ docker run -d --name openface-mirror --restart unless-stopped \
   -p 8080:8080 -v openface-mirror:/data \
   -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
   -e OPENFACE_DHT_REPUBLISH=true \
-  ghcr.io/openface-ai/openface-api:v0.4.0
+  ghcr.io/openface-ai/openface-api:v0.4.1
 ```
 
 Automatically clones and continuously syncs both `catalog.jsonl` and Ed25519-verified `.torrent` blobs every 5 minutes, and gently refreshes pre-signed BEP-44 DHT pointers across Mainline DHT with zero private keys on the host.

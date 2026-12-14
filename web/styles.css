@@ -284,6 +284,13 @@ html[data-theme="light"] .icon-btn .icon-moon { display: block; }
   letter-spacing: -0.04em;
   line-height: 1.08;
 }
+.home-hero:is(:lang(zh-CN), :lang(ja), :lang(ko)) h1 {
+  letter-spacing: 0;
+  line-height: 1.25;
+}
+.home-hero:is(:lang(zh-CN), :lang(ja), :lang(ko)) :is(h1, p) {
+  text-wrap: balance;
+}
 .home-lead {
   margin: 0 auto 10px;
   font-size: 1.02rem;
@@ -1036,7 +1043,9 @@ html[data-theme="light"] .icon-btn .icon-moon { display: block; }
   font-size: 0.82rem;
   padding: 8px 10px;
   border-radius: 8px;
-  width: 170px;
+  flex: 1 1 210px;
+  min-width: 170px;
+  max-width: 270px;
 }
 .pledge-preview-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
 .rescue-list { display: flex; flex-direction: column; gap: 8px; max-height: 360px; overflow-y: auto; }
@@ -1089,6 +1098,7 @@ html[data-theme="light"] .icon-btn .icon-moon { display: block; }
   border-radius: 8px;
 }
 
+.role-panel .segmented { flex-wrap: wrap; }
 .role-tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 18px; }
 .role-tab {
   background: var(--bg-elevated);
@@ -1123,7 +1133,8 @@ html[data-theme="light"] .icon-btn .icon-moon { display: block; }
 }
 .footer-inner { display: flex; justify-content: space-between; align-items: center; gap: 14px; flex-wrap: wrap; }
 .footer-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.footer-links { display: flex; gap: 18px; color: var(--text-secondary); flex-wrap: wrap; }
+.footer-links { display: flex; align-items: center; gap: 16px; color: var(--text-secondary); flex-wrap: wrap; }
+.footer-links .select-input { color: inherit; font: inherit; padding: 4px 8px; min-height: 28px; }
 .footer-links a:hover { color: var(--text); }
 
 /* Lightweight Crypto Modal */
@@ -1161,6 +1172,20 @@ html[data-theme="light"] .icon-btn .icon-moon { display: block; }
 @media (max-width: 1080px) {
   .shell { padding: 0 32px; }
   .nav-search-trigger { display: none; }
+  .topbar { height: auto; padding: 10px 0; }
+  .topbar-inner { flex-wrap: wrap; gap: 10px; }
+  .topbar-left { display: contents; }
+  .brand { order: 1; }
+  .topbar-right { order: 2; }
+  .nav {
+    order: 3;
+    width: 100%;
+    border-top: 1px solid var(--border);
+    padding-top: 8px;
+    flex-wrap: wrap;
+    overflow-x: visible;
+    gap: 4px;
+  }
 }
 @media (max-width: 960px) {
   .github-btn { width: 34px; padding: 0; }
