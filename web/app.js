@@ -668,7 +668,7 @@ async function ensurePlannerEntries() {
   state.plannerLoading = true;
   state.plannerFailed = false;
   try {
-    const res = await fetch("/api/v1/swarm/endangered?limit=500&verified=true&slim=1");
+    const res = await fetch("/api/v1/swarm/endangered?limit=500&verified=true&slim=1&include_slices=1");
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     state.allEntries = data.items || [];
@@ -817,7 +817,7 @@ function buildPullCommand(m, origin, seedOrOpts = true, withHFCache = false) {
     ? seedOrOpts
     : { seed: Boolean(seedOrOpts), hfCache: Boolean(withHFCache) };
   const rType = m?.repo_type === "dataset" ? "dataset" : "model";
-  const p2pFlag = opts.p2p ? "--p2p " : "";
+  const p2pFlag = opts.p2p === true ? "--p2p " : (opts.p2p === false ? "--http " : "");
   const hfFlag = opts.hfCache ? "--hf-cache " : "";
   const typeFlag = rType !== "model" ? `--type ${rType} ` : "";
   const subFlag = m?.subset ? ` --subset ${shellQuote(m.subset)}` : "";
@@ -1779,8 +1779,8 @@ function renderRescuePlanner() {
           count++;
         }
       }
-      // Avoid picking tiny leftover metadata dust slices (<10 MB) on multi-GB archives.
-      const isDustSlice = sz >= 1e9 && sliceBytes < 10 * 1024 * 1024;
+      // Avoid picking tiny leftover metadata dust slices (<32 MiB) on multi-GB archives.
+      const isDustSlice = sz >= 1e9 && sliceBytes < 32 * 1024 * 1024;
       if (count > 0 && !isDustSlice) {
         picked.push({ entry, mode: "slice", bytes: sliceBytes, totalBytes: sz, sliceCount: count, totalSlices: entry.slice_health.total_slices });
         activeUsed += sliceBytes;

@@ -31,6 +31,7 @@ Security & compatibility guarantees:
 
 from __future__ import annotations
 
+import codecs
 import functools
 import importlib.abc
 import importlib.machinery
@@ -276,50 +277,56 @@ def _run_with_stall_timeout(
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
+        bufsize=0,
         env=env,
     )
     assert proc.stdout is not None
     pipe = proc.stdout
+    reader: Optional[threading.Thread] = None
 
-    show_progress = (not quiet) and _stderr_is_tty()
-    activity_lock = threading.Lock()
-    last_activity = [time.monotonic()]
-    eof_event = threading.Event()
+    try:
+        show_progress = (not quiet) and _stderr_is_tty()
+        activity_lock = threading.Lock()
+        last_activity = [time.monotonic()]
+        eof_event = threading.Event()
 
-    def _reader() -> None:
-        fd: Optional[int] = None
-        try:
-            fd = pipe.fileno()
-        except Exception:
-            fd = None
-        try:
-            while True:
-                if fd is not None:
-                    chunk = os.read(fd, 4096)
-                else:
-                    chunk = pipe.read(256)
-                if not chunk:
-                    break
-                with activity_lock:
-                    last_activity[0] = time.monotonic()
+        def _reader() -> None:
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            try:
+                while True:
+                    chunk = pipe.read(4096)
+                    if not chunk:
+                        break
+                    with activity_lock:
+                        last_activity[0] = time.monotonic()
+                    if show_progress:
+                        try:
+                            if isinstance(chunk, (bytes, bytearray)):
+                                text = decoder.decode(chunk, final=False)
+                            else:
+                                text = str(chunk)
+                            if text:
+                                sys.stderr.write(text)
+                                sys.stderr.flush()
+                        except OSError:
+                            pass
                 if show_progress:
                     try:
-                        text = chunk.decode("utf-8", errors="replace") if isinstance(chunk, (bytes, bytearray)) else str(chunk)
-                        sys.stderr.write(text)
-                        sys.stderr.flush()
+                        tail = decoder.decode(b"", final=True)
+                        if tail:
+                            sys.stderr.write(tail)
+                            sys.stderr.flush()
                     except OSError:
                         pass
-        except OSError:
-            pass
-        finally:
-            eof_event.set()
+            except (OSError, ValueError):
+                pass
+            finally:
+                eof_event.set()
 
-    reader = threading.Thread(target=_reader, name="openface-pull-reader", daemon=True)
-    reader.start()
+        reader = threading.Thread(target=_reader, name="openface-pull-reader", daemon=True)
+        reader.start()
 
-    start = time.monotonic()
-    timed_out = False
-    try:
+        start = time.monotonic()
         while True:
             rc = proc.poll()
             if rc is not None:
@@ -328,12 +335,10 @@ def _run_with_stall_timeout(
             with activity_lock:
                 idle = now - last_activity[0]
             if stall_timeout > 0 and idle > stall_timeout:
-                timed_out = True
                 _debug_log(f"pull stalled after {idle:.1f}s without progress (limit {stall_timeout:.1f}s)")
                 _terminate_proc(proc)
                 return None
             if hard_timeout > 0 and (now - start) > hard_timeout:
-                timed_out = True
                 _debug_log(f"pull exceeded hard ceiling {hard_timeout:.1f}s")
                 _terminate_proc(proc)
                 return None
@@ -344,19 +349,14 @@ def _run_with_stall_timeout(
                 wait_step = min(wait_step, max(0.01, hard_timeout - (now - start)))
             eof_event.wait(timeout=wait_step)
     finally:
-        if timed_out:
+        if proc.poll() is None:
             _terminate_proc(proc)
-            try:
-                pipe.close()
-            except OSError:
-                pass
+        if reader is not None and reader.is_alive():
             reader.join(timeout=1.0)
-        else:
-            reader.join(timeout=1.0)
-            try:
-                pipe.close()
-            except OSError:
-                pass
+        try:
+            pipe.close()
+        except OSError:
+            pass
 
 
 def _pull_via_openface(

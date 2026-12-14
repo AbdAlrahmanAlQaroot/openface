@@ -178,7 +178,7 @@ Run "openface <command> -h" for detailed flags.
 `)
 }
 
-func resolvePullMode(modeFlag string, p2pFlag, httpFlag, forceDHT, resolvedFromDHT bool, entry *catalog.Entry) (mode string, useP2P bool, autoSwitched bool, err error) {
+func resolvePullMode(modeFlag string, p2pFlag, httpFlag, forceDHT, resolvedFromDHT, hasHFToken bool, entry *catalog.Entry) (mode string, useP2P bool, autoSwitched bool, err error) {
 	m := strings.ToLower(strings.TrimSpace(modeFlag))
 	if m == "" {
 		m = "auto"
@@ -211,13 +211,18 @@ func resolvePullMode(modeFlag string, p2pFlag, httpFlag, forceDHT, resolvedFromD
 		return "p2p", true, false, nil
 	}
 	// Auto mode: use P2P+WebSeed automatically when DHT resolved or when the entry has
-	// a verified torrent AND active seeders or deleted/gated upstream status.
+	// a verified torrent AND active seeders or deleted upstream status (or gated upstream
+	// when the caller does not have an HF_TOKEN to authenticate over HTTP).
 	if resolvedFromDHT {
 		return "auto", true, true, nil
 	}
-	if entry != nil && entry.HasTorrentBlob &&
-		(entry.SeederCount > 0 || entry.UpstreamStatus == catalog.UpstreamDeleted || entry.UpstreamStatus == catalog.UpstreamGated) {
-		return "auto", true, true, nil
+	if entry != nil && entry.HasTorrentBlob {
+		if entry.SeederCount > 0 || entry.UpstreamStatus == catalog.UpstreamDeleted {
+			return "auto", true, true, nil
+		}
+		if entry.UpstreamStatus == catalog.UpstreamGated && !hasHFToken {
+			return "auto", true, true, nil
+		}
 	}
 	return "auto", false, false, nil
 }
@@ -353,7 +358,8 @@ func cmdPull(args []string) error {
 	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
-	if _, _, _, modeErr := resolvePullMode(*modeFlag, *useP2P, forceHTTP, *forceDHT, false, nil); modeErr != nil {
+	hasHFToken := strings.TrimSpace(*token) != ""
+	if _, _, _, modeErr := resolvePullMode(*modeFlag, *useP2P, forceHTTP, *forceDHT, false, hasHFToken, nil); modeErr != nil {
 		return modeErr
 	}
 	var expandedGlobs []string
@@ -570,9 +576,9 @@ func cmdPull(args []string) error {
 		printSecurityWarnings(entry.Manifest.RepoID, manifest.EffectiveSecurity(entry.Manifest), os.Stderr)
 	}
 
-	// Mode resolution: auto (P2P+WebSeed when seeders > 0 or upstream deleted/gated, else 16x HTTP),
-	// explicit p2p (--p2p / --mode p2p), or explicit http (--http / --no-p2p / --mode http).
-	effMode, wantP2P, autoSwitched, modeErr := resolvePullMode(*modeFlag, *useP2P, forceHTTP, *forceDHT, resolvedFromDHT, entry)
+	// Mode resolution: auto (P2P+WebSeed when seeders > 0 or upstream deleted/gated without HF_TOKEN,
+	// else 16x HTTP), explicit p2p (--p2p / --mode p2p), or explicit http (--http / --no-p2p / --mode http).
+	effMode, wantP2P, autoSwitched, modeErr := resolvePullMode(*modeFlag, *useP2P, forceHTTP, *forceDHT, resolvedFromDHT, hasHFToken, entry)
 	if modeErr != nil {
 		return modeErr
 	}

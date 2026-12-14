@@ -242,11 +242,6 @@ verify_ed25519_openssl() {
   printf 'openface-release-sums-v1\n%s\n' "$NORM_TAG" > "${WORKDIR}/sums.msg"
   cat "${WORKDIR}/SHA256SUMS.txt" >> "${WORKDIR}/sums.msg"
 
-  # Extract first 128-hex signature line
-  SIG_HEX="$(awk '!/^[[:space:]]*#/ && NF { s=$0; sub(/^.*:/, "", s); gsub(/[[:space:]]/, "", s); if (length(s) == 128 && s ~ /^[0-9a-fA-F]+$/) { print s; exit } }' "${WORKDIR}/SHA256SUMS.txt.sig")"
-  if [ -z "$SIG_HEX" ]; then
-    return 1
-  fi
   if ! openssl pkeyutl -help 2>&1 | grep -q -- '-rawin'; then
     return 2
   fi
@@ -260,22 +255,53 @@ verify_ed25519_openssl() {
       printf "%c", hi * 16 + lo;
     }
   }' > "${WORKDIR}/pub.der" 2>/dev/null || return 2
-  LC_ALL=C awk -v hex="$SIG_HEX" 'BEGIN {
-    h = tolower(hex); digits = "0123456789abcdef";
-    for (i = 1; i <= length(h); i += 2) {
-      hi = index(digits, substr(h, i, 1)) - 1;
-      lo = index(digits, substr(h, i + 1, 1)) - 1;
-      if (hi < 0 || lo < 0) exit 1;
-      printf "%c", hi * 16 + lo;
-    }
-  }' > "${WORKDIR}/sig.bin" 2>/dev/null || return 2
 
-  if [ "$(wc -c < "${WORKDIR}/pub.der" | tr -d ' ')" != "44" ] || [ "$(wc -c < "${WORKDIR}/sig.bin" | tr -d ' ')" != "64" ]; then
+  if [ "$(wc -c < "${WORKDIR}/pub.der" | tr -d ' ')" != "44" ]; then
     return 2
   fi
-  if openssl pkeyutl -verify -pubin -inkey "${WORKDIR}/pub.der" -keyform DER -rawin -in "${WORKDIR}/sums.msg" -sigfile "${WORKDIR}/sig.bin" >/dev/null 2>&1; then
-    return 0
-  fi
+
+  # Extract all candidate signature lines (supporting multi-key rotation, optional key_id: prefix,
+  # 128-hex, and base64 with or without '=' padding).
+  awk '!/^[[:space:]]*#/ && NF {
+    s = $0;
+    sub(/\r$/, "", s);
+    sub(/^.*:/, "", s);
+    gsub(/[[:space:]]/, "", s);
+    if (length(s) > 0) print s;
+  }' "${WORKDIR}/SHA256SUMS.txt.sig" > "${WORKDIR}/sig.cands"
+
+  while IFS= read -r SIG_CAND || [ -n "$SIG_CAND" ]; do
+    [ -n "$SIG_CAND" ] || continue
+    rm -f "${WORKDIR}/sig.bin"
+    if [ "${#SIG_CAND}" -eq 128 ] && printf '%s\n' "$SIG_CAND" | grep -Eq '^[0-9a-fA-F]{128}$'; then
+      LC_ALL=C awk -v hex="$SIG_CAND" 'BEGIN {
+        h = tolower(hex); digits = "0123456789abcdef";
+        for (i = 1; i <= length(h); i += 2) {
+          hi = index(digits, substr(h, i, 1)) - 1;
+          lo = index(digits, substr(h, i + 1, 1)) - 1;
+          if (hi < 0 || lo < 0) exit 1;
+          printf "%c", hi * 16 + lo;
+        }
+      }' > "${WORKDIR}/sig.bin" 2>/dev/null || continue
+    else
+      B64_PADDED="$SIG_CAND"
+      case $(( ${#B64_PADDED} % 4 )) in
+        0) ;;
+        2) B64_PADDED="${B64_PADDED}==" ;;
+        3) B64_PADDED="${B64_PADDED}=" ;;
+        *) continue ;;
+      esac
+      printf '%s\n' "$B64_PADDED" | grep -Eq '^[A-Za-z0-9+/]+={0,2}$' || continue
+      printf '%s' "$B64_PADDED" | openssl base64 -d -A > "${WORKDIR}/sig.bin" 2>/dev/null || continue
+    fi
+    if [ "$(wc -c < "${WORKDIR}/sig.bin" | tr -d ' ')" != "64" ]; then
+      continue
+    fi
+    if openssl pkeyutl -verify -pubin -inkey "${WORKDIR}/pub.der" -keyform DER -rawin -in "${WORKDIR}/sums.msg" -sigfile "${WORKDIR}/sig.bin" >/dev/null 2>&1; then
+      return 0
+    fi
+  done < "${WORKDIR}/sig.cands"
+
   return 1
 }
 
@@ -334,7 +360,7 @@ for BIN in $BINS; do
   ASSET="${BIN}-${OS}-${ARCH}"
   BIN_URL="${BASE_URL}/${ASSET}"
 
-  EXPECTED_SHA="$(awk -v bin="$ASSET" '$2 == bin || $2 == ("*" bin) { print $1; exit }' "${WORKDIR}/SHA256SUMS.txt")"
+  EXPECTED_SHA="$(awk -v bin="$ASSET" '{ sub(/\r$/, "") } $2 == bin || $2 == ("*" bin) { print $1; exit }' "${WORKDIR}/SHA256SUMS.txt")"
   if [ -z "$EXPECTED_SHA" ]; then
     echo "error: checksum entry for ${ASSET} not found in SHA256SUMS.txt" >&2
     exit 1

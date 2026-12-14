@@ -386,6 +386,22 @@ func TestRelaxedGlobAndOutDirValidation(t *testing.T) {
 	if len(job.Logs) == 0 || !strings.Contains(job.Logs[0], "--include Model (v2) +Q4@1-*.gguf") || !strings.Contains(job.Logs[0], wantOutArg) {
 		t.Fatalf("unexpected pull args: %v", job.Logs)
 	}
+	if !strings.Contains(job.Logs[0], " --http ") || strings.Contains(job.Logs[0], " --p2p") {
+		t.Fatalf("expected unchecked p2p=false to emit --http (not --p2p), got %v", job.Logs)
+	}
+
+	// Explicit p2p=true emits --p2p (not --http)
+	recP2P := postPull(`{"repo_id":"Qwen/Qwen3-GGUF","p2p":true,"hf_cache":true}`)
+	if recP2P.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 for p2p=true pull, got %d (%s)", recP2P.Code, recP2P.Body.String())
+	}
+	var jobP2P Job
+	if err := json.Unmarshal(recP2P.Body.Bytes(), &jobP2P); err != nil {
+		t.Fatalf("unmarshal p2p pull job: %v", err)
+	}
+	if len(jobP2P.Logs) == 0 || !strings.Contains(jobP2P.Logs[0], " --p2p ") || strings.Contains(jobP2P.Logs[0], " --http") {
+		t.Fatalf("expected p2p=true to emit --p2p (not --http), got %v", jobP2P.Logs)
+	}
 
 	// Shell metacharacters in glob or out_dir and traversal in out_dir must still be rejected
 	for _, bad := range []string{

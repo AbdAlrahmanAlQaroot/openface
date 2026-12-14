@@ -291,3 +291,46 @@ func TestSeedExistingLocalReadOnlyDataNeedsNoWrites(t *testing.T) {
 		}
 	}
 }
+
+func TestSeedExistingLocalClearRecordedCompletionWipesStaleBoltDB(t *testing.T) {
+	dataDir := t.TempDir()
+	res, root := stageLocalTorrent(t, dataDir)
+
+	// 1. First run records all pieces complete in BoltDB.
+	if done, total := seedLocal(t, dataDir, res.TorrentBytes, SeedLocalOptions{TrustRecordedCompletion: true}); done != total {
+		t.Fatalf("first run: %d/%d bytes complete", done, total)
+	}
+
+	// 2. Corrupt a.safetensors in place (same byte size).
+	corruptInPlace(t, root, "a.safetensors")
+
+	// 3. ClearRecordedCompletion must wipe stale BoltDB keys, re-hash all pieces, detect
+	//    corruption in a.safetensors, and record ONLY freshly verified pieces.
+	wantAfterCorrupt := int64(len(localTestFiles["b.safetensors"]) + len(localTestFiles["config.json"]))
+	done, total := seedLocal(t, dataDir, res.TorrentBytes, SeedLocalOptions{ClearRecordedCompletion: true})
+	if done != wantAfterCorrupt {
+		t.Fatalf("ClearRecordedCompletion after corruption: got %d/%d complete, want %d", done, total, wantAfterCorrupt)
+	}
+
+	// 4. Subsequent TrustRecordedCompletion restart MUST NOT trust the stale Run 1 BoltDB entries.
+	done2, total2 := seedLocal(t, dataDir, res.TorrentBytes, SeedLocalOptions{TrustRecordedCompletion: true})
+	if done2 != wantAfterCorrupt {
+		t.Fatalf("subsequent TrustRecordedCompletion restart trusted stale BoltDB: got %d/%d complete, want %d", done2, total2, wantAfterCorrupt)
+	}
+
+	// 5. Restore intact file, re-verify via TrustRecordedCompletion -> complete again; then verify
+	//    default SeedLocalOptions{} also clears stale BoltDB when DB already exists.
+	if err := os.WriteFile(filepath.Join(root, "a.safetensors"), localTestFiles["a.safetensors"], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if d, tot := seedLocal(t, dataDir, res.TorrentBytes, SeedLocalOptions{TrustRecordedCompletion: true}); d != tot {
+		t.Fatalf("after restore: %d/%d complete", d, tot)
+	}
+	corruptInPlace(t, root, "a.safetensors")
+	if d, _ := seedLocal(t, dataDir, res.TorrentBytes, SeedLocalOptions{}); d != wantAfterCorrupt {
+		t.Fatalf("default SeedLocalOptions{} after corruption: got %d, want %d", d, wantAfterCorrupt)
+	}
+	if d, _ := seedLocal(t, dataDir, res.TorrentBytes, SeedLocalOptions{TrustRecordedCompletion: true}); d != wantAfterCorrupt {
+		t.Fatalf("TrustRecordedCompletion after default re-verify trusted stale BoltDB: got %d, want %d", d, wantAfterCorrupt)
+	}
+}

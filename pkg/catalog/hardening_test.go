@@ -106,9 +106,9 @@ func TestDustSliceIgnoredInMinSliceSeeders(t *testing.T) {
 	files := []manifest.FileEntry{
 		{Path: "shard-0001.safetensors", SizeBytes: 64 << 30},
 		{Path: "shard-0002.safetensors", SizeBytes: 64 << 30},
-		{Path: "README.md", SizeBytes: 370},
+		{Path: "tokenizer.json", SizeBytes: 20 << 20}, // 20 MiB (< 32 MiB dust threshold)
 	}
-	total := int64(128<<30) + 370
+	total := int64(128<<30) + (20 << 20)
 	m := manifest.Manifest{
 		SchemaVersion:  manifest.SchemaVersion,
 		RepoID:         "org/big-dust",
@@ -128,11 +128,11 @@ func TestDustSliceIgnoredInMinSliceSeeders(t *testing.T) {
 
 	// Verify slice boundaries are completely unchanged (s00, s01, s02).
 	specs, _ := ComputeSlices(files)
-	if len(specs) != 3 || specs[0].SliceID != "s00" || specs[1].SliceID != "s01" || specs[2].SliceID != "s02" || specs[2].SizeBytes != 370 {
+	if len(specs) != 3 || specs[0].SliceID != "s00" || specs[1].SliceID != "s01" || specs[2].SliceID != "s02" || specs[2].SizeBytes != (20<<20) {
 		t.Fatalf("ComputeSlices boundaries changed unexpectedly: %+v", specs)
 	}
 
-	// Two peers seed both real 64 GiB weight slices (s00, s01) while leaving 370 B README slice (s02) at 0.
+	// Two peers seed both real 64 GiB weight slices (s00, s01) while leaving 20 MiB (<32 MiB dust) slice (s02) at 0.
 	store.RecordHeartbeatFromSource("p1", "eu", "198.51.100.1", nil, []SliceReport{{InfoHash: pack.InfoHashV2, SliceIDs: []string{"s00", "s01"}}})
 	store.RecordHeartbeatFromSource("p2", "us", "203.0.113.1", nil, []SliceReport{{InfoHash: pack.InfoHashV2, SliceIDs: []string{"s00", "s01"}}})
 
@@ -141,8 +141,46 @@ func TestDustSliceIgnoredInMinSliceSeeders(t *testing.T) {
 		t.Fatal("entry not found")
 	}
 	if got.SliceHealth.MinSliceSeeders != 2 || got.SeederCount != 2 {
-		t.Fatalf("370 B dust slice must not force MinSliceSeeders/SeederCount to 0: got min=%d seeder=%d",
+		t.Fatalf("20 MiB (<32 MiB) dust slice must not force MinSliceSeeders/SeederCount to 0: got min=%d seeder=%d",
 			got.SliceHealth.MinSliceSeeders, got.SeederCount)
+	}
+
+	// Boundary check: a 32 MiB slice (>= 32 MiB) is NOT dust and MUST count toward MinSliceSeeders.
+	pack2, err := torrentpack.PackStream([]torrentpack.FileSpec{
+		{RelPath: "dummy2", Size: 16, Open: func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(make([]byte, 16))), nil }},
+	}, torrentpack.PackOptions{Name: "org--big-nondust@rev1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	files2 := []manifest.FileEntry{
+		{Path: "shard-0001.safetensors", SizeBytes: 64 << 30},
+		{Path: "shard-0002.safetensors", SizeBytes: 64 << 30},
+		{Path: "adapter.safetensors", SizeBytes: 32 << 20}, // exactly 32 MiB (non-dust)
+	}
+	m2 := manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "org/big-nondust",
+		RepoType:       "model",
+		Revision:       "rev1",
+		Tier:           0,
+		TotalSizeBytes: int64(128<<30) + (32 << 20),
+		PieceLength:    pack2.PieceLength,
+		InfoHashV1:     pack2.InfoHashV1,
+		InfoHashV2:     pack2.InfoHashV2,
+		MagnetURI:      pack2.MagnetURI,
+		Files:          files2,
+	}
+	if _, err := store.UpsertManifest(m2, pack2.TorrentBytes); err != nil {
+		t.Fatal(err)
+	}
+	store.RecordHeartbeatFromSource("p1", "eu", "198.51.100.1", nil, []SliceReport{{InfoHash: pack2.InfoHashV2, SliceIDs: []string{"s00", "s01"}}})
+	got2, ok := store.Get("model", "org/big-nondust")
+	if !ok {
+		t.Fatal("non-dust entry not found")
+	}
+	if got2.SliceHealth.MinSliceSeeders != 0 || got2.SeederCount != 0 {
+		t.Fatalf("32 MiB non-dust slice at 0 seeders must keep MinSliceSeeders/SeederCount at 0: got min=%d seeder=%d",
+			got2.SliceHealth.MinSliceSeeders, got2.SeederCount)
 	}
 }
 

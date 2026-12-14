@@ -76,26 +76,27 @@
     }
     .topbar-inner {
       display: flex; align-items: center; justify-content: space-between;
-      gap: 14px; min-height: 58px; flex-wrap: wrap; padding: 8px 0;
+      gap: 10px 12px; min-height: 58px; flex-wrap: wrap; padding: 8px 0;
     }
-    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: -0.02em; }
-    .brand img { width: 24px; height: 24px; border-radius: 50%; display: block; }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: -0.02em; white-space: nowrap; flex-shrink: 0; }
+    .brand img { width: 24px; height: 24px; border-radius: 50%; display: block; flex-shrink: 0; }
     .live-pill {
       display: inline-flex; align-items: center; gap: 6px;
-      padding: 3px 9px; border-radius: 999px;
+      padding: 3px 9px; border-radius: 999px; white-space: nowrap; flex-shrink: 0;
       font-size: 0.72rem; font-weight: 600; font-family: var(--mono);
       background: var(--safe-bg); color: var(--safe-text);
     }
     .live-pill i { width: 7px; height: 7px; border-radius: 50%; background: var(--safe); display: block; }
-    .tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+    .tabs { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
     .tab-btn {
       background: transparent; color: var(--muted);
-      border: 1px solid transparent; border-radius: 8px;
-      padding: 6px 12px; font-size: 0.86rem; font-weight: 600; cursor: pointer;
+      border: 1px solid transparent; border-radius: 8px; white-space: nowrap;
+      padding: 6px 10px; font-size: 0.84rem; font-weight: 600; cursor: pointer;
     }
     .tab-btn:hover { color: var(--text); background: var(--surface-2); }
     .tab-btn.active { color: var(--text); background: var(--surface); border-color: var(--border-strong); }
-    .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; flex-shrink: 0; }
+    .top-actions .btn { white-space: nowrap; }
     .btn {
       display: inline-flex; align-items: center; justify-content: center; gap: 6px;
       padding: 7px 13px; border-radius: 8px; border: 1px solid var(--border-strong);
@@ -281,6 +282,10 @@
     .toast.show { display: block; }
     .hidden { display: none !important; }
 
+    @media (max-width: 960px) {
+      .topbar-inner { gap: 8px 12px; }
+      .tabs { order: 3; width: 100%; }
+    }
     @media (max-width: 900px) {
       .grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -395,7 +400,7 @@
           </div>
           <div class="top-actions">
             <button type="button" class="btn btn-safe" id="btn-seed-on">Start Seeding</button>
-            <button type="button" class="btn btn-danger" id="btn-seed-off">Pause / Stop</button>
+            <button type="button" class="btn btn-danger" id="btn-seed-off" title="Stops the background seeder and disables login autostart (local model files stay intact)">Pause / Stop</button>
           </div>
         </div>
         <div style="margin-top:14px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">

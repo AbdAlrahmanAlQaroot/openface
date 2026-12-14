@@ -436,6 +436,94 @@ class TestHFHook(unittest.TestCase):
             self.assertIsNone(res_stall)
             self.assertFalse(hf_hook._is_miss_cached("model", "org/hung-model", ""))
 
+    def test_keyboard_interrupt_terminates_child_and_incremental_utf8_decoding(self) -> None:
+        # 1. KeyboardInterrupt while waiting must terminate & reap the child process (no orphan)
+        #    and join the reader thread before closing pipe.
+        spawned: list[hf_hook.subprocess.Popen[bytes]] = []
+        real_popen = hf_hook.subprocess.Popen
+
+        def tracking_popen(cmd, *args, **kwargs):
+            self.assertEqual(kwargs.get("bufsize"), 0)
+            p = real_popen(cmd, *args, **kwargs)
+            spawned.append(p)
+            return p
+
+        # Raise KeyboardInterrupt specifically on eof_event.wait(timeout=...) inside the poll loop,
+        # not on threading.Thread.start()'s internal Event.wait().
+        orig_wait = hf_hook.threading.Event.wait
+
+        def interrupt_on_poll_wait(self_ev, timeout=None):
+            if timeout is not None:
+                raise KeyboardInterrupt
+            return orig_wait(self_ev, timeout=timeout)
+
+        with mock.patch.object(hf_hook.subprocess, "Popen", side_effect=tracking_popen):
+            with mock.patch.object(hf_hook.threading.Event, "wait", new=interrupt_on_poll_wait):
+                with self.assertRaises(KeyboardInterrupt):
+                    hf_hook._run_with_stall_timeout(
+                        [sys.executable, "-c", "import time; time.sleep(30)"],
+                        env=os.environ.copy(),
+                        stall_timeout=10.0,
+                        hard_timeout=0.0,
+                        quiet=True,
+                    )
+        self.assertEqual(len(spawned), 1)
+        self.assertIsNotNone(spawned[0].poll(), "child process was orphaned on KeyboardInterrupt")
+        self.assertTrue(spawned[0].stdout is not None and spawned[0].stdout.closed)
+
+        # 2. Multi-byte UTF-8 progress glyphs (█/░) split across chunk boundaries must decode
+        #    cleanly via codecs.getincrementaldecoder without U+FFFD replacement characters.
+        glyph_bytes = ("[██████████░░░░░░░░░░] 50.0%\n").encode("utf-8")
+        # Split right in the middle of 3-byte UTF-8 glyphs!
+        chunks = [glyph_bytes[i : i + 2] for i in range(0, len(glyph_bytes), 2)]
+
+        class SplitPipe:
+            def __init__(self, parts: list[bytes]) -> None:
+                self._parts = list(parts)
+                self.closed = False
+
+            def read(self, n: int = 4096) -> bytes:
+                if self._parts:
+                    return self._parts.pop(0)
+                return b""
+
+            def close(self) -> None:
+                self.closed = True
+
+        class FakeProc:
+            def __init__(self) -> None:
+                self.stdout = SplitPipe(chunks)
+                self._done = False
+
+            def poll(self) -> int | None:
+                return 0 if not self.stdout._parts else None
+
+            def terminate(self) -> None:
+                self._done = True
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+        class TTYStringIO(io.StringIO):
+            def isatty(self) -> bool:
+                return True
+
+        tty_buf = TTYStringIO()
+        fake_proc = FakeProc()
+        with mock.patch.object(hf_hook.subprocess, "Popen", return_value=fake_proc):
+            with mock.patch.object(sys, "stderr", tty_buf):
+                rc = hf_hook._run_with_stall_timeout(
+                    ["fake-openface"],
+                    env=os.environ.copy(),
+                    stall_timeout=5.0,
+                    hard_timeout=0.0,
+                    quiet=False,
+                )
+        self.assertEqual(rc, 0)
+        self.assertTrue(fake_proc.stdout.closed)
+        self.assertEqual(tty_buf.getvalue(), "[██████████░░░░░░░░░░] 50.0%\n")
+        self.assertNotIn("\ufffd", tty_buf.getvalue())
+
     def test_openface_ai_status_dict(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             fake_bin = pathlib.Path(tmp) / "openface"

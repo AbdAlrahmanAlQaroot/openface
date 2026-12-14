@@ -179,7 +179,7 @@ func renderZshCompletion() string {
 	}
 	b.WriteString("  esac\n")
 	b.WriteString("}\n")
-	b.WriteString("compdef _openface openface\n")
+	b.WriteString("if [ \"$funcstack[1]\" = \"_openface\" ]; then _openface \"$@\"; else compdef _openface openface; fi\n")
 	return b.String()
 }
 

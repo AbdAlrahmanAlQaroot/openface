@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // progressRenderer renders a live TTY-aware transfer bar (visual bar, human bytes,
@@ -32,6 +33,7 @@ type progressRenderer struct {
 	lastDone     int64
 	lastTotal    int64
 	lastMode     string
+	lastLineLen  int
 	nowFn        func() time.Time
 }
 
@@ -105,7 +107,15 @@ func (p *progressRenderer) Update(done, total int64, modeLabel string) {
 		line := p.formatLineLocked(done, total, modeLabel, now)
 		// Carriage return + pad trailing spaces so shrinking lines never leave artifacts
 		// while staying free of ANSI color escapes.
-		fmt.Fprintf(p.out, "\r%s   ", line)
+		lineWidth := utf8.RuneCountInString(line)
+		pad := 3
+		if p.lastLineLen > lineWidth {
+			pad = p.lastLineLen - lineWidth
+		}
+		fmt.Fprintf(p.out, "\r%s%s", line, strings.Repeat(" ", pad))
+		if lineWidth+pad > p.lastLineLen {
+			p.lastLineLen = lineWidth + pad
+		}
 		p.lastRenderAt = now
 		p.hasRendered = true
 		return
@@ -157,7 +167,11 @@ func (p *progressRenderer) Finish(clearOnTTY bool) {
 	}
 	if p.interactive {
 		if clearOnTTY {
-			fmt.Fprintf(p.out, "\r%s\r", strings.Repeat(" ", 110))
+			clearLen := p.lastLineLen
+			if clearLen < 1 {
+				clearLen = 1
+			}
+			fmt.Fprintf(p.out, "\r%s\r", strings.Repeat(" ", clearLen))
 		} else {
 			fmt.Fprintln(p.out)
 		}
@@ -222,7 +236,11 @@ func (p *progressRenderer) formatLineLocked(done, total int64, modeLabel string,
 		etaStr = "0s"
 	} else if total > 0 && speedBPS > 1 {
 		remSec := float64(total-done) / speedBPS
-		etaStr = formatProgressETA(time.Duration(remSec * float64(time.Second)))
+		if math.IsNaN(remSec) || math.IsInf(remSec, 0) || remSec > 99*3600 {
+			etaStr = ">99h"
+		} else {
+			etaStr = formatProgressETA(time.Duration(remSec * float64(time.Second)))
+		}
 	}
 
 	bytesPart := formatSeedBytes(done)

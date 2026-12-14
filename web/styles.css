@@ -1005,7 +1005,7 @@ html[data-theme="light"] .icon-btn .icon-moon { display: block; }
 .repo-pull-flags { display: inline-flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .repo-flag-lbl { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
 .repo-flag-lbl.disabled { opacity: 0.55; cursor: not-allowed; }
-.explore-type-tabs { margin-left: 6px; }
+.explore-type-tabs { margin-inline-start: 6px; }
 
 .table-scroll { width: 100%; max-width: 100%; overflow-x: auto; }
 .file-filter-input { flex: 1 1 220px; min-width: 0; max-width: 100%; }

@@ -847,30 +847,41 @@
           await apiPost("/api/seed/control", { action: "on", autostart: true });
           toast("Enabling login autostart & background seeder…");
           loadJobs();
-          setTimeout(loadLocalStatus, 1500);
+          setTimeout(() => { state.autostartTouched = false; loadLocalStatus(); }, 1500);
+          setTimeout(() => { state.autostartTouched = false; loadLocalStatus(); }, 3000);
         } catch (err) {
+          state.autostartTouched = false;
+          e.target.checked = false;
           toast(err.message);
         }
+      } else {
+        toast("Login autostart unchecked (click Pause / Stop to remove an installed login service).");
       }
     });
 
     $("#btn-seed-on").addEventListener("click", async () => {
       try {
+        const wantAutostart = Boolean($("#seed-autostart")?.checked);
         await apiPost("/api/seed/control", {
           action: "on",
-          autostart: Boolean($("#seed-autostart")?.checked),
+          autostart: wantAutostart,
         });
-        toast("Starting background seeder…");
+        state.autostartTouched = false;
+        toast(wantAutostart ? "Starting background seeder with login autostart…" : "Starting background seeder…");
         loadJobs();
-        setTimeout(loadLocalStatus, 1500);
+        setTimeout(() => { state.autostartTouched = false; loadLocalStatus(); }, 1500);
+        setTimeout(() => { state.autostartTouched = false; loadLocalStatus(); }, 3000);
       } catch (err) { toast(err.message); }
     });
     $("#btn-seed-off").addEventListener("click", async () => {
       try {
         await apiPost("/api/seed/control", { action: "off" });
-        toast("Stopping background seeder…");
+        state.autostartTouched = false;
+        if ($("#seed-autostart")) $("#seed-autostart").checked = false;
+        toast("Stopping background seeder & disabling login autostart…");
         loadJobs();
-        setTimeout(loadLocalStatus, 1200);
+        setTimeout(() => { state.autostartTouched = false; loadLocalStatus(); }, 1200);
+        setTimeout(() => { state.autostartTouched = false; loadLocalStatus(); }, 3000);
       } catch (err) { toast(err.message); }
     });
   }

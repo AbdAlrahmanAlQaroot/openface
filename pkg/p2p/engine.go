@@ -607,6 +607,11 @@ type SeedLocalOptions struct {
 	// (its own pack result has the same infohash), so a verify pass would only repeat those
 	// reads. Implies TrustRecordedCompletion.
 	Prehashed bool
+	// ClearRecordedCompletion deletes any previously recorded piece completion for this
+	// torrent in the local completion database, verifies every piece from disk, and records
+	// ONLY the freshly verified pieces so subsequent unchanged restarts can safely skip
+	// re-hashing. Takes precedence over TrustRecordedCompletion and Prehashed.
+	ClearRecordedCompletion bool
 }
 
 // SeedExistingLocalWith is SeedExistingLocal with control over re-verification (see
@@ -633,7 +638,13 @@ func (e *Engine) SeedExistingLocalWith(torrentBytes []byte, opts SeedLocalOption
 		UsePartFiles:                  g.Some(false),
 	}
 	trusted := false
-	if opts.TrustRecordedCompletion || opts.Prehashed {
+	if opts.ClearRecordedCompletion {
+		if pc, err := e.openLocalCompletion(); err == nil {
+			if clearErr := clearTorrentCompletion(pc, mi, spec); clearErr == nil {
+				fileOpts.PieceCompletion = pc
+			}
+		}
+	} else if opts.TrustRecordedCompletion || opts.Prehashed {
 		// Without the database (another process holds it) this falls back to verifying
 		// everything, the default behaviour.
 		if pc, err := e.openLocalCompletion(); err == nil {
@@ -644,6 +655,15 @@ func (e *Engine) SeedExistingLocalWith(torrentBytes []byte, opts SeedLocalOption
 			}
 			fileOpts.PieceCompletion = pc
 			trusted = true
+		}
+	} else if e.localCompletionExists() {
+		// Untrusted verification while a local completion database already exists: wipe any
+		// stale completion records for this torrent so a later trusted run never trusts stale
+		// pieces, and record only the freshly verified pieces.
+		if pc, err := e.openLocalCompletion(); err == nil {
+			if clearErr := clearTorrentCompletion(pc, mi, spec); clearErr == nil {
+				fileOpts.PieceCompletion = pc
+			}
 		}
 	}
 	localStorage := storage.NewFileOpts(fileOpts)
@@ -681,6 +701,50 @@ func (e *Engine) SeedExistingLocalWith(torrentBytes []byte, opts SeedLocalOption
 		}
 	}
 	return t, nil
+}
+
+// localCompletionExists reports whether this engine has opened or already has a local
+// completion database directory under DataDir.
+func (e *Engine) localCompletionExists() bool {
+	if e == nil {
+		return false
+	}
+	e.localCompletionMu.Lock()
+	opened := e.localCompletion != nil
+	e.localCompletionMu.Unlock()
+	if opened {
+		return true
+	}
+	_, err := os.Stat(filepath.Join(e.dataDir, localCompletionDirName))
+	return err == nil
+}
+
+// ClearLocalCompletion removes any recorded piece completion state for the given torrent
+// infohashes from the engine's local completion database (if present).
+func (e *Engine) ClearLocalCompletion(infoHashV2, infoHashV1 string) {
+	if e == nil || !e.localCompletionExists() {
+		return
+	}
+	pc, err := e.openLocalCompletion()
+	if err != nil {
+		return
+	}
+	clearCompletionByHashes(pc, infoHashV2, infoHashV1)
+}
+
+// ClearLocalCompletionDir removes any recorded piece completion state for the given torrent
+// infohashes from the local completion database under dataDir, if it already exists.
+func ClearLocalCompletionDir(dataDir, infoHashV2, infoHashV1 string) {
+	dir := filepath.Join(dataDir, localCompletionDirName)
+	if _, err := os.Stat(dir); err != nil {
+		return
+	}
+	pc, err := storage.NewBoltPieceCompletion(dir)
+	if err != nil {
+		return
+	}
+	defer pc.Close()
+	clearCompletionByHashes(pc, infoHashV2, infoHashV1)
 }
 
 // openLocalCompletion opens the persistent piece completion database once per Engine.
@@ -726,6 +790,87 @@ func (readOnlyDataCompletion) Persistent() bool { return false }
 
 func (readOnlyDataCompletion) Close() error { return nil }
 
+func (r readOnlyDataCompletion) DeleteTorrent(ih metainfo.Hash) error {
+	if d, ok := r.PieceCompletion.(storage.PieceCompletionTorrentDeleter); ok {
+		return d.DeleteTorrent(ih)
+	}
+	return nil
+}
+
+func torrentStorageInfoHash(spec *torrent.TorrentSpec) (metainfo.Hash, error) {
+	ih := spec.InfoHash
+	if ih.IsZero() {
+		if !spec.InfoHashV2.Ok {
+			return metainfo.Hash{}, fmt.Errorf("p2p: torrent has no infohash")
+		}
+		ih = *spec.InfoHashV2.Value.ToShort()
+	}
+	return ih, nil
+}
+
+func clearTorrentCompletion(pc storage.PieceCompletion, mi *metainfo.MetaInfo, spec *torrent.TorrentSpec) error {
+	ih, err := torrentStorageInfoHash(spec)
+	if err != nil {
+		return err
+	}
+	if d, ok := pc.(storage.PieceCompletionTorrentDeleter); ok {
+		if err := d.DeleteTorrent(ih); err != nil {
+			return fmt.Errorf("p2p: clear local piece completion: %w", err)
+		}
+		if spec.InfoHashV2.Ok {
+			v2Short := *spec.InfoHashV2.Value.ToShort()
+			if v2Short != ih {
+				if err := d.DeleteTorrent(v2Short); err != nil {
+					return fmt.Errorf("p2p: clear local v2 piece completion: %w", err)
+				}
+			}
+		}
+		return nil
+	}
+	info, err := mi.UnmarshalInfo()
+	if err != nil {
+		return fmt.Errorf("p2p: unmarshal info: %w", err)
+	}
+	for i := 0; i < info.NumPieces(); i++ {
+		if err := pc.Set(metainfo.PieceKey{InfoHash: ih, Index: i}, g.None[bool]()); err != nil {
+			return fmt.Errorf("p2p: clear piece %d completion: %w", i, err)
+		}
+	}
+	return nil
+}
+
+func clearCompletionByHashes(pc storage.PieceCompletion, infoHashV2, infoHashV1 string) {
+	deleter, ok := pc.(storage.PieceCompletionTorrentDeleter)
+	if !ok {
+		return
+	}
+	var seen []metainfo.Hash
+	deleteHex := func(raw string) {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		if len(s) == 64 {
+			s = s[:40]
+		}
+		if len(s) != 40 {
+			return
+		}
+		b, err := hex.DecodeString(s)
+		if err != nil || len(b) != 20 {
+			return
+		}
+		var h metainfo.Hash
+		copy(h[:], b)
+		for _, prev := range seen {
+			if prev == h {
+				return
+			}
+		}
+		seen = append(seen, h)
+		_ = deleter.DeleteTorrent(h)
+	}
+	deleteHex(infoHashV1)
+	deleteHex(infoHashV2)
+}
+
 // markAllPiecesComplete records every piece of the torrent as complete in pc, under the
 // infohash anacrolix/torrent keys storage by (the v1 infohash when present).
 func markAllPiecesComplete(pc storage.PieceCompletion, mi *metainfo.MetaInfo, spec *torrent.TorrentSpec) error {
@@ -733,12 +878,9 @@ func markAllPiecesComplete(pc storage.PieceCompletion, mi *metainfo.MetaInfo, sp
 	if err != nil {
 		return fmt.Errorf("p2p: unmarshal info: %w", err)
 	}
-	ih := spec.InfoHash
-	if ih.IsZero() {
-		if !spec.InfoHashV2.Ok {
-			return fmt.Errorf("p2p: torrent has no infohash")
-		}
-		ih = *spec.InfoHashV2.Value.ToShort()
+	ih, err := torrentStorageInfoHash(spec)
+	if err != nil {
+		return err
 	}
 	for i := 0; i < info.NumPieces(); i++ {
 		if err := pc.Set(metainfo.PieceKey{InfoHash: ih, Index: i}, g.Some(true)); err != nil {

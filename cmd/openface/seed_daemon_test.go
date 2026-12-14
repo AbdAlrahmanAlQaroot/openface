@@ -13,6 +13,7 @@ import (
 
 	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/manifest"
+	"github.com/openface-ai/openface/pkg/p2p"
 	"github.com/openface-ai/openface/pkg/torrentpack"
 )
 
@@ -255,5 +256,124 @@ func TestSeedDaemonSliceVerificationReloadComparisonAndRegistryLock(t *testing.T
 	case <-ctx.Done():
 	case <-time.After(2 * time.Second):
 		t.Fatal("expected stop sentinel watcher to cancel context cleanly")
+	}
+}
+
+func TestSeedDaemonModifiedFileNotTrustedAcrossTwoRestarts(t *testing.T) {
+	home := t.TempDir()
+	srcDir := filepath.Join(t.TempDir(), "org--corrupt-check")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dataA := bytes.Repeat([]byte("A"), 3*16*1024+123)
+	dataB := bytes.Repeat([]byte("B"), 2*16*1024)
+	fileA := filepath.Join(srcDir, "a.safetensors")
+	fileB := filepath.Join(srcDir, "b.safetensors")
+	if err := os.WriteFile(fileA, dataA, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fileB, dataB, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	packed, err := torrentpack.PackDirectory(srcDir, torrentpack.PackOptions{
+		Name:        torrentpack.CanonicalSubsetName("org/corrupt-check", "", "deadbeef1234"),
+		PieceLength: 16 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("PackDirectory: %v", err)
+	}
+	tName, err := p2p.TorrentName(packed.TorrentBytes)
+	if err != nil {
+		t.Fatalf("TorrentName: %v", err)
+	}
+	if err := prepareSeedLinkTree(seedDataDir(home), tName, srcDir, []string{"a.safetensors", "b.safetensors"}); err != nil {
+		t.Fatalf("prepareSeedLinkTree: %v", err)
+	}
+	it := seedRegistryEntry{
+		RepoID:      "org/corrupt-check",
+		RepoType:    "model",
+		InfoHashV1:  packed.InfoHashV1,
+		InfoHashV2:  packed.InfoHashV2,
+		TorrentName: tName,
+		SourceDir:   srcDir,
+		SizeBytes:   packed.TotalBytes,
+		Files:       []string{"a.safetensors", "b.safetensors"},
+	}
+
+	runAttach := func() (trusted bool, completed, length int64, complete bool) {
+		t.Helper()
+		eng, err := p2p.NewEngine(p2p.Config{
+			DataDir:         seedDataDir(home),
+			ListenPort:      0,
+			Seed:            true,
+			DisableDHT:      true,
+			DisableWebSeeds: true,
+		})
+		if err != nil {
+			t.Fatalf("NewEngine: %v", err)
+		}
+		defer eng.Close()
+		tor, tr, err := attachStagedSeedEntry(home, eng, packed.InfoHashV2, packed.TorrentBytes, tName, it)
+		if err != nil {
+			t.Fatalf("attachStagedSeedEntry: %v", err)
+		}
+		return tr, tor.BytesCompleted(), tor.Length(), tor.Complete().Bool()
+	}
+
+	// Run 1: prevFP == nil -> MUST NOT trust recorded completion; verifies fresh & saves fingerprint.
+	tr1, done1, tot1, comp1 := runAttach()
+	if tr1 {
+		t.Fatal("Run 1 (prevFP == nil) must NOT trust recorded completion")
+	}
+	if !comp1 || done1 != tot1 {
+		t.Fatalf("Run 1 intact files expected complete: done=%d/%d complete=%v", done1, tot1, comp1)
+	}
+	if loadStageFingerprint(home, packed.InfoHashV2) == nil {
+		t.Fatal("Run 1 expected saved stage fingerprint after clean verification")
+	}
+
+	// Run 2: unchanged files -> trusts recorded completion and stays complete.
+	tr2, done2, tot2, comp2 := runAttach()
+	if !tr2 || !comp2 || done2 != tot2 {
+		t.Fatalf("Run 2 unchanged files expected trusted+complete: trusted=%v done=%d/%d complete=%v", tr2, done2, tot2, comp2)
+	}
+
+	// Modify a.safetensors in place (same byte length, different bytes, bumped mtime).
+	if err := os.WriteFile(fileA, bytes.Repeat([]byte("X"), len(dataA)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(5 * time.Second)
+	if err := os.Chtimes(fileA, future, future); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run 3 (first restart after modification): detects change, clears stale BoltDB, finds corruption,
+	// and invalidates saved fingerprint.
+	tr3, done3, tot3, comp3 := runAttach()
+	if tr3 {
+		t.Fatal("Run 3 after file modification must NOT trust recorded completion")
+	}
+	if comp3 || done3 >= tot3 {
+		t.Fatalf("Run 3 expected corrupted a.safetensors to be incomplete: done=%d/%d complete=%v", done3, tot3, comp3)
+	}
+	if loadStageFingerprint(home, packed.InfoHashV2) != nil {
+		t.Fatal("Run 3 must delete/invalidate stage fingerprint when verification finds corrupted files")
+	}
+
+	// Run 4 (SECOND consecutive restart with same modified file): STILL must NOT trust it!
+	tr4, done4, tot4, comp4 := runAttach()
+	if tr4 {
+		t.Fatal("Run 4 (second consecutive restart with corrupted file) must NOT trust recorded completion")
+	}
+	if comp4 || done4 >= tot4 {
+		t.Fatalf("Run 4 expected corrupted a.safetensors to remain incomplete: done=%d/%d complete=%v", done4, tot4, comp4)
+	}
+
+	// Defense-in-depth check: even if fingerprint matched on disk, BoltDB no longer trusts stale Run 1 completion.
+	saveStageFingerprint(home, packed.InfoHashV2, computeStageFingerprint(seedDataDir(home), tName))
+	_, done5, tot5, comp5 := runAttach()
+	if comp5 || done5 >= tot5 {
+		t.Fatalf("Run 5 stale BoltDB bypass detected: corrupted file reported complete=%v (%d/%d)", comp5, done5, tot5)
 	}
 }

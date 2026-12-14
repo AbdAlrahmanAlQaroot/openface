@@ -544,18 +544,18 @@ func cmdSeedRemove(args []string) error {
 		return fmt.Errorf("usage: openface seed rm <repo_id_or_infohash>")
 	}
 	target := strings.TrimSpace(fs.Arg(0))
-	removed := 0
+	var removedEntries []seedRegistryEntry
 	err := withSeedRegistryLock(*home, func() error {
 		reg := loadSeedRegistry(*home)
 		kept := make([]seedRegistryEntry, 0, len(reg))
 		for _, it := range reg {
 			if strings.EqualFold(it.RepoID, target) || strings.EqualFold(it.InfoHashV2, target) || strings.EqualFold(it.TorrentName, target) {
-				removed++
+				removedEntries = append(removedEntries, it)
 				continue
 			}
 			kept = append(kept, it)
 		}
-		if removed == 0 {
+		if len(removedEntries) == 0 {
 			return fmt.Errorf("no registered seeded repo matched %q", target)
 		}
 		return saveSeedRegistry(*home, kept)
@@ -563,7 +563,14 @@ func cmdSeedRemove(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("[OK] Removed %d repo(s) matching %q from background seeding (local files untouched).\n", removed, target)
+	_, daemonRunning := isSeedDaemonRunning(*home)
+	for _, it := range removedEntries {
+		cleanupStageFingerprint(*home, it.InfoHashV2)
+		if !daemonRunning {
+			p2p.ClearLocalCompletionDir(seedDataDir(*home), it.InfoHashV2, it.InfoHashV1)
+		}
+	}
+	fmt.Printf("[OK] Removed %d repo(s) matching %q from background seeding (local files untouched).\n", len(removedEntries), target)
 	return nil
 }
 
@@ -743,6 +750,56 @@ func cleanupStageFingerprint(home, infoHashV2 string) {
 	if isValidHex64(strings.ToLower(strings.TrimSpace(infoHashV2))) {
 		_ = os.Remove(stageFingerprintPath(home, infoHashV2))
 	}
+}
+
+func stagedTorrentVerified(tor *torrent.Torrent, it seedRegistryEntry, curFP map[string]stageFileFingerprint) bool {
+	if tor == nil || tor.Info() == nil || len(curFP) == 0 {
+		return false
+	}
+	if !it.Partial {
+		return tor.Length() == 0 || (tor.Complete().Bool() && tor.BytesCompleted() >= tor.Length())
+	}
+	rootPrefix := strings.Trim(filepath.ToSlash(tor.Name()), "/")
+	matched := 0
+	for _, f := range tor.Files() {
+		dp := strings.TrimPrefix(filepath.ToSlash(f.DisplayPath()), "/")
+		if rootPrefix != "" && strings.HasPrefix(dp, rootPrefix+"/") {
+			dp = strings.TrimPrefix(dp, rootPrefix+"/")
+		}
+		if _, ok := curFP[dp]; !ok {
+			continue
+		}
+		matched++
+		if !isTorrentFileComplete(tor, f) {
+			return false
+		}
+	}
+	return matched > 0
+}
+
+// attachStagedSeedEntry attaches a staged local torrent to eng, trusting recorded BoltDB
+// piece completion ONLY when a previously saved fingerprint exists and matches the current
+// staged files verbatim. When files changed or no prior fingerprint exists, stale BoltDB
+// completion is cleared before re-verifying; fingerprints are saved strictly after verified
+// attachment and invalidated on failure or detected corruption.
+func attachStagedSeedEntry(home string, eng *p2p.Engine, ih string, tBytes []byte, tName string, it seedRegistryEntry) (*torrent.Torrent, bool, error) {
+	curFP := computeStageFingerprint(seedDataDir(home), tName)
+	prevFP := loadStageFingerprint(home, ih)
+	trustRecorded := prevFP != nil && maps.Equal(prevFP, curFP)
+	tor, err := eng.SeedExistingLocalWith(tBytes, p2p.SeedLocalOptions{
+		TrustRecordedCompletion: trustRecorded,
+		ClearRecordedCompletion: !trustRecorded,
+	})
+	if err != nil {
+		cleanupStageFingerprint(home, ih)
+		return nil, false, err
+	}
+	if stagedTorrentVerified(tor, it, curFP) {
+		saveStageFingerprint(home, ih, curFP)
+	} else {
+		cleanupStageFingerprint(home, ih)
+	}
+	return tor, trustRecorded, nil
 }
 
 func isTorrentFileComplete(tor *torrent.Torrent, f *torrent.File) bool {
@@ -1001,6 +1058,7 @@ func cmdSeedRun(args []string) error {
 		for ih, prev := range active {
 			if _, ok := wanted[ih]; !ok {
 				eng.DropArchive(prev.InfoHashV2, prev.InfoHashV1, prev.TorrentName)
+				eng.ClearLocalCompletion(prev.InfoHashV2, prev.InfoHashV1)
 				cleanupSeedLinkTree(seedDataDir(*home), prev.TorrentName)
 				cleanupStageFingerprint(*home, ih)
 				delete(active, ih)
@@ -1056,19 +1114,14 @@ func cmdSeedRun(args []string) error {
 				continue
 			}
 
-			// Trust recorded piece completion when re-attaching unchanged staged archives so
-			// daemon restarts do not synchronously re-hash hundreds of GB on disk.
-			curFP := computeStageFingerprint(seedDataDir(*home), tName)
-			prevFP := loadStageFingerprint(*home, ih)
-			trustRecorded := prevFP == nil || maps.Equal(prevFP, curFP)
-			tor, err := eng.SeedExistingLocalWith(tBytes, p2p.SeedLocalOptions{
-				TrustRecordedCompletion: trustRecorded,
-			})
+			// Trust recorded piece completion only when a prior verified fingerprint exists
+			// and matches the current staged files; otherwise clear stale BoltDB records,
+			// re-verify from disk, and invalidate the fingerprint if corruption is detected.
+			tor, _, err := attachStagedSeedEntry(*home, eng, ih, tBytes, tName, it)
 			if err != nil {
 				log.Printf("[openface-seed] p2p attach failed for %s: %v", it.RepoID, err)
 				continue
 			}
-			saveStageFingerprint(*home, ih, curFP)
 			it.InfoHashV1 = v1
 			it.TorrentName = tName
 			active[ih] = it

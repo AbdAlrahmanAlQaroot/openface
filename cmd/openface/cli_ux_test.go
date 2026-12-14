@@ -49,35 +49,45 @@ func TestResolvePullModeMatrix(t *testing.T) {
 	noSeeders := &catalog.Entry{HasTorrentBlob: true, SeederCount: 0, UpstreamStatus: catalog.UpstreamAlive}
 	deleted := &catalog.Entry{HasTorrentBlob: true, SeederCount: 0, UpstreamStatus: catalog.UpstreamDeleted}
 	gated := &catalog.Entry{HasTorrentBlob: true, SeederCount: 0, UpstreamStatus: catalog.UpstreamGated}
+	gatedWithSeeders := &catalog.Entry{HasTorrentBlob: true, SeederCount: 2, UpstreamStatus: catalog.UpstreamGated}
 
-	if _, useP2P, autoSw, err := resolvePullMode("auto", false, false, false, false, withSeeders); err != nil || !useP2P || !autoSw {
+	if _, useP2P, autoSw, err := resolvePullMode("auto", false, false, false, false, false, withSeeders); err != nil || !useP2P || !autoSw {
 		t.Fatalf("auto with seeders should choose P2P, got useP2P=%v auto=%v err=%v", useP2P, autoSw, err)
 	}
-	if _, useP2P, _, err := resolvePullMode("auto", false, false, false, false, noSeeders); err != nil || useP2P {
+	if _, useP2P, _, err := resolvePullMode("auto", false, false, false, false, false, noSeeders); err != nil || useP2P {
 		t.Fatalf("auto with 0 seeders alive should choose HTTP, got useP2P=%v err=%v", useP2P, err)
 	}
-	if _, useP2P, _, err := resolvePullMode("auto", false, false, false, false, deleted); err != nil || !useP2P {
+	if _, useP2P, _, err := resolvePullMode("auto", false, false, false, false, false, deleted); err != nil || !useP2P {
 		t.Fatalf("auto with deleted upstream should choose P2P, got useP2P=%v err=%v", useP2P, err)
 	}
-	if _, useP2P, _, err := resolvePullMode("auto", false, false, false, false, gated); err != nil || !useP2P {
-		t.Fatalf("auto with gated upstream should choose P2P, got useP2P=%v err=%v", useP2P, err)
+	if _, useP2P, _, err := resolvePullMode("auto", false, false, false, false, true, deleted); err != nil || !useP2P {
+		t.Fatalf("auto with deleted upstream must still choose P2P even with HF_TOKEN, got useP2P=%v err=%v", useP2P, err)
 	}
-	if _, useP2P, _, err := resolvePullMode("auto", false, true, false, false, withSeeders); err != nil || useP2P {
+	if _, useP2P, _, err := resolvePullMode("auto", false, false, false, false, false, gated); err != nil || !useP2P {
+		t.Fatalf("auto with gated upstream and no HF_TOKEN should choose P2P, got useP2P=%v err=%v", useP2P, err)
+	}
+	if _, useP2P, autoSw, err := resolvePullMode("auto", false, false, false, false, true, gated); err != nil || useP2P || autoSw {
+		t.Fatalf("auto with gated upstream, 0 seeders, and HF_TOKEN must stay on HTTP, got useP2P=%v auto=%v err=%v", useP2P, autoSw, err)
+	}
+	if _, useP2P, autoSw, err := resolvePullMode("auto", false, false, false, false, true, gatedWithSeeders); err != nil || !useP2P || !autoSw {
+		t.Fatalf("auto with gated upstream and active seeders should choose P2P, got useP2P=%v auto=%v err=%v", useP2P, autoSw, err)
+	}
+	if _, useP2P, _, err := resolvePullMode("auto", false, true, false, false, false, withSeeders); err != nil || useP2P {
 		t.Fatalf("--http must force HTTP even when seeders > 0, got useP2P=%v err=%v", useP2P, err)
 	}
-	if _, useP2P, _, err := resolvePullMode("http", false, false, false, false, withSeeders); err != nil || useP2P {
+	if _, useP2P, _, err := resolvePullMode("http", false, false, false, false, false, withSeeders); err != nil || useP2P {
 		t.Fatalf("--mode http must force HTTP, got useP2P=%v err=%v", useP2P, err)
 	}
-	if _, useP2P, _, err := resolvePullMode("p2p", false, false, false, false, noSeeders); err != nil || !useP2P {
+	if _, useP2P, _, err := resolvePullMode("p2p", false, false, false, false, false, noSeeders); err != nil || !useP2P {
 		t.Fatalf("--mode p2p must choose P2P, got useP2P=%v err=%v", useP2P, err)
 	}
-	if _, _, _, err := resolvePullMode("auto", true, true, false, false, withSeeders); err == nil {
+	if _, _, _, err := resolvePullMode("auto", true, true, false, false, false, withSeeders); err == nil {
 		t.Fatal("expected error for --p2p + --http conflict")
 	}
-	if _, _, _, err := resolvePullMode("invalid", false, false, false, false, withSeeders); err == nil {
+	if _, _, _, err := resolvePullMode("invalid", false, false, false, false, false, withSeeders); err == nil {
 		t.Fatal("expected error for invalid --mode")
 	}
-	if _, _, _, err := resolvePullMode("http", false, false, true, false, withSeeders); err == nil {
+	if _, _, _, err := resolvePullMode("http", false, false, true, false, false, withSeeders); err == nil {
 		t.Fatal("expected error for --mode http + --dht conflict")
 	}
 }
@@ -140,6 +150,29 @@ func TestProgressRendererTTYFallbackAndConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 	prRace.Finish(true)
+
+	// 4. Huge ETA caps at >99h without int64 overflow, and Finish(true) clears using tracked lastLineLen.
+	var clearBuf bytes.Buffer
+	now3 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	prCap := newProgressRendererWithMode(&clearBuf, "very-long-model-shard-filename.safetensors", true)
+	prCap.startedAt = now3
+	prCap.lastSampleAt = now3
+	prCap.nowFn = func() time.Time { return now3 }
+	now3 = now3.Add(time.Second)
+	prCap.Update(2, 10_000_000_000_000, "P2P (128 peers) + WebSeed (long mode description to exceed 110 cols)")
+	if !strings.Contains(clearBuf.String(), "ETA >99h") {
+		t.Fatalf("expected ETA >99h cap for extreme remaining duration, got:\n%s", clearBuf.String())
+	}
+	wantClearLen := prCap.lastLineLen
+	if wantClearLen <= 110 {
+		t.Fatalf("expected tracked lastLineLen > 110 for long line, got %d", wantClearLen)
+	}
+	clearBuf.Reset()
+	prCap.Finish(true)
+	wantClear := "\r" + strings.Repeat(" ", wantClearLen) + "\r"
+	if clearBuf.String() != wantClear {
+		t.Fatalf("Finish(true) cleared %d spaces, want %d", len(clearBuf.String())-2, wantClearLen)
+	}
 }
 
 func TestHandleFilteredPullSeedUncoveredPrintsClearNote(t *testing.T) {
@@ -393,6 +426,9 @@ func TestDoctorChecksAndCompletionScripts(t *testing.T) {
 			if !strings.Contains(script, tok) {
 				t.Fatalf("completion(%s) missing token %q", sh, tok)
 			}
+		}
+		if sh == "zsh" && !strings.Contains(script, `if [ "$funcstack[1]" = "_openface" ]; then _openface "$@"; else compdef _openface openface; fi`) {
+			t.Fatalf("zsh completion missing guarded compdef at EOF:\n%s", script)
 		}
 	}
 	if _, err := generateCompletionScript("csh"); err == nil {

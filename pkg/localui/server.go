@@ -170,7 +170,7 @@ func NewServer(cfg Config) (*Server, error) {
 		origHost := parsedAPI.Host
 		origScheme := strings.ToLower(parsedAPI.Scheme)
 		client = &http.Client{
-			Timeout: 25 * time.Second,
+			Timeout: 30 * time.Second,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				if len(via) >= 3 {
 					return errors.New("localui: too many catalog redirects")
@@ -526,6 +526,8 @@ func (s *Server) handlePullJob(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.UseP2P {
 		args = append(args, "--p2p")
+	} else {
+		args = append(args, "--http")
 	}
 	if req.HFCache {
 		args = append(args, "--hf-cache")

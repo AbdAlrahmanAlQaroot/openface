@@ -2235,7 +2235,7 @@ func (s *Store) recomputeEntryHealthLocked(e *Entry, now time.Time) {
 	hasNonDust := false
 	if archiveTotal >= (1 << 30) {
 		for i := range sh.Slices {
-			if sh.Slices[i].SizeBytes >= (10 << 20) {
+			if sh.Slices[i].SizeBytes >= (32 << 20) {
 				hasNonDust = true
 				break
 			}
@@ -2267,9 +2267,9 @@ func (s *Store) recomputeEntryHealthLocked(e *Entry, now time.Time) {
 			sh.CoveredSlices++
 			sh.CoveredBytes += sl.SizeBytes
 		}
-		// Ignore dust/metadata-only slices (<10 MiB on >=1 GiB archives when at least one non-dust
+		// Ignore dust/metadata-only slices (<32 MiB on >=1 GiB archives when at least one non-dust
 		// slice exists) so a 370 B README slice never forces a seeded archive to SeederCount = 0.
-		isDust := hasNonDust && sl.SizeBytes < (10<<20)
+		isDust := hasNonDust && sl.SizeBytes < (32<<20)
 		if !isDust && (minRep < 0 || count < minRep) {
 			minRep = count
 		}
