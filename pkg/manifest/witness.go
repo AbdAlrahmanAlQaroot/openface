@@ -109,8 +109,9 @@ func IsOfficialGatewayURL(apiURL string) bool {
 // Ed25519 witness enforcement should apply for catalogAPI.
 // Precedence:
 //  1. Explicit flagOrEnvCSV (or OPENFACE_TRUSTED_WITNESSES env var) -> enforce with those keys.
-//  2. Official openface.co / *.openface.co gateway -> enforce with DefaultTrustedWitnessKeys.
-//  3. Custom/localhost private gateway with no explicit keys -> no forced pin (preserves self-hosted compatibility).
+//  2. All other URLs (official gateways, mirrors, proxies, Docker Compose internal URLs) ->
+//     enforce with DefaultTrustedWitnessKeys by default (fail closed). Self-hosted unsigned
+//     catalogs must explicitly pass --allow-unverified or configure --trusted-witnesses.
 func ResolveTrustedWitnessKeys(catalogAPI, flagOrEnvCSV string) (map[string]bool, bool) {
 	raw := strings.TrimSpace(flagOrEnvCSV)
 	if raw == "" {
@@ -120,10 +121,7 @@ func ResolveTrustedWitnessKeys(catalogAPI, flagOrEnvCSV string) (map[string]bool
 		keys := ParseTrustedWitnessKeys(raw)
 		return keys, true
 	}
-	if IsOfficialGatewayURL(catalogAPI) {
-		return DefaultTrustedWitnessSet(), true
-	}
-	return nil, false
+	return DefaultTrustedWitnessSet(), true
 }
 
 // VerifyTrustedWitness checks that at least one canonical, non-small-order Ed25519 attestation
@@ -153,13 +151,13 @@ func (m *Manifest) VerifyTrustedWitness(trusted map[string]bool) (witnessID stri
 	if limit > MaxAttestations {
 		limit = MaxAttestations
 	}
-	seen := make(map[[32]byte]bool, limit)
+	// Check every trusted attestation (bounded by MaxAttestations). Skipping a key after one
+	// failed attempt would let a bogus earlier attestation shadow a later valid signature.
 	for _, att := range m.Attestations[:limit] {
 		pk, valid := ParseCanonicalEd25519PublicKey(att.PublicKeyHex)
-		if !valid || !trustedBytes[pk] || seen[pk] {
+		if !valid || !trustedBytes[pk] {
 			continue
 		}
-		seen[pk] = true
 		if VerifyAttestationWithDigest(att, digest) {
 			return DisplayWitnessLabel(att), true
 		}

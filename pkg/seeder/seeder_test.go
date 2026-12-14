@@ -133,8 +133,9 @@ func TestSeederSkipsUnindexedAndAdoptsVerifiedWithinBudget(t *testing.T) {
 		CatalogAPI:    "https://openface.local",
 		DataDir:       dataDir,
 		WatchDir:      watchDir,
-		StorageBudget: 20_000_000_000, // 20GB: fits Qwen3-0.6B-FP8 (~1.08GB), skips 50GB Qwen4 and all unindexed placeholders!
-		Strategy:      "endangered-first",
+		StorageBudget:   20_000_000_000, // 20GB: fits Qwen3-0.6B-FP8 (~1.08GB), skips 50GB Qwen4 and all unindexed placeholders!
+		Strategy:        "endangered-first",
+		AllowUnverified: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -239,8 +240,9 @@ func TestSeederPartialSliceAdoptionAndEndangeredSelection(t *testing.T) {
 		CatalogAPI:    "https://openface.local",
 		DataDir:       dataDir,
 		WatchDir:      watchDir,
-		StorageBudget: 14_000_000_000, // 14 GB budget (< 24 GB whole archive, fits exactly 2 x 6 GB slices!)
-		Strategy:      "endangered-first",
+		StorageBudget:   14_000_000_000, // 14 GB budget (< 24 GB whole archive, fits exactly 2 x 6 GB slices!)
+		Strategy:        "endangered-first",
+		AllowUnverified: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -390,6 +392,7 @@ func TestSeederSelfHealingRebalanceAndNoRemoteWipe(t *testing.T) {
 		OverReplicatedThreshold: 25,
 		EndangeredThreshold:     3,
 		MinHoldDuration:         -1, // Instant eligibility for unit test
+		AllowUnverified:         true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -653,6 +656,60 @@ func TestSprint1RebalanceVerifiesTargetBeforeEvictionAndWatchDirNoGhostSlices(t 
 	}
 	if watchOnly.tryAdoptEntry(context.Background(), largeEntry) {
 		t.Fatal("external watch-dir-only mode must not adopt partial slices without embedded P2P")
+	}
+}
+
+func TestIsDustSliceSkipsTrailingMetadataOnMultiGBArchives(t *testing.T) {
+	// 370-byte README slice on a 40 GB archive MUST be skipped as dust.
+	if !isDustSlice(40<<30, 370) {
+		t.Fatal("expected 370-byte slice on 40 GiB archive to be classified as dust")
+	}
+	// Real 64 GB weight slice on a 195 GB archive MUST NOT be skipped.
+	if isDustSlice(195<<30, 64<<30) {
+		t.Fatal("expected 64 GiB slice on 195 GiB archive not to be dust")
+	}
+	// Small slice on a small (<1 GiB) test archive MUST NOT be skipped.
+	if isDustSlice(500<<20, 4096) {
+		t.Fatal("expected small slice on <1 GiB archive not to be dust")
+	}
+
+	// Verify endangeredRescueBytesNeeded skips a 0-seeder 370-byte dust slice and selects the real weight slice.
+	d, err := NewDaemon(Config{
+		PeerID:        "dust-test",
+		DataDir:       t.TempDir(),
+		StorageBudget: 100 << 30,
+		DryRun:        true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := catalog.Entry{
+		HasTorrentBlob: true,
+		Manifest: manifest.Manifest{
+			RepoID:         "org/big-model",
+			RepoType:       "model",
+			Revision:       "rev1",
+			TotalSizeBytes: 192<<30 + 370,
+			InfoHashV2:     strings.Repeat("d", 64),
+			Files: []manifest.FileEntry{
+				{Path: "shard-0001.safetensors", SizeBytes: 64 << 30},
+				{Path: "shard-0002.safetensors", SizeBytes: 64 << 30},
+				{Path: "shard-0003.safetensors", SizeBytes: 64 << 30},
+				{Path: "README.md", SizeBytes: 370},
+			},
+		},
+		SliceHealth: &catalog.SliceHealth{
+			Slices: []catalog.SliceSpec{
+				{SliceID: "s00", SeederCount: 5},
+				{SliceID: "s01", SeederCount: 1},
+				{SliceID: "s02", SeederCount: 5},
+				{SliceID: "s03", SeederCount: 0}, // 370B trailing dust slice
+			},
+		},
+	}
+	need := d.endangeredRescueBytesNeeded(entry, 3)
+	if need != 64<<30 {
+		t.Fatalf("expected rescue bytes to skip 370B dust slice and pick 64 GiB slice, got %d", need)
 	}
 }
 

@@ -48,13 +48,64 @@ class TestHFHook(unittest.TestCase):
             "HF_TOKEN",
             "HUGGING_FACE_HUB_TOKEN",
             "HF_ENDPOINT",
+            "HF_HOME",
         ):
             os.environ.pop(k, None)
+        # Isolate from any real `hf auth login` token file on the host machine.
+        self._token_dir = tempfile.TemporaryDirectory()
+        os.environ["HF_TOKEN_PATH"] = os.path.join(self._token_dir.name, "token")
 
     def tearDown(self) -> None:
+        self._token_dir.cleanup()
         os.environ.clear()
         os.environ.update(self._saved_env)
         hf_hook.clear_miss_cache()
+
+    def test_stored_login_token_counts_as_auth(self) -> None:
+        # M-7: `hf auth login` writes a token file; private repo IDs must not reach openface.co.
+        self.assertFalse(hf_hook._has_env_auth())
+        pathlib.Path(os.environ["HF_TOKEN_PATH"]).write_text("   \n", encoding="utf-8")
+        self.assertFalse(hf_hook._has_env_auth())
+        pathlib.Path(os.environ["HF_TOKEN_PATH"]).write_text("hf_stored_secret\n", encoding="utf-8")
+        self.assertTrue(hf_hook._has_env_auth())
+        # Env var expansion inside HF_HOME / HF_TOKEN_PATH (matching huggingface_hub/constants.py).
+        os.environ["MY_CUSTOM_HF_DIR"] = self._token_dir.name
+        os.environ.pop("HF_TOKEN_PATH", None)
+        os.environ["HF_HOME"] = "$MY_CUSTOM_HF_DIR"
+        self.assertTrue(hf_hook._has_env_auth())
+        os.environ["OPENFACE_HOOK_ALLOW_ENV_TOKEN"] = "1"
+        self.assertFalse(hf_hook._has_env_auth())
+
+    def test_cli_which_ignores_cwd_and_relative_path(self) -> None:
+        # L-2: Never execute an untrusted openface binary planted in the working directory,
+        # drive-relative Windows paths, UNC shares, or our own Python console wrapper.
+        from openface_ai import _cli
+
+        self.assertFalse(_cli._is_windows_safe_abs_dir("\\Windows\\System32"))
+        self.assertFalse(_cli._is_windows_safe_abs_dir("/foo"))
+        self.assertFalse(_cli._is_windows_safe_abs_dir("\\\\evil-server\\share\\bin"))
+        self.assertFalse(_cli._is_windows_safe_abs_dir("."))
+        self.assertTrue(_cli._is_windows_safe_abs_dir("C:\\Program Files\\OpenFace"))
+
+        with tempfile.TemporaryDirectory() as cwd_dir, tempfile.TemporaryDirectory() as bin_dir:
+            bin_name = "openface.exe" if os.name == "nt" else "openface"
+            planted = pathlib.Path(cwd_dir) / bin_name
+            planted.write_text("#!/bin/sh\necho evil\n", encoding="utf-8")
+            planted.chmod(0o755)
+
+            real_bin = pathlib.Path(bin_dir) / bin_name
+            real_bin.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            real_bin.chmod(0o755)
+
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(cwd_dir)
+                os.environ["PATH"] = "." + os.pathsep + ""
+                self.assertIsNone(_cli._which_from_path_no_cwd("openface"))
+                os.environ["PATH"] = "." + os.pathsep + f'"{bin_dir}"'
+                self.assertEqual(_cli._which_from_path_no_cwd("openface"), str(real_bin))
+            finally:
+                os.chdir(old_cwd)
 
     def test_default_mode_uses_catalog_only_exact_file_and_no_clobber_ref(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

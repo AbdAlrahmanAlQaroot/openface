@@ -13,6 +13,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -29,6 +30,7 @@ import (
 
 	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/dhtkeep"
+	"github.com/openface-ai/openface/pkg/fastfetch"
 	"github.com/openface-ai/openface/pkg/torrentpack"
 )
 
@@ -125,16 +127,12 @@ func NewEngine(cfg Config) (*Engine, error) {
 	tc.ListenPort = cfg.ListenPort
 	tc.HTTPUserAgent = "openface-p2p/1.0 (+https://openface.co)"
 
-	// Tune BEP-19 WebSeed HTTP transport for high-throughput parallel range downloads:
-	// Use dedicated parallel HTTP/1.1 TCP streams (empty TLSNextProto avoids HTTP/2
-	// single-connection window throttling on high-RTT links), large per-host pools,
-	// and DisableCompression so binary weight shards stream directly without gzip overhead.
-	tc.WebTransport = &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   15 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
+	// Tune BEP-19 WebSeed HTTP transport for high-throughput parallel range downloads while
+	// enforcing post-DNS private/loopback/metadata IP blocking and HTTPS-only public targets
+	// on every request and redirect hop (defeating WebSeed DNS-rebinding & 302 SSRF).
+	baseWebTransport := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           fastfetch.SafeDialContext(false),
 		ForceAttemptHTTP2:     false,
 		TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
 		MaxIdleConns:          128,
@@ -148,6 +146,7 @@ func NewEngine(cfg Config) (*Engine, error) {
 		WriteBufferSize:       64 * 1024,
 		DisableCompression:    true,
 	}
+	tc.WebTransport = safeWebSeedRoundTripper{inner: baseWebTransport}
 
 	hashers := runtime.NumCPU()
 	if hashers < 4 {
@@ -310,13 +309,166 @@ func defaultTrackerTiers() [][]string {
 	return tiers
 }
 
-// AddTorrentBytes loads a canonical .torrent blob immediately (zero magnet metadata delay)
-// and injects OpenFace's default tracker roster at runtime (preserving infohash identity).
+// sanitizeMetaInfo strips untrusted root announce/announce-list trackers (which lie outside
+// the infohash-verified info dict) and filters url-list WebSeeds to public HTTPS URLs only,
+// preventing a hostile catalog or mirror from injecting SSRF targets or rogue tracker IP leaks.
+func sanitizeMetaInfo(mi *metainfo.MetaInfo) {
+	if mi == nil {
+		return
+	}
+	mi.Announce = ""
+	mi.AnnounceList = nil
+	if len(mi.UrlList) > 0 {
+		safe := make(metainfo.UrlList, 0, len(mi.UrlList))
+		for _, raw := range mi.UrlList {
+			if isSafePublicWebSeed(raw) {
+				safe = append(safe, raw)
+			}
+		}
+		mi.UrlList = safe
+	}
+}
+
+type safeWebSeedRoundTripper struct {
+	inner http.RoundTripper
+}
+
+func (rt safeWebSeedRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil || !isSafePublicWebSeed(req.URL.String()) {
+		return nil, fmt.Errorf("p2p: blocked unsafe WebSeed URL %q", func() string {
+			if req != nil && req.URL != nil {
+				return req.URL.String()
+			}
+			return ""
+		}())
+	}
+	return rt.inner.RoundTrip(req)
+}
+
+func isSafePublicWebSeed(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.User != nil {
+		return false
+	}
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+			ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafePublicTracker(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" || u.User != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "udp" && scheme != "https" {
+		return false
+	}
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+			ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+			return false
+		}
+	}
+	return true
+}
+
+// SanitizeTorrentBytes strips untrusted root trackers and unsafe WebSeeds from a raw .torrent
+// blob while preserving InfoBytes (and infohash_v1/infohash_v2) bit-for-bit, attaching
+// OpenFace's default tracker roster for external BitTorrent clients and watch directories.
+func SanitizeTorrentBytes(raw []byte) ([]byte, error) {
+	mi, err := metainfo.Load(bytes.NewReader(raw))
+	if err != nil {
+		return nil, fmt.Errorf("p2p: load metainfo: %w", err)
+	}
+	sanitizeMetaInfo(mi)
+	tiers := defaultTrackerTiers()
+	if len(tiers) > 0 {
+		mi.Announce = tiers[0][0]
+		mi.AnnounceList = tiers
+	}
+	var buf bytes.Buffer
+	if err := mi.Write(&buf); err != nil {
+		return nil, fmt.Errorf("p2p: encode sanitized metainfo: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
+// sanitizeMagnetURI removes unsafe ws=/as= WebSeed parameters and non-public tr= trackers
+// from a magnet URI before handing it to the embedded BitTorrent client.
+func sanitizeMagnetURI(magnetURI string) string {
+	trimmed := strings.TrimSpace(magnetURI)
+	if !strings.HasPrefix(strings.ToLower(trimmed), "magnet:?") {
+		return trimmed
+	}
+	q, err := url.ParseQuery(trimmed[len("magnet:?"):])
+	if err != nil {
+		return trimmed
+	}
+	if ws := q["ws"]; len(ws) > 0 {
+		var safe []string
+		for _, v := range ws {
+			if isSafePublicWebSeed(v) {
+				safe = append(safe, v)
+			}
+		}
+		if len(safe) > 0 {
+			q["ws"] = safe
+		} else {
+			delete(q, "ws")
+		}
+	}
+	if as := q["as"]; len(as) > 0 {
+		var safe []string
+		for _, v := range as {
+			if isSafePublicWebSeed(v) {
+				safe = append(safe, v)
+			}
+		}
+		if len(safe) > 0 {
+			q["as"] = safe
+		} else {
+			delete(q, "as")
+		}
+	}
+	if tr := q["tr"]; len(tr) > 0 {
+		var safe []string
+		for _, v := range tr {
+			if isSafePublicTracker(v) {
+				safe = append(safe, v)
+			}
+		}
+		if len(safe) > 0 {
+			q["tr"] = safe
+		} else {
+			delete(q, "tr")
+		}
+	}
+	return "magnet:?" + q.Encode()
+}
+
+// AddTorrentBytes loads a canonical .torrent blob immediately (zero magnet metadata delay),
+// strips untrusted root trackers / unsafe WebSeeds, and injects OpenFace's default tracker roster.
 func (e *Engine) AddTorrentBytes(raw []byte) (*torrent.Torrent, error) {
 	mi, err := metainfo.Load(bytes.NewReader(raw))
 	if err != nil {
 		return nil, fmt.Errorf("p2p: load metainfo: %w", err)
 	}
+	sanitizeMetaInfo(mi)
 	t, err := e.client.AddTorrent(mi)
 	if err != nil {
 		return nil, err
@@ -325,10 +477,10 @@ func (e *Engine) AddTorrentBytes(raw []byte) (*torrent.Torrent, error) {
 	return t, nil
 }
 
-// AddMagnet joins a swarm by hybrid Magnet URI (with embedded trackers and BEP-19 WebSeeds)
+// AddMagnet joins a swarm by hybrid Magnet URI (stripping unsafe ws=/as=/tr= params)
 // and merges OpenFace's default tracker roster at runtime.
 func (e *Engine) AddMagnet(magnetURI string) (*torrent.Torrent, error) {
-	t, err := e.client.AddMagnet(magnetURI)
+	t, err := e.client.AddMagnet(sanitizeMagnetURI(magnetURI))
 	if err != nil {
 		return nil, err
 	}
@@ -411,6 +563,7 @@ func (e *Engine) SeedExistingLocalWith(torrentBytes []byte, opts SeedLocalOption
 	if err != nil {
 		return nil, fmt.Errorf("p2p: load metainfo: %w", err)
 	}
+	sanitizeMetaInfo(mi)
 	spec, err := torrent.TorrentSpecFromMetaInfoErr(mi)
 	if err != nil {
 		return nil, fmt.Errorf("p2p: build torrent spec: %w", err)

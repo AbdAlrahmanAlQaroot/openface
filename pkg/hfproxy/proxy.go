@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -75,13 +76,21 @@ func NewServer(catalogAPI, cacheDir string, store *catalog.Store) (*Server, erro
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
 		return nil, fmt.Errorf("hfproxy: cache directory %q is not a real directory", cleanCache)
 	}
+	var allowedLocalHosts []string
+	if parsedCat, err := url.Parse(strings.TrimSpace(catalogAPI)); err == nil && parsedCat.Hostname() != "" {
+		allowedLocalHosts = append(allowedLocalHosts, parsedCat.Hostname())
+	}
 	return &Server{
 		CatalogAPI:  strings.TrimRight(catalogAPI, "/"),
 		CacheDir:    cleanCache,
 		UpstreamHF:  "https://huggingface.co",
 		Concurrency: fastfetch.DefaultConcurrency,
-		HTTPClient:  &http.Client{Timeout: 0, CheckRedirect: fastfetch.SafeCheckRedirect},
-		LocalStore:  store,
+		HTTPClient: &http.Client{
+			Transport:     fastfetch.NewSafeTransport(true, fastfetch.DefaultConcurrency, allowedLocalHosts...),
+			Timeout:       0,
+			CheckRedirect: fastfetch.SafeCheckRedirect,
+		},
+		LocalStore: store,
 	}, nil
 }
 
@@ -95,7 +104,66 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/models/", s.handleRepoMeta("model"))
 	mux.HandleFunc("/api/datasets/", s.handleRepoMeta("dataset"))
 	mux.HandleFunc("/", s.handleResolve)
-	return mux
+	return localOnly(mux)
+}
+
+// localOnly refuses requests a web page could aim at the local proxy: a DNS-rebound hostname
+// (which would let a page read private repos fetched with the user's HF token) or a
+// cross-site subresource/fetch that could exfiltrate data or trigger large downloads.
+// HF clients address the proxy by IP literal or "localhost" and send no browser fetch headers.
+func localOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		host = strings.Trim(host, "[]")
+		if !strings.EqualFold(host, "localhost") && net.ParseIP(host) == nil {
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		if site := r.Header.Get("Sec-Fetch-Site"); site != "" && !strings.EqualFold(site, "none") && !strings.EqualFold(site, "same-origin") {
+			http.Error(w, "cross-site requests are not served", http.StatusForbidden)
+			return
+		}
+		if origin := r.Header.Get("Origin"); origin != "" {
+			u, err := url.Parse(origin)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || !sameHostNormalized(u.Host, r.Host, u.Scheme) {
+				http.Error(w, "cross-origin requests are not served", http.StatusForbidden)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func sameHostNormalized(originHost, reqHost, scheme string) bool {
+	norm := func(h, defaultPort string) string {
+		h = strings.ToLower(strings.TrimSpace(h))
+		if host, port, err := net.SplitHostPort(h); err == nil {
+			if port == defaultPort {
+				if strings.Contains(host, ":") {
+					return "[" + host + "]"
+				}
+				return host
+			}
+			return h
+		}
+		return h
+	}
+	defPort := "80"
+	if strings.EqualFold(scheme, "https") {
+		defPort = "443"
+	}
+	return norm(originHost, defPort) == norm(reqHost, defPort)
+}
+
+func revMatchesEntry(reqRev, manifestRev string) bool {
+	reqRev = strings.TrimSpace(reqRev)
+	if reqRev == "" || strings.EqualFold(reqRev, "main") {
+		return true
+	}
+	return manifestRev != "" && strings.EqualFold(reqRev, strings.TrimSpace(manifestRev))
 }
 
 func (s *Server) handleRepoMeta(repoType string) http.HandlerFunc {
@@ -104,9 +172,14 @@ func (s *Server) handleRepoMeta(repoType string) http.HandlerFunc {
 		prefix = "/api/datasets/"
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		rawPath := strings.Trim(strings.TrimPrefix(r.URL.Path, prefix), "/")
 		isTree := false
 		treePrefix := ""
+		reqRev := ""
 		repoID := rawPath
 
 		if idx := strings.Index(rawPath, "/tree/"); idx >= 0 {
@@ -114,10 +187,14 @@ func (s *Server) handleRepoMeta(repoType string) http.HandlerFunc {
 			repoID = rawPath[:idx]
 			afterTree := rawPath[idx+len("/tree/"):]
 			if slash := strings.Index(afterTree, "/"); slash >= 0 {
+				reqRev = afterTree[:slash]
 				treePrefix = strings.Trim(afterTree[slash+1:], "/")
+			} else {
+				reqRev = afterTree
 			}
 		} else if idx := strings.Index(rawPath, "/revision/"); idx >= 0 {
 			repoID = rawPath[:idx]
+			reqRev = strings.Trim(rawPath[idx+len("/revision/"):], "/")
 		}
 		if repoID == "" || strings.Contains(repoID, "..") || strings.ContainsAny(repoID, "\\\r\n ") {
 			http.NotFound(w, r)
@@ -125,7 +202,7 @@ func (s *Server) handleRepoMeta(repoType string) http.HandlerFunc {
 		}
 
 		entry, ok := s.lookupEntry(r.Context(), repoType, repoID)
-		if ok && len(entry.Manifest.Files) > 0 {
+		if ok && len(entry.Manifest.Files) > 0 && revMatchesEntry(reqRev, entry.Manifest.Revision) {
 			if isTree {
 				items := make([]map[string]any, 0, len(entry.Manifest.Files))
 				for _, f := range entry.Manifest.Files {
@@ -187,6 +264,10 @@ func (s *Server) handleRepoMeta(repoType string) http.HandlerFunc {
 }
 
 func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	p := strings.TrimPrefix(r.URL.Path, "/")
 	repoType := "model"
 	if strings.HasPrefix(p, "datasets/") {
@@ -218,6 +299,12 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 	var matchedFile *manifest.FileEntry
 	var candidates []string
 	entry, hasEntry := s.lookupEntry(r.Context(), repoType, repoID)
+	// Honor commit pinning: only serve from the catalog entry when the caller requested
+	// "main" or the exact archived commit revision. Other commits go directly to Hugging Face.
+	if hasEntry && !revMatchesEntry(rev, entry.Manifest.Revision) {
+		entry = nil
+		hasEntry = false
+	}
 	if hasEntry {
 		for i := range entry.Manifest.Files {
 			if entry.Manifest.Files[i].Path == filePath {
@@ -227,7 +314,14 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		canonRoot := torrentpack.CanonicalSubsetName(entry.Manifest.RepoID, entry.Manifest.Subset, entry.Manifest.Revision)
-		for _, ws := range entry.Manifest.WebSeeds {
+		// Mirrors/WebSeeds may only serve files that the signed manifest explicitly lists
+		// with a SHA-256 digest so every byte is cryptographically verified. Unlisted files
+		// (e.g. unarchived modeling_*.py or new config files) come from Hugging Face alone.
+		var webSeeds []string
+		if matchedFile != nil && matchedFile.SHA256 != "" {
+			webSeeds = entry.Manifest.WebSeeds
+		}
+		for _, ws := range webSeeds {
 			if strings.HasPrefix(ws, "https://") || strings.HasPrefix(ws, "http://") {
 				base := strings.TrimRight(ws, "/")
 				if strings.Contains(base, "/ws/") {
@@ -254,13 +348,11 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 	candidates = append(candidates, hfURL)
 
 	if r.Method == http.MethodHead {
-		if matchedFile != nil {
+		if matchedFile != nil && matchedFile.SHA256 != "" {
 			w.Header().Set("Content-Length", strconv.FormatInt(matchedFile.SizeBytes, 10))
 			w.Header().Set("X-Linked-Size", strconv.FormatInt(matchedFile.SizeBytes, 10))
-			if matchedFile.SHA256 != "" {
-				w.Header().Set("ETag", `"`+matchedFile.SHA256+`"`)
-				w.Header().Set("X-Linked-ETag", `"`+matchedFile.SHA256+`"`)
-			}
+			w.Header().Set("ETag", `"`+matchedFile.SHA256+`"`)
+			w.Header().Set("X-Linked-ETag", `"`+matchedFile.SHA256+`"`)
 			if entry.Manifest.Revision != "" {
 				w.Header().Set("X-Repo-Commit", entry.Manifest.Revision)
 			}
@@ -269,13 +361,14 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		s.proxyUpstreamHEAD(w, r, candidates[0])
+		s.proxyUpstreamHEAD(w, r, hfURL)
 		return
 	}
 
-	// 2. If native P2P engine is enabled and the swarm is healthy (>=3 seeders), prefer P2P first.
+	// 2. If native P2P engine is enabled and the swarm is healthy (>=3 seeders), prefer P2P first
+	// for files with a manifest-pinned SHA-256 digest.
 	p2pTried := false
-	if s.P2P != nil && hasEntry && entry.HasTorrentBlob && entry.SeederCount >= 3 {
+	if s.P2P != nil && hasEntry && entry.HasTorrentBlob && matchedFile != nil && expectedSHA != "" && entry.SeederCount >= 3 {
 		p2pTried = true
 		if err := s.fetchViaP2PVerified(r.Context(), entry, filePath, cachePath, expectedSHA); err == nil {
 			w.Header().Set("X-OpenFace-Cache", "MISS-P2P-VERIFIED")
@@ -286,19 +379,49 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 3. Parallel multi-range HTTP/WebSeed accelerated fetch with mandatory SHA-256 verification.
+	// 3. Parallel multi-range HTTP/WebSeed accelerated fetch with mandatory SHA-256 & size verification.
+	// For hash-less upstream files (unlisted or uncataloged), use a unique per-request temp file so
+	// concurrent downloads never race on os.Remove(cachePath) and pre-existing stale files are purged.
+	destPath := cachePath
+	if expectedSHA == "" {
+		_ = os.Remove(cachePath)
+		_ = os.Remove(cachePath + ".sha256")
+		if err := os.MkdirAll(filepath.Dir(cachePath), 0o700); err != nil {
+			http.Error(w, fmt.Sprintf("openface proxy cache dir error: %v", err), http.StatusInternalServerError)
+			return
+		}
+		tmpF, err := os.CreateTemp(filepath.Dir(cachePath), ".unverified-*")
+		if err != nil {
+			http.Error(w, fmt.Sprintf("openface proxy temp error: %v", err), http.StatusInternalServerError)
+			return
+		}
+		destPath = tmpF.Name()
+		_ = tmpF.Close()
+		defer func() {
+			_ = os.Remove(destPath)
+			_ = os.Remove(destPath + ".sha256")
+		}()
+	}
+	var expectedSize int64
+	hasExpectedSize := false
+	if matchedFile != nil && matchedFile.SizeBytes >= 0 {
+		expectedSize = matchedFile.SizeBytes
+		hasExpectedSize = true
+	}
 	res, err := fastfetch.Download(r.Context(), fastfetch.Options{
-		URLs:           candidates,
-		DestPath:       cachePath,
-		ExpectedSHA256: expectedSHA,
-		Concurrency:    s.Concurrency,
-		AuthToken:      s.AuthToken,
-		HTTPClient:     s.HTTPClient,
+		URLs:            candidates,
+		DestPath:        destPath,
+		ExpectedSHA256:  expectedSHA,
+		ExpectedSize:    expectedSize,
+		HasExpectedSize: hasExpectedSize,
+		Concurrency:     s.Concurrency,
+		AuthToken:       s.AuthToken,
+		HTTPClient:      s.HTTPClient,
 	})
 	if err != nil {
 		// 4. Anti-shutdown failover: if upstream WebSeeds fail (origin offline/blocked),
-		// always attempt P2P swarm recovery even with 1-2 seeders or DHT-only discovery.
-		if !p2pTried && s.P2P != nil && hasEntry && entry.HasTorrentBlob {
+		// always attempt P2P swarm recovery for manifest-verified files even with 1-2 seeders or DHT-only discovery.
+		if !p2pTried && s.P2P != nil && hasEntry && entry.HasTorrentBlob && matchedFile != nil && expectedSHA != "" {
 			log.Printf("[hfproxy] WebSeeds unavailable for %s/%s (%v); attempting P2P swarm recovery...", repoID, filePath, err)
 			if p2pErr := s.fetchViaP2PVerified(r.Context(), entry, filePath, cachePath, expectedSHA); p2pErr == nil {
 				w.Header().Set("X-OpenFace-Cache", "MISS-P2P-FAILOVER")
@@ -313,12 +436,16 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if res.SHA256Hex != "" {
-		writeCacheSHASidecar(cachePath, res.SHA256Hex)
+	if expectedSHA != "" {
+		if res.SHA256Hex != "" {
+			writeCacheSHASidecar(cachePath, res.SHA256Hex)
+		}
+		w.Header().Set("X-OpenFace-Cache", "MISS-VERIFIED")
+	} else {
+		w.Header().Set("X-OpenFace-Cache", "MISS-UPSTREAM")
 	}
-	w.Header().Set("X-OpenFace-Cache", "MISS-VERIFIED")
 	w.Header().Set("X-OpenFace-Chunks", fmt.Sprintf("%d", res.ParallelChunks))
-	http.ServeFile(w, r, cachePath)
+	http.ServeFile(w, r, destPath)
 }
 
 func (s *Server) fetchViaP2PVerified(ctx context.Context, entry *catalog.Entry, filePath, cachePath, expectedSHA string) error {
@@ -341,6 +468,10 @@ func (s *Server) fetchViaP2PVerified(ctx context.Context, entry *catalog.Entry, 
 }
 
 func verifyCachedHit(cachePath string, matchedFile *manifest.FileEntry, expectedSHA string) bool {
+	// Refuse hash-less cache hits so previously cached unverified/poisoned files can never be served.
+	if expectedSHA == "" {
+		return false
+	}
 	fi, err := os.Lstat(cachePath)
 	if err != nil || !fi.Mode().IsRegular() {
 		return false
@@ -350,21 +481,19 @@ func verifyCachedHit(cachePath string, matchedFile *manifest.FileEntry, expected
 		_ = os.Remove(cachePath + ".sha256")
 		return false
 	}
-	if expectedSHA != "" {
-		if raw, err := os.ReadFile(cachePath + ".sha256"); err == nil {
-			if strings.EqualFold(strings.TrimSpace(string(raw)), expectedSHA) {
-				return true
-			}
+	if raw, err := os.ReadFile(cachePath + ".sha256"); err == nil {
+		if strings.EqualFold(strings.TrimSpace(string(raw)), expectedSHA) {
+			return true
 		}
-		// Sidecar missing or stale (e.g. mutable "main" branch advanced): verify file hash once.
-		got, err := sha256File(cachePath)
-		if err != nil || !strings.EqualFold(got, expectedSHA) {
-			_ = os.Remove(cachePath)
-			_ = os.Remove(cachePath + ".sha256")
-			return false
-		}
-		writeCacheSHASidecar(cachePath, got)
 	}
+	// Sidecar missing or stale (e.g. mutable "main" branch advanced): verify file hash once.
+	got, err := sha256File(cachePath)
+	if err != nil || !strings.EqualFold(got, expectedSHA) {
+		_ = os.Remove(cachePath)
+		_ = os.Remove(cachePath + ".sha256")
+		return false
+	}
+	writeCacheSHASidecar(cachePath, got)
 	return true
 }
 
@@ -490,10 +619,6 @@ func (s *Server) lookupEntry(ctx context.Context, repoType, repoID string) (*cat
 		return nil, false
 	}
 	if !s.AllowUnverified {
-		if e.Manifest.HasInvalidAttestation() {
-			log.Printf("[hfproxy] SECURITY: rejected tampered manifest signature for %s", repoID)
-			return nil, false
-		}
 		var trusted map[string]bool
 		var enforce bool
 		if len(s.TrustedWitnesses) > 0 {
@@ -502,11 +627,17 @@ func (s *Server) lookupEntry(ctx context.Context, repoType, repoID string) (*cat
 		} else {
 			trusted, enforce = manifest.ResolveTrustedWitnessKeys(s.CatalogAPI, "")
 		}
-		if enforce && (e.HasTorrentBlob || len(e.Manifest.Files) > 0) {
+		// Any entry that can steer downloads (torrent, file list, or WebSeeds) must carry a
+		// trusted Ed25519 witness signature; checking VerifyTrustedWitness directly when enforcing
+		// ensures a bogus extra attestation cannot shadow/DoS a valid trusted witness (L-1).
+		if enforce && (e.HasTorrentBlob || len(e.Manifest.Files) > 0 || len(e.Manifest.WebSeeds) > 0) {
 			if _, ok := e.Manifest.VerifyTrustedWitness(trusted); !ok {
-				log.Printf("[hfproxy] SECURITY: rejected unverified manifest for %s from %s (no trusted Ed25519 witness signature)", repoID, s.CatalogAPI)
+				log.Printf("[hfproxy] SECURITY: rejected unverified or tampered manifest for %s from %s (no trusted Ed25519 witness signature)", repoID, s.CatalogAPI)
 				return nil, false
 			}
+		} else if e.Manifest.HasInvalidAttestation() {
+			log.Printf("[hfproxy] SECURITY: rejected tampered manifest signature for %s", repoID)
+			return nil, false
 		}
 	}
 	return &e, true

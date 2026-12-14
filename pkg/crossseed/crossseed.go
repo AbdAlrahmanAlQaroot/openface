@@ -782,8 +782,8 @@ func DefaultHashCachePath() string {
 
 // DiscoveredSource describes an existing local AI weight directory found by --auto.
 type DiscoveredSource struct {
-	Label string
-	Path  string
+	Label string `json:"label"`
+	Path  string `json:"path"`
 }
 
 // DiscoverDefaultModelDirs returns existing, deduplicated local AI model cache directories

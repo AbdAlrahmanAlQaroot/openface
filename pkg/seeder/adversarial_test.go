@@ -41,6 +41,7 @@ func TestAdversarialSeederRejectsPoisonedTorrentBlob(t *testing.T) {
 		WatchDir:          watchDir,
 		StorageBudget:     100_000_000,
 		EnableEmbeddedP2P: false,
+		AllowUnverified:   true,
 	})
 	if err != nil {
 		t.Fatal(err)

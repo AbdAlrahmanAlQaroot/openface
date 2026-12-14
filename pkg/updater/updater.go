@@ -36,6 +36,13 @@ const (
 	maxBinaryBytes         = 128 << 20
 )
 
+// DefaultReleaseSigningKeys holds pinned canonical Ed25519 public keys (64-char hex)
+// trusted to sign official OpenFace release SHA256SUMS.txt.sig manifests.
+// FetchChecksums enforces tag-bound Ed25519 verification against these keys by default.
+var DefaultReleaseSigningKeys = []string{
+	"73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a",
+}
+
 // CheckResult describes the outcome of comparing the running binary against the latest release.
 type CheckResult struct {
 	CurrentVersion  string    `json:"current_version"`
@@ -377,6 +384,13 @@ func resolveReleaseSigningKeys(opts Options) ([]string, bool, error) {
 		configured = true
 		for _, part := range strings.Split(envVal, ",") {
 			if s := strings.TrimSpace(part); s != "" {
+				rawKeys = append(rawKeys, s)
+			}
+		}
+	} else if len(DefaultReleaseSigningKeys) > 0 {
+		configured = true
+		for _, k := range DefaultReleaseSigningKeys {
+			if s := strings.TrimSpace(k); s != "" {
 				rawKeys = append(rawKeys, s)
 			}
 		}

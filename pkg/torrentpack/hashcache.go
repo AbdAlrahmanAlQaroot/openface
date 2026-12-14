@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 )
 
 // HashCache persists per-file hashing results across runs, so packing a directory whose
@@ -22,6 +24,25 @@ import (
 type HashCache interface {
 	Get(key string) (FileHashResult, bool)
 	Put(key string, res FileHashResult) error
+}
+
+// lockedHashCache serializes access to an arbitrary HashCache implementation when
+// PackStream hashes multiple files concurrently.
+type lockedHashCache struct {
+	mu    sync.Mutex
+	inner HashCache
+}
+
+func (l *lockedHashCache) Get(key string) (FileHashResult, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.inner.Get(key)
+}
+
+func (l *lockedHashCache) Put(key string, res FileHashResult) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.inner.Put(key, res)
 }
 
 const hashCacheVersion = 1
@@ -64,7 +85,9 @@ func hashFileSpec(s FileSpec, pieceLen int64, padFinalPiece bool, cache HashCach
 	if cache != nil && s.CacheID != "" {
 		key = hashCacheKey(s.CacheID, pieceLen, padFinalPiece)
 		if res, ok := cache.Get(key); ok && validCachedResult(res, s.Size, pieceLen) {
-			return res, true, nil
+			if s.ExpectedSHA256 == "" || strings.EqualFold(res.SHA256Hex, s.ExpectedSHA256) {
+				return res, true, nil
+			}
 		}
 	}
 	rc, err := s.Open()
@@ -79,8 +102,10 @@ func hashFileSpec(s FileSpec, pieceLen int64, padFinalPiece bool, cache HashCach
 	if closeErr != nil {
 		return FileHashResult{}, false, fmt.Errorf("torrentpack: close %s: %w", s.RelPath, closeErr)
 	}
-	// Only cache what matches the size the identity was taken with: a file that changed
-	// while being read must not be recorded under its old identity.
+	if s.ExpectedSHA256 != "" && !strings.EqualFold(res.SHA256Hex, s.ExpectedSHA256) {
+		return FileHashResult{}, false, fmt.Errorf("torrentpack: SHA-256 mismatch for %s: got=%s want=%s", s.RelPath, res.SHA256Hex, s.ExpectedSHA256)
+	}
+	// Only cache what matches the size (and expected digest, if supplied) the identity was taken with.
 	if key != "" && res.SizeBytes == s.Size {
 		// Best effort: a failed write only means this file is hashed again next run.
 		_ = cache.Put(key, res)

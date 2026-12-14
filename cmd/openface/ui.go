@@ -1,0 +1,242 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/openface-ai/openface/pkg/localui"
+	"github.com/openface-ai/openface/pkg/manifest"
+)
+
+type uiDayPoint struct {
+	Date            string `json:"date"`
+	UploadedBytes   int64  `json:"uploaded_bytes"`
+	DownloadedBytes int64  `json:"downloaded_bytes"`
+}
+
+type uiMilestone struct {
+	ID          string `json:"id"`
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	Earned      bool   `json:"earned"`
+}
+
+type uiLocalStatus struct {
+	DaemonRunning         bool                `json:"daemon_running"`
+	DaemonPID             int                 `json:"daemon_pid,omitempty"`
+	UploadCapBytes        int64               `json:"upload_cap_bytes"`
+	SeededArchiveCount    int                 `json:"seeded_archive_count"`
+	TotalSeededBytes      int64               `json:"total_seeded_bytes"`
+	Tier0Count            int                 `json:"tier0_count"`
+	EndangeredCount       int                 `json:"endangered_count"`
+	RescuedCount          int                 `json:"rescued_count"`
+	UploadedTodayBytes    int64               `json:"uploaded_today_bytes"`
+	Uploaded7dBytes       int64               `json:"uploaded_7d_bytes"`
+	Uploaded30dBytes      int64               `json:"uploaded_30d_bytes"`
+	LifetimeUploadedBytes int64               `json:"lifetime_uploaded_bytes"`
+	ActiveDays            int                 `json:"active_days"`
+	Last14Days            []uiDayPoint        `json:"last_14_days"`
+	Milestones            []uiMilestone       `json:"milestones"`
+	Archives              []statusArchiveItem `json:"archives"`
+}
+
+func resolveSeederDataDir(explicit string) string {
+	dir := strings.TrimSpace(explicit)
+	if dir != "" {
+		return dir
+	}
+	var candidates []string
+	if envDir := strings.TrimSpace(os.Getenv("OPENFACE_DATA_DIR")); envDir != "" {
+		candidates = append(candidates, envDir)
+	}
+	if userHome, err := os.UserHomeDir(); err == nil && userHome != "" {
+		candidates = append(candidates, filepath.Join(userHome, ".openface-seeder"))
+	}
+	for _, cand := range candidates {
+		if _, err := os.Stat(filepath.Join(cand, "seeder_state.json")); err == nil {
+			return cand
+		}
+		if _, err := os.Stat(filepath.Join(cand, "seeder_stats.json")); err == nil {
+			return cand
+		}
+	}
+	return ""
+}
+
+func buildLocalUIStatus(seedHome, seederDir string, now time.Time) uiLocalStatus {
+	report := buildLocalStatusReport(seedHome, seederDir, defaultSnapshotCachePath(), now)
+	seedCfg := loadSeedConfig(seedHome)
+
+	// Normalize 14-day UTC series so the chart always has 14 clean columns.
+	byDay := make(map[string]uiDayPoint, len(report.Transfer.RecentDaily))
+	for _, pt := range report.Transfer.RecentDaily {
+		byDay[pt.Date] = uiDayPoint{
+			Date:            pt.Date,
+			UploadedBytes:   pt.Uploaded,
+			DownloadedBytes: pt.Downloaded,
+		}
+	}
+	days := make([]uiDayPoint, 0, 14)
+	todayUTC := now.UTC().Truncate(24 * time.Hour)
+	for i := 13; i >= 0; i-- {
+		d := todayUTC.AddDate(0, 0, -i).Format("2006-01-02")
+		if pt, ok := byDay[d]; ok {
+			days = append(days, pt)
+		} else {
+			days = append(days, uiDayPoint{Date: d})
+		}
+	}
+
+	ms := make([]uiMilestone, 0, len(report.Milestones))
+	for _, m := range report.Milestones {
+		ms = append(ms, uiMilestone{
+			ID:          m.ID,
+			Title:       m.Name,
+			Description: m.Description,
+			Earned:      m.Earned,
+		})
+	}
+
+	return uiLocalStatus{
+		DaemonRunning:         report.SeedDaemonRunning,
+		DaemonPID:             report.SeedDaemonPID,
+		UploadCapBytes:        seedCfg.MaxUploadBytesPerS,
+		SeededArchiveCount:    report.ArchivesSeeded,
+		TotalSeededBytes:      report.TotalSeededBytes,
+		Tier0Count:            report.Tier0Count,
+		EndangeredCount:       report.EndangeredCount,
+		RescuedCount:          report.RescuedCount,
+		UploadedTodayBytes:    report.Transfer.TodayUploaded,
+		Uploaded7dBytes:       report.Transfer.Last7DaysUploaded,
+		Uploaded30dBytes:      report.Transfer.Last30DaysUploaded,
+		LifetimeUploadedBytes: report.Transfer.LifetimeUploaded,
+		ActiveDays:            report.Transfer.ActiveDays,
+		Last14Days:            days,
+		Milestones:            ms,
+		Archives:              report.Archives,
+	}
+}
+
+func cmdUI(args []string) error {
+	fs := flag.NewFlagSet("ui", flag.ExitOnError)
+	addr := fs.String("addr", "127.0.0.1:8787", "Loopback address to bind (must be 127.0.0.1, [::1], or localhost)")
+	apiURL := fs.String("api", "https://openface.co", "OpenFace catalog API URL")
+	seedHome := fs.String("home", defaultSeedHome(), "State directory for `openface seed` background daemon")
+	dataDir := fs.String("data-dir", "", "Optional `openface-seeder` data directory (auto-detected if omitted)")
+	trustedWitnesses := fs.String("trusted-witnesses", os.Getenv("OPENFACE_TRUSTED_WITNESSES"), "Optional comma-separated Ed25519 witness public keys (hex)")
+	allowUnverified := fs.Bool("allow-unverified", false, "Allow self-hosted catalogs without trusted Ed25519 witness signatures (unsafe)")
+	noOpen := fs.Bool("no-open", false, "Do not automatically open the browser tab")
+	if err := fs.Parse(reorderFlags(args, map[string]bool{"no-open": true, "allow-unverified": true, "h": true, "help": true})); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*trustedWitnesses) != "" {
+		if _, err := manifest.ParseTrustedWitnessKeysStrict(*trustedWitnesses); err != nil {
+			return fmt.Errorf("invalid --trusted-witnesses: %w", err)
+		}
+	}
+
+	explicitAddr := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "addr" {
+			explicitAddr = true
+		}
+	})
+
+	resolvedSeederDir := resolveSeederDataDir(*dataDir)
+	exePath, _ := os.Executable()
+
+	srv, err := localui.NewServer(localui.Config{
+		ListenAddr:       *addr,
+		CatalogAPI:       *apiURL,
+		Version:          version,
+		SeedHome:         *seedHome,
+		TrustedWitnesses: *trustedWitnesses,
+		AllowUnverified:  *allowUnverified,
+		ExecutablePath:   exePath,
+		StatusProvider: func() any {
+			return buildLocalUIStatus(*seedHome, resolvedSeederDir, time.Now().UTC())
+		},
+	})
+	if err != nil {
+		return err
+	}
+	defer srv.Close()
+
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		if !explicitAddr {
+			// Default port 8787 busy — gracefully fall back to an ephemeral loopback port.
+			ln, err = net.Listen("tcp", "127.0.0.1:0")
+		}
+		if err != nil {
+			return fmt.Errorf("bind local UI listener on %s: %w", *addr, err)
+		}
+	}
+	defer ln.Close()
+
+	boundURL := "http://" + ln.Addr().String()
+	httpSrv := &http.Server{
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	fmt.Printf("OpenFace Local App v%s listening at %s (loopback only, CSRF + DNS-rebinding protected)\n", version, boundURL)
+	fmt.Println("Press Ctrl+C to stop.")
+
+	if !*noOpen {
+		go openLoopbackBrowser(boundURL)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	errCh := make(chan error, 1)
+	go func() {
+		if serveErr := httpSrv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			errCh <- serveErr
+			return
+		}
+		errCh <- nil
+	}()
+
+	select {
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutCtx)
+		return nil
+	case serveErr := <-errCh:
+		return serveErr
+	}
+}
+
+func openLoopbackBrowser(rawURL string) {
+	if !strings.HasPrefix(rawURL, "http://127.0.0.1:") && !strings.HasPrefix(rawURL, "http://[::1]:") && !strings.HasPrefix(rawURL, "http://localhost:") {
+		return
+	}
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", rawURL)
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", rawURL)
+	default:
+		cmd = exec.Command("xdg-open", rawURL)
+	}
+	if err := cmd.Start(); err == nil {
+		_ = cmd.Wait()
+	}
+}

@@ -37,7 +37,7 @@ import (
 	"github.com/openface-ai/openface/pkg/worker"
 )
 
-const version = "0.4.0"
+var version = "0.4.1"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -57,6 +57,8 @@ func main() {
 		err = cmdSeed(os.Args[2:])
 	case "status":
 		err = cmdStatus(os.Args[2:])
+	case "ui":
+		err = cmdUI(os.Args[2:])
 	case "update":
 		err = cmdUpdate(os.Args[2:])
 	case "index-hf":
@@ -65,6 +67,8 @@ func main() {
 		err = cmdSeedHFCache(os.Args[2:])
 	case "cross-seed":
 		err = cmdCrossSeed(os.Args[2:])
+	case "dedupe":
+		err = cmdDedupe(os.Args[2:])
 	case "find":
 		err = cmdFind(os.Args[2:])
 	case "search":
@@ -104,7 +108,7 @@ func main() {
 
 	// Non-blocking, 24h-cached update check on interactive CLI commands (opt-out: OPENFACE_NO_UPDATE_CHECK=1).
 	switch os.Args[1] {
-	case "pull", "seed", "daemon", "seed-hf-cache", "cross-seed", "find", "search", "resolve", "index-hf", "mirror-sync":
+	case "pull", "seed", "daemon", "seed-hf-cache", "cross-seed", "dedupe", "find", "search", "resolve", "index-hf", "mirror-sync":
 		if !((os.Args[1] == "seed" || os.Args[1] == "daemon") && len(os.Args) > 2 && os.Args[2] == "run") {
 			updater.NotifyIfOutdated(version, defaultOpenFaceHome(), os.Stderr)
 		}
@@ -118,8 +122,10 @@ Usage:
   openface <command> [flags]
 
 Commands:
-  pull           Download a verified model/dataset via BitTorrent v2 P2P or parallel WebSeeds (--hf-cache, --include, --dht, --seed)
-  cross-seed     Scan PirateFace, ModelScope, LM Studio, Ollama, ComfyUI, or NAS folders & seed by SHA-256 (--auto, 0 extra disk)
+  pull           Download a verified model/dataset via BitTorrent v2 P2P or parallel WebSeeds (--hf-cache, --include, --ollama, --dht)
+  ui             Launch interactive local desktop web app at http://127.0.0.1:8787 (discover, GGUF picker, Scan My PC, seeder controls)
+  cross-seed     Scan PirateFace, ModelScope, LM Studio, Ollama, ComfyUI, or NAS folders & seed by SHA-256 (--auto, --qbt-url, --transmission-url)
+  dedupe         Find & safely hardlink duplicate identical model blobs in ~/.cache/huggingface/hub (--apply; dry-run by default)
   search         Search all verified OpenFace models & datasets from the CLI (offline-capable via verified snapshot cache)
   find           Reverse-identify any local .safetensors/.gguf file or SHA-256 against the verified OpenFace catalog
   resolve        Resolve a repo pointer via HTTPS mirrors or serverless BEP-44 Mainline DHT (--dht)
@@ -166,8 +172,10 @@ func cmdPull(args []string) error {
 	trustedWitnesses := fs.String("trusted-witnesses", os.Getenv("OPENFACE_TRUSTED_WITNESSES"), "Optional comma-separated Ed25519 witness public keys (hex) overriding built-in OpenFace witness pins")
 	allowUnverified := fs.Bool("allow-unverified", false, "Allow pulling a catalog manifest without a verified trusted Ed25519 witness signature (unsafe)")
 	verifyHF := fs.Bool("verify-hf", false, "Cross-check manifest revision and LFS SHA-256 checksums directly against huggingface.co before downloading")
+	ollamaImport := fs.Bool("ollama", false, "Auto-import the pulled verified .gguf file into local Ollama (generates Modelfile & runs ollama create)")
+	ollamaName := fs.String("ollama-name", "", "Optional Ollama model name when using --ollama (defaults to sanitized GGUF filename)")
 	token := fs.String("hf-token", os.Getenv("HF_TOKEN"), "Optional Hugging Face token for WebSeed fallback")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"p2p": true, "dht": true, "no-dht": true, "hf-cache": true, "catalog-only": true, "no-clobber-ref": true, "seed": true, "no-seed": true, "allow-unverified": true, "verify-hf": true, "h": true, "help": true})); err != nil {
+	if err := fs.Parse(reorderFlags(args, map[string]bool{"p2p": true, "dht": true, "no-dht": true, "hf-cache": true, "catalog-only": true, "no-clobber-ref": true, "seed": true, "no-seed": true, "allow-unverified": true, "verify-hf": true, "ollama": true, "h": true, "help": true})); err != nil {
 		return err
 	}
 	var expandedGlobs []string
@@ -481,6 +489,23 @@ func cmdPull(args []string) error {
 		} else {
 			fmt.Printf("[OK] P2P download complete & SHA-256 verified into %s\n", downloadDir)
 		}
+		if *ollamaImport {
+			importRoot := downloadBase
+			if *hfCache {
+				importRoot = finalDir
+			}
+			var pulledRel []string
+			if isFiltered {
+				for _, mf := range selectedManifestFiles {
+					if matchesRequestedFile(mf.Path) {
+						pulledRel = append(pulledRel, mf.Path)
+					}
+				}
+			}
+			if oerr := importPulledGGUFToOllama(ctx, importRoot, *repoID, *ollamaName, pulledRel); oerr != nil {
+				return oerr
+			}
+		}
 		if !isFiltered {
 			maybeRegisterPulledArchive(ctx, apiBase, entry, finalDir, *forceSeed, *noSeed)
 		}
@@ -627,11 +652,13 @@ func cmdPull(args []string) error {
 			}
 		}
 		res, err := fastfetch.Download(ctx, fastfetch.Options{
-			URLs:           pf.urls,
-			DestPath:       dest,
-			ExpectedSHA256: pf.sha256,
-			Concurrency:    *concurrency,
-			AuthToken:      *token,
+			URLs:            pf.urls,
+			DestPath:        dest,
+			ExpectedSHA256:  pf.sha256,
+			ExpectedSize:    pf.size,
+			HasExpectedSize: pf.size >= 0 && pf.sha256 != "",
+			Concurrency:     *concurrency,
+			AuthToken:       *token,
 		})
 		if err != nil {
 			return fmt.Errorf("download %s: %w", pf.path, err)
@@ -671,6 +698,17 @@ func cmdPull(args []string) error {
 	} else {
 		fmt.Printf("[OK] verified & pulled %.1f MB in %s (avg %.1f MB/s) -> %s\n",
 			float64(totalBytes)/1e6, elapsed.Round(time.Millisecond), avgMBs, downloadDir)
+	}
+	if *ollamaImport {
+		var pulledRel []string
+		if isFiltered {
+			for _, pf := range files {
+				pulledRel = append(pulledRel, pf.path)
+			}
+		}
+		if oerr := importPulledGGUFToOllama(ctx, finalDir, *repoID, *ollamaName, pulledRel); oerr != nil {
+			return oerr
+		}
 	}
 	if !isFiltered {
 		maybeRegisterPulledArchive(ctx, apiBase, entry, finalDir, *forceSeed, *noSeed)
@@ -753,6 +791,8 @@ func cmdWorker(args []string) error {
 	publishToken := fs.String("publish-token", os.Getenv("OPENFACE_PUBLISH_TOKEN"), "Optional Bearer token for worker claim/publish auth")
 	hfToken := fs.String("hf-token", os.Getenv("HF_TOKEN"), "Optional Hugging Face token")
 	maxRepoSizeStr := fs.String("max-repo-size", "250GB", "Maximum total repo size accepted from the public archive queue (e.g. 250GB)")
+	hashingThreads := fs.Int("hashing-threads", 1, "Concurrent multi-file streaming/hashing workers (1-16; e.g. 4 for 3-5x faster multi-shard indexing)")
+	checkpointDir := fs.String("checkpoint-dir", "", "Optional directory for resumable per-file hash checkpoints across disconnects")
 	pollSec := fs.Int("poll-seconds", 15, "Queue poll interval in seconds")
 	once := fs.Bool("once", false, "Process at most one job and exit")
 	if err := fs.Parse(args); err != nil {
@@ -787,6 +827,8 @@ func cmdWorker(args []string) error {
 		HFToken:        *hfToken,
 		MaxRepoBytes:   maxRepoBytes,
 		PollInterval:   time.Duration(*pollSec) * time.Second,
+		HashingThreads: *hashingThreads,
+		CheckpointDir:  *checkpointDir,
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -1110,6 +1152,8 @@ func cmdIndexHF(args []string) error {
 	token := fs.String("hf-token", os.Getenv("HF_TOKEN"), "Optional Hugging Face token")
 	signKey := fs.String("sign-key", "", "Optional Ed25519 witness key file")
 	witnessID := fs.String("witness-id", "openface-worker", "Witness ID")
+	hashingThreads := fs.Int("hashing-threads", 1, "Concurrent multi-file streaming/hashing workers (1-16; e.g. 4 for 3-5x faster multi-shard indexing)")
+	checkpointDir := fs.String("checkpoint-dir", "", "Optional directory for resumable per-file hash checkpoints across disconnects")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -1167,6 +1211,8 @@ func cmdIndexHF(args []string) error {
 		MaxArchiveSize:  maxArchiveBytes,
 		PartNumber:      *partNum,
 		WebSeedGateway:  *webseedGW,
+		HashingThreads:  *hashingThreads,
+		CheckpointDir:   *checkpointDir,
 		OnPartitionStart: func(partIdx, partTotal int, subsetName string, fileCount int, totalBytes int64) {
 			if partTotal > 1 || subsetName != "" {
 				fmt.Printf("[openface] archive partition %d/%d subset=%q (%d files, %.2f GB)\n",
@@ -1236,7 +1282,9 @@ func cmdSeedHFCache(args []string) error {
 	apiURL := fs.String("api", "https://openface.co", "OpenFace catalog API URL for swarm matching, auto-submission, and heartbeats")
 	webseedGW := fs.String("webseed-gateway", "https://openface.co", "BEP-19 WebSeed redirector gateway URL")
 	seedLive := fs.Bool("seed", false, "Start zero-copy embedded BitTorrent/DHT seeder + live swarm heartbeats (Ctrl+C to stop)")
-	autoSubmit := fs.Bool("auto-submit", true, "Automatically enqueue healthy unindexed local HF repos to the catalog archive queue for witness indexing")
+	// Off by default: the local HF cache may hold private repos, and auto-submit publishes
+	// repo IDs and revisions onto the public catalog archive queue.
+	autoSubmit := fs.Bool("auto-submit", false, "Enqueue unindexed local HF repos to the public catalog archive queue (publishes their repo IDs; only use when your cache holds public repos)")
 	syncInterval := fs.Duration("sync-interval", 90*time.Second, "Re-check interval for newly witness-indexed repos when --seed is active")
 	includeUnverified := fs.Bool("include-unverified", false, "Also seed local snapshots that do not match a verified openface.co archive (off by default)")
 	listenPort := fs.Int("listen-port", 6881, "BitTorrent TCP/UDP listen port when --seed is enabled (0 = ephemeral)")
@@ -2365,26 +2413,29 @@ func verifyEntryWitness(entry *catalog.Entry, wantType, wantRepoID, wantSubset, 
 	} else {
 		trustedKeys, enforce = manifest.ResolveTrustedWitnessKeys(catalogAPI, "")
 	}
+	if enforce {
+		witnessID, ok := entry.Manifest.VerifyTrustedWitness(trustedKeys)
+		if ok {
+			if warnOut != nil {
+				fmt.Fprintf(warnOut, "[openface] Ed25519 witness verified (%s) for %s\n", witnessID, entry.Manifest.RepoID)
+			}
+			return nil
+		}
+		if allowUnverified {
+			if warnOut != nil {
+				fmt.Fprintf(warnOut, "[SECURITY WARNING] proceeding without trusted Ed25519 witness signature for %s (--allow-unverified)\n", entry.Manifest.RepoID)
+			}
+			return nil
+		}
+		if entry.Manifest.HasInvalidAttestation() {
+			return fmt.Errorf("SECURITY: rejected manifest for %s — invalid/tampered Ed25519 witness signature detected (pass --allow-unverified to override)", entry.Manifest.RepoID)
+		}
+		return fmt.Errorf("SECURITY: rejected manifest for %s — no valid Ed25519 signature from a trusted witness (override with --trusted-witnesses or --allow-unverified)", entry.Manifest.RepoID)
+	}
 	if !allowUnverified && entry.Manifest.HasInvalidAttestation() {
 		return fmt.Errorf("SECURITY: rejected manifest for %s — invalid/tampered Ed25519 witness signature detected (pass --allow-unverified to override)", entry.Manifest.RepoID)
 	}
-	if !enforce {
-		return nil
-	}
-	witnessID, ok := entry.Manifest.VerifyTrustedWitness(trustedKeys)
-	if ok {
-		if warnOut != nil {
-			fmt.Fprintf(warnOut, "[openface] Ed25519 witness verified (%s) for %s\n", witnessID, entry.Manifest.RepoID)
-		}
-		return nil
-	}
-	if allowUnverified {
-		if warnOut != nil {
-			fmt.Fprintf(warnOut, "[SECURITY WARNING] proceeding without trusted Ed25519 witness signature for %s (--allow-unverified)\n", entry.Manifest.RepoID)
-		}
-		return nil
-	}
-	return fmt.Errorf("SECURITY: rejected manifest for %s — no valid Ed25519 signature from a trusted witness (override with --trusted-witnesses or --allow-unverified)", entry.Manifest.RepoID)
+	return nil
 }
 
 func verifyManifestAgainstHF(ctx context.Context, hf *hfclient.Client, repoType, repoID string, m manifest.Manifest) error {

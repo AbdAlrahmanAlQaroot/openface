@@ -297,18 +297,22 @@ func ParseAndVerify(raw []byte, trustedKeys map[string]bool, enforceWitness bool
 			continue
 		}
 		stats.Total++
-		if entry.Manifest.HasInvalidAttestation() {
-			stats.Rejected++
-			continue
-		}
-		if entry.HasTorrentBlob {
-			if enforceWitness {
-				if _, ok := entry.Manifest.VerifyTrustedWitness(trustedKeys); !ok {
-					stats.Rejected++
-					continue
-				}
+		if entry.HasTorrentBlob && enforceWitness {
+			// Check VerifyTrustedWitness directly when enforcing so a bogus extra attestation
+			// cannot shadow/DoS a valid signature from a trusted witness (L-1).
+			if _, ok := entry.Manifest.VerifyTrustedWitness(trustedKeys); !ok {
+				stats.Rejected++
+				continue
 			}
 			stats.Verified++
+		} else {
+			if entry.Manifest.HasInvalidAttestation() {
+				stats.Rejected++
+				continue
+			}
+			if entry.HasTorrentBlob {
+				stats.Verified++
+			}
 		}
 		out = append(out, entry)
 	}

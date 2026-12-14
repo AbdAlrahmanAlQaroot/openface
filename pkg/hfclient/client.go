@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/openface-ai/openface/pkg/manifest"
@@ -40,8 +41,8 @@ func NewClient(token string) *Client {
 				}).DialContext,
 				TLSHandshakeTimeout:   15 * time.Second,
 				ResponseHeaderTimeout: 30 * time.Second,
-				MaxIdleConns:          32,
-				MaxIdleConnsPerHost:   24,
+				MaxIdleConns:          64,
+				MaxIdleConnsPerHost:   48,
 				IdleConnTimeout:       60 * time.Second,
 			},
 			Timeout: 0, // Streaming multi-GB model files must not hit a short global client timeout.
@@ -235,6 +236,8 @@ type IndexOptions struct {
 	MaxFiles            int      // optional safety cap on file count (0 = unlimited)
 	WebSeedGateway      string   // e.g. "https://openface.co" for BEP-19 multi-file 302 WebSeed redirect
 	ExtraSeeds          []string
+	HashingThreads      int      // optional concurrent multi-file streaming/hashing workers (<=1 sequential, capped at 16)
+	CheckpointDir       string   // optional directory for resumable per-file hash checkpoints across disconnects
 	OnPartitionStart    func(partIdx, partTotal int, subsetName string, fileCount int, totalBytes int64)
 	OnPartitionComplete func(res *IndexResult) error
 	OnFileStart         func(path string, size int64, index, total int)
@@ -557,29 +560,70 @@ func (c *Client) streamIndexEntries(
 		}
 	}
 
+	var checkpointCache torrentpack.HashCache
+	if strings.TrimSpace(opts.CheckpointDir) != "" {
+		dc, err := torrentpack.NewDirHashCache(strings.TrimSpace(opts.CheckpointDir))
+		if err != nil {
+			return nil, fmt.Errorf("hfclient: open checkpoint dir %q: %w", opts.CheckpointDir, err)
+		}
+		checkpointCache = dc
+	}
+
+	hashingThreads := opts.HashingThreads
+	if hashingThreads > 16 {
+		hashingThreads = 16
+	}
+	// Scale per-file RAM range prefetch slots so multi-file streaming stays tightly bounded in RAM.
+	perFilePrefetch := prefetchWorkers
+	if hashingThreads >= 2 {
+		perFilePrefetch = prefetchWorkers / hashingThreads
+		if perFilePrefetch < 2 {
+			perFilePrefetch = 2
+		}
+	}
+
+	packCtx, packCancel := context.WithCancel(ctx)
+	defer packCancel()
+
+	var cbMu sync.Mutex
 	specs := make([]torrentpack.FileSpec, 0, len(entries))
 	for i, e := range entries {
 		entry := e
 		idx := i + 1
 		sz := EntrySize(entry)
 		fileURL := c.ResolveFileURL(repoType, opts.RepoID, rev, entry.Path)
+		lfsOID := ""
+		if entry.LFS != nil {
+			lfsOID = strings.ToLower(strings.TrimSpace(entry.LFS.OID))
+		}
+		var cacheID string
+		if checkpointCache != nil {
+			cacheID = fmt.Sprintf("hf-stream-v2\x00%s\x00%s\x00%s\x00%s\x00%s\x00%d\x00%s\x00%s",
+				c.BaseURL, repoType, opts.RepoID, rev, entry.Path, sz, entry.OID, lfsOID)
+		}
 		specs = append(specs, torrentpack.FileSpec{
-			RelPath: entry.Path,
-			Size:    sz,
+			RelPath:        entry.Path,
+			Size:           sz,
+			CacheID:        cacheID,
+			ExpectedSHA256: lfsOID,
 			Open: func() (io.ReadCloser, error) {
 				if opts.OnFileStart != nil {
+					cbMu.Lock()
 					opts.OnFileStart(entry.Path, sz, idx, len(entries))
+					cbMu.Unlock()
 				}
 				// For large shards (>= 8 MiB), use parallel ordered RAM range prefetching
 				// against the resolved CDN URL (zero disk, 1 origin redirect per file).
 				if sz >= prefetchThreshold {
-					return newParallelRangeReader(ctx, c.HTTPClient, fileURL, c.Token, sz, prefetchWorkers, prefetchChunkSize, func(done, total int64, bps float64) {
+					return newParallelRangeReader(packCtx, c.HTTPClient, fileURL, c.Token, sz, perFilePrefetch, prefetchChunkSize, func(done, total int64, bps float64) {
 						if opts.OnFileProgress != nil {
+							cbMu.Lock()
 							opts.OnFileProgress(entry.Path, done, total, bps)
+							cbMu.Unlock()
 						}
 					}), nil
 				}
-				resp, err := c.doWithRetry(ctx, fileURL)
+				resp, err := c.doWithRetry(packCtx, fileURL)
 				if err != nil {
 					return nil, err
 				}
@@ -609,9 +653,12 @@ func (c *Client) streamIndexEntries(
 	}
 
 	packRes, err := torrentpack.PackStream(specs, torrentpack.PackOptions{
-		Name:     torrentpack.CanonicalSubsetName(opts.RepoID, subsetName, rev),
-		WebSeeds: webSeeds,
-		Comment:  comment,
+		Name:        torrentpack.CanonicalSubsetName(opts.RepoID, subsetName, rev),
+		WebSeeds:    webSeeds,
+		Comment:     comment,
+		HashCache:   checkpointCache,
+		Concurrency: hashingThreads,
+		OnAbort:     packCancel,
 	})
 	if err != nil {
 		return nil, err

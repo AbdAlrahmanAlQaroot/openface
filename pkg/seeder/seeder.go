@@ -612,6 +612,11 @@ func (d *Daemon) tryAdoptEntry(ctx context.Context, entry catalog.Entry) bool {
 	if sz <= 0 {
 		return false
 	}
+	// Verify Ed25519 witness signature before trusting any manifest field for budget or slice decisions.
+	if err := d.verifyEntryWitness(entry); err != nil {
+		log.Printf("[openface-seeder] skipping %s: %v", entryLabel(entry), err)
+		return false
+	}
 	// Path A (v0.1 compatible): Whole archive fits within remaining budget -> seed whole!
 	if !already && (d.cfg.StorageBudget == 0 || sz <= rem) {
 		if d.cfg.DryRun {
@@ -660,12 +665,25 @@ func (d *Daemon) tryAdoptEntry(ctx context.Context, entry catalog.Entry) bool {
 	}
 
 	candidates := make([]catalog.SliceSpec, 0, len(slices))
+	var dustSlices []catalog.SliceSpec
 	for _, sl := range slices {
-		if !alreadySlice[sl.SliceID] {
-			candidates = append(candidates, sl)
+		if alreadySlice[sl.SliceID] {
+			continue
+		}
+		if isDustSlice(entry.Manifest.TotalSizeBytes, sl.SizeBytes) {
+			dustSlices = append(dustSlices, sl)
+			continue
+		}
+		candidates = append(candidates, sl)
+	}
+	hasHeldNonDust := false
+	for _, sl := range slices {
+		if alreadySlice[sl.SliceID] && !isDustSlice(entry.Manifest.TotalSizeBytes, sl.SizeBytes) {
+			hasHeldNonDust = true
+			break
 		}
 	}
-	if len(candidates) == 0 {
+	if len(candidates) == 0 && !(hasHeldNonDust && len(dustSlices) > 0) {
 		return false
 	}
 
@@ -689,6 +707,21 @@ func (d *Daemon) tryAdoptEntry(ctx context.Context, entry catalog.Entry) bool {
 		}
 		chosen = append(chosen, sl)
 		addedBytes += sl.SizeBytes
+	}
+	// If we hold (or just chose) at least one real non-dust slice of this archive, bundle
+	// trailing metadata dust slices (<10 MiB) into the same torrent slot so archives can
+	// reach 100% coverage and promote cleanly to full status without stranding README slices.
+	if hasHeldNonDust || len(chosen) > 0 {
+		for _, sl := range dustSlices {
+			if sl.SizeBytes <= 0 {
+				continue
+			}
+			if d.cfg.StorageBudget > 0 && addedBytes+sl.SizeBytes > rem {
+				continue
+			}
+			chosen = append(chosen, sl)
+			addedBytes += sl.SizeBytes
+		}
 	}
 	if len(chosen) == 0 {
 		return false
@@ -918,7 +951,7 @@ func (d *Daemon) endangeredRescueBytesNeeded(target catalog.Entry, threshold int
 	}
 	var smallestEndangered int64
 	for _, sl := range slices {
-		if held[sl.SliceID] || sl.SizeBytes <= 0 {
+		if held[sl.SliceID] || sl.SizeBytes <= 0 || isDustSlice(target.Manifest.TotalSizeBytes, sl.SizeBytes) {
 			continue
 		}
 		if sl.SeederCount < threshold {
@@ -928,6 +961,13 @@ func (d *Daemon) endangeredRescueBytesNeeded(target catalog.Entry, threshold int
 		}
 	}
 	return smallestEndangered
+}
+
+// isDustSlice skips tiny trailing metadata slices (<10 MiB) on multi-GB (>=1 GiB) archives
+// during partial-slice adoption so volunteer seeders don't park an active torrent slot on a
+// 370-byte README slice instead of real model weights.
+func isDustSlice(archiveBytes, sliceBytes int64) bool {
+	return archiveBytes >= (1<<30) && sliceBytes > 0 && sliceBytes < (10<<20)
 }
 
 func (d *Daemon) evictAdopted(ih string, rec adoptedRepo, liveSeeders int, rescueTarget string) {
@@ -962,15 +1002,27 @@ func (d *Daemon) sliceTieKey(infoHash, sliceID string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+// entrySlices derives slice boundaries and sizes strictly from the signed manifest file list
+// using canonical DefaultSliceTargetBytes. Unsigned gateway SliceHealth contributes only
+// live non-negative per-slice seeder counts by SliceID, never FileStart/FileEnd/SizeBytes
+// or a custom SliceSizeBytes target (preventing slice-count or dust-slice DoS).
 func entrySlices(entry catalog.Entry) []catalog.SliceSpec {
-	if entry.SliceHealth != nil && len(entry.SliceHealth.Slices) > 0 {
-		return entry.SliceHealth.Slices
+	if len(entry.Manifest.Files) == 0 {
+		return nil
 	}
-	if len(entry.Manifest.Files) > 0 {
-		sl, _ := catalog.ComputeSlices(entry.Manifest.Files)
-		return sl
+	slices, _ := catalog.ComputeSlices(entry.Manifest.Files)
+	if sh := entry.SliceHealth; sh != nil {
+		counts := make(map[string]int, len(sh.Slices))
+		for _, gw := range sh.Slices {
+			if gw.SeederCount > 0 {
+				counts[gw.SliceID] = gw.SeederCount
+			}
+		}
+		for i := range slices {
+			slices[i].SeederCount = counts[slices[i].SliceID]
+		}
 	}
-	return nil
+	return slices
 }
 
 func entryLabel(entry catalog.Entry) string {
@@ -1010,13 +1062,17 @@ func (d *Daemon) verifyEntryWitness(entry catalog.Entry) error {
 	if d.cfg.AllowUnverified {
 		return nil
 	}
+	if d.enforceWitness {
+		if _, ok := entry.Manifest.VerifyTrustedWitness(d.trustedWitnesses); ok {
+			return nil
+		}
+		if entry.Manifest.HasInvalidAttestation() {
+			return fmt.Errorf("SECURITY: rejected tampered manifest for %s (invalid Ed25519 signature)", entryLabel(entry))
+		}
+		return fmt.Errorf("SECURITY: rejected unverified manifest for %s (no valid signature from a trusted witness)", entryLabel(entry))
+	}
 	if entry.Manifest.HasInvalidAttestation() {
 		return fmt.Errorf("SECURITY: rejected tampered manifest for %s (invalid Ed25519 signature)", entryLabel(entry))
-	}
-	if d.enforceWitness {
-		if _, ok := entry.Manifest.VerifyTrustedWitness(d.trustedWitnesses); !ok {
-			return fmt.Errorf("SECURITY: rejected unverified manifest for %s (no valid signature from a trusted witness)", entryLabel(entry))
-		}
 	}
 	return nil
 }
@@ -1101,11 +1157,12 @@ func (d *Daemon) adoptEntry(ctx context.Context, entry catalog.Entry, allowedPat
 	}
 
 	// Only drop into external BitTorrent client watchDir for whole-archive adoption so external clients don't exceed budget!
-	// Merge DefaultTrackers (including udp://tracker.openface.co:6969/announce) into watch-dir copies
-	// while keeping the info dict and infohash 100% identical.
+	// Strip untrusted root trackers/unsafe WebSeeds and attach DefaultTrackers while preserving infohash bit-for-bit.
 	if len(allowedPaths) == 0 && d.cfg.WatchDir != "" {
 		watchBytes := tBytes
-		if merged, mErr := torrentpack.MergeTrackersInTorrent(tBytes, torrentpack.DefaultTrackers); mErr == nil && len(merged) > 0 {
+		if sanitized, sErr := p2p.SanitizeTorrentBytes(tBytes); sErr == nil && len(sanitized) > 0 {
+			watchBytes = sanitized
+		} else if merged, mErr := torrentpack.MergeTrackersInTorrent(tBytes, torrentpack.DefaultTrackers); mErr == nil && len(merged) > 0 {
 			watchBytes = merged
 		}
 		_ = os.WriteFile(filepath.Join(d.cfg.WatchDir, safeName+".torrent"), watchBytes, 0o644)

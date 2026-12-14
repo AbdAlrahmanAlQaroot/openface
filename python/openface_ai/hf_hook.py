@@ -17,8 +17,9 @@ Controls:
   OPENFACE_CATALOG_API              Override catalog URL (default https://openface.co).
 
 Security & compatibility guarantees:
-  - Never leaks private repo IDs or HF tokens: explicit token/Authorization args or env
-    HF_TOKEN/HUGGING_FACE_HUB_TOKEN bypass the hook to Hugging Face directly, and tokens are
+  - Never leaks private repo IDs or HF tokens: explicit token/Authorization args, env
+    HF_TOKEN/HUGGING_FACE_HUB_TOKEN, or a stored `hf auth login` token file bypass the hook
+    to Hugging Face directly, and tokens are
     always stripped from the openface subprocess environment.
   - Never swallows 401/403 gated errors, never breaks custom HF_ENDPOINT or local_dir pulls,
     and never falls back to Hugging Face inside the CLI (--catalog-only).
@@ -91,13 +92,52 @@ def _has_explicit_auth(kwargs: dict[str, Any]) -> bool:
     return False
 
 
-def _has_env_auth() -> bool:
+def _debug_log(msg: str) -> None:
+    if _env_truthy("OPENFACE_DEBUG"):
+        try:
+            sys.stderr.write(f"[openface-hook] {msg}\n")
+        except OSError:
+            pass
+
+
+def _expand_path(raw: str) -> str:
+    return os.path.expandvars(os.path.expanduser(raw))
+
+
+def _stored_token_path(hf_mod: Any = None) -> str:
+    explicit = os.environ.get("HF_TOKEN_PATH", "").strip()
+    if explicit:
+        return _expand_path(explicit)
+    if hf_mod is not None:
+        constants = getattr(hf_mod, "constants", None)
+        mod_path = getattr(constants, "HF_TOKEN_PATH", None)
+        if isinstance(mod_path, (str, os.PathLike)) and str(mod_path).strip():
+            return _expand_path(str(mod_path).strip())
+    hf_home = os.environ.get("HF_HOME", "").strip()
+    if not hf_home:
+        cache = os.environ.get("XDG_CACHE_HOME", "").strip() or os.path.join("~", ".cache")
+        hf_home = os.path.join(cache, "huggingface")
+    return os.path.join(_expand_path(hf_home), "token")
+
+
+def _has_env_auth(hf_mod: Any = None) -> bool:
     if _env_truthy("OPENFACE_HOOK_ALLOW_ENV_TOKEN"):
         return False
-    return bool(
+    if (
         os.environ.get("HF_TOKEN", "").strip()
         or os.environ.get("HUGGING_FACE_HUB_TOKEN", "").strip()
-    )
+    ):
+        return True
+    # `hf auth login` writes a token file instead of setting an env var. Treat a non-empty
+    # stored token file as authenticated so private repo IDs are never sent to openface.co.
+    try:
+        token_path = _stored_token_path(hf_mod)
+        if os.path.isfile(token_path) and os.path.getsize(token_path) > 0:
+            with open(token_path, "r", encoding="utf-8", errors="ignore") as f:
+                return bool(f.read(4096).strip())
+    except OSError:
+        return False
+    return False
 
 
 def _is_miss_cached(repo_type: str, repo_id: str, revision: str = "") -> bool:
@@ -211,8 +251,11 @@ def _pull_via_openface(
             check=False,
             env=sub_env,
         )
-        return getattr(proc, "returncode", 1) == 0
-    except Exception:
+        ok = getattr(proc, "returncode", 1) == 0
+        _debug_log(f"pull {repo_type}:{repo_id}/{rel_filename or '*'} -> {'HIT' if ok else 'MISS'}")
+        return ok
+    except Exception as exc:
+        _debug_log(f"pull {repo_type}:{repo_id}/{rel_filename or '*'} error: {exc}")
         return False
 
 
@@ -230,7 +273,7 @@ def _make_wrapper(orig_fn: Callable[..., Any], hf_mod: Any) -> Callable[..., Any
             or kwargs.get("local_dir")
             or _has_custom_endpoint(kwargs)
             or _has_explicit_auth(kwargs)
-            or _has_env_auth()
+            or _has_env_auth(hf_mod)
         ):
             return orig_fn(repo_id, filename, *args, **kwargs)
 

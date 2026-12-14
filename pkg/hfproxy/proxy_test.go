@@ -74,7 +74,7 @@ func TestHFEndpointProxyServesAndVerifiesFiles(t *testing.T) {
 
 	// 1. Check HF-compatible metadata API endpoint.
 	recMeta := httptest.NewRecorder()
-	handler.ServeHTTP(recMeta, httptest.NewRequest(http.MethodGet, "/api/models/openface-test/tiny-llama", nil))
+	handler.ServeHTTP(recMeta, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8081/api/models/openface-test/tiny-llama", nil))
 	if recMeta.Code != http.StatusOK || recMeta.Header().Get("X-OpenFace-Source") != "catalog" {
 		t.Fatalf("unexpected meta response: status=%d source=%s", recMeta.Code, recMeta.Header().Get("X-OpenFace-Source"))
 	}
@@ -88,7 +88,7 @@ func TestHFEndpointProxyServesAndVerifiesFiles(t *testing.T) {
 
 	// 2. First file resolve fetches from WebSeed, verifies SHA-256, and caches locally.
 	rec1 := httptest.NewRecorder()
-	handler.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/openface-test/tiny-llama/resolve/abc1234/config.json", nil))
+	handler.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8081/openface-test/tiny-llama/resolve/abc1234/config.json", nil))
 	if rec1.Code != http.StatusOK || rec1.Header().Get("X-OpenFace-Cache") != "MISS-VERIFIED" {
 		t.Fatalf("first fetch expected MISS-VERIFIED, got status=%d header=%s", rec1.Code, rec1.Header().Get("X-OpenFace-Cache"))
 	}
@@ -96,7 +96,7 @@ func TestHFEndpointProxyServesAndVerifiesFiles(t *testing.T) {
 	// 3. Second file resolve serves directly from local verified cache (HIT) even after origin shuts down!
 	originAlive = false
 	rec2 := httptest.NewRecorder()
-	handler.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/openface-test/tiny-llama/resolve/abc1234/config.json", nil))
+	handler.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8081/openface-test/tiny-llama/resolve/abc1234/config.json", nil))
 	if rec2.Code != http.StatusOK || rec2.Header().Get("X-OpenFace-Cache") != "HIT" {
 		t.Fatalf("second fetch expected HIT after origin shutdown, got status=%d header=%s", rec2.Code, rec2.Header().Get("X-OpenFace-Cache"))
 	}
@@ -183,7 +183,7 @@ func TestOfflineTreeHeadAndP2PFailover(t *testing.T) {
 
 	// 1. /api/models/.../tree/main must work 100% offline from catalog!
 	recTree := httptest.NewRecorder()
-	h.ServeHTTP(recTree, httptest.NewRequest(http.MethodGet, "/api/models/openface-test/offline/tree/main", nil))
+	h.ServeHTTP(recTree, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8081/api/models/openface-test/offline/tree/main", nil))
 	if recTree.Code != http.StatusOK || recTree.Header().Get("X-OpenFace-Source") != "catalog" {
 		t.Fatalf("offline /tree failed: status=%d body=%s", recTree.Code, recTree.Body.String())
 	}
@@ -194,14 +194,14 @@ func TestOfflineTreeHeadAndP2PFailover(t *testing.T) {
 
 	// 2. HEAD /resolve/... must work 100% offline from catalog!
 	recHead := httptest.NewRecorder()
-	h.ServeHTTP(recHead, httptest.NewRequest(http.MethodHead, "/openface-test/offline/resolve/rev1/config.json", nil))
+	h.ServeHTTP(recHead, httptest.NewRequest(http.MethodHead, "http://127.0.0.1:8081/openface-test/offline/resolve/rev1/config.json", nil))
 	if recHead.Code != http.StatusOK || recHead.Header().Get("X-Repo-Commit") != "rev1" || recHead.Header().Get("ETag") != `"`+wantSHA+`"` {
 		t.Fatalf("offline HEAD failed: status=%d headers=%+v", recHead.Code, recHead.Header())
 	}
 
 	// 3. GET /resolve/... with dead upstream MUST automatically failover to P2P even with only 1 seeder!
 	recGet := httptest.NewRecorder()
-	h.ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, "/openface-test/offline/resolve/rev1/config.json", nil))
+	h.ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8081/openface-test/offline/resolve/rev1/config.json", nil))
 	if recGet.Code != http.StatusOK || recGet.Header().Get("X-OpenFace-Cache") != "MISS-P2P-FAILOVER" || mockP2P.called != 1 {
 		t.Fatalf("expected P2P failover success, got status=%d cache=%s p2pCalls=%d",
 			recGet.Code, recGet.Header().Get("X-OpenFace-Cache"), mockP2P.called)
@@ -268,7 +268,7 @@ func TestSprint1ProxySymlinkTraversalAndCacheInvalidation(t *testing.T) {
 	_ = os.WriteFile(cacheFile, []byte(`{"version":"XX"}`), 0o600)
 
 	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/org/cache-test/resolve/main/config.json", nil))
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8081/org/cache-test/resolve/main/config.json", nil))
 	if rec.Code != http.StatusOK || rec.Body.String() != string(goodPayload) || rec.Header().Get("X-OpenFace-Cache") != "MISS-VERIFIED" {
 		t.Fatalf("expected poisoned cache to be invalidated and re-fetched, got status=%d header=%s body=%q",
 			rec.Code, rec.Header().Get("X-OpenFace-Cache"), rec.Body.String())

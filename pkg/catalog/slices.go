@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"fmt"
+	"math"
 	"path/filepath"
 	"strings"
 
@@ -84,7 +85,15 @@ func ComputeSlicesWithTarget(files []manifest.FileEntry, targetBytes int64) []Sl
 	if targetBytes <= 0 {
 		var total int64
 		for _, f := range files {
-			total += f.SizeBytes
+			sz := f.SizeBytes
+			if sz < 0 {
+				sz = 0
+			}
+			if sz > math.MaxInt64-total {
+				total = math.MaxInt64
+			} else {
+				total += sz
+			}
 		}
 		return []SliceSpec{{
 			SliceID:   "s00",
@@ -101,7 +110,11 @@ func ComputeSlicesWithTarget(files []manifest.FileEntry, targetBytes int64) []Sl
 	start := 0
 	var curBytes int64
 	for i, f := range files {
-		if i > start && curBytes+f.SizeBytes > targetBytes {
+		sz := f.SizeBytes
+		if sz < 0 {
+			sz = 0
+		}
+		if i > start && (sz > math.MaxInt64-curBytes || curBytes+sz > targetBytes) {
 			slices = append(slices, SliceSpec{
 				FileStart: start,
 				FileEnd:   i,
@@ -113,7 +126,11 @@ func ComputeSlicesWithTarget(files []manifest.FileEntry, targetBytes int64) []Sl
 			start = i
 			curBytes = 0
 		}
-		curBytes += f.SizeBytes
+		if sz > math.MaxInt64-curBytes {
+			curBytes = math.MaxInt64
+		} else {
+			curBytes += sz
+		}
 	}
 	if start < len(files) {
 		slices = append(slices, SliceSpec{
@@ -147,7 +164,7 @@ func SliceFilePathSet(files []manifest.FileEntry, specs []SliceSpec, sliceIDs []
 	}
 	paths := make(map[string]bool)
 	for _, sl := range specs {
-		if !want[sl.SliceID] {
+		if !want[sl.SliceID] || sl.FileStart < 0 || sl.FileStart >= sl.FileEnd {
 			continue
 		}
 		for i := sl.FileStart; i < sl.FileEnd && i < len(files); i++ {

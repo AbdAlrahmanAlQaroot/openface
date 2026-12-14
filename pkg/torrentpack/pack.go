@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/openface-ai/openface/pkg/bencode"
@@ -38,6 +40,9 @@ type FileSpec struct {
 	// it from the resolved path, inode, size, mtime and ctime). When it is set and
 	// PackOptions.HashCache is non-nil, the file's hashes are reused while it is unchanged.
 	CacheID string
+	// ExpectedSHA256, when non-empty (64-char hex), verifies streamed and cached file hashes
+	// before persisting to HashCache so transient stream corruption can never poison a cache.
+	ExpectedSHA256 string
 }
 
 // PackedFile holds verified cryptographic metadata for each packed file.
@@ -61,6 +66,13 @@ type PackOptions struct {
 	// FileSpec.CacheID is unchanged, so re-packing an unchanged directory reads no file data.
 	// Cached results produce byte-identical torrents.
 	HashCache HashCache
+	// Concurrency controls how many files are streamed and hashed concurrently (<=1 = sequential).
+	// Higher values (capped at 16) speed up multi-shard remote or NVMe packing while producing
+	// bit-for-bit identical torrents and infohashes in canonical path order.
+	Concurrency int
+	// OnAbort, when set, is called immediately on the first worker error during parallel
+	// packing so callers can cancel in-flight sibling FileSpec.Open streams.
+	OnAbort func()
 }
 
 // PackResult contains the complete .torrent file bytes, deterministic infohashes,
@@ -260,6 +272,72 @@ func PackStream(specs []FileSpec, opts PackOptions) (*PackResult, error) {
 		return nil, fmt.Errorf("torrentpack: piece length %d must be a power of 2 >= %d", pieceLen, BlockSize)
 	}
 
+	type hashedSlot struct {
+		res    FileHashResult
+		reused bool
+		err    error
+	}
+	slots := make([]hashedSlot, len(sorted))
+	workers := opts.Concurrency
+	if workers > 16 {
+		workers = 16
+	}
+	if workers > len(sorted) {
+		workers = len(sorted)
+	}
+	if workers <= 1 {
+		for i, s := range sorted {
+			hasLaterNonEmpty := i < lastNonEmptyIdx
+			res, reused, err := hashFileSpec(s, pieceLen, hasLaterNonEmpty, opts.HashCache)
+			if err != nil {
+				return nil, err
+			}
+			slots[i] = hashedSlot{res: res, reused: reused}
+		}
+	} else {
+		var cache HashCache = opts.HashCache
+		if cache != nil {
+			cache = &lockedHashCache{inner: cache}
+		}
+		var failed atomic.Bool
+		var abortOnce sync.Once
+		jobs := make(chan int, len(sorted))
+		for i := range sorted {
+			jobs <- i
+		}
+		close(jobs)
+
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for i := range jobs {
+					if failed.Load() {
+						return
+					}
+					hasLaterNonEmpty := i < lastNonEmptyIdx
+					res, reused, err := hashFileSpec(sorted[i], pieceLen, hasLaterNonEmpty, cache)
+					if err != nil {
+						slots[i] = hashedSlot{err: err}
+						failed.Store(true)
+						if opts.OnAbort != nil {
+							abortOnce.Do(opts.OnAbort)
+						}
+						return
+					}
+					slots[i] = hashedSlot{res: res, reused: reused}
+				}
+			}()
+		}
+		wg.Wait()
+		for _, sl := range slots {
+			if sl.err != nil {
+				return nil, sl.err
+			}
+		}
+	}
+
 	fileTree := make(map[string]any)
 	pieceLayers := make(map[string]any)
 	v1Files := make([]any, 0, len(sorted)*2)
@@ -271,11 +349,8 @@ func PackStream(specs []FileSpec, opts PackOptions) (*PackResult, error) {
 
 	for i, s := range sorted {
 		hasLaterNonEmpty := i < lastNonEmptyIdx
-		res, reused, err := hashFileSpec(s, pieceLen, hasLaterNonEmpty, opts.HashCache)
-		if err != nil {
-			return nil, err
-		}
-		if reused {
+		res := slots[i].res
+		if slots[i].reused {
 			reusedFiles++
 			reusedBytes += res.SizeBytes
 		}

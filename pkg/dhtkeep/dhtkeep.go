@@ -267,6 +267,11 @@ func verifyRawBEP44(pubHex string, salt []byte, seq int64, rawV, sig []byte, tru
 	if seq <= 0 {
 		return nil, "", errors.New("dhtkeep: seq must be > 0")
 	}
+	// Reject absurdly far-future sequence numbers (e.g. MaxInt64) so a compromised key
+	// cannot permanently pin a BEP-44 slot beyond the witness key rotation window.
+	if seq > time.Now().UTC().Add(24*time.Hour).Unix() {
+		return nil, "", errors.New("dhtkeep: seq exceeds maximum allowed future clock skew (+24h)")
+	}
 	if len(salt) == 0 || len(salt) > MaxSaltBytes {
 		return nil, "", errors.New("dhtkeep: invalid salt length")
 	}

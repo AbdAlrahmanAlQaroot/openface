@@ -39,6 +39,7 @@ type parallelRangeReader struct {
 	totalSize  int64
 	chunkSize  int64
 	numChunks  int
+	workers    int
 	nextChunk  int
 	curBuf     []byte
 	curOffset  int
@@ -95,6 +96,7 @@ func newParallelRangeReader(
 		totalSize:  totalSize,
 		chunkSize:  chunkSize,
 		numChunks:  numChunks,
+		workers:    workers,
 		startedAt:  time.Now(),
 		lastReport: time.Now(),
 		onProgress: onProgress,
@@ -263,16 +265,24 @@ func (r *parallelRangeReader) refreshURL(failedAt time.Time) string {
 }
 
 func (r *parallelRangeReader) scheduleAhead(fromIdx, count int) {
+	if count <= 0 {
+		return
+	}
+	var toSend []int
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	for i := fromIdx; i < fromIdx+count && i < r.numChunks; i++ {
 		if _, exists := r.slots[i]; !exists {
 			r.slots[i] = &chunkSlot{done: make(chan struct{})}
-			select {
-			case r.dispatchQ <- i:
-			case <-r.ctx.Done():
-				return
-			}
+			toSend = append(toSend, i)
+		}
+	}
+	r.mu.Unlock()
+
+	for _, i := range toSend {
+		select {
+		case r.dispatchQ <- i:
+		case <-r.ctx.Done():
+			return
 		}
 	}
 }
@@ -383,7 +393,7 @@ func (r *parallelRangeReader) Read(p []byte) (int, error) {
 		slot := r.slots[idx]
 		r.mu.Unlock()
 		if slot == nil {
-			r.scheduleAhead(idx, prefetchWorkers)
+			r.scheduleAhead(idx, r.workers)
 			r.mu.Lock()
 			slot = r.slots[idx]
 			r.mu.Unlock()
@@ -404,7 +414,7 @@ func (r *parallelRangeReader) Read(p []byte) (int, error) {
 		r.curOffset = 0
 		r.nextChunk++
 		// Enqueue next chunk at the far edge of the sliding window.
-		r.scheduleAhead(r.nextChunk, prefetchWorkers)
+		r.scheduleAhead(r.nextChunk, r.workers)
 	}
 
 	n := copy(p, r.curBuf[r.curOffset:])

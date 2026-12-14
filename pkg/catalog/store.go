@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/url"
 	"os"
@@ -241,6 +242,17 @@ type Store struct {
 	flushInterval     time.Duration // Debounce interval for high-frequency telemetry writes (default 30s)
 	dirty             bool
 	flushTimer        *time.Timer
+
+	// Lazily maintained heartbeat & snapshot caches (protected by mu / snapMu).
+	byInfoHashV2       map[string]*Entry
+	sliceIDCache       map[string]map[string]bool
+	sliceIDCacheTarget int64
+	snapVersion        uint64
+	snapMu             sync.RWMutex
+	snapCached         bool
+	snapCachedVer      uint64
+	snapBytes          []byte
+	snapETag           string
 }
 
 // NewStore opens or initializes an OpenFace catalog directory.
@@ -425,6 +437,7 @@ func (s *Store) SeedFromFile(seedJSONPath string) (int, error) {
 		added++
 	}
 	if added > 0 || updated > 0 {
+		s.invalidateEntryIndexesLocked()
 		if err := s.saveLocked(); err != nil {
 			return 0, err
 		}
@@ -474,14 +487,19 @@ func (s *Store) UpsertManifest(m manifest.Manifest, torrentBytes []byte) (*Entry
 		if v2 != m.InfoHashV2 || (m.InfoHashV1 != "" && v1 != m.InfoHashV1) {
 			return nil, fmt.Errorf("catalog: torrent infohash mismatch (blob=%s manifest=%s)", v2, m.InfoHashV2)
 		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// Write the validated .torrent blob while holding s.mu so a concurrent GC pass
+	// cannot delete a newly written blob before s.entries[k] references it.
+	if len(torrentBytes) > 0 {
 		tPath := s.torrentPath(m.InfoHashV2)
 		if err := writeFileAtomic(tPath, torrentBytes, 0o644); err != nil {
 			return nil, err
 		}
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	k := entrySubsetKey(m.RepoType, m.RepoID, m.Subset)
 	existing, exists := s.entries[k]
@@ -599,6 +617,7 @@ func (s *Store) UpsertManifest(m manifest.Manifest, torrentBytes []byte) (*Entry
 	}
 	s.recomputeEntryHealthLocked(entry, now)
 	s.entries[k] = entry
+	s.invalidateEntryIndexesLocked()
 	if replacedOldHash != "" {
 		s.gcUnreferencedInfoHashLocked(replacedOldHash)
 	}
@@ -1064,6 +1083,7 @@ func (s *Store) Delete(repoType, repoID, subset string) (bool, error) {
 	}
 	ih := strings.ToLower(strings.TrimSpace(e.Manifest.InfoHashV2))
 	delete(s.entries, k)
+	s.invalidateEntryIndexesLocked()
 	if ih != "" {
 		s.gcUnreferencedInfoHashLocked(ih)
 	}
@@ -1150,6 +1170,7 @@ func (s *Store) SaveTorrentBlob(expectedInfoHashV2 string, raw []byte) error {
 		}
 	}
 	if changed {
+		s.invalidateEntryIndexesLocked()
 		return s.saveLocked()
 	}
 	return nil
@@ -1356,6 +1377,11 @@ func (s *Store) SearchPaginated(f QueryFilters) SearchPage {
 			ci, cj := entryCoveragePct(a), entryCoveragePct(b)
 			if ci != cj {
 				return ci < cj
+			}
+			aIsModel := !strings.EqualFold(a.Manifest.RepoType, "dataset")
+			bIsModel := !strings.EqualFold(b.Manifest.RepoType, "dataset")
+			if aIsModel != bIsModel {
+				return aIsModel
 			}
 			if a.Manifest.RepoID != b.Manifest.RepoID {
 				return a.Manifest.RepoID < b.Manifest.RepoID
@@ -1713,8 +1739,8 @@ func (s *Store) RecordHeartbeatV3(peerID, region, sourceIP string, infoHashes []
 	if len(region) > 64 {
 		region = region[:64]
 	}
-	if len(infoHashes) > 500 {
-		infoHashes = infoHashes[:500]
+	if len(infoHashes) > 1000 {
+		infoHashes = infoHashes[:1000]
 	}
 	if len(sliceReports) > 500 {
 		sliceReports = sliceReports[:500]
@@ -1727,23 +1753,7 @@ func (s *Store) RecordHeartbeatV3(peerID, region, sourceIP string, infoHashes []
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	known := make(map[string]*Entry, len(s.entries))
-	for _, e := range s.entries {
-		if e.HasTorrentBlob && e.Manifest.InfoHashV2 != "" {
-			known[strings.ToLower(e.Manifest.InfoHashV2)] = e
-		} else if !e.HasTorrentBlob && (e.SeederCount != 0 || e.SyncingCount != 0) {
-			// Ensure unindexed placeholder targets never report synthetic seeder counts.
-			e.SeederCount = 0
-			e.SyncingCount = 0
-			e.Health = ClassifyHealth(0)
-			if e.Manifest.InfoHashV2 != "" {
-				lh := strings.ToLower(e.Manifest.InfoHashV2)
-				delete(s.heartbeats, lh)
-				delete(s.sliceHeartbeats, lh)
-				delete(s.syncingHeartbeats, lh)
-			}
-		}
-	}
+	known := s.knownVerifiedByHashLocked()
 
 	const (
 		maxPeersPerHash   = 5000
@@ -1765,6 +1775,9 @@ func (s *Store) RecordHeartbeatV3(peerID, region, sourceIP string, infoHashes []
 			s.heartbeats[h] = make(map[string]peerRecord)
 		}
 		if !canAcceptPeerRecord(s.heartbeats[h], peerID, sourceKey, cutoff, maxPeersPerHash, maxPeersPerSubnet) {
+			continue
+		}
+		if s.peerOwnedByOtherSourceOnHashLocked(h, peerID, sourceKey, cutoff) {
 			continue
 		}
 		s.heartbeats[h][peerID] = peerRecord{
@@ -1796,6 +1809,9 @@ func (s *Store) RecordHeartbeatV3(peerID, region, sourceIP string, infoHashes []
 		if !canAcceptPeerRecord(s.syncingHeartbeats[h], peerID, sourceKey, cutoff, maxPeersPerHash, maxPeersPerSubnet) {
 			continue
 		}
+		if s.peerOwnedByOtherSourceOnHashLocked(h, peerID, sourceKey, cutoff) {
+			continue
+		}
 		s.syncingHeartbeats[h][peerID] = peerRecord{
 			PeerID:    peerID,
 			Region:    region,
@@ -1819,6 +1835,9 @@ func (s *Store) RecordHeartbeatV3(peerID, region, sourceIP string, infoHashes []
 		h := strings.ToLower(strings.TrimSpace(rep.InfoHash))
 		entry, exists := known[h]
 		if !exists || len(rep.SliceIDs) == 0 {
+			continue
+		}
+		if s.peerOwnedByOtherSourceOnHashLocked(h, peerID, sourceKey, cutoff) {
 			continue
 		}
 		validSlices, cached := validSlicesCache[h]
@@ -1880,9 +1899,45 @@ func (s *Store) RecordHeartbeatV3(peerID, region, sourceIP string, infoHashes []
 	return updated
 }
 
-func canAcceptPeerRecord(m map[string]peerRecord, peerID, sourceKey string, cutoff time.Time, maxTotal, maxPerSubnet int) bool {
-	if _, exists := m[peerID]; exists {
+func (s *Store) peerOwnedByOtherSourceOnHashLocked(h, peerID, sourceKey string, cutoff time.Time) bool {
+	if sourceKey == "" {
+		return false
+	}
+	if peerOwnedByOtherSource(s.heartbeats[h], peerID, sourceKey, cutoff) ||
+		peerOwnedByOtherSource(s.syncingHeartbeats[h], peerID, sourceKey, cutoff) {
 		return true
+	}
+	for _, slicePeers := range s.sliceHeartbeats[h] {
+		if peerOwnedByOtherSource(slicePeers, peerID, sourceKey, cutoff) {
+			return true
+		}
+	}
+	return false
+}
+
+func peerOwnedByOtherSource(m map[string]peerRecord, peerID, sourceKey string, cutoff time.Time) bool {
+	if m == nil || sourceKey == "" {
+		return false
+	}
+	rec, exists := m[peerID]
+	if !exists || rec.LastSeen.Before(cutoff) {
+		return false
+	}
+	return rec.SourceKey != "" && rec.SourceKey != sourceKey
+}
+
+func canAcceptPeerRecord(m map[string]peerRecord, peerID, sourceKey string, cutoff time.Time, maxTotal, maxPerSubnet int) bool {
+	if rec, exists := m[peerID]; exists {
+		if !rec.LastSeen.Before(cutoff) {
+			// Bind an active peer_id to its originating subnet so another source cannot hijack
+			// or overwrite the peer record (and its SourceKey).
+			if sourceKey != "" && rec.SourceKey != "" && rec.SourceKey != sourceKey {
+				return false
+			}
+			return true
+		}
+		// Expired record: remove and evaluate fresh admission against subnet/total caps.
+		delete(m, peerID)
 	}
 	if sourceKey != "" && maxPerSubnet > 0 {
 		subnetCount := 0
@@ -1912,11 +1967,55 @@ func canAcceptPeerRecord(m map[string]peerRecord, peerID, sourceKey string, cuto
 	return true
 }
 
+func (s *Store) invalidateEntryIndexesLocked() {
+	s.byInfoHashV2 = nil
+	s.sliceIDCache = nil
+	s.snapVersion++
+}
+
+func (s *Store) knownVerifiedByHashLocked() map[string]*Entry {
+	if s.byInfoHashV2 != nil {
+		return s.byInfoHashV2
+	}
+	known := make(map[string]*Entry, len(s.entries))
+	for _, e := range s.entries {
+		if e.HasTorrentBlob && e.Manifest.InfoHashV2 != "" {
+			known[strings.ToLower(e.Manifest.InfoHashV2)] = e
+		} else if !e.HasTorrentBlob && (e.SeederCount != 0 || e.SyncingCount != 0) {
+			// Ensure unindexed placeholder targets never report synthetic seeder counts.
+			e.SeederCount = 0
+			e.SyncingCount = 0
+			e.Health = ClassifyHealth(0)
+			if e.Manifest.InfoHashV2 != "" {
+				lh := strings.ToLower(e.Manifest.InfoHashV2)
+				delete(s.heartbeats, lh)
+				delete(s.sliceHeartbeats, lh)
+				delete(s.syncingHeartbeats, lh)
+			}
+		}
+	}
+	s.byInfoHashV2 = known
+	return known
+}
+
 func (s *Store) validSliceIDsLocked(e *Entry) map[string]bool {
+	h := strings.ToLower(strings.TrimSpace(e.Manifest.InfoHashV2))
+	if s.sliceIDCache == nil || s.sliceIDCacheTarget != s.sliceTargetBytes {
+		s.sliceIDCache = make(map[string]map[string]bool)
+		s.sliceIDCacheTarget = s.sliceTargetBytes
+	}
+	if h != "" {
+		if cached, ok := s.sliceIDCache[h]; ok {
+			return cached
+		}
+	}
 	slices, _ := s.computeEntrySlicesLocked(e)
 	out := make(map[string]bool, len(slices))
 	for _, sl := range slices {
 		out[sl.SliceID] = true
+	}
+	if h != "" {
+		s.sliceIDCache[h] = out
 	}
 	return out
 }
@@ -2357,9 +2456,30 @@ func (s *Store) Stats() Stats {
 // ExportSnapshotJSONL renders the entire OpenFace catalog as deterministic newline-delimited JSON
 // so any mirror can sync or seed the full metadata index via BitTorrent/Git/IPFS.
 func (s *Store) ExportSnapshotJSONL() ([]byte, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	data, _, err := s.ExportSnapshotJSONLWithETag()
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(nil), data...), nil
+}
 
+// ExportSnapshotJSONLWithETag returns a cached immutable JSONL catalog snapshot and its weak ETag,
+// rebuilding only when catalog state changes so repeated snapshot / If-None-Match requests stay O(1).
+func (s *Store) ExportSnapshotJSONLWithETag() ([]byte, string, error) {
+	s.mu.RLock()
+	curVer := s.snapVersion
+	s.mu.RUnlock()
+
+	s.snapMu.RLock()
+	if s.snapCached && s.snapCachedVer == curVer {
+		data, etag := s.snapBytes, s.snapETag
+		s.snapMu.RUnlock()
+		return data, etag, nil
+	}
+	s.snapMu.RUnlock()
+
+	s.mu.RLock()
+	curVer = s.snapVersion
 	keys := make([]string, 0, len(s.entries))
 	for k := range s.entries {
 		keys = append(keys, k)
@@ -2370,10 +2490,25 @@ func (s *Store) ExportSnapshotJSONL() ([]byte, error) {
 	enc := json.NewEncoder(&buf)
 	for _, k := range keys {
 		if err := enc.Encode(cloneEntry(s.entries[k])); err != nil {
-			return nil, err
+			s.mu.RUnlock()
+			return nil, "", err
 		}
 	}
-	return buf.Bytes(), nil
+	s.mu.RUnlock()
+
+	data := buf.Bytes()
+	sum := sha256.Sum256(data)
+	etag := `W/"` + hex.EncodeToString(sum[:16]) + `"`
+
+	s.snapMu.Lock()
+	if !s.snapCached || curVer >= s.snapCachedVer {
+		s.snapCached = true
+		s.snapCachedVer = curVer
+		s.snapBytes = data
+		s.snapETag = etag
+	}
+	s.snapMu.Unlock()
+	return data, etag, nil
 }
 
 // ImportSnapshotJSONL merges a catalog JSONL snapshot from an upstream OpenFace mirror,
@@ -2403,7 +2538,22 @@ func (s *Store) ImportSnapshotJSONLVerified(jsonlData []byte, trustedWitnesses m
 		if err := json.Unmarshal([]byte(line), &incoming); err != nil {
 			continue
 		}
-		if incoming.Manifest.RepoID == "" || incoming.Manifest.InfoHashV2 == "" {
+		listedRepo := strings.TrimSpace(incoming.Manifest.RepoID)
+		if listedRepo == "" {
+			continue
+		}
+		// Upstream still lists this key even if InfoHashV2 is cleared or the line fails validation/witness
+		// checks below, so one bad or tampered line never counts as an upstream removal of a verified entry.
+		listedType := strings.ToLower(strings.TrimSpace(incoming.Manifest.RepoType))
+		if listedType == "" {
+			listedType = "model"
+		}
+		listedSubset := strings.TrimSpace(incoming.Manifest.Subset)
+		seenKeys[entrySubsetKey(listedType, listedRepo, listedSubset)] = true
+		if cleanSub := torrentpack.SanitizeSubsetLabel(listedSubset); cleanSub != "" && cleanSub != listedSubset {
+			seenKeys[entrySubsetKey(listedType, listedRepo, cleanSub)] = true
+		}
+		if incoming.Manifest.InfoHashV2 == "" {
 			continue
 		}
 		if err := validateAndSanitizeManifest(&incoming.Manifest, incoming.HasTorrentBlob); err != nil {
@@ -2482,10 +2632,21 @@ func (s *Store) ImportSnapshotJSONLVerified(jsonlData []byte, trustedWitnesses m
 
 	removed := 0
 	if reconcileRemovals && imported > 0 {
-		for k, e := range s.entries {
-			if seenKeys[k] {
-				continue
+		var toRemove []string
+		for k := range s.entries {
+			if !seenKeys[k] {
+				toRemove = append(toRemove, k)
 			}
+		}
+		// A truncated, seized, or compromised upstream must not empty mirrors in a single sync.
+		// Ordinary takedowns arrive a few at a time; a mass drop is held for operator review.
+		if len(toRemove) > maxReconcileRemovals(len(s.entries)) {
+			log.Printf("[catalog] SECURITY: upstream snapshot would remove %d of %d entries; holding removals (limit %d per sync)",
+				len(toRemove), len(s.entries), maxReconcileRemovals(len(s.entries)))
+			toRemove = nil
+		}
+		for _, k := range toRemove {
+			e := s.entries[k]
 			ih := strings.ToLower(strings.TrimSpace(e.Manifest.InfoHashV2))
 			delete(s.entries, k)
 			if ih != "" {
@@ -2496,6 +2657,7 @@ func (s *Store) ImportSnapshotJSONLVerified(jsonlData []byte, trustedWitnesses m
 	}
 
 	if imported > 0 || removed > 0 {
+		s.invalidateEntryIndexesLocked()
 		if err := s.saveLocked(); err != nil {
 			return imported, err
 		}
@@ -2503,8 +2665,36 @@ func (s *Store) ImportSnapshotJSONLVerified(jsonlData []byte, trustedWitnesses m
 	return imported, nil
 }
 
+// maxReconcileRemovals caps how many entries one upstream sync may delete: 5% of the
+// catalog, but never fewer than 10 so small mirrors still follow ordinary takedowns.
+func maxReconcileRemovals(total int) int {
+	if n := total / 20; n > 10 {
+		return n
+	}
+	return 10
+}
+
+// Sentinel errors for archive job completion guards.
+var (
+	ErrArchiveJobNotFound    = errors.New("catalog: archive job not found")
+	ErrArchiveJobNotIndexing = errors.New("catalog: archive job is not currently claimed for indexing")
+	ErrArchiveJobOwnership   = errors.New("catalog: archive job is owned by another worker")
+)
+
+func sanitizeWorkerID(workerID string) string {
+	workerID = strings.TrimSpace(workerID)
+	if len(workerID) > 64 {
+		workerID = workerID[:64]
+	}
+	if workerID == "" {
+		return "anonymous-worker"
+	}
+	return workerID
+}
+
 // ClaimNextArchiveJob atomically claims the oldest queued archival job for a distributed worker.
 func (s *Store) ClaimNextArchiveJob(workerID string) (*ArchiveJob, bool) {
+	workerID = sanitizeWorkerID(workerID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -2532,15 +2722,35 @@ func (s *Store) ClaimNextArchiveJob(workerID string) (*ArchiveJob, bool) {
 
 // CompleteArchiveJob records the final outcome of a claimed archival job.
 func (s *Store) CompleteArchiveJob(jobID, status, errMsg string) (*ArchiveJob, error) {
+	return s.CompleteArchiveJobForWorker(jobID, "", status, errMsg)
+}
+
+// CompleteArchiveJobForWorker records the final outcome of an actively claimed archival job,
+// verifying that the job is in "indexing" state and (when workerID is supplied) owned by that worker.
+func (s *Store) CompleteArchiveJobForWorker(jobID, workerID, status, errMsg string) (*ArchiveJob, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	j, ok := s.jobs[jobID]
 	if !ok {
-		return nil, fmt.Errorf("catalog: archive job %q not found", jobID)
+		return nil, fmt.Errorf("%w: %q", ErrArchiveJobNotFound, jobID)
+	}
+	if j.Status != "indexing" {
+		return nil, fmt.Errorf("%w (status=%s)", ErrArchiveJobNotIndexing, j.Status)
+	}
+	if w := strings.TrimSpace(workerID); w != "" {
+		if len(w) > 64 {
+			w = w[:64]
+		}
+		if j.SubmittedBy != "" && j.SubmittedBy != w {
+			return nil, fmt.Errorf("%w (claimed by %q)", ErrArchiveJobOwnership, j.SubmittedBy)
+		}
 	}
 	if status != "completed" && status != "failed" {
 		status = "completed"
+	}
+	if len(errMsg) > 512 {
+		errMsg = errMsg[:512]
 	}
 	j.Status = status
 	j.Error = errMsg
@@ -2938,11 +3148,12 @@ func (s *Store) Flush() error {
 	if !s.dirty {
 		return nil
 	}
-	return s.saveLocked()
+	return s.saveLockedNoBump()
 }
 
 func (s *Store) markDirtyLocked() {
 	s.dirty = true
+	s.snapVersion++
 	if s.flushTimer != nil {
 		return
 	}
@@ -2956,6 +3167,11 @@ func (s *Store) markDirtyLocked() {
 }
 
 func (s *Store) saveLocked() error {
+	s.snapVersion++
+	return s.saveLockedNoBump()
+}
+
+func (s *Store) saveLockedNoBump() error {
 	if s.flushTimer != nil {
 		s.flushTimer.Stop()
 		s.flushTimer = nil
@@ -3112,7 +3328,7 @@ func validateAndSanitizeManifest(m *manifest.Manifest, hasTorrent bool) error {
 		}
 		m.InfoHashV2 = ih
 		if m.MagnetURI != "" {
-			if !strings.HasPrefix(m.MagnetURI, "magnet:?") || !strings.Contains(strings.ToLower(m.MagnetURI), ih) {
+			if !magnetMatchesInfoHashV2(m.MagnetURI, ih, strings.ToLower(strings.TrimSpace(m.InfoHashV1))) {
 				return errors.New("catalog: magnet_uri does not match manifest infohash_v2")
 			}
 		}
@@ -3243,8 +3459,9 @@ func isSafePublicWebSeedURL(raw string) bool {
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
 		return false
 	}
-	host := strings.ToLower(u.Hostname())
-	if host == "" || host == "localhost" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
 		return false
 	}
 	if ip := net.ParseIP(host); ip != nil && isPrivateOrReservedIP(ip) {
@@ -3256,6 +3473,40 @@ func isSafePublicWebSeedURL(raw string) bool {
 func isPrivateOrReservedIP(ip net.IP) bool {
 	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
 		ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+}
+
+func magnetMatchesInfoHashV2(magnetURI, ihV2Lower, ihV1Lower string) bool {
+	if !strings.HasPrefix(magnetURI, "magnet:?") {
+		return false
+	}
+	q, err := url.ParseQuery(strings.TrimPrefix(magnetURI, "magnet:?"))
+	if err != nil {
+		return false
+	}
+	xts := q["xt"]
+	if len(xts) == 0 {
+		return false
+	}
+	wantV2 := "urn:btmh:1220" + ihV2Lower
+	wantV1 := ""
+	if ihV1Lower != "" {
+		wantV1 = "urn:btih:" + ihV1Lower
+	}
+	hasV2 := false
+	for _, xt := range xts {
+		norm := strings.ToLower(strings.TrimSpace(xt))
+		switch {
+		case norm == wantV2:
+			hasV2 = true
+		case wantV1 != "" && norm == wantV1:
+			// Matching v1 hybrid hash is permitted alongside v2.
+		case wantV1 == "" && strings.HasPrefix(norm, "urn:btih:") && len(norm) == len("urn:btih:")+40:
+			// Manifest did not record InfoHashV1; allow standard 40-hex v1 xt alongside verified v2.
+		default:
+			return false
+		}
+	}
+	return hasV2
 }
 
 func isHex64Lower(s string) bool {

@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -27,6 +28,7 @@ const (
 	DefaultChunkSize      = 8 * 1024 * 1024 // 8 MiB per parallel HTTP range request
 	DefaultRangeThreshold = 8 * 1024 * 1024 // Files < 8 MiB use single-stream GET
 	DefaultMaxRetries     = 4
+	maxSaneFileBytes      = int64(10) << 40 // 10 TiB hard safety bound
 )
 
 // ProgressUpdate reports real-time download speed and completion metrics.
@@ -38,10 +40,12 @@ type ProgressUpdate struct {
 
 // Options configures a parallel multi-range verified download.
 type Options struct {
-	URLs           []string // Ordered or redundant WebSeed URLs (HF, Cloudflare R2, university mirrors)
-	DestPath       string
-	ExpectedSHA256 string // Optional hex SHA-256; if set, mismatches fail and delete the temp file
-	Concurrency    int    // Default 16
+	URLs            []string // Ordered or redundant WebSeed URLs (HF, Cloudflare R2, university mirrors)
+	DestPath        string
+	ExpectedSHA256  string // Optional hex SHA-256; if set, mismatches fail and delete the temp file
+	ExpectedSize    int64  // Optional expected byte length; bounds single-stream and range downloads
+	HasExpectedSize bool   // When true, enforces ExpectedSize even for genuine 0-byte manifest files
+	Concurrency     int    // Default 16
 	ChunkSize      int64  // Default 8 MiB
 	RangeThreshold int64  // Default 8 MiB
 	MaxRetries     int    // Default 4 per chunk
@@ -70,7 +74,7 @@ type probeInfo struct {
 
 // isLocalOrPrivateHost reports whether host is localhost, loopback, private, link-local, or unspecified.
 func isLocalOrPrivateHost(host string) bool {
-	h := strings.ToLower(strings.TrimSpace(host))
+	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
 	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") {
 		return true
 	}
@@ -78,6 +82,105 @@ func isLocalOrPrivateHost(host string) bool {
 		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
 	}
 	return false
+}
+
+// isConfiguredEnvProxyHost reports whether host matches an operator-configured HTTP(S)/ALL proxy
+// environment variable (e.g. Tor socks5h://127.0.0.1:9050 or corporate proxy) so socket-level
+// SSRF filtering never blocks or bypasses intentional user proxy routing.
+func isConfiguredEnvProxyHost(host string) bool {
+	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "" {
+		return false
+	}
+	for _, envName := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"} {
+		raw := strings.TrimSpace(os.Getenv(envName))
+		if raw == "" {
+			continue
+		}
+		if !strings.Contains(raw, "://") {
+			raw = "http://" + raw
+		}
+		if u, err := url.Parse(raw); err == nil {
+			ph := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+			if ph != "" && ph == h {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isBlockedResolvedIP reports whether a post-DNS resolved IP address must be refused by the socket guard.
+// Link-local/metadata and unspecified addresses are always blocked; private/loopback/multicast addresses
+// are blocked whenever allowExplicitLocal is false (defeating DNS-rebinding SSRF from public hostnames).
+func isBlockedResolvedIP(ip net.IP, allowExplicitLocal bool) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+		return true
+	}
+	if !allowExplicitLocal && (ip.IsLoopback() || ip.IsPrivate()) {
+		return true
+	}
+	return false
+}
+
+// SafeDialContext returns a net.Dialer DialContext enforcing post-DNS IP filtering via Control
+// so public hostnames cannot DNS-rebind to loopback, private, or cloud metadata (169.254.169.254)
+// addresses. Operator-configured env proxy hosts and any explicitly allowlisted local hosts
+// (such as a Docker Compose CatalogAPI hostname) may resolve to private/loopback IPs while
+// link-local/metadata/unspecified IPs remain unconditionally blocked.
+func SafeDialContext(allowExplicitLocal bool, allowedLocalHosts ...string) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	allowedSet := make(map[string]bool, len(allowedLocalHosts))
+	for _, h := range allowedLocalHosts {
+		if norm := strings.TrimRight(strings.ToLower(strings.TrimSpace(h)), "."); norm != "" {
+			allowedSet[norm] = true
+		}
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		reqHost := addr
+		if h, _, err := net.SplitHostPort(addr); err == nil {
+			reqHost = h
+		}
+		normHost := strings.TrimRight(strings.ToLower(strings.TrimSpace(strings.Trim(reqHost, "[]"))), ".")
+		hostPermitsLocal := (allowExplicitLocal && isLocalOrPrivateHost(normHost)) ||
+			allowedSet[normHost] ||
+			isConfiguredEnvProxyHost(normHost)
+		dialer := &net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+			Control: func(netw, resolvedAddr string, _ syscall.RawConn) error {
+				ipStr := resolvedAddr
+				if h, _, err := net.SplitHostPort(resolvedAddr); err == nil {
+					ipStr = h
+				}
+				ip := net.ParseIP(strings.Trim(ipStr, "[]"))
+				if isBlockedResolvedIP(ip, hostPermitsLocal) {
+					return fmt.Errorf("fastfetch: blocked connection to private/loopback/metadata IP %s (host %q)", ipStr, reqHost)
+				}
+				return nil
+			},
+		}
+		return dialer.DialContext(ctx, network, addr)
+	}
+}
+
+// NewSafeTransport constructs an *http.Transport with HTTP_PROXY/HTTPS_PROXY support, HTTP/2
+// enabled, and post-DNS IP filtering via net.Dialer.Control.
+func NewSafeTransport(allowExplicitLocal bool, concurrency int, allowedLocalHosts ...string) *http.Transport {
+	if concurrency <= 0 {
+		concurrency = DefaultConcurrency
+	}
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           SafeDialContext(allowExplicitLocal, allowedLocalHosts...),
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          concurrency * 2,
+		MaxIdleConnsPerHost:   concurrency * 2,
+		IdleConnTimeout:       60 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+	}
 }
 
 // SafeCheckRedirect enforces redirect bounds, blocks non-HTTP(S) schemes, HTTPS->HTTP downgrades,
@@ -129,14 +232,15 @@ func Download(ctx context.Context, opts Options) (*Result, error) {
 	}
 	client := opts.HTTPClient
 	if client == nil {
-		transport := &http.Transport{
-			MaxIdleConns:          opts.Concurrency * 2,
-			MaxIdleConnsPerHost:   opts.Concurrency * 2,
-			IdleConnTimeout:       60 * time.Second,
-			ResponseHeaderTimeout: 30 * time.Second,
+		allowLocal := false
+		for _, rawURL := range opts.URLs {
+			if u, err := url.Parse(rawURL); err == nil && isLocalOrPrivateHost(u.Hostname()) {
+				allowLocal = true
+				break
+			}
 		}
 		client = &http.Client{
-			Transport:     transport,
+			Transport:     NewSafeTransport(allowLocal, opts.Concurrency),
 			Timeout:       0,
 			CheckRedirect: SafeCheckRedirect,
 		}
@@ -156,6 +260,9 @@ func Download(ctx context.Context, opts Options) (*Result, error) {
 	var best *probeInfo
 	for i := range probes {
 		p := &probes[i]
+		if opts.ExpectedSize > 0 && p.contentLength > 0 && p.contentLength != opts.ExpectedSize {
+			continue
+		}
 		healthyURLs = append(healthyURLs, p.url)
 		if best == nil || (p.acceptRanges && !best.acceptRanges) || (p.acceptRanges == best.acceptRanges && p.latency < best.latency) {
 			best = p
@@ -408,6 +515,24 @@ func downloadSingleStream(ctx context.Context, client *http.Client, urls []strin
 			lastErr = fmt.Errorf("HTTP %d from %s", resp.StatusCode, u)
 			continue
 		}
+		enforceSize := opts.HasExpectedSize || opts.ExpectedSize > 0
+		maxBytes := maxSaneFileBytes
+		if enforceSize {
+			if opts.ExpectedSize < 0 {
+				resp.Body.Close()
+				return 0, "", "", fmt.Errorf("fastfetch: invalid negative expected size %d", opts.ExpectedSize)
+			}
+			maxBytes = opts.ExpectedSize
+			if resp.ContentLength > opts.ExpectedSize {
+				resp.Body.Close()
+				lastErr = fmt.Errorf("content-length %d exceeds expected size %d from %s", resp.ContentLength, opts.ExpectedSize, u)
+				continue
+			}
+		} else if resp.ContentLength > maxBytes {
+			resp.Body.Close()
+			lastErr = fmt.Errorf("content-length %d exceeds safety bound from %s", resp.ContentLength, u)
+			continue
+		}
 
 		f, err := os.Create(tmpPath)
 		if err != nil {
@@ -415,11 +540,22 @@ func downloadSingleStream(ctx context.Context, client *http.Client, urls []strin
 			return 0, "", "", err
 		}
 		h := sha256.New()
-		n, copyErr := io.Copy(io.MultiWriter(f, h), resp.Body)
+		n, copyErr := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, maxBytes+1))
 		closeErr := f.Close()
 		resp.Body.Close()
 		if copyErr != nil || closeErr != nil {
+			_ = os.Remove(tmpPath)
 			lastErr = fmt.Errorf("stream error: %v %v", copyErr, closeErr)
+			continue
+		}
+		if n > maxBytes {
+			_ = os.Remove(tmpPath)
+			lastErr = fmt.Errorf("stream exceeded max allowed size (%d bytes) from %s", maxBytes, u)
+			continue
+		}
+		if enforceSize && n != opts.ExpectedSize {
+			_ = os.Remove(tmpPath)
+			lastErr = fmt.Errorf("size mismatch from %s: got %d want %d", u, n, opts.ExpectedSize)
 			continue
 		}
 		return n, hex.EncodeToString(h.Sum(nil)), u, nil
@@ -460,7 +596,6 @@ func probeMirrors(ctx context.Context, client *http.Client, urls []string, authT
 				return
 			}
 			cl, _ := strconv.ParseInt(resp.Header.Get("Content-Length"), 10, 64)
-			const maxSaneFileBytes int64 = 10 << 40 // 10 TiB sanity bound
 			if cl < 0 || cl > maxSaneFileBytes {
 				return
 			}

@@ -216,7 +216,7 @@ func TestFallbackStorageSliceDownloadAndVerify(t *testing.T) {
 	res, err := torrentpack.PackStream(files, torrentpack.PackOptions{
 		Name:        "org--slice-fallback@deadbeef",
 		PieceLength: localTestPieceLen,
-		WebSeeds:    []string{"http://webseed.local/"},
+		WebSeeds:    []string{"https://webseed.example/"},
 	})
 	if err != nil {
 		t.Fatalf("PackStream: %v", err)

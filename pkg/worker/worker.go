@@ -39,6 +39,8 @@ type Config struct {
 	PollInterval   time.Duration
 	MaxRepoBytes   int64         // Safety cap per queued repo (0 defaults to DefaultMaxWorkerRepoBytes; <0 = unlimited)
 	MaxJobDuration time.Duration // Per-job deadline (0 defaults to DefaultMaxJobDuration)
+	HashingThreads int           // Concurrent multi-file streaming/hashing workers (<=1 sequential)
+	CheckpointDir  string        // Optional directory for resumable per-file hash checkpoints
 }
 
 // Worker claims archival jobs and executes zero-disk streaming indexing.
@@ -130,6 +132,8 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 		MaxTotalSize:   maxBytes,
 		MaxFiles:       DefaultMaxWorkerFiles,
 		WebSeedGateway: w.cfg.WebSeedGateway,
+		HashingThreads: w.cfg.HashingThreads,
+		CheckpointDir:  w.cfg.CheckpointDir,
 		OnFileStart: func(path string, size int64, idx, total int) {
 			log.Printf("[openface-worker] job #%s [%d/%d] streaming %s (%d bytes)", job.ID, idx, total, path, size)
 		},
@@ -223,8 +227,9 @@ func (w *Worker) publishArchive(ctx context.Context, res *hfclient.IndexResult) 
 
 func (w *Worker) reportJobStatus(ctx context.Context, jobID, status, errMsg string) error {
 	body, _ := json.Marshal(map[string]string{
-		"status": status,
-		"error":  errMsg,
+		"worker_id": w.cfg.WorkerID,
+		"status":    status,
+		"error":     errMsg,
 	})
 	u := fmt.Sprintf("%s/api/v1/archive/jobs/%s/complete", w.cfg.CatalogAPI, jobID)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))

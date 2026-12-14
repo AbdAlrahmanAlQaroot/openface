@@ -81,12 +81,16 @@ func TestVerifyEntryWitnessPinning(t *testing.T) {
 		t.Fatalf("expected --allow-unverified to allow override, got %v", err)
 	}
 
-	// 6. Custom localhost gateway stays compatible for unsigned manifests, but still rejects forged signatures.
-	if err := verifyEntryWitness(&catalog.Entry{Manifest: baseManifest, HasTorrentBlob: true}, "model", "Qwen/Qwen3-0.6B-FP8", "", "http://127.0.0.1:8080", "", false, &logBuf); err != nil {
-		t.Fatalf("expected custom localhost gateway unsigned manifest to stay compatible, got %v", err)
+	// 6. M-5: Custom/localhost gateways fail closed by default (require --allow-unverified or --trusted-witnesses),
+	// and always reject forged signatures when allowUnverified is false.
+	if err := verifyEntryWitness(&catalog.Entry{Manifest: baseManifest, HasTorrentBlob: true}, "model", "Qwen/Qwen3-0.6B-FP8", "", "http://127.0.0.1:8080", "", false, &logBuf); err == nil {
+		t.Fatal("SECURITY: expected custom localhost gateway unsigned manifest to fail closed by default")
+	}
+	if err := verifyEntryWitness(&catalog.Entry{Manifest: baseManifest, HasTorrentBlob: true}, "model", "Qwen/Qwen3-0.6B-FP8", "", "http://127.0.0.1:8080", "", true, &logBuf); err != nil {
+		t.Fatalf("expected --allow-unverified to permit unsigned localhost manifest, got %v", err)
 	}
 	if err := verifyEntryWitness(&catalog.Entry{Manifest: tampered, HasTorrentBlob: true}, "model", "Qwen/Qwen3-0.6B-FP8", "", "http://127.0.0.1:8080", "", false, &logBuf); err == nil {
-		t.Fatal("expected forged/tampered signature to fail even on localhost gateway")
+		t.Fatal("expected forged/tampered signature to fail on localhost gateway")
 	}
 }
 

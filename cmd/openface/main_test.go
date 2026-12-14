@@ -189,7 +189,7 @@ func TestEvaluateCachedSnapshotPartialAndAutoSubmitEndToEnd(t *testing.T) {
 	snap := hfclient.CachedSnapshot{RepoType: "model", RepoID: "org/demo", Revision: "abc123def456", SnapshotPath: snapDir}
 
 	// Phase 1: Repo not yet indexed -> detected as unindexed and auto-submits exact revision!
-	_, unindexed, corrupted, err := evaluateCachedSnapshot(context.Background(), client, apiBase, snap, localPack, "", false)
+	_, unindexed, corrupted, err := evaluateCachedSnapshot(context.Background(), client, apiBase, snap, localPack, "", true)
 	if err != nil || !unindexed || corrupted != "" {
 		t.Fatalf("expected unindexed=true corrupted=\"\" err=nil, got unindexed=%v corrupted=%q err=%v", unindexed, corrupted, err)
 	}
@@ -200,7 +200,7 @@ func TestEvaluateCachedSnapshotPartialAndAutoSubmitEndToEnd(t *testing.T) {
 
 	// Phase 2: Witness finishes indexing -> partial local cache seamlessly matches canonical .torrent!
 	indexed = true
-	cand, unindexed, corrupted, err := evaluateCachedSnapshot(context.Background(), client, apiBase, snap, localPack, "", false)
+	cand, unindexed, corrupted, err := evaluateCachedSnapshot(context.Background(), client, apiBase, snap, localPack, "", true)
 	if err != nil || unindexed || corrupted != "" {
 		t.Fatalf("post-index match failed: unindexed=%v corrupted=%q err=%v", unindexed, corrupted, err)
 	}

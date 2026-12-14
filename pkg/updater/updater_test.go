@@ -39,10 +39,24 @@ func TestCompareSemverAndTagSafety(t *testing.T) {
 }
 
 func TestCheckLatestCachingAndVerifiedInstall(t *testing.T) {
+	if len(DefaultReleaseSigningKeys) == 0 {
+		t.Fatal("H-3: DefaultReleaseSigningKeys must pin at least one official Ed25519 release key")
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubHex := hex.EncodeToString(pub)
+
 	payload := []byte("#!/bin/sh\necho upgraded-v0.2.7\n")
 	sumBytes := sha256.Sum256(payload)
 	sumHex := hex.EncodeToString(sumBytes[:])
 	asset := AssetName("openface", "linux", "amd64")
+	sumsBody := fmt.Sprintf("%s  %s\n", sumHex, asset)
+	sumsSig, err := SignChecksums("v0.2.7", []byte(sumsBody), priv)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	hits := 0
 	client := &http.Client{
@@ -53,8 +67,9 @@ func TestCheckLatestCachingAndVerifiedInstall(t *testing.T) {
 				body := `{"tag_name":"v0.2.7","html_url":"https://github.com/openface-ai/openface/releases/tag/v0.2.7"}`
 				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewBufferString(body)), Header: make(http.Header)}, nil
 			case "/dl/v0.2.7/SHA256SUMS.txt":
-				body := fmt.Sprintf("%s  %s\n", sumHex, asset)
-				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewBufferString(body)), Header: make(http.Header)}, nil
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewBufferString(sumsBody)), Header: make(http.Header)}, nil
+			case "/dl/v0.2.7/SHA256SUMS.txt.sig":
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewBufferString(sumsSig + "\n")), Header: make(http.Header)}, nil
 			case "/dl/v0.2.7/" + asset:
 				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(payload)), Header: make(http.Header)}, nil
 			case "/dl/v0.2.7/tampered":
@@ -67,13 +82,14 @@ func TestCheckLatestCachingAndVerifiedInstall(t *testing.T) {
 
 	cacheDir := t.TempDir()
 	opts := Options{
-		CurrentVersion:  "0.2.6",
-		CacheDir:        cacheDir,
-		LatestAPIURL:    "https://mock.local/latest",
-		DownloadBaseURL: "https://mock.local/dl",
-		HTTPClient:      client,
-		GOOS:            "linux",
-		GOARCH:          "amd64",
+		CurrentVersion:           "0.2.6",
+		CacheDir:                 cacheDir,
+		LatestAPIURL:             "https://mock.local/latest",
+		DownloadBaseURL:          "https://mock.local/dl",
+		HTTPClient:               client,
+		GOOS:                     "linux",
+		GOARCH:                   "amd64",
+		ReleaseSigningPublicKeys: []string{pubHex},
 	}
 
 	res1, err := CheckLatest(context.Background(), opts)
@@ -194,5 +210,27 @@ func TestFetchChecksumsEd25519SignatureVerification(t *testing.T) {
 	blankOpts.RequireSignedChecksums = false
 	if _, err := FetchChecksums(context.Background(), "v0.4.0", blankOpts); err == nil {
 		t.Fatal("expected blank ReleaseSigningPublicKeys to fail closed")
+	}
+
+	// 6. H-3: When DefaultReleaseSigningKeys is populated, FetchChecksums enforces signed checksums
+	// automatically even when RequireSignedChecksums is false and no explicit keys are passed.
+	origDefaults := DefaultReleaseSigningKeys
+	DefaultReleaseSigningKeys = []string{pubHex}
+	defer func() { DefaultReleaseSigningKeys = origDefaults }()
+
+	defaultOpts := Options{
+		CurrentVersion:  "0.4.0",
+		DownloadBaseURL: "https://mock.local/dl",
+		HTTPClient:      client,
+	}
+	serveSums = sumsContent
+	serveSig = validSig + "\n"
+	sigStatus = 200
+	if _, err := FetchChecksums(context.Background(), "v0.4.0", defaultOpts); err != nil {
+		t.Fatalf("expected DefaultReleaseSigningKeys to accept valid signed checksums: %v", err)
+	}
+	sigStatus = 404
+	if _, err := FetchChecksums(context.Background(), "v0.4.0", defaultOpts); err == nil {
+		t.Fatal("SECURITY: expected DefaultReleaseSigningKeys to fail closed when SHA256SUMS.txt.sig is missing")
 	}
 }

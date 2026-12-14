@@ -401,7 +401,33 @@ func TestAdminPatchDeleteAndTakedownDisablesWebSeed(t *testing.T) {
 		t.Fatalf("expected fail-closed 403 on DELETE when publishToken unset, got %d", recNoTok.Code)
 	}
 
-	h := buildRouter(store, "", apiConfig{publishToken: "admin-secret", upstreamHF: "https://huggingface.co"})
+	h := buildRouter(store, "", apiConfig{publishToken: "worker-secret", adminToken: "admin-secret", upstreamHF: "https://huggingface.co"})
+
+	// 1b. M-4: Worker publish token must NOT grant admin PATCH or DELETE.
+	reqWorkerDel := httptest.NewRequest(http.MethodDelete, "/api/v1/repos/model/org/demo", nil)
+	reqWorkerDel.Header.Set("Authorization", "Bearer worker-secret")
+	recWorkerDel := httptest.NewRecorder()
+	h.ServeHTTP(recWorkerDel, reqWorkerDel)
+	if recWorkerDel.Code != http.StatusForbidden {
+		t.Fatalf("SECURITY: expected 403 for DELETE with worker publish token, got %d", recWorkerDel.Code)
+	}
+	reqWorkerPatch := httptest.NewRequest(http.MethodPatch, "/api/v1/repos/model/org/demo", bytes.NewReader([]byte(`{"tier":0}`)))
+	reqWorkerPatch.Header.Set("Authorization", "Bearer worker-secret")
+	recWorkerPatch := httptest.NewRecorder()
+	h.ServeHTTP(recWorkerPatch, reqWorkerPatch)
+	if recWorkerPatch.Code != http.StatusForbidden {
+		t.Fatalf("SECURITY: expected 403 for PATCH with worker publish token, got %d", recWorkerPatch.Code)
+	}
+
+	// 1c. When only publishToken is configured (adminToken empty), admin writes remain disabled.
+	hPubOnly := buildRouter(store, "", apiConfig{publishToken: "worker-secret", upstreamHF: "https://huggingface.co"})
+	reqPubOnly := httptest.NewRequest(http.MethodDelete, "/api/v1/repos/model/org/demo", nil)
+	reqPubOnly.Header.Set("Authorization", "Bearer worker-secret")
+	recPubOnly := httptest.NewRecorder()
+	hPubOnly.ServeHTTP(recPubOnly, reqPubOnly)
+	if recPubOnly.Code != http.StatusForbidden {
+		t.Fatalf("SECURITY: expected 403 for DELETE when adminToken is unset, got %d", recPubOnly.Code)
+	}
 
 	// 2. Unauthorized PATCH returns 403.
 	recUnauth := httptest.NewRecorder()
@@ -456,25 +482,30 @@ func TestAdminPatchDeleteAndTakedownDisablesWebSeed(t *testing.T) {
 
 func TestHardeningClientIPSpoofingDotfilesCSPAndJobValidation(t *testing.T) {
 	// 1. Spoofed X-Forwarded-For leftmost IP & untrusted CF-Connecting-IP must NOT bypass clientIP!
+	// L-7: empty trustedProxyCIDRs must fail closed and ignore forwarded headers.
+	proxyCIDRs := parseCIDRs([]string{"127.0.0.0/8", "::1/128", "172.16.0.0/12"})
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	req.RemoteAddr = "172.18.0.5:43210"
 	req.Header.Set("CF-Connecting-IP", "1.1.1.1")
 	req.Header.Set("X-Forwarded-For", "9.9.9.9, 203.0.113.42")
-	if got := clientIP(req, apiConfig{trustProxy: true, trustCloudflare: false}); got != "203.0.113.42" {
+	if got := clientIP(req, apiConfig{trustProxy: true, trustedProxyCIDRs: nil}); got != "172.18.0.5" {
+		t.Fatalf("SECURITY: empty trustedProxyCIDRs must fail closed and return remoteHost, got %q", got)
+	}
+	if got := clientIP(req, apiConfig{trustProxy: true, trustedProxyCIDRs: proxyCIDRs, trustCloudflare: false}); got != "203.0.113.42" {
 		t.Fatalf("expected rightmost proxy-appended IP 203.0.113.42, got %q", got)
 	}
 	// X-Real-IP set directly by Caddy takes precedence over XFF when not behind Cloudflare.
 	req.Header.Set("X-Real-IP", "198.51.100.7")
-	if got := clientIP(req, apiConfig{trustProxy: true, trustCloudflare: false}); got != "198.51.100.7" {
+	if got := clientIP(req, apiConfig{trustProxy: true, trustedProxyCIDRs: proxyCIDRs, trustCloudflare: false}); got != "198.51.100.7" {
 		t.Fatalf("expected X-Real-IP 198.51.100.7, got %q", got)
 	}
 	// Even when trustCloudflare=true, CF-Connecting-IP MUST be ignored if X-Real-IP is NOT a Cloudflare edge IP.
-	if got := clientIP(req, apiConfig{trustProxy: true, trustCloudflare: true}); got != "198.51.100.7" {
+	if got := clientIP(req, apiConfig{trustProxy: true, trustedProxyCIDRs: proxyCIDRs, trustCloudflare: true}); got != "198.51.100.7" {
 		t.Fatalf("expected non-Cloudflare X-Real-IP 198.51.100.7 to ignore forged CF-Connecting-IP, got %q", got)
 	}
 	// When X-Real-IP IS a Cloudflare edge IP, CF-Connecting-IP is honored.
 	req.Header.Set("X-Real-IP", "172.70.114.12")
-	if got := clientIP(req, apiConfig{trustProxy: true, trustCloudflare: true}); got != "1.1.1.1" {
+	if got := clientIP(req, apiConfig{trustProxy: true, trustedProxyCIDRs: proxyCIDRs, trustCloudflare: true}); got != "1.1.1.1" {
 		t.Fatalf("expected CF-Connecting-IP 1.1.1.1 from Cloudflare edge IP, got %q", got)
 	}
 
@@ -628,7 +659,11 @@ func TestReposSearchPaginationAndFacetsAPI(t *testing.T) {
 }
 
 func TestClientIPBlocksDirectOriginCloudflareSpoofing(t *testing.T) {
-	cfg := apiConfig{trustProxy: true, trustCloudflare: true}
+	cfg := apiConfig{
+		trustProxy:        true,
+		trustedProxyCIDRs: parseCIDRs([]string{"127.0.0.0/8", "::1/128", "172.16.0.0/12"}),
+		trustCloudflare:   true,
+	}
 
 	// 1. Legitimate request arriving from a real Cloudflare edge IP -> honor CF-Connecting-IP.
 	reqCF := httptest.NewRequest(http.MethodGet, "/api/v1/stats", nil)
@@ -650,6 +685,7 @@ func TestClientIPBlocksDirectOriginCloudflareSpoofing(t *testing.T) {
 
 	// 3. Cloudflare IPv6 edge -> honor CF-Connecting-IP.
 	reqCF6 := httptest.NewRequest(http.MethodGet, "/api/v1/stats", nil)
+	reqCF6.RemoteAddr = "172.18.0.2:50002"
 	reqCF6.Header.Set("X-Real-IP", "2a06:98c0:3600::103")
 	reqCF6.Header.Set("CF-Connecting-IP", "198.51.100.99")
 	if got := clientIP(reqCF6, cfg); got != "198.51.100.99" {

@@ -32,7 +32,8 @@ func cmdResolve(args []string) error {
 	timeout := fs.Duration("timeout", 20*time.Second, "Timeout for DHT/HTTP resolution")
 	asJSON := fs.Bool("json", false, "Output resolved pointer as JSON")
 	trustedWitnesses := fs.String("trusted-witnesses", os.Getenv("OPENFACE_TRUSTED_WITNESSES"), "Optional comma-separated Ed25519 witness public keys (hex)")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"dht": true, "json": true, "h": true, "help": true})); err != nil {
+	allowUnverified := fs.Bool("allow-unverified", false, "Allow resolving catalog manifests without a trusted Ed25519 witness signature (unsafe)")
+	if err := fs.Parse(reorderFlags(args, map[string]bool{"dht": true, "json": true, "allow-unverified": true, "h": true, "help": true})); err != nil {
 		return err
 	}
 	if fs.NArg() == 0 {
@@ -64,7 +65,7 @@ func cmdResolve(args []string) error {
 			if resp.StatusCode == http.StatusOK {
 				var entry catalog.Entry
 				if json.NewDecoder(io.LimitReader(resp.Body, 25<<20)).Decode(&entry) == nil && entry.HasTorrentBlob {
-					if err := verifyEntryWitness(&entry, *repoType, repoID, *subset, apiBase, *trustedWitnesses, false, nil); err != nil {
+					if err := verifyEntryWitness(&entry, *repoType, repoID, *subset, apiBase, *trustedWitnesses, *allowUnverified, nil); err != nil {
 						return err
 					}
 					if *asJSON {
@@ -169,7 +170,9 @@ func cmdDHTBackfill(args []string) error {
 	signKeyPath := fs.String("sign-key", os.Getenv("OPENFACE_SIGN_KEY"), "Local Ed25519 witness private key file (hex)")
 	forceAll := fs.Bool("force", false, "Re-sign entries that already carry a dht_record")
 	dryRun := fs.Bool("dry-run", false, "Show how many entries would be signed without posting")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"force": true, "dry-run": true, "h": true, "help": true})); err != nil {
+	trustedWitnesses := fs.String("trusted-witnesses", os.Getenv("OPENFACE_TRUSTED_WITNESSES"), "Optional comma-separated Ed25519 witness public keys (hex)")
+	allowUnverified := fs.Bool("allow-unverified", false, "Allow reading catalog snapshots without trusted Ed25519 witness signatures (unsafe)")
+	if err := fs.Parse(reorderFlags(args, map[string]bool{"force": true, "dry-run": true, "allow-unverified": true, "h": true, "help": true})); err != nil {
 		return err
 	}
 	if strings.TrimSpace(*signKeyPath) == "" {
@@ -188,8 +191,10 @@ func cmdDHTBackfill(args []string) error {
 
 	apiBase := strings.TrimRight(strings.TrimSpace(*apiURL), "/")
 	entries, _, err := snapshotcache.Load(ctx, snapshotcache.Options{
-		APIURL:       apiBase,
-		ForceRefresh: true,
+		APIURL:              apiBase,
+		ForceRefresh:        true,
+		TrustedWitnessesCSV: *trustedWitnesses,
+		AllowUnverified:     *allowUnverified,
 	})
 	if err != nil {
 		return err

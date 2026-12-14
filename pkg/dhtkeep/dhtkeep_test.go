@@ -114,7 +114,16 @@ func TestSignVerifyAndAdversarialRejections(t *testing.T) {
 		}
 	}
 
-	// 5. Long repo ID (>64 chars) still produces valid 24-byte salt within BEP-44 64-byte limit.
+	// 5. L-5: Far-future seq (e.g. MaxInt64) must be rejected so a leaked key cannot permanently pin a slot.
+	futureRec, err := SignManifest(m, priv, time.Now().UTC().Add(48*time.Hour).Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := futureRec.VerifyForRepo("model", "Qwen/Qwen3-32B", "", trusted); err == nil {
+		t.Fatal("SECURITY: far-future BEP-44 seq (+48h) must be rejected")
+	}
+
+	// 6. Long repo ID (>64 chars) still produces valid 24-byte salt within BEP-44 64-byte limit.
 	longSalt := SaltForRepo("dataset", "VeryLongOrganizationNameThatExceedsLimits/ExtremelyLongDatasetRepositoryNameWithExtraSuffixes", "eng_Latn_subset_01")
 	if len(longSalt) != 24 || string(longSalt[:4]) != "of1:" {
 		t.Fatalf("unexpected salt length/prefix: len=%d salt=%q", len(longSalt), longSalt)

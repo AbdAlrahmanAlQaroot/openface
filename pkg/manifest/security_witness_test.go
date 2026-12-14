@@ -2,6 +2,7 @@ package manifest
 
 import (
 	"encoding/hex"
+	"strings"
 	"testing"
 	"time"
 )
@@ -127,8 +128,13 @@ func TestResolveTrustedWitnessKeys(t *testing.T) {
 	}
 
 	keys, enforce = ResolveTrustedWitnessKeys("http://127.0.0.1:8080", "")
-	if enforce || len(keys) != 0 {
-		t.Fatalf("expected localhost custom gateway without explicit pins to stay unforced, got enforce=%v", enforce)
+	if !enforce || len(keys) != len(DefaultTrustedWitnessKeys) {
+		t.Fatalf("expected non-official/localhost gateway without explicit pins to fail closed with default pins, got enforce=%v len=%d", enforce, len(keys))
+	}
+
+	keys, enforce = ResolveTrustedWitnessKeys("http://openface-api:8080", "")
+	if !enforce || len(keys) != len(DefaultTrustedWitnessKeys) {
+		t.Fatalf("expected Docker Compose internal URL to enforce default pins, got enforce=%v len=%d", enforce, len(keys))
 	}
 
 	pub, _, _ := GenerateKeypair()
@@ -153,6 +159,40 @@ func TestResolveTrustedWitnessKeys(t *testing.T) {
 	strictKeys, err := ParseTrustedWitnessKeysStrict(hex.EncodeToString(pub))
 	if err != nil || !strictKeys[hex.EncodeToString(pub)] {
 		t.Fatalf("expected valid key to pass ParseTrustedWitnessKeysStrict, got err=%v", err)
+	}
+}
+
+// L-1: A bogus earlier attestation under a trusted key must never shadow a later valid signature.
+func TestVerifyTrustedWitnessNotShadowedByBogusEarlierAttestation(t *testing.T) {
+	pub, priv, err := GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubHex := hex.EncodeToString(pub)
+	trusted := map[string]bool{pubHex: true}
+
+	m := Manifest{
+		SchemaVersion:  SchemaVersion,
+		RepoID:         "Qwen/ShadowTest",
+		RepoType:       "model",
+		Revision:       "rev1",
+		TotalSizeBytes: 1024,
+		InfoHashV2:     strings.Repeat("a", 64),
+		CreatedAt:      time.Now().UTC().Truncate(time.Second),
+	}
+	if err := m.Sign("official-witness", priv); err != nil {
+		t.Fatal(err)
+	}
+	validAtt := m.Attestations[0]
+	bogusAtt := Attestation{
+		WitnessID:    "spoofed",
+		PublicKeyHex: pubHex,
+		SignatureHex: strings.Repeat("00", 64),
+		SignedAt:     time.Now().UTC().Truncate(time.Second),
+	}
+	m.Attestations = []Attestation{bogusAtt, validAtt}
+	if _, ok := m.VerifyTrustedWitness(trusted); !ok {
+		t.Fatal("SECURITY: bogus earlier attestation under trusted key shadowed valid later attestation")
 	}
 }
 

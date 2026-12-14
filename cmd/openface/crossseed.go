@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/openface-ai/openface/pkg/btclient"
 	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/crossseed"
 	"github.com/openface-ai/openface/pkg/mirror"
@@ -31,6 +33,15 @@ func cmdCrossSeed(args []string) error {
 	apiURL := fs.String("api", "https://openface.co", "OpenFace catalog API URL for verified snapshot & canonical torrents")
 	seedLive := fs.Bool("seed", false, "Start foreground zero-copy P2P seeder + verified swarm heartbeats (Ctrl+C to stop)")
 	useDaemon := fs.Bool("daemon", false, "Register matched repos into the persistent background `openface seed` daemon (0 extra disk)")
+	seedHome := fs.String("home", defaultSeedHome(), "State directory for `openface seed` background daemon when --daemon is set")
+	qbtURL := fs.String("qbt-url", "", "Optional qBittorrent Web UI URL to add matched torrents in paused+recheck mode (e.g. http://127.0.0.1:8080)")
+	qbtUser := fs.String("qbt-user", os.Getenv("OPENFACE_QBT_USER"), "Optional qBittorrent Web UI username")
+	qbtPass := fs.String("qbt-pass", os.Getenv("OPENFACE_QBT_PASS"), "Optional qBittorrent Web UI password (prefer OPENFACE_QBT_PASS env var)")
+	trURL := fs.String("transmission-url", "", "Optional Transmission RPC URL to add matched torrents in paused+verify mode (e.g. http://127.0.0.1:9091)")
+	trUser := fs.String("transmission-user", os.Getenv("OPENFACE_TRANSMISSION_USER"), "Optional Transmission RPC username")
+	trPass := fs.String("transmission-pass", os.Getenv("OPENFACE_TRANSMISSION_PASS"), "Optional Transmission RPC password (prefer OPENFACE_TRANSMISSION_PASS env var)")
+	remoteSaveDir := fs.String("remote-save-dir", "", "Optional save path as seen inside a containerized qBittorrent/Transmission client (defaults to absolute --stage-dir)")
+	btCategory := fs.String("bt-category", "openface", "Category/label used when adding torrents to qBittorrent")
 	refresh := fs.Bool("refresh", false, "Force refresh the locally cached verified catalog snapshot")
 	followSymlinks := fs.Bool("follow-symlinks", false, "Follow symlinks while scanning (off by default for traversal safety)")
 	asJSON := fs.Bool("json", false, "Output scan matches as JSON (scan mode only)")
@@ -50,6 +61,14 @@ func cmdCrossSeed(args []string) error {
 	}
 	if *seedLive && *useDaemon {
 		return fmt.Errorf("choose either --seed (foreground) or --daemon (background), not both")
+	}
+	useQBT := strings.TrimSpace(*qbtURL) != ""
+	useTR := strings.TrimSpace(*trURL) != ""
+	if useQBT && useTR {
+		return fmt.Errorf("specify either --qbt-url or --transmission-url, not both")
+	}
+	if (useQBT || useTR) && (*seedLive || *useDaemon) {
+		return fmt.Errorf("external BT client RPC (--qbt-url / --transmission-url) cannot be combined with --seed or --daemon")
 	}
 	explicitDirs := append([]string(nil), dirs...)
 	for _, positional := range fs.Args() {
@@ -126,7 +145,7 @@ func cmdCrossSeed(args []string) error {
 		return err
 	}
 
-	if *asJSON && !*seedLive && !*useDaemon {
+	if *asJSON && !*seedLive && !*useDaemon && !useQBT && !useTR {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		return enc.Encode(scanRes)
@@ -149,7 +168,7 @@ func cmdCrossSeed(args []string) error {
 			i+1, m.RepoType, m.RepoID, subsetNote, crossseed.FormatMatchSummary(m), formatSeedBytes(m.MatchedBytes))
 	}
 
-	if !*seedLive && !*useDaemon {
+	if !*seedLive && !*useDaemon && !useQBT && !useTR {
 		var argParts []string
 		if *autoDiscover {
 			argParts = append(argParts, "--auto")
@@ -162,8 +181,8 @@ func cmdCrossSeed(args []string) error {
 			}
 		}
 		argStr := strings.Join(argParts, " ")
-		fmt.Printf("\nNext step (0 extra disk space):\n  Foreground seeder: openface cross-seed %s --seed\n  Background daemon: openface cross-seed %s --daemon\n",
-			argStr, argStr)
+		fmt.Printf("\nNext step (0 extra disk space):\n  Foreground seeder: openface cross-seed %s --seed\n  Background daemon: openface cross-seed %s --daemon\n  qBittorrent RPC:   openface cross-seed %s --qbt-url http://127.0.0.1:8080\n  Transmission RPC:  openface cross-seed %s --transmission-url http://127.0.0.1:9091\n",
+			argStr, argStr, argStr, argStr)
 		return nil
 	}
 
@@ -190,12 +209,88 @@ func cmdCrossSeed(args []string) error {
 		if err != nil {
 			return nil, "", err
 		}
+		if sanitized, serr := p2p.SanitizeTorrentBytes(raw); serr == nil && len(sanitized) > 0 {
+			raw = sanitized
+		}
 		return raw, name, nil
+	}
+
+	// Mode 0: Push staged zero-copy torrents straight into external qBittorrent / Transmission RPC (paused + recheck).
+	if useQBT || useTR {
+		var btc btclient.Client
+		if useQBT {
+			btc, err = btclient.NewQBittorrent(*qbtURL, *qbtUser, *qbtPass)
+		} else {
+			btc, err = btclient.NewTransmission(*trURL, *trUser, *trPass)
+		}
+		if err != nil {
+			return err
+		}
+		absStage, err := filepath.Abs(*stageDir)
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(absStage, 0o755); err != nil {
+			return err
+		}
+		savePath := absStage
+		if strings.TrimSpace(*remoteSaveDir) != "" {
+			savePath = strings.TrimSpace(*remoteSaveDir)
+		}
+		added := 0
+		fullEligible := 0
+		for _, m := range scanRes.Matches {
+			if !m.FullMatch {
+				fmt.Fprintf(os.Stderr, "  [%s] skipped partial match %s (external BitTorrent clients require 100%% of archive files to avoid re-downloading missing bytes; use --daemon or --seed for partial slices)\n",
+					btc.Name(), m.RepoID)
+				continue
+			}
+			fullEligible++
+			tBytes, tName, ferr := fetchVerifiedTorrent(m.InfoHashV2)
+			if ferr != nil {
+				fmt.Fprintf(os.Stderr, "  [%s] skipped %s: fetch torrent: %v\n", btc.Name(), m.RepoID, ferr)
+				continue
+			}
+			linkRoot, serr := crossseed.StageMatch(absStage, tName, m.MatchedFiles)
+			if serr != nil {
+				fmt.Fprintf(os.Stderr, "  [%s] skipped %s: stage symlinks: %v\n", btc.Name(), m.RepoID, serr)
+				continue
+			}
+			if perr := crossseed.StagePadFiles(linkRoot, m.Entry.Manifest, m.MatchedFiles); perr != nil {
+				fmt.Fprintf(os.Stderr, "  [%s] skipped %s: stage BEP-47 pad files: %v\n", btc.Name(), m.RepoID, perr)
+				continue
+			}
+			if aerr := btc.AddPausedAndRecheck(ctx, btclient.AddRequest{
+				TorrentBytes: tBytes,
+				FileName:     m.InfoHashV2 + ".torrent",
+				SavePath:     savePath,
+				InfoHashV1:   m.InfoHashV1,
+				InfoHashV2:   m.InfoHashV2,
+				Category:     *btCategory,
+			}); aerr != nil {
+				if errors.Is(aerr, btclient.ErrAuth) {
+					return fmt.Errorf("%s authentication failed (aborted immediately to avoid IP lockouts): %w", btc.Name(), aerr)
+				}
+				fmt.Fprintf(os.Stderr, "  [%s] failed to add %s: %v\n", btc.Name(), m.RepoID, aerr)
+				continue
+			}
+			added++
+			fmt.Printf("  [%s] added paused + recheck: %s -> %s\n", btc.Name(), m.RepoID, savePath)
+		}
+		if fullEligible == 0 {
+			return fmt.Errorf("no 100%% complete matched archives available to push to %s (use --daemon or --seed for partial matches)", btc.Name())
+		}
+		if added == 0 {
+			return fmt.Errorf("failed to push any of %d matched archive(s) to %s", fullEligible, btc.Name())
+		}
+		fmt.Printf("[openface cross-seed] pushed %d/%d verified archive(s) to %s (paused + rechecking local symlinks; start once verification hits 100%%)\n",
+			added, fullEligible, btc.Name())
+		return nil
 	}
 
 	// Mode 1: Hand off matched repos to persistent `openface seed` background daemon.
 	if *useDaemon {
-		home := defaultSeedHome()
+		home := *seedHome
 		if err := os.MkdirAll(seedTorrentsDir(home), 0o755); err != nil {
 			return err
 		}

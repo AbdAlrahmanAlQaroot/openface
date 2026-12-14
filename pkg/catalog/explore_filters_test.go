@@ -175,3 +175,42 @@ func TestSearchBoostsOfficialAndSafeOverUnverifiedCustomCode(t *testing.T) {
 		t.Fatalf("expected OfficialOnly=true to return only Qwen/Qwen3-32B, got %d items", off.Total)
 	}
 }
+
+func TestEndangeredSortPrioritizesModelsOverDatasets(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustUpsert := func(m manifest.Manifest) {
+		m.SchemaVersion = manifest.SchemaVersion
+		if _, err := store.UpsertManifest(m, nil); err != nil {
+			t.Fatalf("UpsertManifest %s: %v", m.RepoID, err)
+		}
+	}
+	// Dataset sorts alphabetically BEFORE model ("AA-Org" < "ZZ-Org"), same Tier & SeederCount.
+	mustUpsert(manifest.Manifest{
+		RepoID:         "AA-Org/huge-dataset",
+		RepoType:       "dataset",
+		Revision:       "111111",
+		InfoHashV2:     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		TotalSizeBytes: 50_000_000_000,
+		Tier:           0,
+	})
+	mustUpsert(manifest.Manifest{
+		RepoID:         "ZZ-Org/frontier-model",
+		RepoType:       "model",
+		Revision:       "222222",
+		InfoHashV2:     "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		TotalSizeBytes: 50_000_000_000,
+		Tier:           0,
+	})
+
+	items := store.Search(QueryFilters{Tier: -1, SortBy: "endangered"})
+	if len(items) != 2 {
+		t.Fatalf("expected 2 items, got %d", len(items))
+	}
+	if items[0].Manifest.RepoType != "model" || items[0].Manifest.RepoID != "ZZ-Org/frontier-model" {
+		t.Fatalf("expected model to outrank dataset at equal tier/seeders, got %s/%s first",
+			items[0].Manifest.RepoType, items[0].Manifest.RepoID)
+	}
+}
