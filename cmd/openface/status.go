@@ -50,7 +50,7 @@ func cmdStatus(args []string) error {
 	dataDir := fs.String("data-dir", "", "Optional `openface-seeder` data directory (auto-detects OPENFACE_DATA_DIR or ~/.openface-seeder)")
 	jsonOut := fs.Bool("json", false, "Output machine-readable JSON")
 	markdownOut := fs.Bool("markdown", false, "Output a copyable Markdown archival impact card")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"json": true, "markdown": true, "h": true, "help": true})); err != nil {
+	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
 
@@ -385,7 +385,7 @@ func renderStatusText(r localStatusReport) string {
 			fmt.Fprintf(&b, "  ... and %d more archive(s)\n", len(r.Archives)-limit)
 		}
 	}
-	fmt.Fprintf(&b, "\nTip: run `openface status --markdown` for a shareable impact badge, or `openface-seeder --metrics-addr 127.0.0.1:9090` for a live local web dashboard.\n")
+	fmt.Fprintf(&b, "\nTip: run `openface ui` for the interactive local web app, `openface status --markdown` for a shareable impact badge, or `openface-seeder --metrics-addr 127.0.0.1:9090` for a live local web dashboard.\n")
 	return b.String()
 }
 

@@ -82,11 +82,12 @@ type Engine struct {
 	localCompletion    storage.PieceCompletion
 	localCompletionErr error
 
-	// ownedStorages tracks storage.ClientImplCloser instances explicitly passed to
-	// anacrolix/torrent (DefaultStorage and per-torrent SeedExistingLocal storage) so
-	// Close() releases their BoltDB (.torrent.db) handles cleanly on Windows and Unix.
-	storageMu     sync.Mutex
-	ownedStorages []storage.ClientImplCloser
+	// defaultStorage and ownedStorages track storage.ClientImplCloser instances explicitly passed to
+	// anacrolix/torrent (DefaultStorage and per-torrent SeedExistingLocal storage) so DropArchive
+	// and Close() release their BoltDB (.torrent.db) handles cleanly on Windows and Unix.
+	storageMu      sync.Mutex
+	defaultStorage storage.ClientImplCloser
+	ownedStorages  map[string]storage.ClientImplCloser
 }
 
 // localCompletionDirName is the directory under DataDir holding the persistent piece
@@ -149,15 +150,24 @@ func NewEngine(cfg Config) (*Engine, error) {
 	tc.WebTransport = safeWebSeedRoundTripper{inner: baseWebTransport}
 
 	hashers := runtime.NumCPU()
-	if hashers < 4 {
+	if hashers < 2 {
+		hashers = 2
+	}
+	if hashers > 4 {
 		hashers = 4
 	}
-	if hashers > 8 {
-		hashers = 8
-	}
+	// Bound per-torrent connections, peer reserve tables, request buffers, and disable unused
+	// WebTorrent/WebRTC transports so multi-hundred-torrent seeders stay lean in RAM.
 	tc.PieceHashersPerTorrent = hashers
-	tc.EstablishedConnsPerTorrent = 80
-	tc.HalfOpenConnsPerTorrent = 40
+	tc.EstablishedConnsPerTorrent = 28
+	tc.HalfOpenConnsPerTorrent = 15
+	tc.TotalHalfOpenConns = 60
+	tc.TorrentPeersHighWater = 150
+	tc.TorrentPeersLowWater = 30
+	tc.MaxAllocPeerRequestDataPerConn = 256 << 10
+	tc.DisableWebtorrent = true
+	tc.DropMutuallyCompletePeers = true
+	tc.DropDuplicatePeerIds = true
 	if cfg.MaxUploadBytesPerSec > 0 {
 		burst := int(cfg.MaxUploadBytesPerSec)
 		if burst < 256*1024 {
@@ -195,11 +205,12 @@ func NewEngine(cfg Config) (*Engine, error) {
 	}
 
 	eng := &Engine{
-		client:        cl,
-		dataDir:       cfg.DataDir,
-		fsProbe:       fsProbe,
-		noSeekData:    !fsProbe.SupportsSeekData,
-		ownedStorages: []storage.ClientImplCloser{defaultStorage},
+		client:         cl,
+		dataDir:        cfg.DataDir,
+		fsProbe:        fsProbe,
+		noSeekData:     !fsProbe.SupportsSeekData,
+		defaultStorage: defaultStorage,
+		ownedStorages:  make(map[string]storage.ClientImplCloser),
 	}
 	if padEnabled {
 		// Outgoing latency-padded TCP dialers (IPv4 + IPv6).
@@ -240,9 +251,14 @@ func (e *Engine) Close() {
 		e.client.Close()
 	}
 	e.storageMu.Lock()
+	defStorage := e.defaultStorage
+	e.defaultStorage = nil
 	storages := e.ownedStorages
 	e.ownedStorages = nil
 	e.storageMu.Unlock()
+	if defStorage != nil {
+		_ = defStorage.Close()
+	}
 	for _, st := range storages {
 		if st != nil {
 			_ = st.Close()
@@ -256,13 +272,41 @@ func (e *Engine) Close() {
 	e.localCompletionMu.Unlock()
 }
 
-func (e *Engine) trackStorage(st storage.ClientImplCloser) {
+func (e *Engine) trackStorage(infoHash string, st storage.ClientImplCloser) {
 	if e == nil || st == nil {
 		return
 	}
+	key := strings.ToLower(strings.TrimSpace(infoHash))
+	if key == "" {
+		return
+	}
 	e.storageMu.Lock()
-	e.ownedStorages = append(e.ownedStorages, st)
+	if e.ownedStorages == nil {
+		e.ownedStorages = make(map[string]storage.ClientImplCloser)
+	}
+	prev := e.ownedStorages[key]
+	e.ownedStorages[key] = st
 	e.storageMu.Unlock()
+	if prev != nil && prev != st {
+		_ = prev.Close()
+	}
+}
+
+func (e *Engine) closeStorage(infoHash string) {
+	if e == nil {
+		return
+	}
+	key := strings.ToLower(strings.TrimSpace(infoHash))
+	if key == "" {
+		return
+	}
+	e.storageMu.Lock()
+	st := e.ownedStorages[key]
+	delete(e.ownedStorages, key)
+	e.storageMu.Unlock()
+	if st != nil {
+		_ = st.Close()
+	}
 }
 
 // RepublishDHTRecord refreshes a pre-signed BEP-44 mutable DHT record through the
@@ -345,6 +389,18 @@ func (rt safeWebSeedRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 	return rt.inner.RoundTrip(req)
 }
 
+func isPrivateOrReservedIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	// Block RFC 6598 CGNAT (100.64.0.0/10) alongside private/loopback/link-local/multicast/unspecified.
+	if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+		return true
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified()
+}
+
 func isSafePublicWebSeed(raw string) bool {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.User != nil {
@@ -355,11 +411,8 @@ func isSafePublicWebSeed(raw string) bool {
 		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
 		return false
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-			ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
-			return false
-		}
+	if ip := net.ParseIP(host); ip != nil && isPrivateOrReservedIP(ip) {
+		return false
 	}
 	return true
 }
@@ -378,11 +431,8 @@ func isSafePublicTracker(raw string) bool {
 		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
 		return false
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-			ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
-			return false
-		}
+	if ip := net.ParseIP(host); ip != nil && isPrivateOrReservedIP(ip) {
+		return false
 	}
 	return true
 }
@@ -521,7 +571,11 @@ func (e *Engine) SeedArchiveSlice(torrentBytes []byte, magnetURI string, allowed
 		}
 	}
 	go func() {
-		<-t.GotInfo()
+		select {
+		case <-t.GotInfo():
+		case <-t.Closed():
+			return
+		}
 		if len(allowCopy) == 0 {
 			t.DownloadAll()
 			return
@@ -570,12 +624,13 @@ func (e *Engine) SeedExistingLocalWith(torrentBytes []byte, opts SeedLocalOption
 	}
 	// Use a dedicated read-preserving storage backend that safely follows our staged
 	// zero-copy symlinks into ~/.cache/huggingface/hub/blobs without touching permissions,
-	// mmap, or files inside the original HF cache directory.
+	// mmap, .part renames, or files inside the original HF cache directory.
 	fileOpts := storage.NewFileClientOpts{
 		ClientBaseDir:                 e.dataDir,
 		DisableMmap:                   true,
 		KeepFileModes:                 true,
 		FollowSymlinksOutOfTorrentDir: true,
+		UsePartFiles:                  g.Some(false),
 	}
 	trusted := false
 	if opts.TrustRecordedCompletion || opts.Prehashed {
@@ -588,10 +643,6 @@ func (e *Engine) SeedExistingLocalWith(torrentBytes []byte, opts SeedLocalOption
 				}
 			}
 			fileOpts.PieceCompletion = pc
-			// Completion must come from the database alone. With part files on (the
-			// default), anacrolix treats every file under its final name as complete without
-			// hashing it, and renames a file to .part when one of its pieces fails a check.
-			fileOpts.UsePartFiles = g.Some(false)
 			trusted = true
 		}
 	}
@@ -600,12 +651,16 @@ func (e *Engine) SeedExistingLocalWith(torrentBytes []byte, opts SeedLocalOption
 		localStorage = wrapNoSeekDataStorage(localStorage)
 	}
 	spec.Storage = localStorage
-	t, _, err := e.client.AddTorrentSpec(spec)
+	t, isNew, err := e.client.AddTorrentSpec(spec)
 	if err != nil {
 		_ = localStorage.Close()
 		return nil, err
 	}
-	e.trackStorage(localStorage)
+	if isNew {
+		e.trackStorage(t.InfoHash().HexString(), localStorage)
+	} else {
+		_ = localStorage.Close()
+	}
 	t.AddTrackers(defaultTrackerTiers())
 	<-t.GotInfo()
 	// Ensure zero files are queued for download (pure verification & seeding).
@@ -710,6 +765,7 @@ func (e *Engine) DropArchive(infoHashV2, infoHashV1, torrentName string) (string
 			(wantName != "" && name == wantName)
 		if matched {
 			t.Drop()
+			e.closeStorage(ih)
 			return name, true
 		}
 	}
@@ -801,7 +857,12 @@ func (e *Engine) FetchFileWithTorrent(ctx context.Context, entry *catalog.Entry,
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
 		return err
 	}
-	tmpPath := fmt.Sprintf("%s.%d.p2p.tmp", destPath, time.Now().UnixNano())
+	out, err := os.CreateTemp(filepath.Dir(destPath), ".openface-p2p-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := out.Name()
+	_ = out.Chmod(0o644)
 	defer func() { _ = os.Remove(tmpPath) }()
 
 	reader := matched.NewReader()
@@ -814,11 +875,6 @@ func (e *Engine) FetchFileWithTorrent(ctx context.Context, entry *catalog.Entry,
 			expectedSHA = fe.SHA256
 			break
 		}
-	}
-
-	out, err := os.Create(tmpPath)
-	if err != nil {
-		return err
 	}
 	hasher := sha256.New()
 	copyErrCh := make(chan error, 1)

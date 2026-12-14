@@ -1,0 +1,401 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/openface-ai/openface/pkg/catalog"
+	"github.com/openface-ai/openface/pkg/manifest"
+	"github.com/openface-ai/openface/pkg/torrentpack"
+)
+
+func TestParseFlagsFlexibleAutoDetectsBoolAndAliases(t *testing.T) {
+	fs := flag.NewFlagSet("demo", flag.ContinueOnError)
+	var apiURL string
+	fs.StringVar(&apiURL, "api", "https://openface.co", "")
+	fs.StringVar(&apiURL, "catalog", "https://openface.co", "")
+	dryRun := fs.Bool("dry-run", false, "")
+	var port int
+	fs.IntVar(&port, "listen-port", 6882, "")
+	fs.IntVar(&port, "port", 6882, "")
+
+	args := []string{"pos-first", "--dry-run", "--catalog", "https://mirror.example", "pos-second", "--port", "7777"}
+	if err := parseFlagsFlexible(fs, args); err != nil {
+		t.Fatalf("parseFlagsFlexible failed: %v", err)
+	}
+	if !*dryRun || apiURL != "https://mirror.example" || port != 7777 {
+		t.Fatalf("unexpected parsed flags: dryRun=%v api=%q port=%d", *dryRun, apiURL, port)
+	}
+	if fs.NArg() != 2 || fs.Arg(0) != "pos-first" || fs.Arg(1) != "pos-second" {
+		t.Fatalf("unexpected positional args: %v", fs.Args())
+	}
+}
+
+func TestResolvePullModeMatrix(t *testing.T) {
+	withSeeders := &catalog.Entry{HasTorrentBlob: true, SeederCount: 3, UpstreamStatus: catalog.UpstreamAlive}
+	noSeeders := &catalog.Entry{HasTorrentBlob: true, SeederCount: 0, UpstreamStatus: catalog.UpstreamAlive}
+	deleted := &catalog.Entry{HasTorrentBlob: true, SeederCount: 0, UpstreamStatus: catalog.UpstreamDeleted}
+	gated := &catalog.Entry{HasTorrentBlob: true, SeederCount: 0, UpstreamStatus: catalog.UpstreamGated}
+
+	if _, useP2P, autoSw, err := resolvePullMode("auto", false, false, false, false, withSeeders); err != nil || !useP2P || !autoSw {
+		t.Fatalf("auto with seeders should choose P2P, got useP2P=%v auto=%v err=%v", useP2P, autoSw, err)
+	}
+	if _, useP2P, _, err := resolvePullMode("auto", false, false, false, false, noSeeders); err != nil || useP2P {
+		t.Fatalf("auto with 0 seeders alive should choose HTTP, got useP2P=%v err=%v", useP2P, err)
+	}
+	if _, useP2P, _, err := resolvePullMode("auto", false, false, false, false, deleted); err != nil || !useP2P {
+		t.Fatalf("auto with deleted upstream should choose P2P, got useP2P=%v err=%v", useP2P, err)
+	}
+	if _, useP2P, _, err := resolvePullMode("auto", false, false, false, false, gated); err != nil || !useP2P {
+		t.Fatalf("auto with gated upstream should choose P2P, got useP2P=%v err=%v", useP2P, err)
+	}
+	if _, useP2P, _, err := resolvePullMode("auto", false, true, false, false, withSeeders); err != nil || useP2P {
+		t.Fatalf("--http must force HTTP even when seeders > 0, got useP2P=%v err=%v", useP2P, err)
+	}
+	if _, useP2P, _, err := resolvePullMode("http", false, false, false, false, withSeeders); err != nil || useP2P {
+		t.Fatalf("--mode http must force HTTP, got useP2P=%v err=%v", useP2P, err)
+	}
+	if _, useP2P, _, err := resolvePullMode("p2p", false, false, false, false, noSeeders); err != nil || !useP2P {
+		t.Fatalf("--mode p2p must choose P2P, got useP2P=%v err=%v", useP2P, err)
+	}
+	if _, _, _, err := resolvePullMode("auto", true, true, false, false, withSeeders); err == nil {
+		t.Fatal("expected error for --p2p + --http conflict")
+	}
+	if _, _, _, err := resolvePullMode("invalid", false, false, false, false, withSeeders); err == nil {
+		t.Fatal("expected error for invalid --mode")
+	}
+	if _, _, _, err := resolvePullMode("http", false, false, true, false, withSeeders); err == nil {
+		t.Fatal("expected error for --mode http + --dht conflict")
+	}
+}
+
+func TestProgressRendererTTYFallbackAndConcurrency(t *testing.T) {
+	// 1. Interactive TTY mode renders visual bar, bytes, EWMA speed, ETA, and mode.
+	var ttyBuf bytes.Buffer
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	pr := newProgressRendererWithMode(&ttyBuf, "model.safetensors", true)
+	pr.startedAt = now
+	pr.lastSampleAt = now
+	pr.nowFn = func() time.Time { return now }
+
+	now = now.Add(time.Second)
+	pr.Update(50_000_000, 100_000_000, formatP2PModeLabel(4, true))
+	now = now.Add(time.Second)
+	pr.Update(100_000_000, 100_000_000, formatP2PModeLabel(4, true))
+	pr.Finish(false)
+
+	ttyOut := ttyBuf.String()
+	for _, want := range []string{"[", "█", "░", "50.0%", "100.0%", "MB/s", "ETA", "P2P (4 peers) + WebSeed", "\r"} {
+		if !strings.Contains(ttyOut, want) {
+			t.Fatalf("expected %q in TTY progress output, got:\n%s", want, ttyOut)
+		}
+	}
+
+	// 2. Non-TTY / NO_COLOR fallback emits clean newline-terminated lines without carriage return.
+	var logBuf bytes.Buffer
+	now2 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	pr2 := newProgressRendererWithMode(&logBuf, "[1/2] weights.gguf", false)
+	pr2.startedAt = now2
+	pr2.lastSampleAt = now2
+	pr2.nowFn = func() time.Time { return now2 }
+
+	now2 = now2.Add(2 * time.Second)
+	pr2.Update(20_000_000, 100_000_000, formatHTTPModeLabel(16))
+	now2 = now2.Add(2 * time.Second)
+	pr2.Update(100_000_000, 100_000_000, formatHTTPModeLabel(16))
+	pr2.Finish(true)
+
+	logOut := logBuf.String()
+	if strings.Contains(logOut, "\r") {
+		t.Fatalf("non-TTY fallback must not emit carriage return, got %q", logOut)
+	}
+	if !strings.Contains(logOut, "HTTP 16x") || !strings.Contains(logOut, "100.0%") {
+		t.Fatalf("unexpected non-TTY progress output:\n%s", logOut)
+	}
+
+	// 3. Concurrent updates from 16 goroutines are race-free.
+	var raceBuf bytes.Buffer
+	prRace := newProgressRendererWithMode(&raceBuf, "shard.safetensors", false)
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		step := int64(g+1) * 1_000_000
+		go func() {
+			defer wg.Done()
+			prRace.Update(step, 16_000_000, "HTTP 16x")
+		}()
+	}
+	wg.Wait()
+	prRace.Finish(true)
+}
+
+func TestHandleFilteredPullSeedUncoveredPrintsClearNote(t *testing.T) {
+	entry := &catalog.Entry{
+		HasTorrentBlob: true,
+		Manifest: manifest.Manifest{
+			RepoID:     "org/multi-quant-gguf",
+			RepoType:   "model",
+			InfoHashV2: strings.Repeat("a", 64),
+			Files: []manifest.FileEntry{
+				{Path: "model-Q4.gguf", SizeBytes: 1_000_000_000},
+				{Path: "model-Q8.gguf", SizeBytes: 2_000_000_000},
+			},
+		},
+	}
+	var warn bytes.Buffer
+	handleFilteredPullSeed(context.Background(), t.TempDir(), "https://openface.co", entry, t.TempDir(), []string{"model-Q4.gguf"}, true, false, &warn)
+	msg := warn.String()
+	if !strings.Contains(msg, "--seed skipped") || !strings.Contains(msg, "piece-aligned") {
+		t.Fatalf("expected clear stderr explanation for uncovered filtered --seed, got %q", msg)
+	}
+}
+
+func TestHandleFilteredPullSeedCoveredSliceRegistersPartial(t *testing.T) {
+	// Build a valid torrent with 2 files totaling > 4 GB? Wait: we only need registerPartialPulledRepoForSeeding
+	// to succeed; test the slice registration path directly with synthetic 2-slice manifest!
+	dir := t.TempDir()
+	f1 := filepath.Join(dir, "part1.bin")
+	f2 := filepath.Join(dir, "part2.bin")
+	_ = os.WriteFile(f1, []byte("slice-one-bytes"), 0o644)
+	_ = os.WriteFile(f2, []byte("slice-two-bytes"), 0o644)
+	packed, err := torrentpack.PackDirectory(dir, torrentpack.PackOptions{Name: "org--sliced@rev1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	_ = os.MkdirAll(seedTorrentsDir(home), 0o755)
+	_ = os.WriteFile(filepath.Join(seedTorrentsDir(home), packed.InfoHashV2+".torrent"), packed.TorrentBytes, 0o644)
+
+	entry := &catalog.Entry{
+		HasTorrentBlob: true,
+		Manifest: manifest.Manifest{
+			RepoID:         "org/sliced",
+			RepoType:       "model",
+			Revision:       "rev1",
+			InfoHashV1:     packed.InfoHashV1,
+			InfoHashV2:     packed.InfoHashV2,
+			TotalSizeBytes: packed.TotalBytes,
+			PieceLength:    packed.PieceLength,
+			Files: []manifest.FileEntry{
+				{Path: "part1.bin", SizeBytes: 15},
+				{Path: "part2.bin", SizeBytes: 15},
+			},
+		},
+	}
+	if err := registerPartialPulledRepoForSeeding(context.Background(), home, "https://openface.co", entry, dir, []string{"part1.bin"}, []string{"s00"}); err != nil {
+		t.Fatalf("registerPartialPulledRepoForSeeding failed: %v", err)
+	}
+	reg := loadSeedRegistry(home)
+	if len(reg) != 1 || !reg[0].Partial || len(reg[0].CoveredSlices) != 1 || reg[0].CoveredSlices[0] != "s00" || reg[0].FileMap["part1.bin"] == "" {
+		t.Fatalf("unexpected partial registry entry: %+v", reg)
+	}
+}
+
+func TestUntrustedWitnessErrorPrintsSigningKey(t *testing.T) {
+	t.Setenv("OPENFACE_TRUSTED_WITNESSES", "")
+	roguePub, roguePriv, err := manifest.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rogueHex := hex.EncodeToString(roguePub)
+	m := manifest.Manifest{
+		SchemaVersion: manifest.SchemaVersion,
+		RepoID:        "custom/model",
+		RepoType:      "model",
+		Revision:      "abc123",
+		InfoHashV2:    strings.Repeat("a", 64),
+		Files:         []manifest.FileEntry{{Path: "model.safetensors", SizeBytes: 10, SHA256: strings.Repeat("1", 64)}},
+		CreatedAt:     time.Now().UTC().Truncate(time.Second),
+	}
+	if err := m.Sign("community-witness", roguePriv); err != nil {
+		t.Fatal(err)
+	}
+	err = verifyEntryWitness(&catalog.Entry{Manifest: m, HasTorrentBlob: true}, "model", "custom/model", "", "https://openface.co", "", false, nil)
+	if err == nil {
+		t.Fatal("expected untrusted witness error")
+	}
+	if !strings.Contains(err.Error(), rogueHex) || !strings.Contains(err.Error(), "--trusted-witnesses "+rogueHex) {
+		t.Fatalf("expected error to include signing key %s and --trusted-witnesses pin command, got:\n%v", rogueHex, err)
+	}
+}
+
+func TestUpdateWritabilityPrecheckSuggestions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod read-only dir semantics differ on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("running as root bypasses read-only dir check")
+	}
+
+	// 1. Standard read-only bin dir -> suggests sudo openface update.
+	roDir := filepath.Join(t.TempDir(), "bin")
+	_ = os.MkdirAll(roDir, 0o755)
+	exe1 := filepath.Join(roDir, "openface")
+	_ = os.WriteFile(exe1, []byte("bin"), 0o755)
+	_ = os.Chmod(roDir, 0o555)
+	t.Cleanup(func() { _ = os.Chmod(roDir, 0o755) })
+	err := checkUpdateTargetWritable(exe1)
+	if err == nil || !strings.Contains(err.Error(), "sudo openface update") {
+		t.Fatalf("expected sudo openface update hint, got %v", err)
+	}
+
+	// 2. Read-only Python site-packages/openface_ai/bin -> suggests pip install -U openface-ai.
+	pyDir := filepath.Join(t.TempDir(), "site-packages", "openface_ai", "bin")
+	_ = os.MkdirAll(pyDir, 0o755)
+	exe2 := filepath.Join(pyDir, "openface")
+	_ = os.WriteFile(exe2, []byte("bin"), 0o755)
+	_ = os.Chmod(pyDir, 0o555)
+	t.Cleanup(func() { _ = os.Chmod(pyDir, 0o755) })
+	err2 := checkUpdateTargetWritable(exe2)
+	if err2 == nil || !strings.Contains(err2.Error(), "pip install -U openface-ai") {
+		t.Fatalf("expected pip install -U openface-ai hint, got %v", err2)
+	}
+}
+
+func TestCatalogOnlyRepoMissReturnsExitCode44(t *testing.T) {
+	// End-to-end test through cmdPull with mocked HTTP transport:
+	// 1. Missing repo (HTTP 404) with --catalog-only -> typed exitCodeError with code 44.
+	// 2. Indexed repo with missing optional --file chat_template.jinja -> normal error (exit code 1, NOT 44!).
+	pub, priv, err := manifest.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubHex := hex.EncodeToString(pub)
+	rev := strings.Repeat("a", 40)
+	m := manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "org/indexed",
+		RepoType:       "model",
+		Revision:       rev,
+		TotalSizeBytes: 128,
+		InfoHashV2:     strings.Repeat("1", 64),
+		Files: []manifest.FileEntry{
+			{Path: "config.json", SizeBytes: 128, SHA256: strings.Repeat("2", 64)},
+		},
+		CreatedAt: time.Now().UTC().Truncate(time.Second),
+	}
+	if err := m.Sign("test-witness", priv); err != nil {
+		t.Fatal(err)
+	}
+	entryJSON, _ := json.Marshal(catalog.Entry{HasTorrentBlob: true, Manifest: m})
+
+	origTransport := http.DefaultTransport
+	http.DefaultTransport = handlerRoundTripper(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/repos/model/org/indexed" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(entryJSON)
+			return
+		}
+		http.NotFound(w, r)
+	})
+	t.Cleanup(func() { http.DefaultTransport = origTransport })
+
+	// 1. Unindexed repo -> exit code 44!
+	errMiss := cmdPull([]string{"--catalog-only", "--no-dht", "--api", "https://catalog.test", "--trusted-witnesses", pubHex, "org/not-in-catalog"})
+	if errMiss == nil {
+		t.Fatal("expected error for missing catalog repo")
+	}
+	if !errors.Is(errMiss, errCatalogNotFound) {
+		t.Fatalf("expected errCatalogNotFound, got %v", errMiss)
+	}
+	var ec *exitCodeError
+	if !errors.As(errMiss, &ec) || ec.code != 44 {
+		t.Fatalf("expected exitCodeError with code 44, got err=%v ec=%+v", errMiss, ec)
+	}
+
+	// 2. Indexed repo, valid --rev alias, missing optional --file -> exit code 1 (NOT 44)!
+	errFileMiss := cmdPull([]string{
+		"--catalog-only", "--no-dht", "--http",
+		"--api", "https://catalog.test",
+		"--trusted-witnesses", pubHex,
+		"--rev", rev,
+		"--file", "chat_template.jinja",
+		"org/indexed",
+	})
+	if errFileMiss == nil {
+		t.Fatal("expected error for missing optional file")
+	}
+	var ecFile *exitCodeError
+	if errors.As(errFileMiss, &ecFile) {
+		t.Fatalf("missing optional file must NOT return exit code %d, got err=%v", ecFile.code, errFileMiss)
+	}
+	if !strings.Contains(errFileMiss.Error(), "not found") {
+		t.Fatalf("expected missing file error message, got %v", errFileMiss)
+	}
+}
+
+func TestDoctorChecksAndCompletionScripts(t *testing.T) {
+	// 1. Offline doctor check succeeds and covers all 6 sections.
+	rep := runDoctorChecks(context.Background(), doctorOptions{
+		APIURL:           "https://openface.co",
+		SeedHome:         t.TempDir(),
+		HFCacheDir:       t.TempDir(),
+		Offline:          true,
+		LinkProbeBaseDir: t.TempDir(),
+	})
+	if !rep.Passed {
+		t.Fatalf("expected offline doctor check to pass, got:\n%s", renderDoctorReport(rep))
+	}
+	if len(rep.Checks) != 6 {
+		t.Fatalf("expected 6 doctor checks, got %d", len(rep.Checks))
+	}
+
+	// 2. Online doctor check with mocked HTTP 200 gateway succeeds; invalid witness key fails!
+	mockClient := &http.Client{
+		Transport: handlerRoundTripper(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"status":"ok"}`)
+		}),
+	}
+	repOnline := runDoctorChecks(context.Background(), doctorOptions{
+		APIURL:           "https://openface.co",
+		SeedHome:         t.TempDir(),
+		HFCacheDir:       t.TempDir(),
+		HTTPClient:       mockClient,
+		LinkProbeBaseDir: t.TempDir(),
+	})
+	if !repOnline.Passed || repOnline.Checks[0].Status != "ok" {
+		t.Fatalf("expected online mock doctor check to pass, got:\n%s", renderDoctorReport(repOnline))
+	}
+
+	repBadKey := runDoctorChecks(context.Background(), doctorOptions{
+		APIURL:           "https://openface.co",
+		SeedHome:         t.TempDir(),
+		HFCacheDir:       t.TempDir(),
+		TrustedWitnesses: "not-a-valid-hex-key",
+		Offline:          true,
+		LinkProbeBaseDir: t.TempDir(),
+	})
+	if repBadKey.Passed {
+		t.Fatal("expected doctor to fail on invalid --trusted-witnesses key")
+	}
+
+	// 3. Completion scripts for bash, zsh, fish, powershell cover key commands & flags.
+	for _, sh := range []string{"bash", "zsh", "fish", "powershell"} {
+		script, err := generateCompletionScript(sh)
+		if err != nil {
+			t.Fatalf("generateCompletionScript(%q) failed: %v", sh, err)
+		}
+		for _, tok := range []string{"doctor", "completion", "publish", "dht-backfill", "upgrade", "mode"} {
+			if !strings.Contains(script, tok) {
+				t.Fatalf("completion(%s) missing token %q", sh, tok)
+			}
+		}
+	}
+	if _, err := generateCompletionScript("csh"); err == nil {
+		t.Fatal("expected unsupported shell csh to return error")
+	}
+}

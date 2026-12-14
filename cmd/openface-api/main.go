@@ -24,6 +24,7 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -214,11 +215,17 @@ func main() {
 func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handler {
 	mux := http.NewServeMux()
 	jobsLimiter := newRateLimiter(5, time.Minute)
+	jobsReadLimiter := newRateLimiter(120, time.Minute)
 	hbLimiter := newRateLimiter(60, time.Minute)
 	pubLimiter := newRateLimiter(60, time.Minute)
 	cosignLimiter := newRateLimiter(30, time.Minute)
 	snapshotLimiter := newRateLimiter(30, time.Minute)
 	reposReadLimiter := newRateLimiter(120, time.Minute)
+	repoDetailLimiter := newRateLimiter(180, time.Minute)
+	endangeredLimiter := newRateLimiter(60, time.Minute)
+	statsLimiter := newRateLimiter(120, time.Minute)
+	metricsLimiter := newRateLimiter(60, time.Minute)
+	witnessesLimiter := newRateLimiter(120, time.Minute)
 	torrentLimiter := newRateLimiter(180, time.Minute)
 	padLimiter := newRateLimiter(240, time.Minute)
 	padByteLimiter := newRateLimiter(256*1024, time.Minute) // 256 MiB/min per IP byte budget (KiB units)
@@ -253,11 +260,19 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 	})
 
 	mux.HandleFunc("/api/v1/stats", func(w http.ResponseWriter, r *http.Request) {
+		if !statsLimiter.allow(clientIP(r, cfg)) {
+			writeError(w, http.StatusTooManyRequests, "stats rate limit exceeded; retry shortly")
+			return
+		}
 		w.Header().Set("Cache-Control", "public, max-age=10")
 		writeJSON(w, http.StatusOK, store.Stats())
 	})
 
 	mux.HandleFunc("/api/v1/metrics", func(w http.ResponseWriter, r *http.Request) {
+		if !metricsLimiter.allow(clientIP(r, cfg)) {
+			writeError(w, http.StatusTooManyRequests, "metrics rate limit exceeded; retry shortly")
+			return
+		}
 		st := store.Stats()
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 		fmt.Fprintf(w, "openface_total_repos %d\n", st.TotalRepos)
@@ -279,6 +294,10 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 	})
 
 	mux.HandleFunc("/api/v1/witnesses", func(w http.ResponseWriter, r *http.Request) {
+		if !witnessesLimiter.allow(clientIP(r, cfg)) {
+			writeError(w, http.StatusTooManyRequests, "witness list rate limit exceeded; retry shortly")
+			return
+		}
 		list := store.ListWitnesses()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"count": len(list),
@@ -569,6 +588,10 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 
 		switch r.Method {
 		case http.MethodGet:
+			if !repoDetailLimiter.allow(clientIP(r, cfg)) {
+				writeError(w, http.StatusTooManyRequests, "repo lookup rate limit exceeded; retry shortly")
+				return
+			}
 			fallbackFirst := r.URL.Query().Get("default_subset") == "1" || strings.EqualFold(r.URL.Query().Get("default_subset"), "true")
 			entry, _, ok := store.GetSubsetWithSubsets(repoType, repoID, subset, fallbackFirst)
 			if !ok {
@@ -677,18 +700,27 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 	})
 
 	mux.HandleFunc("/api/v1/swarm/endangered", func(w http.ResponseWriter, r *http.Request) {
+		if !endangeredLimiter.allow(clientIP(r, cfg)) {
+			writeError(w, http.StatusTooManyRequests, "endangered list rate limit exceeded; retry shortly")
+			return
+		}
+		q := r.URL.Query()
 		limit := 50
-		if ls := r.URL.Query().Get("limit"); ls != "" {
+		if ls := q.Get("limit"); ls != "" {
 			if v, err := strconv.Atoi(ls); err == nil && v > 0 && v <= 500 {
 				limit = v
 			}
 		}
-		verifiedOnly := r.URL.Query().Get("verified") == "true" || r.URL.Query().Get("verified") == "1"
+		verifiedOnly := q.Get("verified") == "true" || q.Get("verified") == "1"
+		slim := q.Get("slim") == "1" || strings.EqualFold(q.Get("slim"), "true")
+		includeSlices := q.Get("include_slices") == "1" || strings.EqualFold(q.Get("include_slices"), "true")
 		items := store.Search(catalog.QueryFilters{
-			Tier:         -1,
-			VerifiedOnly: verifiedOnly,
-			SortBy:       "endangered",
-			Limit:        limit,
+			Tier:          -1,
+			VerifiedOnly:  verifiedOnly,
+			Slim:          slim,
+			IncludeSlices: includeSlices,
+			SortBy:        "endangered",
+			Limit:         limit,
 		})
 		writeJSON(w, http.StatusOK, map[string]any{
 			"strategy": "endangered-first",
@@ -719,11 +751,24 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 			return
 		}
 		updated := store.RecordHeartbeatV3(req.PeerID, req.Region, srcIP, req.InfoHashes, req.Slices, req.SyncingInfoHashes)
-		writeJSON(w, http.StatusOK, map[string]any{
+		allHashes := make([]string, 0, len(req.InfoHashes)+len(req.SyncingInfoHashes)+len(req.Slices))
+		allHashes = append(allHashes, req.InfoHashes...)
+		allHashes = append(allHashes, req.SyncingInfoHashes...)
+		for _, sl := range req.Slices {
+			if sl.InfoHash != "" {
+				allHashes = append(allHashes, sl.InfoHash)
+			}
+		}
+		heldMeta := store.LookupHeldMeta(allHashes)
+		respPayload := map[string]any{
 			"status":          "recorded",
 			"peer_id":         req.PeerID,
 			"matched_entries": updated,
-		})
+		}
+		if len(heldMeta) > 0 {
+			respPayload["held_meta"] = heldMeta
+		}
+		writeJSON(w, http.StatusOK, respPayload)
 	})
 
 	mux.HandleFunc("/api/v1/archive/jobs/claim", func(w http.ResponseWriter, r *http.Request) {
@@ -812,6 +857,10 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 	mux.HandleFunc("/api/v1/archive/jobs", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
+			if !jobsReadLimiter.allow(clientIP(r, cfg)) {
+				writeError(w, http.StatusTooManyRequests, "archive jobs read rate limit exceeded; retry shortly")
+				return
+			}
 			jobs := store.ListArchiveJobs(50)
 			writeJSON(w, http.StatusOK, map[string]any{
 				"count": len(jobs),
@@ -1133,10 +1182,13 @@ func parseKeySet(csv string) map[string]bool {
 
 // Simple fixed-window per-IP rate limiter (zero external deps).
 type rateLimiter struct {
-	mu      sync.Mutex
-	limit   int
-	window  time.Duration
-	buckets map[string]*ipBucket
+	mu             sync.Mutex
+	limit          int
+	window         time.Duration
+	sweepThreshold int
+	maxBuckets     int
+	evictTarget    int
+	buckets        map[string]*ipBucket
 }
 
 type ipBucket struct {
@@ -1146,9 +1198,12 @@ type ipBucket struct {
 
 func newRateLimiter(limit int, window time.Duration) *rateLimiter {
 	return &rateLimiter{
-		limit:   limit,
-		window:  window,
-		buckets: make(map[string]*ipBucket),
+		limit:          limit,
+		window:         window,
+		sweepThreshold: 10000,
+		maxBuckets:     20000,
+		evictTarget:    15000,
+		buckets:        make(map[string]*ipBucket),
 	}
 }
 
@@ -1186,25 +1241,50 @@ func (rl *rateLimiter) allowN(ip string, n int) bool {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 	now := time.Now()
+	sweepAt := rl.sweepThreshold
+	if sweepAt <= 0 {
+		sweepAt = 10000
+	}
+	maxCap := rl.maxBuckets
+	if maxCap <= 0 {
+		maxCap = 20000
+	}
+	targetCap := rl.evictTarget
+	if targetCap <= 0 || targetCap >= maxCap {
+		targetCap = (maxCap * 3) / 4
+	}
 	// Prevent unbounded map growth without wiping active attacker counters.
-	if len(rl.buckets) > 10000 {
+	if len(rl.buckets) > sweepAt {
 		for k, v := range rl.buckets {
 			if now.After(v.reset) {
 				delete(rl.buckets, k)
 			}
 		}
-		if len(rl.buckets) > 20000 {
-			// Evict oldest-resetting ~25% of buckets rather than resetting the whole table.
-			evict := len(rl.buckets) - 15000
-			for k := range rl.buckets {
+		if len(rl.buckets) > maxCap {
+			// Evict oldest-resetting buckets deterministically rather than random map order.
+			type bucketAge struct {
+				key   string
+				reset time.Time
+			}
+			ages := make([]bucketAge, 0, len(rl.buckets))
+			for k, v := range rl.buckets {
 				if k == key {
 					continue
 				}
-				delete(rl.buckets, k)
-				evict--
-				if evict <= 0 {
-					break
+				ages = append(ages, bucketAge{key: k, reset: v.reset})
+			}
+			sort.Slice(ages, func(i, j int) bool {
+				if !ages[i].reset.Equal(ages[j].reset) {
+					return ages[i].reset.Before(ages[j].reset)
 				}
+				return ages[i].key < ages[j].key
+			})
+			evict := len(rl.buckets) - targetCap
+			if evict > len(ages) {
+				evict = len(ages)
+			}
+			for i := 0; i < evict; i++ {
+				delete(rl.buckets, ages[i].key)
 			}
 		}
 	}
@@ -1434,6 +1514,20 @@ func syncMirrorOnceVerified(ctx context.Context, client *http.Client, store *cat
 		return 0, 0, err
 	}
 
+	// Best-effort sync of upstream aggregate active node counts so read-only mirrors
+	// report accurate global active_seed_nodes / active_syncing_nodes in /api/v1/stats and /metrics.
+	if statsReq, sErr := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/v1/stats", nil); sErr == nil {
+		if statsResp, dErr := client.Do(statsReq); dErr == nil {
+			if statsResp.StatusCode == http.StatusOK {
+				var upStats catalog.Stats
+				if decErr := json.NewDecoder(io.LimitReader(statsResp.Body, 1<<20)).Decode(&upStats); decErr == nil {
+					store.SetUpstreamSwarmStats(upStats.ActiveSeedNodes, upStats.ActiveSyncingNodes, time.Now().UTC())
+				}
+			}
+			statsResp.Body.Close()
+		}
+	}
+
 	// Fetch and cryptographically verify any missing .torrent blobs so this mirror can
 	// serve /api/v1/torrents/{hash}.torrent and seeders independently of upstream.
 	missing := store.MissingTorrentInfoHashes()
@@ -1476,12 +1570,16 @@ func runMirrorSyncLoop(ctx context.Context, store *catalog.Store, upstream strin
 			if req.URL.Scheme != "https" {
 				return fmt.Errorf("refusing non-HTTPS redirect to %s", req.URL.Scheme)
 			}
-			h := strings.ToLower(req.URL.Hostname())
-			if h == "localhost" || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") {
+			h := strings.TrimRight(strings.ToLower(req.URL.Hostname()), ".")
+			if h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") {
 				return fmt.Errorf("refusing redirect to local host %q", h)
 			}
-			if ip := net.ParseIP(h); ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()) {
-				return fmt.Errorf("refusing redirect to private IP %q", h)
+			if ip := net.ParseIP(h); ip != nil {
+				ip4 := ip.To4()
+				isCGNAT := ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127
+				if ip.IsLoopback() || ip.IsPrivate() || isCGNAT || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+					return fmt.Errorf("refusing redirect to private IP %q", h)
+				}
 			}
 			return nil
 		},

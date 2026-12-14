@@ -89,6 +89,9 @@ func TestWindowsStartupVBSAutostart(t *testing.T) {
 	if !strings.Contains(body, seedHome) {
 		t.Fatalf("expected seedHome %q inside launcher, got:\n%s", seedHome, body)
 	}
+	if !strings.Contains(body, "daemon.log") || !strings.Contains(body, "2>&1") {
+		t.Fatalf("expected Windows startup launcher to redirect stdout/stderr to daemon.log, got:\n%s", body)
+	}
 
 	removeAutostartService()
 	if _, err := os.Stat(vbsPath); !os.IsNotExist(err) {

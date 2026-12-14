@@ -18,3 +18,7 @@ func fileSystemMeta(fi os.FileInfo) (dev uint64, uid, gid uint32, nlink uint64, 
 	}
 	return uint64(st.Dev), st.Uid, st.Gid, uint64(st.Nlink), true
 }
+
+func dedupeVolumeKey(_ string) string {
+	return ""
+}

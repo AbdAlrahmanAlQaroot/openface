@@ -18,7 +18,9 @@ import (
 
 func cmdSearch(args []string) error {
 	fs := flag.NewFlagSet("search", flag.ExitOnError)
-	apiURL := fs.String("api", "https://openface.co", "OpenFace catalog API URL for verified snapshot sync")
+	var apiURL string
+	fs.StringVar(&apiURL, "api", "https://openface.co", "OpenFace catalog API URL for verified snapshot sync")
+	fs.StringVar(&apiURL, "catalog", "https://openface.co", "Alias for --api")
 	repoType := fs.String("type", "", "Filter by type: model or dataset")
 	officialOnly := fs.Bool("official", false, "Only show official allowlisted organizations")
 	tier := fs.Int("tier", -1, "Filter by archival tier (0, 1, 2; -1 = all)")
@@ -28,10 +30,7 @@ func cmdSearch(args []string) error {
 	asJSON := fs.Bool("json", false, "Output matches as JSON")
 	trustedWitnesses := fs.String("trusted-witnesses", os.Getenv("OPENFACE_TRUSTED_WITNESSES"), "Optional comma-separated Ed25519 witness public keys (hex)")
 	allowUnverified := fs.Bool("allow-unverified", false, "Allow unverified catalog entries (unsafe)")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{
-		"official": true, "refresh": true, "offline": true, "json": true,
-		"allow-unverified": true, "h": true, "help": true,
-	})); err != nil {
+	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
 
@@ -42,7 +41,7 @@ func cmdSearch(args []string) error {
 	defer stop()
 
 	entries, info, err := snapshotcache.Load(ctx, snapshotcache.Options{
-		APIURL:              *apiURL,
+		APIURL:              apiURL,
 		ForceRefresh:        *refresh,
 		OfflineOnly:         *offline,
 		TrustedWitnessesCSV: *trustedWitnesses,

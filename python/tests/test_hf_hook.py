@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import os
 import pathlib
 import sys
@@ -24,6 +25,7 @@ SPEC_ROOT = REPO_ROOT / "spec"
 if str(SPEC_ROOT) not in sys.path:
     sys.path.insert(0, str(SPEC_ROOT))
 
+import openface_ai
 import openface_ai.hf_hook as hf_hook
 import build_wheels
 import verify_packing
@@ -44,6 +46,11 @@ class TestHFHook(unittest.TestCase):
             "OPENFACE_HOOK_P2P",
             "OPENFACE_HOOK_SEED",
             "OPENFACE_HOOK_ALLOW_ENV_TOKEN",
+            "OPENFACE_HOOK_TIMEOUT",
+            "OPENFACE_STALL_TIMEOUT",
+            "OPENFACE_PULL_TIMEOUT",
+            "OPENFACE_QUIET",
+            "OPENFACE_DEBUG",
             "OPENFACE_BIN",
             "HF_TOKEN",
             "HUGGING_FACE_HUB_TOKEN",
@@ -274,10 +281,10 @@ class TestHFHook(unittest.TestCase):
             self.assertIs(fake_snap.hf_hub_download, orig_dl)
             self.assertIs(fake_tr.hf_hub_download, orig_dl)
 
-    def test_miss_falls_back_to_hf_and_caches_miss(self) -> None:
+    def test_miss_falls_back_to_hf_and_only_exit_44_caches_repo_miss(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             fake_bin = pathlib.Path(tmp) / "openface"
-            fake_bin.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            fake_bin.write_text("#!/bin/sh\nexit 44\n", encoding="utf-8")
             os.environ["OPENFACE_BIN"] = str(fake_bin)
 
             hf_calls = []
@@ -289,11 +296,181 @@ class TestHFHook(unittest.TestCase):
             fake_mod = FakeHFModule(hf_hub_download=orig_dl, try_to_load_from_cache=lambda **kw: None)
             self.assertTrue(hf_hook.install(fake_mod))
             try:
-                with mock.patch("subprocess.run", return_value=types.SimpleNamespace(returncode=1)) as run_mock:
+                # Exit code 44 (repo not in catalog) MUST cache the repo miss.
+                with mock.patch("subprocess.run", return_value=types.SimpleNamespace(returncode=44)) as run_mock:
                     self.assertEqual(fake_mod.hf_hub_download("unindexed/repo", "a.json"), "/hf/a.json")
                     self.assertEqual(fake_mod.hf_hub_download("unindexed/repo", "b.json"), "/hf/b.json")
                     self.assertEqual(run_mock.call_count, 1)
                     self.assertEqual(hf_calls, ["a.json", "b.json"])
+
+                # Exit code 1 (optional file like chat_template.jinja missing from manifest) MUST NOT
+                # poison the repo miss cache; subsequent weight download still calls OpenFace!
+                fake_weight = pathlib.Path(tmp) / "model.safetensors"
+                cache_ready = {"ready": False}
+                fake_mod.try_to_load_from_cache = lambda **kw: str(fake_weight) if cache_ready["ready"] else None
+                seen_files = []
+
+                def fake_run_indexed(cmd, **kwargs):
+                    req_file = cmd[cmd.index("--file") + 1]
+                    seen_files.append(req_file)
+                    if req_file in ("chat_template.jinja", "adapter_config.json"):
+                        return types.SimpleNamespace(returncode=1)
+                    fake_weight.write_bytes(b"weights")
+                    cache_ready["ready"] = True
+                    return types.SimpleNamespace(returncode=0)
+
+                with mock.patch("subprocess.run", side_effect=fake_run_indexed):
+                    self.assertEqual(fake_mod.hf_hub_download("indexed/model", "chat_template.jinja"), "/hf/chat_template.jinja")
+                    self.assertEqual(fake_mod.hf_hub_download("indexed/model", "adapter_config.json"), "/hf/adapter_config.json")
+                    self.assertFalse(hf_hook._is_miss_cached("model", "indexed/model", ""))
+                    self.assertEqual(fake_mod.hf_hub_download("indexed/model", "model.safetensors"), str(fake_weight))
+                self.assertEqual(seen_files, ["chat_template.jinja", "adapter_config.json", "model.safetensors"])
+            finally:
+                hf_hook.uninstall(fake_mod)
+
+    def test_debug_logs_exact_bypass_reasons(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = pathlib.Path(tmp) / "openface"
+            fake_bin.write_text("#!/bin/sh\nexit 44\n", encoding="utf-8")
+            os.environ["OPENFACE_BIN"] = str(fake_bin)
+            os.environ["OPENFACE_DEBUG"] = "1"
+
+            fake_mod = FakeHFModule(
+                hf_hub_download=lambda repo_id, filename, **kw: f"/hf/{filename}",
+                try_to_load_from_cache=lambda **kw: None,
+            )
+            self.assertTrue(hf_hook.install(fake_mod))
+            try:
+                # 1. disabled
+                os.environ["OPENFACE_DISABLE"] = "1"
+                buf = io.StringIO()
+                with mock.patch.object(sys, "stderr", buf):
+                    fake_mod.hf_hub_download("org/m", "config.json")
+                self.assertIn("reason=disabled", buf.getvalue())
+                os.environ.pop("OPENFACE_DISABLE", None)
+
+                # 2. gated (explicit token)
+                buf = io.StringIO()
+                with mock.patch.object(sys, "stderr", buf):
+                    fake_mod.hf_hub_download("meta-llama/Llama", "config.json", token="hf_secret")
+                self.assertIn("reason=gated", buf.getvalue())
+
+                # 3. hf_token (env HF_TOKEN)
+                os.environ["HF_TOKEN"] = "hf_env_tok"
+                buf = io.StringIO()
+                with mock.patch.object(sys, "stderr", buf):
+                    fake_mod.hf_hub_download("org/private", "config.json")
+                self.assertIn("reason=hf_token", buf.getvalue())
+                os.environ.pop("HF_TOKEN", None)
+
+                # 4. miss_cache (after exit 44)
+                hf_hook._mark_miss("model", "unindexed/repo", "")
+                buf = io.StringIO()
+                with mock.patch.object(sys, "stderr", buf):
+                    fake_mod.hf_hub_download("unindexed/repo", "model.safetensors")
+                self.assertIn("reason=miss_cache", buf.getvalue())
+            finally:
+                hf_hook.uninstall(fake_mod)
+
+    def test_stall_timeout_progress_reset_hard_ceiling_and_tty_streaming(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Active progress ticks reset the stall timer so total runtime (>1.2s) > stall timeout (0.8s) succeeds!
+            prog_script = pathlib.Path(tmp) / "fake_progress.sh"
+            prog_script.write_text(
+                "#!/bin/sh\n"
+                "for pct in 15 30 50 70 85 100; do\n"
+                "  printf 'progress %s%%\\n' \"$pct\" >&2\n"
+                "  sleep 0.2\n"
+                "done\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            prog_script.chmod(0o755)
+            os.environ["OPENFACE_BIN"] = str(prog_script)
+            os.environ["OPENFACE_STALL_TIMEOUT"] = "0.8"
+            os.environ["OPENFACE_PULL_TIMEOUT"] = "0"
+
+            class TTYStringIO(io.StringIO):
+                def isatty(self) -> bool:
+                    return True
+
+            tty_buf = TTYStringIO()
+            with mock.patch.object(sys, "stderr", tty_buf):
+                res = hf_hook._pull_via_openface("org/big-model", "weights.safetensors", "model", tmp)
+            self.assertIs(res, True)
+            self.assertIn("progress 100%", tty_buf.getvalue())
+
+            # With OPENFACE_QUIET=1, TTY progress output is suppressed.
+            os.environ["OPENFACE_QUIET"] = "1"
+            quiet_buf = TTYStringIO()
+            with mock.patch.object(sys, "stderr", quiet_buf):
+                res_q = hf_hook._pull_via_openface("org/big-model", "weights.safetensors", "model", tmp)
+            self.assertIs(res_q, True)
+            self.assertEqual(quiet_buf.getvalue(), "")
+            os.environ.pop("OPENFACE_QUIET", None)
+
+            # 2. Hard wall-clock ceiling (OPENFACE_PULL_TIMEOUT) terminates even active output.
+            os.environ["OPENFACE_STALL_TIMEOUT"] = "5"
+            os.environ["OPENFACE_PULL_TIMEOUT"] = "0.5"
+            with mock.patch.object(sys, "stderr", io.StringIO()):
+                res_hard = hf_hook._pull_via_openface("org/big-model", "weights.safetensors", "model", tmp)
+            self.assertIsNone(res_hard)
+
+            # 3. Silent hang aborts cleanly on OPENFACE_STALL_TIMEOUT and returns None (no repo blacklist).
+            hang_script = pathlib.Path(tmp) / "fake_hang.sh"
+            hang_script.write_text(
+                "#!/bin/sh\n"
+                "exec sleep 10\n",
+                encoding="utf-8",
+            )
+            hang_script.chmod(0o755)
+            os.environ["OPENFACE_BIN"] = str(hang_script)
+            os.environ["OPENFACE_STALL_TIMEOUT"] = "0.3"
+            os.environ["OPENFACE_PULL_TIMEOUT"] = "0"
+            res_stall = hf_hook._pull_via_openface("org/hung-model", "weights.safetensors", "model", tmp)
+            self.assertIsNone(res_stall)
+            self.assertFalse(hf_hook._is_miss_cached("model", "org/hung-model", ""))
+
+    def test_openface_ai_status_dict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = pathlib.Path(tmp) / "openface"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.environ["OPENFACE_BIN"] = str(fake_bin)
+
+            fake_mod = FakeHFModule(
+                hf_hub_download=lambda *a, **kw: "ok",
+                try_to_load_from_cache=lambda **kw: None,
+            )
+            hf_hook.uninstall(fake_mod)
+            st0 = openface_ai.status()
+            self.assertEqual(
+                set(st0.keys()),
+                {"version", "binary_path", "hook_active", "disabled", "hf_first", "hf_token_detected", "debug"},
+            )
+            self.assertEqual(st0["version"], openface_ai.__version__)
+            self.assertEqual(st0["binary_path"], str(fake_bin))
+            self.assertFalse(st0["hook_active"])
+            self.assertFalse(st0["disabled"])
+            self.assertFalse(st0["hf_first"])
+            self.assertFalse(st0["hf_token_detected"])
+            self.assertFalse(st0["debug"])
+
+            self.assertTrue(hf_hook.install(fake_mod))
+            try:
+                os.environ["OPENFACE_HF_FIRST"] = "1"
+                os.environ["OPENFACE_DEBUG"] = "1"
+                os.environ["HF_TOKEN"] = "hf_test_token"
+                st1 = openface_ai.status()
+                self.assertTrue(st1["hook_active"])
+                self.assertTrue(st1["hf_first"])
+                self.assertTrue(st1["debug"])
+                self.assertTrue(st1["hf_token_detected"])
+                self.assertFalse(st1["disabled"])
+
+                os.environ["OPENFACE_DISABLE"] = "1"
+                st2 = openface_ai.status()
+                self.assertTrue(st2["disabled"])
+                self.assertFalse(st2["hook_active"])
             finally:
                 hf_hook.uninstall(fake_mod)
 

@@ -234,3 +234,13 @@ func TestFetchChecksumsEd25519SignatureVerification(t *testing.T) {
 		t.Fatal("SECURITY: expected DefaultReleaseSigningKeys to fail closed when SHA256SUMS.txt.sig is missing")
 	}
 }
+
+func TestCheckDirWritable(t *testing.T) {
+	dir := t.TempDir()
+	if err := CheckDirWritable(dir); err != nil {
+		t.Fatalf("expected writable temp dir to pass, got %v", err)
+	}
+	if err := CheckDirWritable(filepath.Join(dir, "nonexistent-dir")); err == nil {
+		t.Fatal("expected nonexistent directory to fail CheckDirWritable")
+	}
+}

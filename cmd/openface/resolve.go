@@ -27,13 +27,15 @@ func cmdResolve(args []string) error {
 	fs := flag.NewFlagSet("resolve", flag.ExitOnError)
 	repoType := fs.String("type", "model", "model or dataset")
 	subset := fs.String("subset", "", "Optional v0.2 archive subset label (e.g. eng_Latn)")
-	apiURL := fs.String("api", "https://openface.co", "OpenFace catalog API URL (skipped when --dht is set)")
+	var apiURL string
+	fs.StringVar(&apiURL, "api", "https://openface.co", "OpenFace catalog API URL (skipped when --dht is set)")
+	fs.StringVar(&apiURL, "catalog", "https://openface.co", "Alias for --api")
 	dhtOnly := fs.Bool("dht", false, "Resolve strictly via serverless Mainline BitTorrent DHT (BEP-44 Ed25519 mutable items, zero HTTP/DNS)")
 	timeout := fs.Duration("timeout", 20*time.Second, "Timeout for DHT/HTTP resolution")
 	asJSON := fs.Bool("json", false, "Output resolved pointer as JSON")
 	trustedWitnesses := fs.String("trusted-witnesses", os.Getenv("OPENFACE_TRUSTED_WITNESSES"), "Optional comma-separated Ed25519 witness public keys (hex)")
 	allowUnverified := fs.Bool("allow-unverified", false, "Allow resolving catalog manifests without a trusted Ed25519 witness signature (unsafe)")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"dht": true, "json": true, "allow-unverified": true, "h": true, "help": true})); err != nil {
+	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() == 0 {
@@ -53,7 +55,7 @@ func cmdResolve(args []string) error {
 
 	// Try HTTP catalog + mirror failover first unless --dht is explicitly requested.
 	if !*dhtOnly {
-		apiBase := strings.TrimRight(*apiURL, "/")
+		apiBase := strings.TrimRight(apiURL, "/")
 		candidates := mirror.BuildCandidateList(apiBase, nil)
 		entryPath := fmt.Sprintf("/api/v1/repos/%s/%s", *repoType, repoID)
 		if strings.TrimSpace(*subset) != "" {
@@ -102,7 +104,7 @@ func cmdResolve(args []string) error {
 		}
 	}
 
-	trustedKeys, _ := manifest.ResolveTrustedWitnessKeys(*apiURL, *trustedWitnesses)
+	trustedKeys, _ := manifest.ResolveTrustedWitnessKeys(apiURL, *trustedWitnesses)
 	if len(trustedKeys) == 0 {
 		trustedKeys = manifest.DefaultTrustedWitnessSet()
 	}
@@ -172,7 +174,7 @@ func cmdDHTBackfill(args []string) error {
 	dryRun := fs.Bool("dry-run", false, "Show how many entries would be signed without posting")
 	trustedWitnesses := fs.String("trusted-witnesses", os.Getenv("OPENFACE_TRUSTED_WITNESSES"), "Optional comma-separated Ed25519 witness public keys (hex)")
 	allowUnverified := fs.Bool("allow-unverified", false, "Allow reading catalog snapshots without trusted Ed25519 witness signatures (unsafe)")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"force": true, "dry-run": true, "allow-unverified": true, "h": true, "help": true})); err != nil {
+	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
 	if strings.TrimSpace(*signKeyPath) == "" {

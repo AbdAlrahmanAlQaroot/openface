@@ -17,13 +17,15 @@ import (
 
 func cmdFind(args []string) error {
 	fs := flag.NewFlagSet("find", flag.ExitOnError)
-	apiURL := fs.String("api", "https://openface.co", "OpenFace catalog API URL for verified snapshot sync")
+	var apiURL string
+	fs.StringVar(&apiURL, "api", "https://openface.co", "OpenFace catalog API URL for verified snapshot sync")
+	fs.StringVar(&apiURL, "catalog", "https://openface.co", "Alias for --api")
 	refresh := fs.Bool("refresh", false, "Force refresh local catalog snapshot cache before lookup")
 	offline := fs.Bool("offline", false, "Use only the locally cached catalog snapshot without network calls")
 	asJSON := fs.Bool("json", false, "Output matches as JSON")
 	trustedWitnesses := fs.String("trusted-witnesses", os.Getenv("OPENFACE_TRUSTED_WITNESSES"), "Optional comma-separated Ed25519 witness public keys (hex)")
 	allowUnverified := fs.Bool("allow-unverified", false, "Allow unverified catalog entries (unsafe)")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"refresh": true, "offline": true, "json": true, "allow-unverified": true, "h": true, "help": true})); err != nil {
+	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() == 0 {
@@ -61,7 +63,7 @@ func cmdFind(args []string) error {
 	defer stop()
 
 	entries, info, err := snapshotcache.Load(ctx, snapshotcache.Options{
-		APIURL:              *apiURL,
+		APIURL:              apiURL,
 		ForceRefresh:        *refresh,
 		OfflineOnly:         *offline,
 		TrustedWitnessesCSV: *trustedWitnesses,

@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/openface-ai/openface/pkg/catalog"
@@ -51,6 +52,53 @@ type Server struct {
 	P2P              P2PFileFetcher  // Optional embedded BitTorrent P2P engine
 	TrustedWitnesses map[string]bool // Optional explicit Ed25519 witness key set (hex)
 	AllowUnverified  bool            // Set true to bypass Ed25519 witness verification on remote catalogs
+
+	fetchLockMu sync.Mutex
+	fetchLocks  map[string]*pathLockEntry
+}
+
+type pathLockEntry struct {
+	sem  chan struct{}
+	refs int
+}
+
+// lockCachePath serializes concurrent cache-miss fetches targeting the exact same verified
+// cachePath so simultaneous requests coalesce instead of stampeding upstream/P2P.
+func (s *Server) lockCachePath(ctx context.Context, key string) (func(), error) {
+	s.fetchLockMu.Lock()
+	if s.fetchLocks == nil {
+		s.fetchLocks = make(map[string]*pathLockEntry)
+	}
+	ent, ok := s.fetchLocks[key]
+	if !ok {
+		ent = &pathLockEntry{sem: make(chan struct{}, 1)}
+		s.fetchLocks[key] = ent
+	}
+	ent.refs++
+	s.fetchLockMu.Unlock()
+
+	releaseRef := func() {
+		s.fetchLockMu.Lock()
+		ent.refs--
+		if ent.refs <= 0 {
+			delete(s.fetchLocks, key)
+		}
+		s.fetchLockMu.Unlock()
+	}
+
+	select {
+	case ent.sem <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				<-ent.sem
+				releaseRef()
+			})
+		}, nil
+	case <-ctx.Done():
+		releaseRef()
+		return nil, ctx.Err()
+	}
 }
 
 // NewServer constructs a high-speed drop-in HF_ENDPOINT compatibility proxy.
@@ -298,6 +346,7 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 	var expectedSHA string
 	var matchedFile *manifest.FileEntry
 	var candidates []string
+	escapedFilePath := escapePathSegments(filePath)
 	entry, hasEntry := s.lookupEntry(r.Context(), repoType, repoID)
 	// Honor commit pinning: only serve from the catalog entry when the caller requested
 	// "main" or the exact archived commit revision. Other commits go directly to Hugging Face.
@@ -325,9 +374,9 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 			if strings.HasPrefix(ws, "https://") || strings.HasPrefix(ws, "http://") {
 				base := strings.TrimRight(ws, "/")
 				if strings.Contains(base, "/ws/") {
-					candidates = append(candidates, base+"/"+canonRoot+"/"+filePath)
+					candidates = append(candidates, base+"/"+url.PathEscape(canonRoot)+"/"+escapedFilePath)
 				} else {
-					candidates = append(candidates, base+"/"+filePath)
+					candidates = append(candidates, base+"/"+escapedFilePath)
 				}
 			}
 		}
@@ -341,9 +390,11 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	hfURL := fmt.Sprintf("%s/%s/resolve/%s/%s", s.UpstreamHF, repoID, rev, filePath)
+	escapedRepoID := escapePathSegments(repoID)
+	escapedRev := url.PathEscape(rev)
+	hfURL := fmt.Sprintf("%s/%s/resolve/%s/%s", s.UpstreamHF, escapedRepoID, escapedRev, escapedFilePath)
 	if repoType == "dataset" {
-		hfURL = fmt.Sprintf("%s/datasets/%s/resolve/%s/%s", s.UpstreamHF, repoID, rev, filePath)
+		hfURL = fmt.Sprintf("%s/datasets/%s/resolve/%s/%s", s.UpstreamHF, escapedRepoID, escapedRev, escapedFilePath)
 	}
 	candidates = append(candidates, hfURL)
 
@@ -365,12 +416,34 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Single-flight per verified cachePath so concurrent cache-miss requests wait for the first
+	// download to finish and then serve directly from verified cache without stampeding upstream.
+	var unlockCache func()
+	if expectedSHA != "" {
+		var lockErr error
+		unlockCache, lockErr = s.lockCachePath(r.Context(), cachePath)
+		if lockErr != nil {
+			http.Error(w, "request canceled while waiting for cache fetch", http.StatusGatewayTimeout)
+			return
+		}
+		defer unlockCache()
+		if verifyCachedHit(cachePath, matchedFile, expectedSHA) {
+			unlockCache()
+			w.Header().Set("X-OpenFace-Cache", "HIT")
+			http.ServeFile(w, r, cachePath)
+			return
+		}
+	}
+
 	// 2. If native P2P engine is enabled and the swarm is healthy (>=3 seeders), prefer P2P first
 	// for files with a manifest-pinned SHA-256 digest.
 	p2pTried := false
 	if s.P2P != nil && hasEntry && entry.HasTorrentBlob && matchedFile != nil && expectedSHA != "" && entry.SeederCount >= 3 {
 		p2pTried = true
 		if err := s.fetchViaP2PVerified(r.Context(), entry, filePath, cachePath, expectedSHA); err == nil {
+			if unlockCache != nil {
+				unlockCache()
+			}
 			w.Header().Set("X-OpenFace-Cache", "MISS-P2P-VERIFIED")
 			http.ServeFile(w, r, cachePath)
 			return
@@ -424,6 +497,9 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 		if !p2pTried && s.P2P != nil && hasEntry && entry.HasTorrentBlob && matchedFile != nil && expectedSHA != "" {
 			log.Printf("[hfproxy] WebSeeds unavailable for %s/%s (%v); attempting P2P swarm recovery...", repoID, filePath, err)
 			if p2pErr := s.fetchViaP2PVerified(r.Context(), entry, filePath, cachePath, expectedSHA); p2pErr == nil {
+				if unlockCache != nil {
+					unlockCache()
+				}
 				w.Header().Set("X-OpenFace-Cache", "MISS-P2P-FAILOVER")
 				http.ServeFile(w, r, cachePath)
 				return
@@ -439,6 +515,9 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 	if expectedSHA != "" {
 		if res.SHA256Hex != "" {
 			writeCacheSHASidecar(cachePath, res.SHA256Hex)
+		}
+		if unlockCache != nil {
+			unlockCache()
 		}
 		w.Header().Set("X-OpenFace-Cache", "MISS-VERIFIED")
 	} else {
@@ -498,10 +577,45 @@ func verifyCachedHit(cachePath string, matchedFile *manifest.FileEntry, expected
 }
 
 func writeCacheSHASidecar(cachePath, shaHex string) {
-	if shaHex == "" {
+	sha := strings.ToLower(strings.TrimSpace(shaHex))
+	if sha == "" {
 		return
 	}
-	_ = os.WriteFile(cachePath+".sha256", []byte(strings.ToLower(strings.TrimSpace(shaHex))+"\n"), 0o600)
+	writeFileAtomicMode(cachePath+".sha256", []byte(sha+"\n"), 0o600)
+}
+
+func writeFileAtomicMode(dst string, data []byte, perm os.FileMode) {
+	dir := filepath.Dir(dst)
+	f, err := os.CreateTemp(dir, ".openface-proxy-*.tmp")
+	if err != nil {
+		return
+	}
+	tmp := f.Name()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+	}
+}
+
+func escapePathSegments(p string) string {
+	segs := strings.Split(strings.TrimPrefix(p, "/"), "/")
+	for i, s := range segs {
+		segs[i] = url.PathEscape(s)
+	}
+	return strings.Join(segs, "/")
 }
 
 func sha256File(path string) (string, error) {
@@ -577,7 +691,7 @@ func (s *Server) lookupTorrentBytes(ctx context.Context, infoHashV2 string) []by
 		return nil
 	}
 	_ = os.MkdirAll(filepath.Dir(tCache), 0o700)
-	_ = os.WriteFile(tCache, raw, 0o600)
+	writeFileAtomicMode(tCache, raw, 0o600)
 	return raw
 }
 

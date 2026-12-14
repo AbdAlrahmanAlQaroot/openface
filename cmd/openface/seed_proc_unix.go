@@ -47,3 +47,7 @@ func terminateProcess(pid int, wait time.Duration) error {
 	_ = proc.Signal(syscall.SIGKILL)
 	return nil
 }
+
+func terminateDaemonProcess(_ string, pid int, wait time.Duration) error {
+	return terminateProcess(pid, wait)
+}

@@ -8,15 +8,29 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
+
+type handlerRoundTripper http.HandlerFunc
+
+func (h handlerRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	rec := httptest.NewRecorder()
+	h(rec, r)
+	resp := rec.Result()
+	resp.Request = r
+	return resp, nil
+}
 
 func TestQBittorrentAddPausedAndRecheck(t *testing.T) {
 	var gotLogin, gotAdd, gotRecheck bool
+	var infoPolls int
 	var gotSavePath, gotPaused, gotStopped, gotSkipChecking, gotCategory, gotRecheckHash string
 	var gotTorrentBytes []byte
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v2/auth/login":
 			_ = r.ParseForm()
@@ -64,7 +78,19 @@ func TestQBittorrentAddPausedAndRecheck(t *testing.T) {
 			}
 			gotAdd = true
 			_, _ = w.Write([]byte("Ok."))
+		case "/api/v2/torrents/info":
+			infoPolls++
+			if infoPolls < 3 {
+				_, _ = w.Write([]byte("[]"))
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"hash": r.URL.Query().Get("hashes")},
+			})
 		case "/api/v2/torrents/recheck":
+			if infoPolls < 3 {
+				t.Errorf("recheck called before torrent registered via torrents/info")
+			}
 			_ = r.ParseForm()
 			gotRecheckHash = r.FormValue("hashes")
 			gotRecheck = true
@@ -72,13 +98,15 @@ func TestQBittorrentAddPausedAndRecheck(t *testing.T) {
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	defer srv.Close()
+	})
 
-	client, err := NewQBittorrent(srv.URL, "admin", "secret123")
+	client, err := NewQBittorrent("http://qbit.local:8080", "admin", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
+	client.client.Transport = handlerRoundTripper(handler)
+	client.pollBackoffs = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond, time.Millisecond}
+
 	wantBytes := []byte("d4:infod4:name4:teste")
 	err = client.AddPausedAndRecheck(context.Background(), AddRequest{
 		TorrentBytes: wantBytes,
@@ -89,8 +117,8 @@ func TestQBittorrentAddPausedAndRecheck(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AddPausedAndRecheck failed: %v", err)
 	}
-	if !gotLogin || !gotAdd || !gotRecheck {
-		t.Fatalf("expected login=%v add=%v recheck=%v to all be true", gotLogin, gotAdd, gotRecheck)
+	if !gotLogin || !gotAdd || !gotRecheck || infoPolls != 3 {
+		t.Fatalf("expected login=%v add=%v recheck=%v infoPolls=%d", gotLogin, gotAdd, gotRecheck, infoPolls)
 	}
 	if string(gotTorrentBytes) != string(wantBytes) {
 		t.Fatalf("torrent bytes mismatch")
@@ -104,13 +132,68 @@ func TestQBittorrentAddPausedAndRecheck(t *testing.T) {
 	}
 }
 
-func TestTransmissionSessionHandshakeAddAndVerify(t *testing.T) {
+func TestQBittorrentPollTimeoutAndRecheckError(t *testing.T) {
+	// 1. Torrent never appears in torrents/info -> returns error after 5 polls.
+	var polls int
+	neverClient, err := NewQBittorrent("http://qbit.local:8080", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	neverClient.pollBackoffs = []time.Duration{time.Millisecond}
+	neverClient.client.Transport = handlerRoundTripper(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/torrents/add":
+			_, _ = w.Write([]byte("Ok."))
+		case "/api/v2/torrents/info":
+			polls++
+			_, _ = w.Write([]byte("[]"))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	if err := neverClient.AddPausedAndRecheck(context.Background(), AddRequest{
+		TorrentBytes: []byte("x"),
+		InfoHashV1:   strings.Repeat("a", 40),
+	}); err == nil || !strings.Contains(err.Error(), "not registered") {
+		t.Fatalf("expected not-registered error, got %v", err)
+	}
+	if polls != 5 {
+		t.Fatalf("expected 5 polls, got %d", polls)
+	}
+
+	// 2. Recheck returns HTTP 500 -> propagated as error.
+	errClient, err := NewQBittorrent("http://qbit.local:8080", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	errClient.pollBackoffs = []time.Duration{time.Millisecond}
+	errClient.client.Transport = handlerRoundTripper(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/torrents/add":
+			_, _ = w.Write([]byte("Ok."))
+		case "/api/v2/torrents/info":
+			_, _ = w.Write([]byte(`[{"hash":"aaaa"}]`))
+		case "/api/v2/torrents/recheck":
+			http.Error(w, "recheck boom", http.StatusInternalServerError)
+		}
+	})
+	if err := errClient.AddPausedAndRecheck(context.Background(), AddRequest{
+		TorrentBytes: []byte("x"),
+		InfoHashV1:   strings.Repeat("a", 40),
+	}); err == nil || !strings.Contains(err.Error(), "recheck") {
+		t.Fatalf("expected recheck HTTP 500 error, got %v", err)
+	}
+}
+
+func TestTransmissionSessionHandshakeAddDuplicateAndVerifyErrors(t *testing.T) {
 	var gotAdd, gotVerify bool
 	var gotDir string
 	var gotPaused bool
 	var gotMetainfo string
+	var verifiedIDs []any
+	mode := "added"
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/transmission/rpc" {
 			http.NotFound(w, r)
 			return
@@ -139,25 +222,57 @@ func TestTransmissionSessionHandshakeAddAndVerify(t *testing.T) {
 			gotDir, _ = req.Arguments["download-dir"].(string)
 			gotPaused, _ = req.Arguments["paused"].(bool)
 			gotMetainfo, _ = req.Arguments["metainfo"].(string)
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"result": "success",
-				"arguments": map[string]any{
-					"torrent-added": map[string]any{"id": 7, "name": "demo"},
-				},
-			})
+			switch mode {
+			case "added":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"result": "success",
+					"arguments": map[string]any{
+						"torrent-added": map[string]any{"id": 7, "name": "demo"},
+					},
+				})
+			case "duplicate":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"result": "success",
+					"arguments": map[string]any{
+						"torrent-duplicate": map[string]any{"id": 9, "hashString": "abc123"},
+					},
+				})
+			case "duplicate-hash-only":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"result": "success",
+					"arguments": map[string]any{
+						"torrent-duplicate": map[string]any{"hashString": "hash-only-99"},
+					},
+				})
+			case "verify-fail":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"result": "success",
+					"arguments": map[string]any{
+						"torrent-added": map[string]any{"id": 11},
+					},
+				})
+			}
 		case "torrent-verify":
 			gotVerify = true
+			if ids, ok := req.Arguments["ids"].([]any); ok {
+				verifiedIDs = ids
+			}
+			if mode == "verify-fail" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"result": "invalid argument", "arguments": map[string]any{}})
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"result": "success", "arguments": map[string]any{}})
 		default:
 			http.Error(w, "unknown method", http.StatusBadRequest)
 		}
-	}))
-	defer srv.Close()
+	})
 
-	client, err := NewTransmission(srv.URL, "tr", "pw")
+	client, err := NewTransmission("http://tr.local:9091", "tr", "pw")
 	if err != nil {
 		t.Fatal(err)
 	}
+	client.client.Transport = handlerRoundTripper(handler)
+
 	raw := []byte("dummy-torrent-payload")
 	if err := client.AddPausedAndRecheck(context.Background(), AddRequest{
 		TorrentBytes: raw,
@@ -170,6 +285,32 @@ func TestTransmissionSessionHandshakeAddAndVerify(t *testing.T) {
 	}
 	if gotDir != "/data/cross-seed" || !gotPaused || gotMetainfo != base64.StdEncoding.EncodeToString(raw) {
 		t.Fatalf("unexpected Transmission args: dir=%q paused=%v", gotDir, gotPaused)
+	}
+
+	// Duplicate response triggers verify cleanly using duplicate id.
+	mode = "duplicate"
+	verifiedIDs = nil
+	if err := client.AddPausedAndRecheck(context.Background(), AddRequest{TorrentBytes: raw}); err != nil {
+		t.Fatalf("expected torrent-duplicate to succeed cleanly, got %v", err)
+	}
+	if len(verifiedIDs) != 1 || verifiedIDs[0] != float64(9) {
+		t.Fatalf("expected duplicate id 9 verified, got %#v", verifiedIDs)
+	}
+
+	// Duplicate with hashString fallback.
+	mode = "duplicate-hash-only"
+	verifiedIDs = nil
+	if err := client.AddPausedAndRecheck(context.Background(), AddRequest{TorrentBytes: raw}); err != nil {
+		t.Fatalf("expected duplicate hashString fallback to succeed, got %v", err)
+	}
+	if len(verifiedIDs) != 1 || verifiedIDs[0] != "hash-only-99" {
+		t.Fatalf("expected hashString verified, got %#v", verifiedIDs)
+	}
+
+	// torrent-verify failure MUST propagate as error!
+	mode = "verify-fail"
+	if err := client.AddPausedAndRecheck(context.Background(), AddRequest{TorrentBytes: raw}); err == nil || !strings.Contains(err.Error(), "torrent-verify") {
+		t.Fatalf("expected torrent-verify error to propagate, got %v", err)
 	}
 }
 
@@ -187,18 +328,13 @@ func TestValidateBaseURLRejectsNonHTTP(t *testing.T) {
 		}
 	}
 	// Verify cross-host redirects are refused so credentials never leak.
-	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte("Ok."))
-	}))
-	defer other.Close()
-	redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, other.URL+"/api/v2/auth/login", http.StatusFound)
-	}))
-	defer redir.Close()
-	q, err := NewQBittorrent(redir.URL, "u", "p")
+	q, err := NewQBittorrent("http://redir.local:8080", "u", "p")
 	if err != nil {
 		t.Fatal(err)
 	}
+	q.client.Transport = handlerRoundTripper(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://evil.other:8080/api/v2/auth/login", http.StatusFound)
+	})
 	if err := q.AddPausedAndRecheck(context.Background(), AddRequest{TorrentBytes: []byte("x")}); err == nil || !strings.Contains(err.Error(), "cross-host") {
 		t.Fatalf("expected cross-host redirect block, got %v", err)
 	}
@@ -206,7 +342,11 @@ func TestValidateBaseURLRejectsNonHTTP(t *testing.T) {
 
 func TestQBittorrentRejectsHTTP200FailsAndReloginsOn403(t *testing.T) {
 	// 1. HTTP 200 with "Fails." must return an error, never silent success.
-	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	qFail, err := NewQBittorrent("http://qbit.local:8080", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	qFail.client.Transport = handlerRoundTripper(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v2/torrents/add" {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("Fails."))
@@ -214,28 +354,24 @@ func TestQBittorrentRejectsHTTP200FailsAndReloginsOn403(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("Ok."))
-	}))
-	defer failSrv.Close()
-
-	qFail, err := NewQBittorrent(failSrv.URL, "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	})
 	if err := qFail.AddPausedAndRecheck(context.Background(), AddRequest{TorrentBytes: []byte("x")}); err == nil || !strings.Contains(err.Error(), "Fails.") {
 		t.Fatalf("expected HTTP 200 Fails. to return error, got %v", err)
 	}
 
 	// 2. Expired cookie (HTTP 403 on torrents/add) triggers single re-login and succeeds.
-	logins := 0
-	adds := 0
-	reloginSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var logins, adds atomic.Int32
+	qRelogin, err := NewQBittorrent("http://qbit.local:8080", "admin", "pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	qRelogin.client.Transport = handlerRoundTripper(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v2/auth/login":
-			logins++
+			logins.Add(1)
 			_, _ = w.Write([]byte("Ok."))
 		case "/api/v2/torrents/add":
-			adds++
-			if adds == 1 {
+			if adds.Add(1) == 1 {
 				http.Error(w, "Forbidden", http.StatusForbidden)
 				return
 			}
@@ -243,17 +379,76 @@ func TestQBittorrentRejectsHTTP200FailsAndReloginsOn403(t *testing.T) {
 		default:
 			w.WriteHeader(http.StatusOK)
 		}
-	}))
-	defer reloginSrv.Close()
-
-	qRelogin, err := NewQBittorrent(reloginSrv.URL, "admin", "pw")
-	if err != nil {
-		t.Fatal(err)
-	}
+	})
 	if err := qRelogin.AddPausedAndRecheck(context.Background(), AddRequest{TorrentBytes: []byte("x")}); err != nil {
 		t.Fatalf("expected 403 re-login retry to succeed, got %v", err)
 	}
-	if logins != 2 || adds != 2 {
-		t.Fatalf("expected 2 logins and 2 add attempts, got logins=%d adds=%d", logins, adds)
+	if logins.Load() != 2 || adds.Load() != 2 {
+		t.Fatalf("expected 2 logins and 2 add attempts, got logins=%d adds=%d", logins.Load(), adds.Load())
 	}
+}
+
+func TestClientsConcurrentRaceSafety(t *testing.T) {
+	q, err := NewQBittorrent("http://qbit.local:8080", "admin", "pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.pollBackoffs = []time.Duration{time.Millisecond}
+	q.client.Transport = handlerRoundTripper(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/auth/login", "/api/v2/torrents/add":
+			_, _ = w.Write([]byte("Ok."))
+		case "/api/v2/torrents/info":
+			_, _ = w.Write([]byte(`[{"hash":"aaaa"}]`))
+		case "/api/v2/torrents/recheck":
+			w.WriteHeader(http.StatusOK)
+		}
+	})
+
+	tr, err := NewTransmission("http://tr.local:9091", "tr", "pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr.client.Transport = handlerRoundTripper(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Transmission-Session-Id") != "sess-race" {
+			w.Header().Set("X-Transmission-Session-Id", "sess-race")
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		var req struct {
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Method == "torrent-add" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result":    "success",
+				"arguments": map[string]any{"torrent-added": map[string]any{"id": 1}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": "success", "arguments": map[string]any{}})
+	})
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if err := q.AddPausedAndRecheck(context.Background(), AddRequest{
+				TorrentBytes: []byte("t"),
+				InfoHashV1:   strings.Repeat("a", 40),
+			}); err != nil {
+				t.Errorf("concurrent qbit error: %v", err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if err := tr.AddPausedAndRecheck(context.Background(), AddRequest{
+				TorrentBytes: []byte("t"),
+			}); err != nil {
+				t.Errorf("concurrent transmission error: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
 }

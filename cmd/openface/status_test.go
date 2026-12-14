@@ -80,7 +80,7 @@ func TestBuildLocalStatusReportMergesSeedAndSeederStats(t *testing.T) {
 		t.Fatalf("unexpected markdown output:\n%s", md)
 	}
 	txt := renderStatusText(rep)
-	if !strings.Contains(txt, "RESCUED") || !strings.Contains(txt, "Tier-0") {
+	if !strings.Contains(txt, "RESCUED") || !strings.Contains(txt, "Tier-0") || !strings.Contains(txt, "openface ui") || !strings.Contains(txt, "--metrics-addr") {
 		t.Fatalf("unexpected text output:\n%s", txt)
 	}
 

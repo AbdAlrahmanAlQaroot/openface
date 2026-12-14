@@ -141,3 +141,79 @@ func TestRunDedupeSymlinkedRootPermBoundaryAndTOCTOU(t *testing.T) {
 		t.Fatal("modified target data was clobbered")
 	}
 }
+
+func TestRunDedupeMultiHardlinkInodeReclaimsDiskSpace(t *testing.T) {
+	root := t.TempDir()
+	payload := bytes.Repeat([]byte("MULTI-HARDLINK-BLOB"), 4*1024)
+
+	// Inode 1: a1 and a2 hardlinked together (nlink=2)
+	a1 := filepath.Join(root, "a1.bin")
+	a2 := filepath.Join(root, "a2.bin")
+	if err := os.WriteFile(a1, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(a1, a2); err != nil {
+		t.Skipf("hardlinks unsupported: %v", err)
+	}
+
+	// Inode 2: b1 and b2 hardlinked together (nlink=2), identical bytes to Inode 1
+	b1 := filepath.Join(root, "b1.bin")
+	b2 := filepath.Join(root, "b2.bin")
+	if err := os.WriteFile(b1, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(b1, b2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dry-run: must detect both paths of duplicate inode 2 and report full reclaimable size once.
+	dry, err := runDedupe(dedupeOptions{Dirs: []string{root}, MinSizeBytes: 1024, Apply: false})
+	if err != nil {
+		t.Fatalf("dry-run failed: %v", err)
+	}
+	if dry.DuplicatesFound != 2 || dry.ReclaimableBytes != int64(len(payload)) {
+		t.Fatalf("expected 2 duplicate paths and %d reclaimable bytes, got %+v", len(payload), dry)
+	}
+
+	// Apply: must relink BOTH b1 and b2 onto inode 1 so ALL 4 files share one inode and space is reclaimed!
+	applied, err := runDedupe(dedupeOptions{Dirs: []string{root}, MinSizeBytes: 1024, Apply: true})
+	if err != nil {
+		t.Fatalf("apply failed: %v", err)
+	}
+	if applied.DuplicatesLinked != 2 || applied.ReclaimedBytes != int64(len(payload)) {
+		t.Fatalf("expected 2 linked and %d reclaimed, got %+v", len(payload), applied)
+	}
+	fiA1, _ := os.Stat(a1)
+	for _, p := range []string{a2, b1, b2} {
+		fi, err := os.Stat(p)
+		if err != nil || !os.SameFile(fiA1, fi) {
+			t.Fatalf("expected %s to share keeper inode with %s (err=%v)", p, a1, err)
+		}
+	}
+
+	// Verify re-run is idempotent: 0 duplicates, 3 already linked.
+	again, err := runDedupe(dedupeOptions{Dirs: []string{root}, MinSizeBytes: 1024, Apply: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.DuplicatesFound != 0 || again.AlreadyLinked != 3 {
+		t.Fatalf("expected 0 duplicates and 3 already linked on re-run, got %+v", again)
+	}
+}
+
+func TestDedupePartitionKeySeparatesWindowsVolumes(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "x.bin")
+	_ = os.WriteFile(f, []byte("abcd"), 0o644)
+	fi, _ := os.Stat(f)
+
+	kC1 := buildDedupePartitionKey("deadbeef", dedupeFile{info: fi, vol: "c:", hasUnix: false})
+	kC2 := buildDedupePartitionKey("deadbeef", dedupeFile{info: fi, vol: "C:", hasUnix: false})
+	kD := buildDedupePartitionKey("deadbeef", dedupeFile{info: fi, vol: "D:", hasUnix: false})
+	if kC1 != kC2 {
+		t.Fatalf("expected c: and C: to normalize to same partition key: %+v vs %+v", kC1, kC2)
+	}
+	if kC1 == kD {
+		t.Fatalf("expected C: and D: to have distinct partition keys: %+v", kC1)
+	}
+}

@@ -112,8 +112,11 @@ func TestArchiveJobHTTPCompletionOwnershipAndWorkerCap(t *testing.T) {
 	if err := json.NewDecoder(recClaim.Body).Decode(&claimed); err != nil {
 		t.Fatal(err)
 	}
-	if len(claimed.SubmittedBy) != 64 {
-		t.Fatalf("expected claimed worker_id truncated to 64 chars, got %d", len(claimed.SubmittedBy))
+	if len(claimed.ClaimedBy) != 64 {
+		t.Fatalf("expected claimed worker_id truncated to 64 chars in ClaimedBy, got %d", len(claimed.ClaimedBy))
+	}
+	if claimed.SubmittedBy != "tester" {
+		t.Fatalf("expected original SubmittedBy=%q preserved after claim, got %q", "tester", claimed.SubmittedBy)
 	}
 
 	// Different worker attempting to complete returns 403 Forbidden.

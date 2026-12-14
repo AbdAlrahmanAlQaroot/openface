@@ -17,6 +17,7 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -87,11 +88,20 @@ func newSafeHTTPClient(jar http.CookieJar, origHost, origScheme string) *http.Cl
 
 // QBittorrentClient talks to qBittorrent's Web UI API v2.
 type QBittorrentClient struct {
-	baseURL  string
-	username string
-	password string
-	client   *http.Client
-	loggedIn bool
+	baseURL      string
+	username     string
+	password     string
+	client       *http.Client
+	mu           sync.Mutex
+	loggedIn     bool
+	pollBackoffs []time.Duration // optional override for tests; defaults to defaultQBitPollBackoffs
+}
+
+var defaultQBitPollBackoffs = []time.Duration{
+	250 * time.Millisecond,
+	500 * time.Millisecond,
+	750 * time.Millisecond,
+	1000 * time.Millisecond,
 }
 
 // NewQBittorrent creates a qBittorrent Web UI API v2 client (e.g. http://127.0.0.1:8080).
@@ -112,7 +122,16 @@ func NewQBittorrent(baseURL, username, password string) (*QBittorrentClient, err
 func (q *QBittorrentClient) Name() string { return "qBittorrent" }
 
 func (q *QBittorrentClient) login(ctx context.Context) error {
-	if q.loggedIn || (q.username == "" && q.password == "") {
+	return q.loginForce(ctx, false)
+}
+
+func (q *QBittorrentClient) loginForce(ctx context.Context, force bool) error {
+	if q.username == "" && q.password == "" {
+		return nil
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.loggedIn && !force {
 		return nil
 	}
 	form := url.Values{}
@@ -132,6 +151,7 @@ func (q *QBittorrentClient) login(ctx context.Context) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 	trimmed := strings.TrimSpace(string(body))
 	if resp.StatusCode != http.StatusOK || trimmed != "Ok." {
+		q.loggedIn = false
 		return fmt.Errorf("%w: qBittorrent login failed (HTTP %d): %s", ErrAuth, resp.StatusCode, trimmed)
 	}
 	q.loggedIn = true
@@ -203,8 +223,7 @@ func (q *QBittorrentClient) AddPausedAndRecheck(ctx context.Context, addReq AddR
 
 		if resp.StatusCode == http.StatusForbidden {
 			if attempt == 0 && (q.username != "" || q.password != "") {
-				q.loggedIn = false
-				if lerr := q.login(ctx); lerr != nil {
+				if lerr := q.loginForce(ctx, true); lerr != nil {
 					return lerr
 				}
 				continue
@@ -220,25 +239,131 @@ func (q *QBittorrentClient) AddPausedAndRecheck(ctx context.Context, addReq AddR
 		break
 	}
 
-	// Best-effort explicit recheck using v1 hash (or truncated v2 hash for v2-only clients).
+	// Poll /api/v2/torrents/info?hashes=<hash> until qBittorrent registers the added torrent,
+	// then trigger explicit recheck and surface any RPC errors.
 	targetHash := strings.ToLower(strings.TrimSpace(addReq.InfoHashV1))
 	if ih2 := strings.ToLower(strings.TrimSpace(addReq.InfoHashV2)); targetHash == "" && len(ih2) >= 40 {
 		targetHash = ih2[:40]
 	}
 	if targetHash != "" {
-		form := url.Values{}
-		form.Set("hashes", targetHash)
-		rcReq, err := http.NewRequestWithContext(ctx, http.MethodPost, q.baseURL+"/api/v2/torrents/recheck", strings.NewReader(form.Encode()))
-		if err == nil {
-			rcReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-			rcReq.Header.Set("Referer", q.baseURL+"/")
-			if rcResp, rerr := q.client.Do(rcReq); rerr == nil {
-				_, _ = io.Copy(io.Discard, io.LimitReader(rcResp.Body, 512))
-				rcResp.Body.Close()
-			}
+		if err := q.waitForTorrentRegistered(ctx, targetHash); err != nil {
+			return err
+		}
+		if err := q.recheckTorrent(ctx, targetHash); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func (q *QBittorrentClient) waitForTorrentRegistered(ctx context.Context, targetHash string) error {
+	backoffs := q.pollBackoffs
+	if len(backoffs) == 0 {
+		backoffs = defaultQBitPollBackoffs
+	}
+	const maxAttempts = 5
+	infoURL := q.baseURL + "/api/v2/torrents/info?hashes=" + url.QueryEscape(targetHash)
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			delay := backoffs[min(attempt-1, len(backoffs)-1)]
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+		found, err := q.checkTorrentRegistered(ctx, infoURL)
+		if err != nil {
+			if errors.Is(err, ErrAuth) {
+				return err
+			}
+			lastErr = err
+			continue
+		}
+		if found {
+			return nil
+		}
+		lastErr = nil
+	}
+	if lastErr != nil {
+		return fmt.Errorf("qBittorrent torrents/info poll failed for %s: %w", targetHash, lastErr)
+	}
+	return fmt.Errorf("qBittorrent torrent %s not registered after %d polls", targetHash, maxAttempts)
+}
+
+func (q *QBittorrentClient) checkTorrentRegistered(ctx context.Context, infoURL string) (bool, error) {
+	for authAttempt := 0; authAttempt < 2; authAttempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, infoURL, nil)
+		if err != nil {
+			return false, err
+		}
+		req.Header.Set("Referer", q.baseURL+"/")
+		resp, err := q.client.Do(req)
+		if err != nil {
+			return false, err
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusForbidden {
+			if authAttempt == 0 && (q.username != "" || q.password != "") {
+				if lerr := q.loginForce(ctx, true); lerr != nil {
+					return false, lerr
+				}
+				continue
+			}
+			return false, fmt.Errorf("%w: qBittorrent torrents/info HTTP 403", ErrAuth)
+		}
+		if resp.StatusCode != http.StatusOK {
+			return false, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		}
+		if readErr != nil {
+			return false, readErr
+		}
+		var items []map[string]any
+		if err := json.Unmarshal(body, &items); err != nil {
+			return false, fmt.Errorf("decode torrents/info: %w", err)
+		}
+		return len(items) > 0, nil
+	}
+	return false, fmt.Errorf("qBittorrent torrents/info failed")
+}
+
+func (q *QBittorrentClient) recheckTorrent(ctx context.Context, targetHash string) error {
+	form := url.Values{}
+	form.Set("hashes", targetHash)
+	encoded := form.Encode()
+	for authAttempt := 0; authAttempt < 2; authAttempt++ {
+		rcReq, err := http.NewRequestWithContext(ctx, http.MethodPost, q.baseURL+"/api/v2/torrents/recheck", strings.NewReader(encoded))
+		if err != nil {
+			return fmt.Errorf("qBittorrent torrents/recheck: %w", err)
+		}
+		rcReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rcReq.Header.Set("Referer", q.baseURL+"/")
+		rcResp, err := q.client.Do(rcReq)
+		if err != nil {
+			return fmt.Errorf("qBittorrent torrents/recheck: %w", err)
+		}
+		body, _ := io.ReadAll(io.LimitReader(rcResp.Body, 512))
+		rcResp.Body.Close()
+		trimmed := strings.TrimSpace(string(body))
+		if rcResp.StatusCode == http.StatusForbidden {
+			if authAttempt == 0 && (q.username != "" || q.password != "") {
+				if lerr := q.loginForce(ctx, true); lerr != nil {
+					return lerr
+				}
+				continue
+			}
+			return fmt.Errorf("%w: qBittorrent torrents/recheck HTTP 403: %s", ErrAuth, trimmed)
+		}
+		if rcResp.StatusCode != http.StatusOK {
+			return fmt.Errorf("qBittorrent torrents/recheck HTTP %d: %s", rcResp.StatusCode, trimmed)
+		}
+		return nil
+	}
+	return fmt.Errorf("qBittorrent torrents/recheck failed")
 }
 
 // TransmissionClient talks to Transmission's JSON-RPC endpoint (/transmission/rpc).
@@ -246,6 +371,7 @@ type TransmissionClient struct {
 	rpcURL    string
 	username  string
 	password  string
+	mu        sync.Mutex
 	sessionID string
 	client    *http.Client
 }
@@ -271,6 +397,18 @@ func NewTransmission(rawURL, username, password string) (*TransmissionClient, er
 
 func (t *TransmissionClient) Name() string { return "Transmission" }
 
+func (t *TransmissionClient) getSessionID() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.sessionID
+}
+
+func (t *TransmissionClient) setSessionID(sid string) {
+	t.mu.Lock()
+	t.sessionID = sid
+	t.mu.Unlock()
+}
+
 func (t *TransmissionClient) rpcCall(ctx context.Context, method string, args map[string]any) (map[string]any, error) {
 	payload, err := json.Marshal(map[string]any{
 		"method":    method,
@@ -286,8 +424,8 @@ func (t *TransmissionClient) rpcCall(ctx context.Context, method string, args ma
 			return nil, err
 		}
 		req.Header.Set("Content-Type", "application/json")
-		if t.sessionID != "" {
-			req.Header.Set("X-Transmission-Session-Id", t.sessionID)
+		if sid := t.getSessionID(); sid != "" {
+			req.Header.Set("X-Transmission-Session-Id", sid)
 		}
 		if t.username != "" || t.password != "" {
 			req.SetBasicAuth(t.username, t.password)
@@ -311,7 +449,7 @@ func (t *TransmissionClient) rpcCall(ctx context.Context, method string, args ma
 			if attempt == 1 {
 				return nil, fmt.Errorf("Transmission %s: HTTP 409 rejected X-Transmission-Session-Id after retry", method)
 			}
-			t.sessionID = sid
+			t.setSessionID(sid)
 			continue
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -338,7 +476,8 @@ func (t *TransmissionClient) rpcCall(ctx context.Context, method string, args ma
 }
 
 // AddPausedAndRecheck calls Transmission torrent-add (paused: true, download-dir: req.SavePath)
-// and immediately triggers torrent-verify on the returned torrent ID.
+// and immediately triggers torrent-verify on the returned torrent ID (handling both newly added
+// and already-present torrent-duplicate responses cleanly).
 func (t *TransmissionClient) AddPausedAndRecheck(ctx context.Context, addReq AddRequest) error {
 	if len(addReq.TorrentBytes) == 0 {
 		return errors.New("btclient: empty torrent bytes")
@@ -354,16 +493,27 @@ func (t *TransmissionClient) AddPausedAndRecheck(ctx context.Context, addReq Add
 	if err != nil {
 		return err
 	}
-	var id any
+	var entry map[string]any
 	if added, ok := res["torrent-added"].(map[string]any); ok {
-		id = added["id"]
+		entry = added
 	} else if dup, ok := res["torrent-duplicate"].(map[string]any); ok {
-		id = dup["id"]
+		entry = dup
+	} else {
+		return fmt.Errorf("Transmission torrent-add: response missing torrent-added and torrent-duplicate")
 	}
-	if id != nil {
-		_, _ = t.rpcCall(ctx, "torrent-verify", map[string]any{
-			"ids": []any{id},
-		})
+	id := entry["id"]
+	if id == nil {
+		if hs, ok := entry["hashString"].(string); ok && strings.TrimSpace(hs) != "" {
+			id = strings.TrimSpace(hs)
+		}
+	}
+	if id == nil {
+		return fmt.Errorf("Transmission torrent-add: response missing torrent id/hashString")
+	}
+	if _, err := t.rpcCall(ctx, "torrent-verify", map[string]any{
+		"ids": []any{id},
+	}); err != nil {
+		return fmt.Errorf("Transmission torrent-verify: %w", err)
 	}
 	return nil
 }

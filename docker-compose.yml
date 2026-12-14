@@ -45,6 +45,8 @@ services:
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging: *default-logging
     depends_on:
       - openface-api
@@ -74,6 +76,8 @@ services:
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging: *default-logging
     depends_on:
       - openface-api

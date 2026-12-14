@@ -7,9 +7,11 @@ package crossseed
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -18,6 +20,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/anacrolix/torrent/metainfo"
@@ -101,6 +104,15 @@ type localFileRecord struct {
 // verifies SHA-256 digests, enforces the anchor guard to prevent tiny-file collisions,
 // and returns verified full and partial repository matches.
 func Scan(idx *snapshotcache.FileIndex, opts ScanOptions) (*ScanResult, error) {
+	return ScanContext(context.Background(), idx, opts)
+}
+
+// ScanContext is the context-aware version of Scan, allowing callers (such as CLI Ctrl+C
+// or `openface ui`) to cancel multi-TB directory scans and per-file SHA-256 hashing cleanly.
+func ScanContext(ctx context.Context, idx *snapshotcache.FileIndex, opts ScanOptions) (*ScanResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if idx == nil {
 		return nil, fmt.Errorf("crossseed: file index is required")
 	}
@@ -114,6 +126,12 @@ func Scan(idx *snapshotcache.FileIndex, opts ScanOptions) (*ScanResult, error) {
 
 	hashCache := loadHashCache(opts.HashCachePath)
 	cacheDirty := false
+	flushCache := func() {
+		if cacheDirty && strings.TrimSpace(opts.HashCachePath) != "" {
+			_ = saveHashCache(opts.HashCachePath, hashCache)
+			cacheDirty = false
+		}
+	}
 
 	res := &ScanResult{}
 	seenPaths := make(map[string]bool)
@@ -123,6 +141,9 @@ func Scan(idx *snapshotcache.FileIndex, opts ScanOptions) (*ScanResult, error) {
 
 	var walkRoot func(root string) error
 	walkRoot = func(root string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		absRoot, err := filepath.Abs(expandHome(root))
 		if err != nil {
 			return err
@@ -144,6 +165,9 @@ func Scan(idx *snapshotcache.FileIndex, opts ScanOptions) (*ScanResult, error) {
 		visitedDirs[realRoot] = true
 
 		return filepath.WalkDir(absRoot, func(path string, d os.DirEntry, walkErr error) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if walkErr != nil {
 				// Skip unreadable files/dirs gracefully instead of aborting a multi-TB NAS scan.
 				return nil
@@ -221,8 +245,11 @@ func Scan(idx *snapshotcache.FileIndex, opts ScanOptions) (*ScanResult, error) {
 				if opts.OnProgress != nil {
 					opts.OnProgress(res.Stats.FilesHashed+1, res.Stats.BytesHashed, absPath)
 				}
-				h, herr := hashRegularFile(absPath)
+				h, herr := hashRegularFileContext(ctx, absPath)
 				if herr != nil {
+					if errors.Is(herr, context.Canceled) || errors.Is(herr, context.DeadlineExceeded) {
+						return herr
+					}
 					return nil
 				}
 				sha = h
@@ -248,17 +275,20 @@ func Scan(idx *snapshotcache.FileIndex, opts ScanOptions) (*ScanResult, error) {
 	}
 
 	for _, dir := range opts.Dirs {
+		if err := ctx.Err(); err != nil {
+			flushCache()
+			return nil, err
+		}
 		if strings.TrimSpace(dir) == "" {
 			continue
 		}
 		if err := walkRoot(dir); err != nil {
+			flushCache()
 			return nil, err
 		}
 	}
 
-	if cacheDirty && strings.TrimSpace(opts.HashCachePath) != "" {
-		_ = saveHashCache(opts.HashCachePath, hashCache)
-	}
+	flushCache()
 
 	// Pass 1: Anchor repositories using files >= minAnchor (or repos whose total size < minAnchor
 	// where the largest file in that repo matches), recording inferred repo root directories.
@@ -445,64 +475,130 @@ func Scan(idx *snapshotcache.FileIndex, opts ScanOptions) (*ScanResult, error) {
 	return res, nil
 }
 
+// StageOptions controls how StageMatchWithOptions links local files into the staging tree.
+type StageOptions struct {
+	// PreferHardlinks attempts zero-copy hardlinks first (ideal for containerized BitTorrent
+	// clients using --remote-save-dir where host-absolute symlinks break inside containers).
+	PreferHardlinks bool
+	// PreferRelativeSymlinks uses relative symlinks instead of absolute paths whenever a
+	// same-volume relative path exists.
+	PreferRelativeSymlinks bool
+}
+
+// StageStats summarizes how files were staged into the zero-copy tree.
+type StageStats struct {
+	Hardlinked       int
+	RelativeSymlinks int
+	AbsoluteSymlinks int
+	CopiedDuplicates int
+	CrossDevice      bool
+}
+
 // StageMatch builds a zero-copy symlink tree under <stageBaseDir>/<torrentName>/ for every
 // matched file (falling back to hardlinks on platforms restricting symlinks).
 // It enforces strict path containment so untrusted manifest paths can never escape stageBaseDir.
 func StageMatch(stageBaseDir, torrentName string, files []MatchedFile) (string, error) {
+	linkRoot, _, err := StageMatchWithOptions(stageBaseDir, torrentName, files, StageOptions{})
+	return linkRoot, err
+}
+
+// StageMatchWithOptions builds a zero-copy staging tree under <stageBaseDir>/<torrentName>/
+// with configurable hardlink / relative-symlink preference (for Docker / --remote-save-dir).
+func StageMatchWithOptions(stageBaseDir, torrentName string, files []MatchedFile, opts StageOptions) (string, StageStats, error) {
+	var stats StageStats
 	if torrentName == "" || strings.Contains(torrentName, "..") || strings.ContainsAny(torrentName, `/\`) {
-		return "", fmt.Errorf("crossseed: unsafe torrent name %q", torrentName)
+		return "", stats, fmt.Errorf("crossseed: unsafe torrent name %q", torrentName)
 	}
 	absBase, err := filepath.Abs(stageBaseDir)
 	if err != nil {
-		return "", err
+		return "", stats, err
 	}
 	linkRoot := filepath.Join(absBase, torrentName)
 	if err := os.MkdirAll(linkRoot, 0o755); err != nil {
-		return "", err
+		return "", stats, err
 	}
 
 	seenSources := make(map[string]bool, len(files))
 	for _, mf := range files {
 		dst, err := safeJoinUnder(linkRoot, mf.ManifestPath)
 		if err != nil {
-			return "", fmt.Errorf("crossseed: unsafe manifest path %q: %w", mf.ManifestPath, err)
+			return "", stats, fmt.Errorf("crossseed: unsafe manifest path %q: %w", mf.ManifestPath, err)
 		}
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			return "", err
+			return "", stats, err
 		}
 		if mf.SizeBytes == 0 && strings.TrimSpace(mf.LocalPath) == "" {
 			_ = os.Remove(dst)
 			if err := os.WriteFile(dst, nil, 0o644); err != nil {
-				return "", fmt.Errorf("crossseed: create empty file %s: %w", dst, err)
+				return "", stats, fmt.Errorf("crossseed: create empty file %s: %w", dst, err)
 			}
 			continue
 		}
 		src, err := filepath.Abs(mf.LocalPath)
 		if err != nil {
-			return "", err
+			return "", stats, err
 		}
 		realSrc, err := filepath.EvalSymlinks(src)
 		if err != nil {
 			realSrc = src
 		}
 		if fi, err := os.Stat(realSrc); err != nil || !fi.Mode().IsRegular() {
-			return "", fmt.Errorf("crossseed: missing regular file %s", src)
+			return "", stats, fmt.Errorf("crossseed: missing regular file %s", src)
 		}
 		_ = os.Remove(dst)
 		if seenSources[realSrc] {
 			if err := copyIndependentFile(realSrc, dst); err != nil {
-				return "", fmt.Errorf("crossseed: copy duplicate blob %s -> %s: %w", realSrc, dst, err)
+				return "", stats, fmt.Errorf("crossseed: copy duplicate blob %s -> %s: %w", realSrc, dst, err)
 			}
+			stats.CopiedDuplicates++
 			continue
 		}
 		seenSources[realSrc] = true
-		if err := os.Symlink(realSrc, dst); err != nil {
-			if linkErr := os.Link(realSrc, dst); linkErr != nil {
-				return "", fmt.Errorf("crossseed: stage %s -> %s: symlink failed (%v) and hardlink failed (%v); on Windows enable Developer Mode or keep staging and model folders on the same drive", dst, realSrc, err, linkErr)
+
+		if opts.PreferHardlinks {
+			linkErr := os.Link(realSrc, dst)
+			if linkErr == nil {
+				stats.Hardlinked++
+				continue
+			}
+			isExdev := errors.Is(linkErr, syscall.EXDEV)
+			if isExdev {
+				stats.CrossDevice = true
+			}
+			if !isExdev && opts.PreferRelativeSymlinks {
+				if relTarget, rerr := filepath.Rel(filepath.Dir(dst), realSrc); rerr == nil && relTarget != "" {
+					if symErr := os.Symlink(relTarget, dst); symErr == nil {
+						stats.RelativeSymlinks++
+						continue
+					}
+				}
+			}
+			if symErr := os.Symlink(realSrc, dst); symErr == nil {
+				stats.AbsoluteSymlinks++
+				continue
+			} else {
+				return "", stats, fmt.Errorf("crossseed: stage %s -> %s: hardlink failed (%v) and symlink failed (%v); for containerized BT clients place --stage-dir on the same volume as your weights or bind-mount matching paths", dst, realSrc, linkErr, symErr)
 			}
 		}
+
+		if opts.PreferRelativeSymlinks {
+			if relTarget, rerr := filepath.Rel(filepath.Dir(dst), realSrc); rerr == nil && relTarget != "" {
+				if symErr := os.Symlink(relTarget, dst); symErr == nil {
+					stats.RelativeSymlinks++
+					continue
+				}
+			}
+		}
+		if err := os.Symlink(realSrc, dst); err != nil {
+			if linkErr := os.Link(realSrc, dst); linkErr != nil {
+				return "", stats, fmt.Errorf("crossseed: stage %s -> %s: symlink failed (%v) and hardlink failed (%v); on Windows enable Developer Mode or keep staging and model folders on the same drive", dst, realSrc, err, linkErr)
+			}
+			stats.Hardlinked++
+		} else {
+			stats.AbsoluteSymlinks++
+		}
 	}
-	return linkRoot, nil
+	return linkRoot, stats, nil
 }
 
 func copyIndependentFile(src, dst string) error {
@@ -699,6 +795,10 @@ func safeJoinUnder(baseDir, relPath string) (string, error) {
 }
 
 func hashRegularFile(path string) (string, error) {
+	return hashRegularFileContext(context.Background(), path)
+}
+
+func hashRegularFileContext(ctx context.Context, path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
@@ -706,8 +806,20 @@ func hashRegularFile(path string) (string, error) {
 	defer f.Close()
 	h := sha256.New()
 	buf := make([]byte, 256<<10)
-	if _, err := io.CopyBuffer(h, f, buf); err != nil {
-		return "", err
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		n, rerr := f.Read(buf)
+		if n > 0 {
+			_, _ = h.Write(buf[:n])
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return "", rerr
+		}
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }

@@ -84,7 +84,7 @@ func cmdCoSign(args []string) error {
 	trustedWitnesses := fs.String("trusted-witnesses", os.Getenv("OPENFACE_TRUSTED_WITNESSES"), "Optional comma-separated Ed25519 witness keys overriding built-in pins when fetching manifest")
 	allowUnverified := fs.Bool("allow-unverified", false, "Allow fetching an unverified manifest before independent re-hashing")
 	dryRun := fs.Bool("dry-run", false, "Verify and print the signed co-sign JSON payload without posting to --api")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"from-hf": true, "allow-unverified": true, "dry-run": true, "h": true, "help": true})); err != nil {
+	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
 

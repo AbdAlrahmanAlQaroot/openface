@@ -124,11 +124,14 @@ func newParallelRangeReader(
 }
 
 func isLocalOrPrivateHost(host string) bool {
-	h := strings.ToLower(strings.TrimSpace(host))
+	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
 	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") {
 		return true
 	}
 	if ip := net.ParseIP(h); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+			return true
+		}
 		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
 	}
 	return false
@@ -358,9 +361,13 @@ func (r *parallelRangeReader) fetchRange(start, end int64) ([]byte, error) {
 		}
 		if resp.StatusCode != http.StatusPartialContent && !(start == 0 && resp.StatusCode == http.StatusOK) {
 			code := resp.StatusCode
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 			resp.Body.Close()
+			if code == http.StatusUnauthorized || code == http.StatusForbidden {
+				return nil, formatAuthDeniedError(code, targetURL, string(body))
+			}
 			lastErr = fmt.Errorf("HTTP %d for range %d-%d", code, start, end)
-			// Fail fast on permanent client errors (400/401/403/404/410/451) instead of stalling 60s.
+			// Fail fast on permanent client errors (400/404/410/451) instead of stalling 60s.
 			if code >= 400 && code < 500 && code != http.StatusRequestTimeout {
 				return nil, lastErr
 			}

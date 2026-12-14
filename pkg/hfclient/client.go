@@ -5,6 +5,7 @@ package hfclient
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -15,9 +16,21 @@ import (
 	"sync"
 	"time"
 
+	"github.com/openface-ai/openface/pkg/fastfetch"
 	"github.com/openface-ai/openface/pkg/manifest"
 	"github.com/openface-ai/openface/pkg/torrentpack"
 )
+
+// ErrAuthDenied signals an HTTP 401/403 from Hugging Face (gated or private repository).
+var ErrAuthDenied = errors.New("hfclient: authentication or repository access denied")
+
+func formatAuthDeniedError(statusCode int, target, detail string) error {
+	msg := fmt.Sprintf("HTTP %d for %s — gated or private Hugging Face repository; set HF_TOKEN with approved access", statusCode, target)
+	if d := strings.TrimSpace(detail); d != "" {
+		msg += ": " + d
+	}
+	return fmt.Errorf("%w (%s)", ErrAuthDenied, msg)
+}
 
 const DefaultHFBaseURL = "https://huggingface.co"
 
@@ -35,10 +48,8 @@ func NewClient(token string) *Client {
 		Token:   token,
 		HTTPClient: &http.Client{
 			Transport: &http.Transport{
-				DialContext: (&net.Dialer{
-					Timeout:   15 * time.Second,
-					KeepAlive: 30 * time.Second,
-				}).DialContext,
+				Proxy:                 http.ProxyFromEnvironment,
+				DialContext:           fastfetch.SafeDialContext(false),
 				TLSHandshakeTimeout:   15 * time.Second,
 				ResponseHeaderTimeout: 30 * time.Second,
 				MaxIdleConns:          64,
@@ -108,6 +119,9 @@ func (c *Client) FetchRepoMeta(ctx context.Context, repoType, repoID string) (*R
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return nil, formatAuthDeniedError(resp.StatusCode, u, string(body))
+		}
 		return nil, fmt.Errorf("hf api %s returned %d: %s", u, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var meta RepoMeta
@@ -151,6 +165,9 @@ func (c *Client) FetchRepoTreePrefix(ctx context.Context, repoType, repoID, revi
 		if resp.StatusCode != http.StatusOK {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 			resp.Body.Close()
+			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+				return nil, formatAuthDeniedError(resp.StatusCode, u, string(body))
+			}
 			return nil, fmt.Errorf("hf tree %s returned %d: %s", u, resp.StatusCode, strings.TrimSpace(string(body)))
 		}
 		var pageEntries []TreeEntry
@@ -284,7 +301,11 @@ func (c *Client) OpenFileStream(ctx context.Context, repoType, repoID, revision,
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		resp.Body.Close()
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return nil, formatAuthDeniedError(resp.StatusCode, fileURL, string(body))
+		}
 		return nil, fmt.Errorf("GET %s returned HTTP %d", fileURL, resp.StatusCode)
 	}
 	return resp.Body, nil
@@ -507,12 +528,17 @@ func (c *Client) fetchFilteredTree(ctx context.Context, repoType, repoID, rev st
 		dirPath := strings.TrimSuffix(pref, "/")
 		subEntries, err := c.FetchRepoTreePrefix(ctx, repoType, repoID, rev, dirPath)
 		if err != nil {
+			if errors.Is(err, ErrAuthDenied) {
+				return nil, err
+			}
 			// Prefix may be a partial filename prefix rather than a directory path; fall back to parent dir or full tree.
 			if idx := strings.LastIndex(dirPath, "/"); idx > 0 {
 				parentDir := dirPath[:idx]
 				parentEntries, pErr := c.FetchRepoTreePrefix(ctx, repoType, repoID, rev, parentDir)
 				if pErr == nil {
 					subEntries = FilterEntriesByPrefixes(parentEntries, []string{pref})
+				} else if errors.Is(pErr, ErrAuthDenied) {
+					return nil, pErr
 				} else {
 					needFullFallback = true
 					break
@@ -628,7 +654,11 @@ func (c *Client) streamIndexEntries(
 					return nil, err
 				}
 				if resp.StatusCode != http.StatusOK {
+					body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 					resp.Body.Close()
+					if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+						return nil, formatAuthDeniedError(resp.StatusCode, fileURL, string(body))
+					}
 					return nil, fmt.Errorf("GET %s returned HTTP %d", fileURL, resp.StatusCode)
 				}
 				return resp.Body, nil

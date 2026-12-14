@@ -45,9 +45,18 @@ type Config struct {
 
 // Worker claims archival jobs and executes zero-disk streaming indexing.
 type Worker struct {
-	cfg        Config
-	httpClient *http.Client
-	hf         *hfclient.Client
+	cfg             Config
+	httpClient      *http.Client
+	hf              *hfclient.Client
+	publishBackoffs []time.Duration // Retry schedule for POST /api/v1/repos (defaults to 2s,4s,8s,16s,30s)
+}
+
+var defaultPublishBackoffs = []time.Duration{
+	2 * time.Second,
+	4 * time.Second,
+	8 * time.Second,
+	16 * time.Second,
+	30 * time.Second,
 }
 
 // New creates a new distributed indexer worker.
@@ -80,9 +89,10 @@ func New(cfg Config) *Worker {
 		cfg.MaxJobDuration = DefaultMaxJobDuration
 	}
 	return &Worker{
-		cfg:        cfg,
-		httpClient: &http.Client{Timeout: 60 * time.Second},
-		hf:         hfclient.NewClient(cfg.HFToken),
+		cfg:             cfg,
+		httpClient:      &http.Client{Timeout: 60 * time.Second},
+		hf:              hfclient.NewClient(cfg.HFToken),
+		publishBackoffs: append([]time.Duration(nil), defaultPublishBackoffs...),
 	}
 }
 
@@ -139,23 +149,23 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 		},
 	})
 	if indexErr != nil {
-		_ = w.reportJobStatus(ctx, job.ID, "failed", indexErr.Error())
+		_ = w.reportJobStatusDetached(job.ID, "failed", indexErr.Error())
 		return true, fmt.Errorf("index %s failed: %w", job.RepoID, indexErr)
 	}
 
 	if len(w.cfg.SignKey) == ed25519.PrivateKeySize {
 		if err := res.Manifest.Sign(w.cfg.WitnessID, w.cfg.SignKey); err != nil {
-			_ = w.reportJobStatus(ctx, job.ID, "failed", err.Error())
+			_ = w.reportJobStatusDetached(job.ID, "failed", err.Error())
 			return true, err
 		}
 	}
 
 	if err := w.publishArchive(ctx, res); err != nil {
-		_ = w.reportJobStatus(ctx, job.ID, "failed", err.Error())
+		_ = w.reportJobStatusDetached(job.ID, "failed", err.Error())
 		return true, err
 	}
 
-	if err := w.reportJobStatus(ctx, job.ID, "completed", ""); err != nil {
+	if err := w.reportJobStatusDetached(job.ID, "completed", ""); err != nil {
 		return true, err
 	}
 	log.Printf("[openface-worker] completed job #%s -> %s infohash_v2=%s", job.ID, res.Manifest.RepoID, res.Pack.InfoHashV2[:16]+"...")
@@ -205,24 +215,61 @@ func (w *Worker) publishArchive(ctx context.Context, res *hfclient.IndexResult) 
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.cfg.CatalogAPI+"/api/v1/repos", bytes.NewReader(payload))
-	if err != nil {
-		return err
+	backoffs := w.publishBackoffs
+	if len(backoffs) == 0 {
+		backoffs = defaultPublishBackoffs
 	}
-	req.Header.Set("Content-Type", "application/json")
-	if w.cfg.PublishToken != "" {
-		req.Header.Set("Authorization", "Bearer "+w.cfg.PublishToken)
+	endpoint := w.cfg.CatalogAPI + "/api/v1/repos"
+	var lastErr error
+	for attempt := 0; attempt <= len(backoffs); attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if w.cfg.PublishToken != "" {
+			req.Header.Set("Authorization", "Bearer "+w.cfg.PublishToken)
+		}
+		resp, err := w.httpClient.Do(req)
+		if err != nil {
+			lastErr = err
+		} else {
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			resp.Body.Close()
+			if resp.StatusCode < 300 {
+				return nil
+			}
+			lastErr = fmt.Errorf("publish HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+			// Fail fast on permanent client/auth/validation errors; retry only 5xx / 429 / 408.
+			if resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusRequestTimeout {
+				return lastErr
+			}
+		}
+		if attempt == len(backoffs) {
+			break
+		}
+		wait := backoffs[attempt]
+		log.Printf("[openface-worker] publish attempt %d/%d failed (%v); retrying in %s...", attempt+1, len(backoffs)+1, lastErr, wait)
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
-	resp, err := w.httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("publish HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
-	}
-	return nil
+	return lastErr
+}
+
+// reportJobStatusDetached reports final job status with a fresh 10s background context so
+// SIGTERM / per-job deadline cancellations never leave jobs stuck in "indexing" for 2h.
+func (w *Worker) reportJobStatusDetached(jobID, status, errMsg string) error {
+	reportCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return w.reportJobStatus(reportCtx, jobID, status, errMsg)
 }
 
 func (w *Worker) reportJobStatus(ctx context.Context, jobID, status, errMsg string) error {

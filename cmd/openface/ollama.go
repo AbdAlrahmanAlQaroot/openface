@@ -219,6 +219,9 @@ func sanitizeOllamaToken(raw string) string {
 
 func deriveOllamaModelName(repoID, ggufBase string) string {
 	base := strings.TrimSuffix(ggufBase, filepath.Ext(ggufBase))
+	if m := splitGGUFRe.FindStringSubmatch(ggufBase); m != nil {
+		base = m[1]
+	}
 	name := sanitizeOllamaToken(base)
 	if name == "" && repoID != "" {
 		parts := strings.Split(strings.Trim(repoID, "/"), "/")

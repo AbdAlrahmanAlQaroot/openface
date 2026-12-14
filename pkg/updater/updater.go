@@ -486,6 +486,23 @@ func FetchChecksums(ctx context.Context, tag string, opts Options) (map[string]s
 	return sums, nil
 }
 
+// CheckDirWritable verifies that dir allows creating and removing temporary files
+// before starting a release download (so permission errors fail fast).
+func CheckDirWritable(dir string) error {
+	clean := filepath.Clean(strings.TrimSpace(dir))
+	if clean == "" {
+		return fmt.Errorf("updater: empty destination directory")
+	}
+	f, err := os.CreateTemp(clean, ".openface-writecheck-*")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return nil
+}
+
 // InstallVerifiedBinary downloads binName for tag, verifies its exact SHA-256 against sums,
 // and atomically replaces destPath.
 func InstallVerifiedBinary(ctx context.Context, tag, binName, destPath string, sums map[string]string, opts Options) (string, error) {

@@ -30,7 +30,9 @@ func cmdCrossSeed(args []string) error {
 	var dirs multiStringFlag
 	fs.Var(&dirs, "dir", "Directory containing AI weights to scan (repeatable; positional dirs also accepted)")
 	autoDiscover := fs.Bool("auto", false, "Auto-discover existing local AI model caches (HF Hub, ModelScope, LM Studio, Ollama, llama.cpp, ComfyUI)")
-	apiURL := fs.String("api", "https://openface.co", "OpenFace catalog API URL for verified snapshot & canonical torrents")
+	var apiURL string
+	fs.StringVar(&apiURL, "api", "https://openface.co", "OpenFace catalog API URL for verified snapshot & canonical torrents")
+	fs.StringVar(&apiURL, "catalog", "https://openface.co", "Alias for --api")
 	seedLive := fs.Bool("seed", false, "Start foreground zero-copy P2P seeder + verified swarm heartbeats (Ctrl+C to stop)")
 	useDaemon := fs.Bool("daemon", false, "Register matched repos into the persistent background `openface seed` daemon (0 extra disk)")
 	seedHome := fs.String("home", defaultSeedHome(), "State directory for `openface seed` background daemon when --daemon is set")
@@ -46,17 +48,16 @@ func cmdCrossSeed(args []string) error {
 	followSymlinks := fs.Bool("follow-symlinks", false, "Follow symlinks while scanning (off by default for traversal safety)")
 	asJSON := fs.Bool("json", false, "Output scan matches as JSON (scan mode only)")
 	stageDir := fs.String("stage-dir", filepath.Join(defaultOpenFaceHome(), "cross-seed"), "Directory for zero-copy symlinks & .torrent cache")
-	listenPort := fs.Int("listen-port", 6882, "BitTorrent TCP/UDP listen port when --seed is enabled (0 = ephemeral)")
+	var listenPort int
+	fs.IntVar(&listenPort, "listen-port", 6882, "BitTorrent TCP/UDP listen port when --seed is enabled (0 = ephemeral)")
+	fs.IntVar(&listenPort, "port", 6882, "Alias for --listen-port")
 	maxUpload := fs.String("max-upload", "", "Optional upload rate limit when --seed is enabled (e.g. 5MB, 25MB)")
 	latencyPad := fs.String("latency-pad", os.Getenv("LATENCY_PAD_MS"), "Optional P2P/DHT outbound RTT padding (e.g. 50ms-200ms)")
 	peerID := fs.String("peer-id", os.Getenv("OPENFACE_PEER_ID"), "Optional seeder node identifier for heartbeats")
 	region := fs.String("region", "global", "Geographic region label for heartbeats")
 	trustedWitnesses := fs.String("trusted-witnesses", os.Getenv("OPENFACE_TRUSTED_WITNESSES"), "Optional comma-separated Ed25519 witness public keys (hex)")
 	allowUnverified := fs.Bool("allow-unverified", false, "Allow unverified catalog entries (unsafe)")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{
-		"auto": true, "seed": true, "daemon": true, "refresh": true, "follow-symlinks": true,
-		"json": true, "allow-unverified": true, "h": true, "help": true,
-	})); err != nil {
+	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
 	if *seedLive && *useDaemon {
@@ -106,7 +107,7 @@ func cmdCrossSeed(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	apiBase := strings.TrimRight(strings.TrimSpace(*apiURL), "/")
+	apiBase := strings.TrimRight(strings.TrimSpace(apiURL), "/")
 	if !*asJSON {
 		fmt.Printf("[openface cross-seed] loading Ed25519-verified catalog snapshot from %s...\n", apiBase)
 	}
@@ -129,7 +130,7 @@ func cmdCrossSeed(args []string) error {
 			info.VerifiedEntries, len(idx.BySize), cacheNote, len(dirs))
 	}
 
-	scanRes, err := crossseed.Scan(idx, crossseed.ScanOptions{
+	scanRes, err := crossseed.ScanContext(ctx, idx, crossseed.ScanOptions{
 		Dirs:           dirs,
 		HashCachePath:  crossseed.DefaultHashCachePath(),
 		FollowSymlinks: *followSymlinks,
@@ -234,9 +235,15 @@ func cmdCrossSeed(args []string) error {
 			return err
 		}
 		savePath := absStage
-		if strings.TrimSpace(*remoteSaveDir) != "" {
+		containerMode := strings.TrimSpace(*remoteSaveDir) != ""
+		if containerMode {
 			savePath = strings.TrimSpace(*remoteSaveDir)
 		}
+		stageOpts := crossseed.StageOptions{
+			PreferHardlinks:        containerMode,
+			PreferRelativeSymlinks: containerMode,
+		}
+		printedMountHint := false
 		added := 0
 		fullEligible := 0
 		for _, m := range scanRes.Matches {
@@ -251,10 +258,15 @@ func cmdCrossSeed(args []string) error {
 				fmt.Fprintf(os.Stderr, "  [%s] skipped %s: fetch torrent: %v\n", btc.Name(), m.RepoID, ferr)
 				continue
 			}
-			linkRoot, serr := crossseed.StageMatch(absStage, tName, m.MatchedFiles)
+			linkRoot, stageStats, serr := crossseed.StageMatchWithOptions(absStage, tName, m.MatchedFiles, stageOpts)
 			if serr != nil {
-				fmt.Fprintf(os.Stderr, "  [%s] skipped %s: stage symlinks: %v\n", btc.Name(), m.RepoID, serr)
+				fmt.Fprintf(os.Stderr, "  [%s] skipped %s: stage links: %v\n", btc.Name(), m.RepoID, serr)
 				continue
+			}
+			if containerMode && !printedMountHint && (stageStats.CrossDevice || stageStats.AbsoluteSymlinks > 0 || stageStats.RelativeSymlinks > 0) {
+				printedMountHint = true
+				fmt.Fprintf(os.Stderr, "  [hint] %s: %d file(s) used symlinks instead of hardlinks (cross-device or filesystem limit). For containerized %s (--remote-save-dir %s), place --stage-dir on the same volume as your weights for zero-copy hardlinks, or bind-mount the source weights path identically inside the container.\n",
+					m.RepoID, stageStats.AbsoluteSymlinks+stageStats.RelativeSymlinks, btc.Name(), savePath)
 			}
 			if perr := crossseed.StagePadFiles(linkRoot, m.Entry.Manifest, m.MatchedFiles); perr != nil {
 				fmt.Fprintf(os.Stderr, "  [%s] skipped %s: stage BEP-47 pad files: %v\n", btc.Name(), m.RepoID, perr)
@@ -305,7 +317,7 @@ func cmdCrossSeed(args []string) error {
 			return err
 		}
 
-		reg := loadSeedRegistry(home)
+		var newRecords []seedRegistryEntry
 		registered := 0
 		for _, m := range scanRes.Matches {
 			tPath := filepath.Join(seedTorrentsDir(home), m.InfoHashV2+".torrent")
@@ -339,7 +351,7 @@ func cmdCrossSeed(args []string) error {
 			for _, mf := range m.MatchedFiles {
 				fmap[mf.ManifestPath] = mf.LocalPath
 			}
-			rec := seedRegistryEntry{
+			newRecords = append(newRecords, seedRegistryEntry{
 				RepoID:        m.RepoID,
 				RepoType:      m.RepoType,
 				Subset:        m.Subset,
@@ -351,21 +363,26 @@ func cmdCrossSeed(args []string) error {
 				Partial:       !m.FullMatch,
 				CoveredSlices: m.CoveredSliceIDs,
 				AddedAt:       time.Now().UTC(),
-			}
-			replaced := false
-			for i := range reg {
-				if strings.EqualFold(reg[i].InfoHashV2, m.InfoHashV2) {
-					reg[i] = rec
-					replaced = true
-					break
-				}
-			}
-			if !replaced {
-				reg = append(reg, rec)
-			}
+			})
 			registered++
 		}
-		if err := saveSeedRegistry(home, reg); err != nil {
+		if err := withSeedRegistryLock(home, func() error {
+			reg := loadSeedRegistry(home)
+			for _, rec := range newRecords {
+				replaced := false
+				for i := range reg {
+					if strings.EqualFold(reg[i].InfoHashV2, rec.InfoHashV2) {
+						reg[i] = rec
+						replaced = true
+						break
+					}
+				}
+				if !replaced {
+					reg = append(reg, rec)
+				}
+			}
+			return saveSeedRegistry(home, reg)
+		}); err != nil {
 			return err
 		}
 		if registered == 0 {
@@ -404,7 +421,7 @@ func cmdCrossSeed(args []string) error {
 
 	eng, err := p2p.NewEngine(p2p.Config{
 		DataDir:              linksDir,
-		ListenPort:           *listenPort,
+		ListenPort:           listenPort,
 		Seed:                 true,
 		MaxUploadBytesPerSec: maxUp,
 		LatencyPadMin:        padMin,
@@ -512,7 +529,7 @@ func cmdCrossSeed(args []string) error {
 
 	sendHB()
 	fmt.Printf("[openface cross-seed] live zero-copy seeding %d archive(s) (full=%d, slice=%d) on port %d — press Ctrl+C to stop\n",
-		activeCount, len(fullHashes), len(sliceReports), *listenPort)
+		activeCount, len(fullHashes), len(sliceReports), listenPort)
 
 	hbTicker := time.NewTicker(3 * time.Minute)
 	defer hbTicker.Stop()

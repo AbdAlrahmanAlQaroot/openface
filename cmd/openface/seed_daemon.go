@@ -12,20 +12,25 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/anacrolix/torrent"
+
 	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/crossseed"
+	"github.com/openface-ai/openface/pkg/manifest"
 	"github.com/openface-ai/openface/pkg/mirror"
 	"github.com/openface-ai/openface/pkg/p2p"
 	"github.com/openface-ai/openface/pkg/seeder"
@@ -75,12 +80,23 @@ func defaultSeedHome() string {
 	return filepath.Join(os.TempDir(), "openface-seed")
 }
 
-func seedConfigPath(home string) string   { return filepath.Join(home, "config.json") }
-func seedRegistryPath(home string) string { return filepath.Join(home, "registry.json") }
-func seedPIDPath(home string) string      { return filepath.Join(home, "daemon.pid") }
-func seedLogPath(home string) string      { return filepath.Join(home, "daemon.log") }
-func seedTorrentsDir(home string) string  { return filepath.Join(home, "torrents") }
-func seedDataDir(home string) string      { return filepath.Join(home, "data") }
+func seedConfigPath(home string) string           { return filepath.Join(home, "config.json") }
+func seedRegistryPath(home string) string         { return filepath.Join(home, "registry.json") }
+func seedPIDPath(home string) string              { return filepath.Join(home, "daemon.pid") }
+func seedStopSentinelPath(home string) string     { return filepath.Join(home, "daemon.stop") }
+func seedLogPath(home string) string              { return filepath.Join(home, "daemon.log") }
+func seedTorrentsDir(home string) string          { return filepath.Join(home, "torrents") }
+func seedDataDir(home string) string              { return filepath.Join(home, "data") }
+func seedStageFingerprintsDir(home string) string { return filepath.Join(home, "stage-fingerprints") }
+
+func withSeedRegistryLock(home string, fn func() error) error {
+	f, err := acquireFileLockBlocking(seedRegistryLockPath(home), 10*time.Second)
+	if err != nil {
+		return err
+	}
+	defer releaseFileLock(f)
+	return fn()
+}
 
 func loadSeedConfig(home string) seedConfig {
 	cfg := seedConfig{
@@ -305,11 +321,13 @@ func cmdSeedOn(args []string) error {
 	home := fs.String("home", defaultSeedHome(), "State directory for background seeder")
 	api := fs.String("api", "", "OpenFace catalog API URL")
 	region := fs.String("region", "", "Region label for heartbeats")
-	port := fs.Int("port", -1, "BitTorrent TCP/UDP listen port (0 = ephemeral)")
+	var port int
+	fs.IntVar(&port, "port", -1, "BitTorrent TCP/UDP listen port (0 = ephemeral)")
+	fs.IntVar(&port, "listen-port", -1, "Alias for --port")
 	maxUp := fs.String("max-upload", "", "Max upload rate per second (e.g. 5MB, 20MB, 0=unlimited)")
 	latencyPad := fs.String("latency-pad", "", "Optional P2P/DHT outbound RTT padding (e.g. 50ms-200ms, 0=off)")
 	autostart := fs.Bool("autostart", false, "Install user login autostart (macOS launchd / Linux systemd)")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"autostart": true})); err != nil {
+	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
 
@@ -326,11 +344,11 @@ func cmdSeedOn(args []string) error {
 	if strings.TrimSpace(*region) != "" {
 		cfg.Region = strings.TrimSpace(*region)
 	}
-	if *port >= 0 {
-		if *port > 65535 {
-			return fmt.Errorf("invalid --port %d", *port)
+	if port >= 0 {
+		if port > 65535 {
+			return fmt.Errorf("invalid --port %d", port)
 		}
-		cfg.ListenPort = *port
+		cfg.ListenPort = port
 	}
 	if strings.TrimSpace(*maxUp) != "" {
 		bps, err := parseUploadCap(*maxUp)
@@ -364,7 +382,7 @@ func cmdSeedOn(args []string) error {
 		// Stop any manually spawned daemon before letting launchd/systemd own the single daemon instance
 		// (prevents duplicate-daemon restart loops).
 		if curPID, running := isSeedDaemonRunning(*home); running {
-			_ = terminateProcess(curPID, 3*time.Second)
+			_ = terminateDaemonProcess(*home, curPID, 3*time.Second)
 			_ = os.Remove(seedPIDPath(*home))
 		}
 		if svcPath, aErr := installAutostartService(*home); aErr != nil {
@@ -411,7 +429,7 @@ func cmdSeedOn(args []string) error {
 func cmdSeedOff(args []string) error {
 	fs := flag.NewFlagSet("seed off", flag.ExitOnError)
 	home := fs.String("home", defaultSeedHome(), "State directory for background seeder")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
 
@@ -426,7 +444,7 @@ func cmdSeedOff(args []string) error {
 	removeAutostartService()
 
 	if pid, running := isSeedDaemonRunning(*home); running {
-		_ = terminateProcess(pid, 3*time.Second)
+		_ = terminateDaemonProcess(*home, pid, 3*time.Second)
 		_ = os.Remove(seedPIDPath(*home))
 		fmt.Printf("[OK] Background seeder stopped (pid=%d). All downloaded models remain intact on disk.\n", pid)
 		return nil
@@ -439,7 +457,7 @@ func cmdSeedOff(args []string) error {
 func cmdSeedStatus(args []string) error {
 	fs := flag.NewFlagSet("seed status", flag.ExitOnError)
 	home := fs.String("home", defaultSeedHome(), "State directory for background seeder")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
 
@@ -519,31 +537,77 @@ func cmdSeedStatus(args []string) error {
 func cmdSeedRemove(args []string) error {
 	fs := flag.NewFlagSet("seed rm", flag.ExitOnError)
 	home := fs.String("home", defaultSeedHome(), "State directory for background seeder")
-	if err := fs.Parse(reorderFlags(args, nil)); err != nil {
+	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() == 0 {
 		return fmt.Errorf("usage: openface seed rm <repo_id_or_infohash>")
 	}
 	target := strings.TrimSpace(fs.Arg(0))
-	reg := loadSeedRegistry(*home)
-	kept := make([]seedRegistryEntry, 0, len(reg))
 	removed := 0
-	for _, it := range reg {
-		if strings.EqualFold(it.RepoID, target) || strings.EqualFold(it.InfoHashV2, target) || strings.EqualFold(it.TorrentName, target) {
-			removed++
-			continue
+	err := withSeedRegistryLock(*home, func() error {
+		reg := loadSeedRegistry(*home)
+		kept := make([]seedRegistryEntry, 0, len(reg))
+		for _, it := range reg {
+			if strings.EqualFold(it.RepoID, target) || strings.EqualFold(it.InfoHashV2, target) || strings.EqualFold(it.TorrentName, target) {
+				removed++
+				continue
+			}
+			kept = append(kept, it)
 		}
-		kept = append(kept, it)
-	}
-	if removed == 0 {
-		return fmt.Errorf("no registered seeded repo matched %q", target)
-	}
-	if err := saveSeedRegistry(*home, kept); err != nil {
+		if removed == 0 {
+			return fmt.Errorf("no registered seeded repo matched %q", target)
+		}
+		return saveSeedRegistry(*home, kept)
+	})
+	if err != nil {
 		return err
 	}
 	fmt.Printf("[OK] Removed %d repo(s) matching %q from background seeding (local files untouched).\n", removed, target)
 	return nil
+}
+
+func readLastLines(path string, maxLines int) []string {
+	if maxLines <= 0 || strings.TrimSpace(path) == "" {
+		return nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	const maxRead int64 = 32 << 10
+	if fi, err := f.Stat(); err == nil && fi.Size() > maxRead {
+		_, _ = f.Seek(fi.Size()-maxRead, io.SeekStart)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxRead))
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	text = strings.TrimRight(text, "\n")
+	if text == "" {
+		return nil
+	}
+	lines := strings.Split(text, "\n")
+	if len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+	}
+	return lines
+}
+
+func printTailLines(path string, maxLines int, out io.Writer) {
+	if out == nil {
+		return
+	}
+	tail := readLastLines(path, maxLines)
+	if len(tail) == 0 {
+		return
+	}
+	fmt.Fprintf(out, "[openface] last %d line(s) of %s:\n", len(tail), path)
+	for _, ln := range tail {
+		fmt.Fprintf(out, "  %s\n", ln)
+	}
 }
 
 func ensureSeedDaemonRunning(home, exeOverride string, restartIfRunning bool) (int, error) {
@@ -551,7 +615,7 @@ func ensureSeedDaemonRunning(home, exeOverride string, restartIfRunning bool) (i
 		if !restartIfRunning {
 			return pid, nil
 		}
-		_ = terminateProcess(pid, 3*time.Second)
+		_ = terminateDaemonProcess(home, pid, 3*time.Second)
 		_ = os.Remove(seedPIDPath(home))
 	}
 	if err := os.MkdirAll(home, 0o755); err != nil {
@@ -591,13 +655,217 @@ func ensureSeedDaemonRunning(home, exeOverride string, restartIfRunning bool) (i
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+	printTailLines(seedLogPath(home), 10, os.Stderr)
 	return 0, fmt.Errorf("background seeder did not become ready; inspect %s", seedLogPath(home))
+}
+
+func seedRegistryEntrySameTarget(prev, cur seedRegistryEntry) bool {
+	if prev.SourceDir != cur.SourceDir || prev.Partial != cur.Partial {
+		return false
+	}
+	if !maps.Equal(prev.FileMap, cur.FileMap) {
+		return false
+	}
+	if !slices.Equal(prev.CoveredSlices, cur.CoveredSlices) {
+		return false
+	}
+	if !slices.Equal(prev.Files, cur.Files) {
+		return false
+	}
+	return true
+}
+
+type stageFileFingerprint struct {
+	RealPath string `json:"real_path"`
+	Size     int64  `json:"size"`
+	ModUnix  int64  `json:"mod_unix"`
+}
+
+func stageFingerprintPath(home, infoHashV2 string) string {
+	return filepath.Join(seedStageFingerprintsDir(home), strings.ToLower(strings.TrimSpace(infoHashV2))+".json")
+}
+
+func computeStageFingerprint(dataDir, torrentName string) map[string]stageFileFingerprint {
+	root := filepath.Join(dataDir, torrentName)
+	out := make(map[string]stageFileFingerprint)
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return nil
+		}
+		norm := filepath.ToSlash(rel)
+		if norm == ".pad" || strings.HasPrefix(norm, ".pad/") || strings.Contains(norm, "/.pad/") {
+			return nil
+		}
+		realPath, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			realPath = p
+		}
+		fi, err := os.Stat(realPath)
+		if err != nil || !fi.Mode().IsRegular() {
+			return nil
+		}
+		out[norm] = stageFileFingerprint{
+			RealPath: realPath,
+			Size:     fi.Size(),
+			ModUnix:  fi.ModTime().UnixNano(),
+		}
+		return nil
+	})
+	return out
+}
+
+func loadStageFingerprint(home, infoHashV2 string) map[string]stageFileFingerprint {
+	raw, err := os.ReadFile(stageFingerprintPath(home, infoHashV2))
+	if err != nil {
+		return nil
+	}
+	var fp map[string]stageFileFingerprint
+	if json.Unmarshal(raw, &fp) != nil {
+		return nil
+	}
+	return fp
+}
+
+func saveStageFingerprint(home, infoHashV2 string, fp map[string]stageFileFingerprint) {
+	if len(fp) == 0 {
+		return
+	}
+	if raw, err := json.Marshal(fp); err == nil {
+		_ = writeFileAtomic(stageFingerprintPath(home, infoHashV2), raw, 0o600)
+	}
+}
+
+func cleanupStageFingerprint(home, infoHashV2 string) {
+	if isValidHex64(strings.ToLower(strings.TrimSpace(infoHashV2))) {
+		_ = os.Remove(stageFingerprintPath(home, infoHashV2))
+	}
+}
+
+func isTorrentFileComplete(tor *torrent.Torrent, f *torrent.File) bool {
+	if f == nil {
+		return false
+	}
+	if f.Length() == 0 {
+		return true
+	}
+	begin, end := f.BeginPieceIndex(), f.EndPieceIndex()
+	if begin >= end {
+		return false
+	}
+	for idx := begin; idx < end; idx++ {
+		if !tor.PieceState(idx).Complete {
+			return false
+		}
+	}
+	return true
+}
+
+// filterVerifiedSlicesFromFiles returns the subset of claimedSlices for which EVERY
+// non-empty file in the slice is marked complete in completedFiles.
+func filterVerifiedSlicesFromFiles(files []manifest.FileEntry, completedFiles map[string]bool, claimedSlices []string) []string {
+	if len(files) == 0 || len(claimedSlices) == 0 {
+		return nil
+	}
+	sorted := make([]manifest.FileEntry, len(files))
+	copy(sorted, files)
+	sort.Slice(sorted, func(i, j int) bool {
+		a := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(sorted[i].Path)), "/")
+		b := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(sorted[j].Path)), "/")
+		return torrentpack.CompareCanonicalPaths(a, b) < 0
+	})
+	specs, _ := catalog.ComputeSlices(sorted)
+	byID := make(map[string]catalog.SliceSpec, len(specs))
+	for _, sl := range specs {
+		byID[sl.SliceID] = sl
+	}
+	seen := make(map[string]bool, len(claimedSlices))
+	var verified []string
+	for _, rawID := range claimedSlices {
+		sid := strings.TrimSpace(rawID)
+		if sid == "" || seen[sid] {
+			continue
+		}
+		seen[sid] = true
+		sl, ok := byID[sid]
+		if !ok || sl.FileStart < 0 || sl.FileStart >= sl.FileEnd {
+			continue
+		}
+		allOK := true
+		for idx := sl.FileStart; idx < sl.FileEnd && idx < len(sorted); idx++ {
+			if sorted[idx].SizeBytes <= 0 {
+				continue
+			}
+			norm := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(sorted[idx].Path)), "/")
+			if !completedFiles[norm] {
+				allOK = false
+				break
+			}
+		}
+		if allOK {
+			verified = append(verified, sid)
+		}
+	}
+	sort.Strings(verified)
+	return verified
+}
+
+// verifiedCoveredSlices checks the actual piece-verified file completion on tor before
+// advertising any slice IDs in swarm heartbeats (preventing phantom slices when only
+// partial pieces have been verified).
+func verifiedCoveredSlices(tor *torrent.Torrent, claimedSlices []string) []string {
+	if tor == nil || tor.Info() == nil || len(claimedSlices) == 0 {
+		return nil
+	}
+	rootPrefix := strings.Trim(filepath.ToSlash(tor.Name()), "/")
+	var entries []manifest.FileEntry
+	completed := make(map[string]bool)
+	for _, f := range tor.Files() {
+		dp := strings.TrimPrefix(filepath.ToSlash(f.DisplayPath()), "/")
+		if rootPrefix != "" && strings.HasPrefix(dp, rootPrefix+"/") {
+			dp = strings.TrimPrefix(dp, rootPrefix+"/")
+		}
+		if dp == "" || dp == ".pad" || strings.HasPrefix(dp, ".pad/") || strings.Contains(dp, "/.pad/") {
+			continue
+		}
+		entries = append(entries, manifest.FileEntry{
+			Path:      dp,
+			SizeBytes: f.Length(),
+		})
+		if isTorrentFileComplete(tor, f) {
+			completed[dp] = true
+		}
+	}
+	return filterVerifiedSlicesFromFiles(entries, completed, claimedSlices)
+}
+
+func startStopSentinelWatcher(ctx context.Context, home string, cancel context.CancelFunc) {
+	stopPath := seedStopSentinelPath(home)
+	go func() {
+		ticker := time.NewTicker(150 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if _, err := os.Stat(stopPath); err == nil {
+					log.Printf("[openface-seed] graceful stop sentinel detected (%s)", stopPath)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
 }
 
 func cmdSeedRun(args []string) error {
 	fs := flag.NewFlagSet("seed run", flag.ExitOnError)
 	home := fs.String("home", defaultSeedHome(), "State directory for background seeder")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
 
@@ -614,6 +882,9 @@ func cmdSeedRun(args []string) error {
 	if existing := readDaemonPID(*home); existing > 0 && existing != os.Getpid() && isProcessAlive(existing) {
 		return fmt.Errorf("background seeder already running (pid=%d)", existing)
 	}
+	// Clear any stale graceful-stop sentinel left from an earlier shutdown.
+	_ = os.Remove(seedStopSentinelPath(*home))
+	defer func() { _ = os.Remove(seedStopSentinelPath(*home)) }()
 
 	cfg := loadSeedConfig(*home)
 	if err := os.MkdirAll(seedTorrentsDir(*home), 0o755); err != nil {
@@ -660,13 +931,17 @@ func cmdSeedRun(args []string) error {
 		}
 	}()
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	ctx, cancel := context.WithCancel(sigCtx)
+	defer cancel()
+	startStopSentinelWatcher(ctx, *home, cancel)
 
 	log.Printf("[openface-seed] daemon started pid=%d peer=%s port=%d max_upload=%d B/s api=%s",
 		os.Getpid(), cfg.PeerID, listenPort, cfg.MaxUploadBytesPerS, cfg.CatalogAPI)
 
-	active := make(map[string]seedRegistryEntry) // infohash_v2 -> active entry
+	active := make(map[string]seedRegistryEntry)   // infohash_v2 -> active entry
+	activeTorrents := make(map[string]*torrent.Torrent) // infohash_v2 -> attached torrent
 	httpClient := &http.Client{Timeout: 20 * time.Second}
 	statsStore := seeder.OpenStatsStore(*home)
 	sampleStats := func() {
@@ -683,56 +958,67 @@ func cmdSeedRun(args []string) error {
 	}()
 
 	syncRegistry := func() {
-		reg := loadSeedRegistry(*home)
-		wanted := make(map[string]seedRegistryEntry, len(reg))
-		pruned := false
-		kept := make([]seedRegistryEntry, 0, len(reg))
-		for _, it := range reg {
-			ih := strings.ToLower(strings.TrimSpace(it.InfoHashV2))
-			if !isValidHex64(ih) || (it.SourceDir == "" && len(it.FileMap) == 0) {
-				pruned = true
-				continue
-			}
-			if len(it.FileMap) > 0 {
-				anyAlive := false
-				for _, localPath := range it.FileMap {
-					if fi, err := os.Stat(localPath); err == nil && fi.Mode().IsRegular() {
-						anyAlive = true
-						break
-					}
-				}
-				if !anyAlive {
-					log.Printf("[openface-seed] cross-seed source files removed; unregistering %s", it.RepoID)
+		wanted := make(map[string]seedRegistryEntry)
+		_ = withSeedRegistryLock(*home, func() error {
+			reg := loadSeedRegistry(*home)
+			pruned := false
+			kept := make([]seedRegistryEntry, 0, len(reg))
+			for _, it := range reg {
+				ih := strings.ToLower(strings.TrimSpace(it.InfoHashV2))
+				if !isValidHex64(ih) || (it.SourceDir == "" && len(it.FileMap) == 0) {
 					pruned = true
 					continue
 				}
-			} else if fi, err := os.Stat(it.SourceDir); err != nil || !fi.IsDir() {
-				log.Printf("[openface-seed] source dir removed (%s); unregistering %s", it.SourceDir, it.RepoID)
-				pruned = true
-				continue
+				if len(it.FileMap) > 0 {
+					anyAlive := false
+					for _, localPath := range it.FileMap {
+						if fi, err := os.Stat(localPath); err == nil && fi.Mode().IsRegular() {
+							anyAlive = true
+							break
+						}
+					}
+					if !anyAlive {
+						log.Printf("[openface-seed] cross-seed source files removed; unregistering %s", it.RepoID)
+						pruned = true
+						continue
+					}
+				} else if fi, err := os.Stat(it.SourceDir); err != nil || !fi.IsDir() {
+					log.Printf("[openface-seed] source dir removed (%s); unregistering %s", it.SourceDir, it.RepoID)
+					pruned = true
+					continue
+				}
+				it.InfoHashV2 = ih
+				wanted[ih] = it
+				kept = append(kept, it)
 			}
-			it.InfoHashV2 = ih
-			wanted[ih] = it
-			kept = append(kept, it)
-		}
-		if pruned {
-			_ = saveSeedRegistry(*home, kept)
-		}
+			if pruned {
+				_ = saveSeedRegistry(*home, kept)
+			}
+			return nil
+		})
 
 		// Drop removed or deleted entries.
 		for ih, prev := range active {
 			if _, ok := wanted[ih]; !ok {
 				eng.DropArchive(prev.InfoHashV2, prev.InfoHashV1, prev.TorrentName)
 				cleanupSeedLinkTree(seedDataDir(*home), prev.TorrentName)
+				cleanupStageFingerprint(*home, ih)
 				delete(active, ih)
+				delete(activeTorrents, ih)
 				log.Printf("[openface-seed] stopped seeding %s", prev.RepoID)
 			}
 		}
 
-		// Load newly registered entries cleanly via zero-copy symlinks.
+		// Load newly registered or modified entries cleanly via zero-copy symlinks.
 		for ih, it := range wanted {
-			if prev, ok := active[ih]; ok && prev.SourceDir == it.SourceDir && len(prev.FileMap) == len(it.FileMap) {
-				continue
+			if prev, ok := active[ih]; ok {
+				if seedRegistryEntrySameTarget(prev, it) {
+					continue
+				}
+				// Entry's files, FileMap, SourceDir, or CoveredSlices changed: drop old torrent before re-attaching.
+				eng.DropArchive(prev.InfoHashV2, prev.InfoHashV1, prev.TorrentName)
+				delete(active, ih)
+				delete(activeTorrents, ih)
 			}
 			tPath := filepath.Join(seedTorrentsDir(*home), ih+".torrent")
 			tBytes, err := os.ReadFile(tPath)
@@ -769,13 +1055,24 @@ func cmdSeedRun(args []string) error {
 				log.Printf("[openface-seed] symlink prep failed for %s: %v", it.RepoID, err)
 				continue
 			}
-			if _, err := eng.SeedExistingLocal(tBytes); err != nil {
+
+			// Trust recorded piece completion when re-attaching unchanged staged archives so
+			// daemon restarts do not synchronously re-hash hundreds of GB on disk.
+			curFP := computeStageFingerprint(seedDataDir(*home), tName)
+			prevFP := loadStageFingerprint(*home, ih)
+			trustRecorded := prevFP == nil || maps.Equal(prevFP, curFP)
+			tor, err := eng.SeedExistingLocalWith(tBytes, p2p.SeedLocalOptions{
+				TrustRecordedCompletion: trustRecorded,
+			})
+			if err != nil {
 				log.Printf("[openface-seed] p2p attach failed for %s: %v", it.RepoID, err)
 				continue
 			}
+			saveStageFingerprint(*home, ih, curFP)
 			it.InfoHashV1 = v1
 			it.TorrentName = tName
 			active[ih] = it
+			activeTorrents[ih] = tor
 			srcLabel := it.SourceDir
 			if srcLabel == "" {
 				srcLabel = fmt.Sprintf("cross-seed (%d files)", len(it.FileMap))
@@ -793,11 +1090,7 @@ func cmdSeedRun(args []string) error {
 		progress := eng.Progress()
 		verifiedNames := make(map[string]bool, len(progress))
 		verifiedHashes := make(map[string]bool, len(progress))
-		completedBytesByName := make(map[string]int64, len(progress))
 		for _, tp := range progress {
-			if tp.Name != "" {
-				completedBytesByName[tp.Name] = tp.BytesCompleted
-			}
 			if tp.Seeding {
 				if tp.Name != "" {
 					verifiedNames[tp.Name] = true
@@ -815,11 +1108,13 @@ func cmdSeedRun(args []string) error {
 				verifiedHashes[ih]
 			if !it.Partial && fullVerified {
 				ready = append(ready, ih)
-			} else if len(it.CoveredSlices) > 0 && completedBytesByName[it.TorrentName] > 0 {
-				slices = append(slices, catalog.SliceReport{
-					InfoHash: ih,
-					SliceIDs: it.CoveredSlices,
-				})
+			} else if len(it.CoveredSlices) > 0 {
+				if verified := verifiedCoveredSlices(activeTorrents[ih], it.CoveredSlices); len(verified) > 0 {
+					slices = append(slices, catalog.SliceReport{
+						InfoHash: ih,
+						SliceIDs: verified,
+					})
+				}
 			}
 		}
 		if len(ready) == 0 && len(slices) == 0 {
@@ -1047,7 +1342,6 @@ func registerPulledRepoForSeeding(ctx context.Context, home, apiBase string, ent
 		return err
 	}
 
-	reg := loadSeedRegistry(home)
 	rec := seedRegistryEntry{
 		RepoID:      entry.Manifest.RepoID,
 		RepoType:    entry.Manifest.RepoType,
@@ -1060,18 +1354,119 @@ func registerPulledRepoForSeeding(ctx context.Context, home, apiBase string, ent
 		Files:       filePaths,
 		AddedAt:     time.Now().UTC(),
 	}
-	replaced := false
-	for i := range reg {
-		if strings.EqualFold(reg[i].InfoHashV2, ih) {
-			reg[i] = rec
-			replaced = true
-			break
+	return upsertSeedRegistryEntry(home, rec)
+}
+
+func upsertSeedRegistryEntry(home string, rec seedRegistryEntry) error {
+	return withSeedRegistryLock(home, func() error {
+		reg := loadSeedRegistry(home)
+		replaced := false
+		for i := range reg {
+			if strings.EqualFold(reg[i].InfoHashV2, rec.InfoHashV2) {
+				reg[i] = rec
+				replaced = true
+				break
+			}
 		}
+		if !replaced {
+			reg = append(reg, rec)
+		}
+		return saveSeedRegistry(home, reg)
+	})
+}
+
+// registerPartialPulledRepoForSeeding registers a filtered pull whose downloaded files cover
+// one or more complete piece-aligned slices into the background seed daemon registry.
+func registerPartialPulledRepoForSeeding(ctx context.Context, home, apiBase string, entry *catalog.Entry, downloadDir string, pulledRelPaths []string, coveredSlices []string) error {
+	ih := strings.ToLower(strings.TrimSpace(entry.Manifest.InfoHashV2))
+	if !isValidHex64(ih) {
+		return fmt.Errorf("invalid infohash_v2")
 	}
-	if !replaced {
-		reg = append(reg, rec)
+	absDir, err := filepath.Abs(downloadDir)
+	if err != nil {
+		return err
 	}
-	return saveSeedRegistry(home, reg)
+	if err := os.MkdirAll(seedTorrentsDir(home), 0o755); err != nil {
+		return err
+	}
+	tPath := filepath.Join(seedTorrentsDir(home), ih+".torrent")
+	tBytes, err := os.ReadFile(tPath)
+	if err != nil || len(tBytes) == 0 {
+		client := &http.Client{Timeout: 30 * time.Second}
+		candidates := mirror.BuildCandidateList(apiBase, nil)
+		resp, _, err := mirror.GetWithFailover(ctx, client, candidates, "/api/v1/torrents/"+ih+".torrent")
+		if err != nil {
+			return err
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+		resp.Body.Close()
+		if readErr != nil || resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("fetch canonical torrent HTTP %d", resp.StatusCode)
+		}
+		tBytes = raw
+	}
+	v1, v2, err := torrentpack.VerifyTorrentInfoHashes(tBytes)
+	if err != nil || !strings.EqualFold(v2, ih) {
+		return fmt.Errorf("torrent infohash mismatch (got=%s want=%s)", v2, ih)
+	}
+	tName, err := p2p.TorrentName(tBytes)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(tPath, tBytes, 0o644); err != nil {
+		return err
+	}
+	sourceDir := absDir
+	nested := filepath.Join(absDir, tName)
+	if fi, statErr := os.Stat(nested); statErr == nil && fi.IsDir() {
+		sourceDir = nested
+	}
+	fmap := make(map[string]string, len(pulledRelPaths))
+	var mfiles []crossseed.MatchedFile
+	var totalBytes int64
+	for _, rel := range pulledRelPaths {
+		norm := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(rel)), "/")
+		if norm == "" {
+			continue
+		}
+		full, jErr := safeJoinUnder(sourceDir, norm)
+		if jErr != nil {
+			continue
+		}
+		fi, statErr := os.Stat(full)
+		if statErr != nil || !fi.Mode().IsRegular() {
+			continue
+		}
+		fmap[norm] = full
+		mfiles = append(mfiles, crossseed.MatchedFile{
+			ManifestPath: norm,
+			LocalPath:    full,
+			SizeBytes:    fi.Size(),
+		})
+		totalBytes += fi.Size()
+	}
+	if len(mfiles) == 0 {
+		return fmt.Errorf("no local pulled files found to stage for partial slice seeding")
+	}
+	linkRoot, err := crossseed.StageMatch(seedDataDir(home), tName, mfiles)
+	if err != nil {
+		return err
+	}
+	_ = crossseed.StagePadFiles(linkRoot, entry.Manifest, mfiles)
+	rec := seedRegistryEntry{
+		RepoID:        entry.Manifest.RepoID,
+		RepoType:      entry.Manifest.RepoType,
+		Subset:        entry.Manifest.Subset,
+		InfoHashV1:    v1,
+		InfoHashV2:    ih,
+		TorrentName:   tName,
+		SizeBytes:     totalBytes,
+		FileMap:       fmap,
+		Partial:       true,
+		CoveredSlices: coveredSlices,
+		AddedAt:       time.Now().UTC(),
+	}
+	return upsertSeedRegistryEntry(home, rec)
 }
 
 func prepareSeedLinkTree(dataDir, torrentName, sourceDir string, manifestFiles []string) error {
@@ -1269,7 +1664,8 @@ WantedBy=default.target
 		}
 		cleanExe := strings.TrimRight(filepath.Clean(exe), `\/`)
 		cleanHome := strings.TrimRight(filepath.Clean(home), `\/`)
-		if hasUnsafeWindowsLauncherChar(cleanExe) || hasUnsafeWindowsLauncherChar(cleanHome) {
+		cleanLog := strings.TrimRight(filepath.Clean(seedLogPath(home)), `\/`)
+		if hasUnsafeWindowsLauncherChar(cleanExe) || hasUnsafeWindowsLauncherChar(cleanHome) || hasUnsafeWindowsLauncherChar(cleanLog) {
 			return "", fmt.Errorf("cannot create Windows Startup launcher: unsafe characters in path")
 		}
 		startupDir := filepath.Join(appData, "Microsoft", "Windows", "Start Menu", "Programs", "Startup")
@@ -1279,9 +1675,9 @@ WantedBy=default.target
 		// Remove any legacy .cmd launcher to avoid double-launching.
 		_ = os.Remove(filepath.Join(startupDir, "openface-seed.cmd"))
 		vbsPath := filepath.Join(startupDir, "openface-seed.vbs")
-		// Headless WScript.Shell launcher (windowStyle=0, waitOnReturn=False): avoids flashing
-		// a console window and prevents CTRL_CLOSE_EVENT from terminating the daemon on exit.
-		script := fmt.Sprintf("Set WshShell = CreateObject(\"WScript.Shell\")\r\nWshShell.Run \"\"\"%s\"\" seed run --home \"\"%s\"\"\", 0, False\r\n", cleanExe, cleanHome)
+		// Headless WScript.Shell launcher (windowStyle=0, waitOnReturn=False) redirecting
+		// stdout and stderr to daemon.log so startup/runtime diagnostics are never silently lost.
+		script := fmt.Sprintf("Set WshShell = CreateObject(\"WScript.Shell\")\r\nWshShell.Run \"cmd.exe /c \"\"\"\"%s\"\" seed run --home \"\"%s\"\" >> \"\"%s\"\" 2>&1\"\"\", 0, False\r\n", cleanExe, cleanHome, cleanLog)
 		if err := os.WriteFile(vbsPath, []byte(script), 0o644); err != nil {
 			return "", err
 		}

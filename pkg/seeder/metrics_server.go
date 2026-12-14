@@ -66,11 +66,15 @@ func (d *Daemon) MetricsSnapshot() MetricsSnapshot {
 	if sum.SeededBytes == 0 {
 		sum.SeededBytes = used
 	}
+	tier0Count, endangeredCount, rescuedCount := countSummaryBadges(items)
 	milestones, nextMilestone := EvaluateLocalMilestones(MilestoneInput{
 		LifetimeUploaded: sum.LifetimeUploaded,
 		SeededBytes:      sum.SeededBytes,
 		ArchivesSeeded:   len(items),
 		ActiveDays:       sum.ActiveDays,
+		Tier0Count:       tier0Count,
+		EndangeredCount:  endangeredCount,
+		RescuedCount:     rescuedCount,
 		PersistedEarned:  sum.PersistedEarned,
 		Now:              now,
 	})

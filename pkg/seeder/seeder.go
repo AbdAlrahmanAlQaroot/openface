@@ -348,7 +348,8 @@ func (d *Daemon) logTransferProgress() {
 		st := d.p2pEngine.Stats()
 		nowUTC := time.Now().UTC()
 		d.stats.RecordSessionCounters(nowUTC, st.BytesWritten, st.BytesRead, st.ActiveTorrents, st.ConnectedPeers, d.usedBytes)
-		d.stats.RecordMilestones(nowUTC, len(d.adopted), 0, 0, 0)
+		tier0Count, endangeredCount, rescuedCount := countAdoptedBadges(d.adopted)
+		d.stats.RecordMilestones(nowUTC, len(d.adopted), tier0Count, endangeredCount, rescuedCount)
 	}
 	items := d.p2pEngine.Progress()
 	if len(items) == 0 {
@@ -499,25 +500,8 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 	}
 
 	// Attach or upgrade verified pre-signed BEP-44 DHT envelopes on adopted repos (keyless refresh).
-	for ih, rec := range d.adopted {
-		live, ok := catalogByHash[ih]
-		if !ok || live.DHTRecord == nil {
-			continue
-		}
-		if rec.DHTRecord != nil && live.DHTRecord.Seq <= rec.DHTRecord.Seq {
-			continue
-		}
-		var checkKeys map[string]bool
-		if d.enforceWitness {
-			checkKeys = d.trustedWitnesses
-		}
-		if payload, _, derr := live.DHTRecord.VerifyForRepo(live.Manifest.RepoType, live.Manifest.RepoID, live.Manifest.Subset, checkKeys); derr == nil &&
-			strings.EqualFold(payload.InfoHashV2, ih) {
-			cp := *live.DHTRecord
-			rec.DHTRecord = &cp
-			d.adopted[ih] = rec
-			stateDirty = true
-		}
+	if d.syncAdoptedDHTRecords(catalogByHash) {
+		stateDirty = true
 	}
 
 	// Pass 2: Self-healing rebalance — if a Tier-0 archive is endangered (<3 seeders) and couldn't
@@ -530,7 +514,140 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 	}
 
 	// Refresh cached local tier/endangered/rescued metadata on adopted entries for offline `openface status`.
-	var tier0Count, endangeredCount, rescuedCount int
+	tier0Count, endangeredCount, rescuedCount, metaDirty := d.syncAdoptedBadges(catalogByHash)
+	if metaDirty {
+		stateDirty = true
+	}
+
+	if d.cfg.DryRun {
+		return nil
+	}
+
+	if stateDirty {
+		d.saveState()
+	}
+
+	if d.stats != nil {
+		d.stats.RecordMilestones(time.Now().UTC(), len(d.adopted), tier0Count, endangeredCount, rescuedCount)
+	}
+
+	heldMeta, err := d.sendHeartbeatWithMeta(ctx)
+	if err != nil {
+		return fmt.Errorf("heartbeat failed: %w", err)
+	}
+
+	// Merge piggybacked held_meta from heartbeat response so over-replicated (>25) held repos
+	// outside the top-500 /endangered list can still be rebalanced when the catalog has >500 repos.
+	if len(heldMeta) > 0 {
+		addedNew := d.mergeHeldMetaIntoCatalog(heldMeta, catalogByHash)
+		postDirty := d.syncAdoptedDHTRecords(catalogByHash)
+		if addedNew && !d.cfg.DisableRebalance && d.cfg.StorageBudget > 0 {
+			if d.rebalanceForEndangeredTier0(ctx, entries, catalogByHash) {
+				postDirty = true
+				_ = d.syncAdoptedDHTRecords(catalogByHash)
+			}
+		}
+		t0, end, resc, badgesChanged := d.syncAdoptedBadges(catalogByHash)
+		if badgesChanged {
+			postDirty = true
+		}
+		if postDirty {
+			d.saveState()
+		}
+		if d.stats != nil {
+			d.stats.RecordMilestones(time.Now().UTC(), len(d.adopted), t0, end, resc)
+		}
+	}
+	return nil
+}
+
+func (d *Daemon) mergeHeldMetaIntoCatalog(heldMeta map[string]catalog.HeldMeta, catalogByHash map[string]catalog.Entry) bool {
+	addedNew := false
+	for rawIH, hm := range heldMeta {
+		ih := strings.ToLower(strings.TrimSpace(rawIH))
+		rec, held := d.adopted[ih]
+		if !held {
+			continue
+		}
+		health := hm.Health
+		if health == "" {
+			health = catalog.ClassifyHealth(hm.SeederCount)
+		}
+		if existing, ok := catalogByHash[ih]; ok {
+			existing.SeederCount = hm.SeederCount
+			existing.Manifest.Tier = hm.Tier
+			existing.Health = health
+			existing.UpstreamStatus = hm.UpstreamStatus
+			if hm.DHTRecord != nil {
+				cp := *hm.DHTRecord
+				existing.DHTRecord = &cp
+			}
+			catalogByHash[ih] = existing
+			continue
+		}
+		var dhtCopy *dhtkeep.Record
+		if hm.DHTRecord != nil {
+			cp := *hm.DHTRecord
+			dhtCopy = &cp
+		}
+		catalogByHash[ih] = catalog.Entry{
+			Manifest: manifest.Manifest{
+				RepoID:     rec.RepoID,
+				RepoType:   rec.RepoType,
+				Subset:     rec.Subset,
+				InfoHashV1: rec.InfoHashV1,
+				InfoHashV2: ih,
+				Tier:       hm.Tier,
+			},
+			SeederCount:    hm.SeederCount,
+			Health:         health,
+			UpstreamStatus: hm.UpstreamStatus,
+			DHTRecord:      dhtCopy,
+			HasTorrentBlob: true,
+		}
+		addedNew = true
+	}
+	return addedNew
+}
+
+func (d *Daemon) syncAdoptedDHTRecords(catalogByHash map[string]catalog.Entry) bool {
+	dirty := false
+	for ih, rec := range d.adopted {
+		live, ok := catalogByHash[ih]
+		if !ok || live.DHTRecord == nil {
+			continue
+		}
+		if rec.DHTRecord != nil && live.DHTRecord.Seq <= rec.DHTRecord.Seq {
+			continue
+		}
+		var checkKeys map[string]bool
+		if d.enforceWitness {
+			checkKeys = d.trustedWitnesses
+		}
+		repoType := live.Manifest.RepoType
+		if repoType == "" {
+			repoType = rec.RepoType
+		}
+		repoID := live.Manifest.RepoID
+		if repoID == "" {
+			repoID = rec.RepoID
+		}
+		subset := live.Manifest.Subset
+		if subset == "" {
+			subset = rec.Subset
+		}
+		if payload, _, derr := live.DHTRecord.VerifyForRepo(repoType, repoID, subset, checkKeys); derr == nil &&
+			strings.EqualFold(payload.InfoHashV2, ih) {
+			cp := *live.DHTRecord
+			rec.DHTRecord = &cp
+			d.adopted[ih] = rec
+			dirty = true
+		}
+	}
+	return dirty
+}
+
+func (d *Daemon) syncAdoptedBadges(catalogByHash map[string]catalog.Entry) (tier0Count, endangeredCount, rescuedCount int, dirty bool) {
 	for ih, rec := range d.adopted {
 		if live, ok := catalogByHash[ih]; ok {
 			t := live.Manifest.Tier
@@ -551,7 +668,7 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 				rec.Endangered = isEndangered
 				rec.Rescued = isRescued
 				d.adopted[ih] = rec
-				stateDirty = true
+				dirty = true
 			}
 		} else {
 			if rec.Tier != nil && *rec.Tier == 0 {
@@ -565,23 +682,37 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 			}
 		}
 	}
+	return tier0Count, endangeredCount, rescuedCount, dirty
+}
 
-	if d.cfg.DryRun {
-		return nil
+func countAdoptedBadges(adopted map[string]adoptedRepo) (tier0Count, endangeredCount, rescuedCount int) {
+	for _, rec := range adopted {
+		if rec.Tier != nil && *rec.Tier == 0 {
+			tier0Count++
+		}
+		if rec.Endangered {
+			endangeredCount++
+		}
+		if rec.Rescued {
+			rescuedCount++
+		}
 	}
+	return tier0Count, endangeredCount, rescuedCount
+}
 
-	if stateDirty {
-		d.saveState()
+func countSummaryBadges(items []AdoptedSummary) (tier0Count, endangeredCount, rescuedCount int) {
+	for _, a := range items {
+		if a.Tier != nil && *a.Tier == 0 {
+			tier0Count++
+		}
+		if a.Endangered {
+			endangeredCount++
+		}
+		if a.Rescued {
+			rescuedCount++
+		}
 	}
-
-	if d.stats != nil {
-		d.stats.RecordMilestones(time.Now().UTC(), len(d.adopted), tier0Count, endangeredCount, rescuedCount)
-	}
-
-	if err := d.sendHeartbeat(ctx); err != nil {
-		return fmt.Errorf("heartbeat failed: %w", err)
-	}
-	return nil
+	return tier0Count, endangeredCount, rescuedCount
 }
 
 func (d *Daemon) isExternalWatchOnly() bool {
@@ -709,8 +840,8 @@ func (d *Daemon) tryAdoptEntry(ctx context.Context, entry catalog.Entry) bool {
 		addedBytes += sl.SizeBytes
 	}
 	// If we hold (or just chose) at least one real non-dust slice of this archive, bundle
-	// trailing metadata dust slices (<10 MiB) into the same torrent slot so archives can
-	// reach 100% coverage and promote cleanly to full status without stranding README slices.
+	// trailing metadata/tokenizer dust slices (<32 MiB) into the same torrent slot so archives can
+	// reach 100% coverage and promote cleanly to full status without stranding README/tokenizer slices.
 	if hasHeldNonDust || len(chosen) > 0 {
 		for _, sl := range dustSlices {
 			if sl.SizeBytes <= 0 {
@@ -963,11 +1094,11 @@ func (d *Daemon) endangeredRescueBytesNeeded(target catalog.Entry, threshold int
 	return smallestEndangered
 }
 
-// isDustSlice skips tiny trailing metadata slices (<10 MiB) on multi-GB (>=1 GiB) archives
-// during partial-slice adoption so volunteer seeders don't park an active torrent slot on a
-// 370-byte README slice instead of real model weights.
+// isDustSlice skips small metadata/tokenizer-only slices (<32 MiB) on multi-GB (>=1 GiB) archives
+// during solo partial-slice adoption so volunteer seeders don't park an active torrent slot on a
+// README or tokenizer slice instead of real model weights.
 func isDustSlice(archiveBytes, sliceBytes int64) bool {
-	return archiveBytes >= (1<<30) && sliceBytes > 0 && sliceBytes < (10<<20)
+	return archiveBytes >= (1<<30) && sliceBytes >= 0 && sliceBytes < (32<<20)
 }
 
 func (d *Daemon) evictAdopted(ih string, rec adoptedRepo, liveSeeders int, rescueTarget string) {
@@ -978,11 +1109,26 @@ func (d *Daemon) evictAdopted(ih string, rec adoptedRepo, liveSeeders int, rescu
 		}
 	}
 
-	safeName := safeArtifactName(rec.RepoID, rec.Subset)
+	safeNameHash := safeArtifactNameWithHash(rec.RepoID, rec.Subset, ih)
+	safeNameLegacy := safeArtifactName(rec.RepoID, rec.Subset)
+	legacyShared := false
+	for otherIH, other := range d.adopted {
+		if otherIH != ih && safeArtifactName(other.RepoID, other.Subset) == safeNameLegacy {
+			legacyShared = true
+			break
+		}
+	}
+
 	_ = os.Remove(filepath.Join(d.cfg.DataDir, "torrents", ih+".torrent"))
-	_ = os.Remove(filepath.Join(d.cfg.DataDir, "manifests", safeName+".manifest.json"))
+	_ = os.Remove(filepath.Join(d.cfg.DataDir, "manifests", safeNameHash+".manifest.json"))
+	if !legacyShared && safeNameLegacy != safeNameHash {
+		_ = os.Remove(filepath.Join(d.cfg.DataDir, "manifests", safeNameLegacy+".manifest.json"))
+	}
 	if d.cfg.WatchDir != "" && rec.Full {
-		_ = os.Remove(filepath.Join(d.cfg.WatchDir, safeName+".torrent"))
+		_ = os.Remove(filepath.Join(d.cfg.WatchDir, safeNameHash+".torrent"))
+		if !legacyShared && safeNameLegacy != safeNameHash {
+			_ = os.Remove(filepath.Join(d.cfg.WatchDir, safeNameLegacy+".torrent"))
+		}
 	}
 	if droppedName != "" {
 		safeRemoveUnder(filepath.Join(d.cfg.DataDir, "swarm"), droppedName)
@@ -1133,7 +1279,15 @@ func (d *Daemon) adoptEntry(ctx context.Context, entry catalog.Entry, allowedPat
 		return err
 	}
 
-	safeName := safeArtifactName(entry.Manifest.RepoID, entry.Manifest.Subset)
+	// Start embedded P2P BEFORE committing local manifest/watch artifacts or state so P2P errors
+	// are never swallowed and never leak budget/adopted slots.
+	if d.p2pEngine != nil {
+		if _, err := d.p2pEngine.SeedArchiveSlice(tBytes, entry.Manifest.MagnetURI, allowedPaths); err != nil {
+			return fmt.Errorf("embedded p2p seed failed for %s: %w", entryLabel(entry), err)
+		}
+	}
+
+	safeName := safeArtifactNameWithHash(entry.Manifest.RepoID, entry.Manifest.Subset, ih)
 	manifestDir := filepath.Join(d.cfg.DataDir, "manifests")
 	if err := os.MkdirAll(manifestDir, 0o755); err != nil {
 		return err
@@ -1146,16 +1300,6 @@ func (d *Daemon) adoptEntry(ctx context.Context, entry catalog.Entry, allowedPat
 		return err
 	}
 
-	// Write magnet pointer file for aria2c / scripts (only for full archive handoffs).
-	if len(allowedPaths) == 0 {
-		magnetPath := filepath.Join(d.cfg.DataDir, "magnets.txt")
-		f, err := os.OpenFile(magnetPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-		if err == nil {
-			_, _ = fmt.Fprintf(f, "%s\n", entry.Manifest.MagnetURI)
-			_ = f.Close()
-		}
-	}
-
 	// Only drop into external BitTorrent client watchDir for whole-archive adoption so external clients don't exceed budget!
 	// Strip untrusted root trackers/unsafe WebSeeds and attach DefaultTrackers while preserving infohash bit-for-bit.
 	if len(allowedPaths) == 0 && d.cfg.WatchDir != "" {
@@ -1166,11 +1310,6 @@ func (d *Daemon) adoptEntry(ctx context.Context, entry catalog.Entry, allowedPat
 			watchBytes = merged
 		}
 		_ = os.WriteFile(filepath.Join(d.cfg.WatchDir, safeName+".torrent"), watchBytes, 0o644)
-	}
-	if d.p2pEngine != nil {
-		if _, err := d.p2pEngine.SeedArchiveSlice(tBytes, entry.Manifest.MagnetURI, allowedPaths); err != nil {
-			log.Printf("[openface-seeder] embedded p2p warning for %s: %v", entryLabel(entry), err)
-		}
 	}
 	return nil
 }
@@ -1203,8 +1342,13 @@ func (d *Daemon) isRecordVerifiedComplete(ih string, rec adoptedRepo, progress [
 }
 
 func (d *Daemon) sendHeartbeat(ctx context.Context) error {
+	_, err := d.sendHeartbeatWithMeta(ctx)
+	return err
+}
+
+func (d *Daemon) sendHeartbeatWithMeta(ctx context.Context) (map[string]catalog.HeldMeta, error) {
 	if len(d.adopted) == 0 {
-		return nil
+		return nil, nil
 	}
 	var progress []p2p.TorrentProgress
 	if d.progressFn != nil {
@@ -1229,7 +1373,7 @@ func (d *Daemon) sendHeartbeat(ctx context.Context) error {
 		}
 	}
 	if len(fullHashes) == 0 && len(sliceReports) == 0 && len(syncingHashes) == 0 {
-		return nil
+		return nil, nil
 	}
 	sort.Strings(fullHashes)
 	sort.Strings(syncingHashes)
@@ -1249,12 +1393,28 @@ func (d *Daemon) sendHeartbeat(ctx context.Context) error {
 	body, _ := json.Marshal(payload)
 	resp, winner, err := mirror.PostJSONWithFailover(ctx, d.httpClient, d.apiCandidates(), "/api/v1/swarm/heartbeat", body)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("heartbeat HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("heartbeat HTTP %d", resp.StatusCode)
 	}
+	var hbResp struct {
+		HeldMeta map[string]catalog.HeldMeta `json:"held_meta,omitempty"`
+	}
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&hbResp)
+
+	var heldMeta map[string]catalog.HeldMeta
+	if len(hbResp.HeldMeta) > 0 {
+		heldMeta = make(map[string]catalog.HeldMeta, len(hbResp.HeldMeta))
+		for rawIH, hm := range hbResp.HeldMeta {
+			h := strings.ToLower(strings.TrimSpace(rawIH))
+			if isHex64(h) {
+				heldMeta[h] = hm
+			}
+		}
+	}
+
 	sig := fmt.Sprintf("full=%d|slices=%d|sync=%d|%s|%s",
 		len(fullHashes), len(sliceReports), len(syncingHashes),
 		strings.Join(fullHashes, ","), strings.Join(syncingHashes, ","))
@@ -1263,11 +1423,71 @@ func (d *Daemon) sendHeartbeat(ctx context.Context) error {
 		log.Printf("[openface-seeder] heartbeat synced with %s (peer=%s, full=%d, slices=%d, syncing=%d)",
 			winner, d.cfg.PeerID, len(fullHashes), len(sliceReports), len(syncingHashes))
 	}
-	return nil
+	return heldMeta, nil
 }
 
 func (d *Daemon) statePath() string {
 	return filepath.Join(d.cfg.DataDir, "seeder_state.json")
+}
+
+func (d *Daemon) readLocalManifest(it adoptedRepo) (*manifest.Manifest, bool) {
+	manifestDir := filepath.Join(d.cfg.DataDir, "manifests")
+	candidates := []string{
+		filepath.Join(manifestDir, safeArtifactNameWithHash(it.RepoID, it.Subset, it.InfoHashV2)+".manifest.json"),
+		filepath.Join(manifestDir, safeArtifactName(it.RepoID, it.Subset)+".manifest.json"),
+	}
+	for _, p := range candidates {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		var m manifest.Manifest
+		if err := json.Unmarshal(raw, &m); err != nil {
+			continue
+		}
+		if m.InfoHashV2 != "" && !strings.EqualFold(strings.TrimSpace(m.InfoHashV2), it.InfoHashV2) {
+			continue
+		}
+		return &m, true
+	}
+	return nil, false
+}
+
+// isDustOnlyPersistedRecord reports whether a persisted partial record in seeder_state.json
+// holds exclusively metadata/tokenizer dust slices (<32 MiB on >=1 GiB archive, or <1 MiB partial).
+func (d *Daemon) isDustOnlyPersistedRecord(it adoptedRepo) bool {
+	if it.Full {
+		return false
+	}
+	if m, ok := d.readLocalManifest(it); ok && m.TotalSizeBytes >= (1<<30) {
+		if len(m.Files) > 0 && len(it.Slices) > 0 {
+			specs, _ := catalog.ComputeSlices(m.Files)
+			byID := make(map[string]catalog.SliceSpec, len(specs))
+			for _, sl := range specs {
+				byID[sl.SliceID] = sl
+			}
+			matched := 0
+			allDust := true
+			for _, sid := range it.Slices {
+				sl, exists := byID[strings.TrimSpace(sid)]
+				if !exists {
+					continue
+				}
+				matched++
+				if !isDustSlice(m.TotalSizeBytes, sl.SizeBytes) {
+					allDust = false
+					break
+				}
+			}
+			if matched > 0 && allDust {
+				return true
+			}
+		}
+		if it.SizeBytes < (32 << 20) {
+			return true
+		}
+	}
+	return it.SizeBytes < (1 << 20)
 }
 
 func (d *Daemon) loadState() {
@@ -1294,15 +1514,22 @@ func (d *Daemon) loadState() {
 		if it.SizeBytes < 0 {
 			it.SizeBytes = 0
 		}
-		d.adopted[ih] = it
-		d.usedBytes += it.SizeBytes
+		// Safe startup self-heal: skip dust-only partial slice records (frees slot without
+		// touching seeder_stats.json, peer_id, or any real downloaded weights).
+		if d.isDustOnlyPersistedRecord(it) {
+			log.Printf("[openface-seeder] self-heal: removing dust-only partial slice record %s (%dB, slices=%v) to free slot",
+				it.RepoID, it.SizeBytes, it.Slices)
+			dropped = true
+			continue
+		}
+		// Guard against corrupted/incomplete partial slice state missing slice_files:
+		// never pass nil allowedPaths for a partial record, which would call DownloadAll() and exceed budget.
+		if !it.Full && len(it.SliceFiles) == 0 {
+			log.Printf("[openface-seeder] dropping unrestorable partial slice record %s missing slice_files (protects storage budget)", it.RepoID)
+			dropped = true
+			continue
+		}
 		if d.p2pEngine != nil {
-			// Guard against corrupted/incomplete partial slice state missing slice_files:
-			// never pass nil allowedPaths for a partial record, which would call DownloadAll() and exceed budget.
-			if !it.Full && len(it.SliceFiles) == 0 {
-				log.Printf("[openface-seeder] skipping P2P restore for partial slice record %s missing slice_files (protects storage budget)", it.RepoID)
-				continue
-			}
 			tPath := filepath.Join(d.cfg.DataDir, "torrents", ih+".torrent")
 			tBytes, _ := os.ReadFile(tPath)
 			if len(tBytes) > 0 {
@@ -1313,19 +1540,26 @@ func (d *Daemon) loadState() {
 					tBytes = nil
 				}
 			}
-			if len(tBytes) > 0 || it.MagnetURI != "" {
-				var allowed map[string]bool
-				if !it.Full && len(it.SliceFiles) > 0 {
-					allowed = make(map[string]bool, len(it.SliceFiles))
-					for _, p := range it.SliceFiles {
-						allowed[p] = true
-					}
-				}
-				if _, err := d.p2pEngine.SeedArchiveSlice(tBytes, it.MagnetURI, allowed); err != nil {
-					log.Printf("[openface-seeder] restore p2p warning for %s: %v", it.RepoID, err)
+			if len(tBytes) == 0 && strings.TrimSpace(it.MagnetURI) == "" {
+				log.Printf("[openface-seeder] dropping unrestorable record %s (missing both local .torrent and magnet_uri)", it.RepoID)
+				dropped = true
+				continue
+			}
+			var allowed map[string]bool
+			if !it.Full && len(it.SliceFiles) > 0 {
+				allowed = make(map[string]bool, len(it.SliceFiles))
+				for _, p := range it.SliceFiles {
+					allowed[p] = true
 				}
 			}
+			if _, err := d.p2pEngine.SeedArchiveSlice(tBytes, it.MagnetURI, allowed); err != nil {
+				log.Printf("[openface-seeder] dropping unrestorable p2p record %s: %v", it.RepoID, err)
+				dropped = true
+				continue
+			}
 		}
+		d.adopted[ih] = it
+		d.usedBytes += it.SizeBytes
 	}
 	if dropped {
 		d.saveState()
@@ -1397,6 +1631,78 @@ func (d *Daemon) saveState() {
 	if err := renameWithRetry(tmp, dst); err != nil {
 		_ = os.Remove(tmp)
 	}
+	d.rewriteMagnetsFile()
+}
+
+// rewriteMagnetsFile atomically regenerates magnets.txt from the active full-archive d.adopted set
+// instead of appending unboundedly across adoptions and evictions.
+func (d *Daemon) rewriteMagnetsFile() {
+	if d.cfg.DryRun || d.cfg.DataDir == "" {
+		return
+	}
+	seen := make(map[string]bool, len(d.adopted))
+	lines := make([]string, 0, len(d.adopted))
+	for _, rec := range d.adopted {
+		if !rec.Full {
+			continue
+		}
+		m := strings.TrimSpace(rec.MagnetURI)
+		if m == "" || seen[m] {
+			continue
+		}
+		seen[m] = true
+		lines = append(lines, m)
+	}
+	magnetPath := filepath.Join(d.cfg.DataDir, "magnets.txt")
+	if len(lines) == 0 {
+		if _, err := os.Stat(magnetPath); os.IsNotExist(err) {
+			return
+		}
+	}
+	sort.Strings(lines)
+	var content []byte
+	if len(lines) > 0 {
+		content = []byte(strings.Join(lines, "\n") + "\n")
+	}
+	f, err := os.CreateTemp(d.cfg.DataDir, ".magnets-*.tmp")
+	if err != nil {
+		return
+	}
+	tmp := f.Name()
+	if _, err := f.Write(content); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := f.Chmod(0o644); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := renameWithRetry(tmp, magnetPath); err != nil {
+		_ = os.Remove(tmp)
+	}
+}
+
+func safeArtifactNameWithHash(repoID, subset, infoHashV2 string) string {
+	base := safeArtifactName(repoID, subset)
+	ih := strings.ToLower(strings.TrimSpace(infoHashV2))
+	if len(ih) >= 12 {
+		if len(base) > 147 {
+			base = base[:147]
+		}
+		return base + "-" + ih[:12]
+	}
+	return base
 }
 
 func isHex64(s string) bool {

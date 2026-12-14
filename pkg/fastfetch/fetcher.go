@@ -72,14 +72,25 @@ type probeInfo struct {
 	latency       time.Duration
 }
 
-// isLocalOrPrivateHost reports whether host is localhost, loopback, private, link-local, or unspecified.
+// isCGNAT reports whether ip falls within RFC 6598 Shared Address Space (100.64.0.0/10).
+func isCGNAT(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		return ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127
+	}
+	return false
+}
+
+// isLocalOrPrivateHost reports whether host is localhost, loopback, private, CGNAT, link-local, or unspecified.
 func isLocalOrPrivateHost(host string) bool {
 	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
 	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") {
 		return true
 	}
 	if ip := net.ParseIP(h); ip != nil {
-		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+		return ip.IsLoopback() || ip.IsPrivate() || isCGNAT(ip) || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
 	}
 	return false
 }
@@ -111,7 +122,7 @@ func isConfiguredEnvProxyHost(host string) bool {
 }
 
 // isBlockedResolvedIP reports whether a post-DNS resolved IP address must be refused by the socket guard.
-// Link-local/metadata and unspecified addresses are always blocked; private/loopback/multicast addresses
+// Link-local/metadata and unspecified addresses are always blocked; private/loopback/CGNAT/multicast addresses
 // are blocked whenever allowExplicitLocal is false (defeating DNS-rebinding SSRF from public hostnames).
 func isBlockedResolvedIP(ip net.IP, allowExplicitLocal bool) bool {
 	if ip == nil {
@@ -120,7 +131,7 @@ func isBlockedResolvedIP(ip net.IP, allowExplicitLocal bool) bool {
 	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
 		return true
 	}
-	if !allowExplicitLocal && (ip.IsLoopback() || ip.IsPrivate()) {
+	if !allowExplicitLocal && (ip.IsLoopback() || ip.IsPrivate() || isCGNAT(ip)) {
 		return true
 	}
 	return false
@@ -273,7 +284,13 @@ func Download(ctx context.Context, opts Options) (*Result, error) {
 		healthyURLs = opts.URLs
 	}
 
-	tmpPath := fmt.Sprintf("%s.%d.part", opts.DestPath, time.Now().UnixNano())
+	tmpFile, err := os.CreateTemp(filepath.Dir(opts.DestPath), "."+filepath.Base(opts.DestPath)+"-*.part")
+	if err != nil {
+		return nil, err
+	}
+	tmpPath := tmpFile.Name()
+	_ = tmpFile.Chmod(0o644)
+	_ = tmpFile.Close()
 	defer func() { _ = os.Remove(tmpPath) }()
 
 	var bytesWritten int64
@@ -441,8 +458,16 @@ func fetchChunkWithRetries(
 			continue
 		}
 		if resp.StatusCode != http.StatusPartialContent && !(br.start == 0 && resp.StatusCode == http.StatusOK) {
+			code := resp.StatusCode
 			resp.Body.Close()
-			lastErr = fmt.Errorf("HTTP %d for range %d-%d from %s", resp.StatusCode, br.start, br.end, u)
+			if code == http.StatusUnauthorized || code == http.StatusForbidden {
+				lastErr = fmt.Errorf("HTTP %d access denied for range %d-%d from %s (check HF_TOKEN or repository permissions)", code, br.start, br.end, u)
+				if attempt+1 >= len(urls) {
+					return lastErr
+				}
+				continue
+			}
+			lastErr = fmt.Errorf("HTTP %d for range %d-%d from %s", code, br.start, br.end, u)
 			backoffSleep(ctx, attempt)
 			continue
 		}
@@ -455,19 +480,26 @@ func fetchChunkWithRetries(
 				if written+int64(n) > expectedLen {
 					n = int(expectedLen - written)
 				}
-				if _, werr := f.WriteAt(buf[:n], br.start+written); werr != nil {
-					resp.Body.Close()
-					return werr
-				}
-				written += int64(n)
-				cur := doneBytes.Add(int64(n))
-				if onProgress != nil {
-					elapsed := time.Since(start).Seconds()
-					bps := float64(cur)
-					if elapsed > 0 {
-						bps = float64(cur) / elapsed
+				if n > 0 {
+					if _, werr := f.WriteAt(buf[:n], br.start+written); werr != nil {
+						resp.Body.Close()
+						return werr
 					}
-					onProgress(ProgressUpdate{BytesDone: cur, TotalBytes: totalSize, BytesPerSec: bps})
+					written += int64(n)
+					cur := doneBytes.Add(int64(n))
+					if onProgress != nil {
+						elapsed := time.Since(start).Seconds()
+						bps := float64(cur)
+						if elapsed > 0 {
+							bps = float64(cur) / elapsed
+						}
+						onProgress(ProgressUpdate{BytesDone: cur, TotalBytes: totalSize, BytesPerSec: bps})
+					}
+				}
+				// Stop immediately once this chunk's bytes are filled (prevents draining a full
+				// multi-GB HTTP 200 body when a mirror ignores Range on Chunk 0).
+				if written >= expectedLen {
+					break
 				}
 			}
 			if rerr == io.EOF {
@@ -511,8 +543,13 @@ func downloadSingleStream(ctx context.Context, client *http.Client, urls []strin
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
+			code := resp.StatusCode
 			resp.Body.Close()
-			lastErr = fmt.Errorf("HTTP %d from %s", resp.StatusCode, u)
+			if code == http.StatusUnauthorized || code == http.StatusForbidden {
+				lastErr = fmt.Errorf("HTTP %d access denied from %s (check HF_TOKEN or repository permissions)", code, u)
+			} else {
+				lastErr = fmt.Errorf("HTTP %d from %s", code, u)
+			}
 			continue
 		}
 		enforceSize := opts.HasExpectedSize || opts.ExpectedSize > 0
@@ -540,7 +577,36 @@ func downloadSingleStream(ctx context.Context, client *http.Client, urls []strin
 			return 0, "", "", err
 		}
 		h := sha256.New()
-		n, copyErr := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, maxBytes+1))
+		dst := io.MultiWriter(f, h)
+		if opts.OnProgress != nil {
+			totalHint := opts.ExpectedSize
+			if totalHint <= 0 && resp.ContentLength > 0 {
+				totalHint = resp.ContentLength
+			}
+			streamStart := time.Now()
+			var done int64
+			dst = io.MultiWriter(f, h, progressWriterFunc(func(n int) {
+				done += int64(n)
+				if done > maxBytes {
+					return
+				}
+				elapsed := time.Since(streamStart).Seconds()
+				bps := float64(done)
+				if elapsed > 0 {
+					bps = float64(done) / elapsed
+				}
+				tot := totalHint
+				if tot < done {
+					tot = done
+				}
+				opts.OnProgress(ProgressUpdate{
+					BytesDone:   done,
+					TotalBytes:  tot,
+					BytesPerSec: bps,
+				})
+			}))
+		}
+		n, copyErr := io.Copy(dst, io.LimitReader(resp.Body, maxBytes+1))
 		closeErr := f.Close()
 		resp.Body.Close()
 		if copyErr != nil || closeErr != nil {
@@ -636,6 +702,15 @@ func backoffSleep(ctx context.Context, attempt int) {
 	case <-ctx.Done():
 	case <-time.After(d):
 	}
+}
+
+type progressWriterFunc func(int)
+
+func (fn progressWriterFunc) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		fn(len(p))
+	}
+	return len(p), nil
 }
 
 // attachAuthIfHF only attaches a Hugging Face Bearer token to HTTPS huggingface.co hosts so credentials

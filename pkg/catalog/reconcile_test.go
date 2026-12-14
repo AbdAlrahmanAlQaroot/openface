@@ -184,8 +184,11 @@ func TestArchiveJobWorkerIDCapAndOwnership(t *testing.T) {
 	if !ok {
 		t.Fatal("expected ClaimNextArchiveJob to succeed")
 	}
-	if len(claimed.SubmittedBy) != 64 {
-		t.Fatalf("expected worker_id capped at 64 chars, got %d", len(claimed.SubmittedBy))
+	if len(claimed.ClaimedBy) != 64 {
+		t.Fatalf("expected worker_id capped at 64 chars in ClaimedBy, got %d", len(claimed.ClaimedBy))
+	}
+	if claimed.SubmittedBy != "user" {
+		t.Fatalf("expected ClaimNextArchiveJob to preserve original SubmittedBy=%q, got %q", "user", claimed.SubmittedBy)
 	}
 
 	// Wrong worker cannot complete someone else's job.

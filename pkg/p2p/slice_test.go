@@ -54,7 +54,7 @@ func TestSeedArchiveSliceAppliesExactFilePriorities(t *testing.T) {
 		_ = st.Close()
 		t.Fatalf("torrent.NewClient failed: %v", err)
 	}
-	eng := &Engine{client: cl, dataDir: dir, ownedStorages: []storage.ClientImplCloser{st}}
+	eng := &Engine{client: cl, dataDir: dir, defaultStorage: st}
 	defer eng.Close()
 
 	// Select ONLY data/001.parquet (middle slice!).
@@ -152,7 +152,7 @@ func TestSeedExistingLocalZeroCopySymlinkTree(t *testing.T) {
 		_ = st.Close()
 		t.Fatal(err)
 	}
-	eng := &Engine{client: cl, dataDir: seedRoot, ownedStorages: []storage.ClientImplCloser{st}}
+	eng := &Engine{client: cl, dataDir: seedRoot, defaultStorage: st}
 	defer eng.Close()
 
 	tor, err := eng.SeedExistingLocal(res.TorrentBytes)
@@ -230,7 +230,7 @@ func TestSeedExistingLocalPartialFromPretrainedCache(t *testing.T) {
 		_ = st.Close()
 		t.Fatal(err)
 	}
-	eng := &Engine{client: cl, dataDir: seedRoot, ownedStorages: []storage.ClientImplCloser{st}}
+	eng := &Engine{client: cl, dataDir: seedRoot, defaultStorage: st}
 	defer eng.Close()
 
 	tor, err := eng.SeedExistingLocal(canonicalPack.TorrentBytes)

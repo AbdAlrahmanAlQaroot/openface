@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 	"unicode"
 
 	"github.com/anacrolix/torrent/metainfo"
@@ -35,6 +34,8 @@ type rawPullOptions struct {
 	IncludeGlobs     []string
 	ExactFiles       map[string]bool
 	LatencyPad       string
+	OllamaImport     bool
+	OllamaName       string
 }
 
 // isPublicUDPTrackerURL permits strictly udp:// trackers pointing to public hosts (blocking
@@ -237,19 +238,43 @@ func pullRawMagnetTarget(ctx context.Context, target *rawPullTarget, opts rawPul
 		filterDesc = fmt.Sprintf("--include %v", opts.IncludeGlobs)
 	}
 
-	t0 := time.Now()
+	prog := newProgressRenderer(os.Stdout, target.ShortLabel)
 	tor, err := eng.DownloadRepoMatching(ctx, nil, target.MagnetURI, matchFn, filterDesc, func(done, total int64, peers int) {
-		pct := 0.0
-		if total > 0 {
-			pct = float64(done) * 100 / float64(total)
-		}
-		mbps := float64(done) / 1e6 / maxFloat(time.Since(t0).Seconds(), 0.1)
-		fmt.Printf("\r  [p2p] %.1f%% (%d / %d MB) | %.1f MB/s | %d peers   ", pct, done/1e6, total/1e6, mbps, peers)
+		prog.Update(done, total, formatP2PModeLabel(peers, false))
 	})
-	fmt.Println()
+	prog.Finish(false)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("[OK] raw BitTorrent pull complete (%q) -> %s\n", tor.Name(), downloadDir)
+	downloadBase := downloadDir
+	if joined, jErr := safeJoinUnder(downloadDir, tor.Name()); jErr == nil {
+		if _, statErr := os.Stat(joined); statErr == nil {
+			downloadBase = joined
+		}
+	}
+	var pulledRel []string
+	if matchFn != nil {
+		rootPrefix := strings.Trim(filepath.ToSlash(tor.Name()), "/")
+		for _, f := range tor.Files() {
+			dp := strings.TrimPrefix(filepath.ToSlash(f.DisplayPath()), "/")
+			if rootPrefix != "" && strings.HasPrefix(dp, rootPrefix+"/") {
+				dp = strings.TrimPrefix(dp, rootPrefix+"/")
+			}
+			if dp == "" || dp == ".pad" || strings.HasPrefix(dp, ".pad/") || strings.Contains(dp, "/.pad/") {
+				continue
+			}
+			if matchFn(dp) {
+				pulledRel = append(pulledRel, dp)
+			}
+		}
+	}
+	torName := tor.Name()
+	eng.Close()
+	fmt.Printf("[OK] raw BitTorrent pull complete (%q) -> %s\n", torName, downloadDir)
+	if opts.OllamaImport {
+		if oerr := importPulledGGUFToOllama(ctx, downloadBase, torName, opts.OllamaName, pulledRel); oerr != nil {
+			return oerr
+		}
+	}
 	return nil
 }

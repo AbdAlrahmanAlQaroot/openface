@@ -51,12 +51,11 @@ func cmdDedupe(args []string) error {
 	fs := flag.NewFlagSet("dedupe", flag.ExitOnError)
 	var dirs multiStringFlag
 	fs.Var(&dirs, "dir", "Directory to scan for duplicate weight blobs (repeatable; defaults to ~/.cache/huggingface/hub)")
+	fs.Var(&dirs, "cache-dir", "Alias for --dir")
 	minSizeStr := fs.String("min-size", "1MB", "Minimum file size to consider for deduplication (e.g. 1MB, 10MB)")
 	apply := fs.Bool("apply", false, "Replace duplicate files with same-filesystem hardlinks (default: dry-run)")
 	asJSON := fs.Bool("json", false, "Output deduplication report as JSON")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{
-		"apply": true, "json": true, "h": true, "help": true,
-	})); err != nil {
+	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
 	for _, pos := range fs.Args() {
@@ -133,6 +132,7 @@ type dedupeFile struct {
 	info    os.FileInfo
 	size    int64
 	dev     uint64
+	vol     string
 	uid     uint32
 	gid     uint32
 	nlink   uint64
@@ -142,10 +142,32 @@ type dedupeFile struct {
 type dedupePartitionKey struct {
 	sha     string
 	dev     uint64
+	vol     string
 	perm    os.FileMode
 	uid     uint32
 	gid     uint32
 	hasUnix bool
+}
+
+type dedupeInodeGroup struct {
+	rep   dedupeFile
+	paths []dedupeFile
+}
+
+func normalizeDedupeVolume(vol string) string {
+	return strings.ToUpper(strings.TrimSpace(vol))
+}
+
+func buildDedupePartitionKey(sum string, f dedupeFile) dedupePartitionKey {
+	return dedupePartitionKey{
+		sha:     sum,
+		dev:     f.dev,
+		vol:     normalizeDedupeVolume(f.vol),
+		perm:    f.info.Mode().Perm(),
+		uid:     f.uid,
+		gid:     f.gid,
+		hasUnix: f.hasUnix,
+	}
 }
 
 func runDedupe(opts dedupeOptions) (*dedupeReport, error) {
@@ -218,6 +240,7 @@ func runDedupe(opts dedupeOptions) (*dedupeReport, error) {
 				info:    fi,
 				size:    fi.Size(),
 				dev:     dev,
+				vol:     dedupeVolumeKey(clean),
 				uid:     uid,
 				gid:     gid,
 				nlink:   nlink,
@@ -243,50 +266,56 @@ func runDedupe(opts dedupeOptions) (*dedupeReport, error) {
 		group := bySize[sz]
 		sort.Slice(group, func(i, j int) bool { return group[i].path < group[j].path })
 
-		// Collapse files that already share the exact same underlying inode (already hardlinked).
-		uniqueInodes := make([]dedupeFile, 0, len(group))
+		// Group sibling paths that share the exact same underlying inode together instead of
+		// discarding them, so --apply relinks EVERY path of a duplicate inode onto the keeper
+		// and actually reclaims disk space even when duplicate inodes already have nlink > 1.
+		inodeGroups := make([]dedupeInodeGroup, 0, len(group))
 		for _, f := range group {
-			already := false
-			for _, u := range uniqueInodes {
-				if os.SameFile(f.info, u.info) {
-					already = true
-					rep.AlreadyLinked++
+			matchedIdx := -1
+			for idx := range inodeGroups {
+				if os.SameFile(f.info, inodeGroups[idx].rep.info) {
+					matchedIdx = idx
 					break
 				}
 			}
-			if !already {
-				uniqueInodes = append(uniqueInodes, f)
+			if matchedIdx >= 0 {
+				inodeGroups[matchedIdx].paths = append(inodeGroups[matchedIdx].paths, f)
+			} else {
+				inodeGroups = append(inodeGroups, dedupeInodeGroup{
+					rep:   f,
+					paths: []dedupeFile{f},
+				})
 			}
 		}
-		if len(uniqueInodes) < 2 {
+		if len(inodeGroups) < 2 {
+			for _, ig := range inodeGroups {
+				if len(ig.paths) > 1 {
+					rep.AlreadyLinked += len(ig.paths) - 1
+				}
+			}
 			continue
 		}
 
 		// Hash only distinct same-size inodes using O_NOFOLLOW + post-open verification,
-		// partitioning by (sha256, filesystem device, permission bits, uid, gid) so we never
+		// partitioning by (sha256, filesystem device/volume, permission bits, uid, gid) so we never
 		// cross filesystems or silently relax permissions/ownership boundaries.
-		byPart := make(map[dedupePartitionKey][]dedupeFile)
-		for _, f := range uniqueInodes {
-			sum, err := dedupeSHA256(f)
+		byPart := make(map[dedupePartitionKey][]dedupeInodeGroup)
+		for _, ig := range inodeGroups {
+			sum, err := dedupeSHA256(ig.rep)
 			if err != nil {
 				continue
 			}
 			rep.CandidatesHashed++
-			pk := dedupePartitionKey{
-				sha:     sum,
-				dev:     f.dev,
-				perm:    f.info.Mode().Perm(),
-				uid:     f.uid,
-				gid:     f.gid,
-				hasUnix: f.hasUnix,
-			}
-			byPart[pk] = append(byPart[pk], f)
+			pk := buildDedupePartitionKey(sum, ig.rep)
+			byPart[pk] = append(byPart[pk], ig)
 		}
 
 		keys := make([]dedupePartitionKey, 0, len(byPart))
 		for k, list := range byPart {
 			if len(list) >= 2 {
 				keys = append(keys, k)
+			} else if len(list) == 1 && len(list[0].paths) > 1 {
+				rep.AlreadyLinked += len(list[0].paths) - 1
 			}
 		}
 		sort.Slice(keys, func(i, j int) bool {
@@ -295,6 +324,9 @@ func runDedupe(opts dedupeOptions) (*dedupeReport, error) {
 			}
 			if keys[i].dev != keys[j].dev {
 				return keys[i].dev < keys[j].dev
+			}
+			if keys[i].vol != keys[j].vol {
+				return keys[i].vol < keys[j].vol
 			}
 			if keys[i].perm != keys[j].perm {
 				return keys[i].perm < keys[j].perm
@@ -307,34 +339,57 @@ func runDedupe(opts dedupeOptions) (*dedupeReport, error) {
 
 		for _, pk := range keys {
 			list := byPart[pk]
+			// Prefer keeping an inode that has links outside our scan (so fully-scanned duplicate
+			// inodes can be freed), then higher scanned link count (fewer relinks), then path order.
+			sort.Slice(list, func(i, j int) bool {
+				extI := list[i].rep.hasUnix && list[i].rep.nlink > uint64(len(list[i].paths))
+				extJ := list[j].rep.hasUnix && list[j].rep.nlink > uint64(len(list[j].paths))
+				if extI != extJ {
+					return extI
+				}
+				if len(list[i].paths) != len(list[j].paths) {
+					return len(list[i].paths) > len(list[j].paths)
+				}
+				return list[i].rep.path < list[j].rep.path
+			})
 			keeper := list[0]
-			for _, dup := range list[1:] {
-				reclaim := sz
-				if dup.hasUnix && dup.nlink > 1 {
-					reclaim = 0
+			if len(keeper.paths) > 1 {
+				rep.AlreadyLinked += len(keeper.paths) - 1
+			}
+			for _, dupGroup := range list[1:] {
+				allLinksScanned := !dupGroup.rep.hasUnix || dupGroup.rep.nlink <= uint64(len(dupGroup.paths))
+				if allLinksScanned {
+					rep.ReclaimableBytes += sz
 				}
-				item := dedupeDuplicate{
-					KeeperPath: keeper.path,
-					TargetPath: dup.path,
-					SHA256:     pk.sha,
-					SizeBytes:  sz,
-				}
-				rep.DuplicatesFound++
-				rep.ReclaimableBytes += reclaim
-				if opts.Apply {
-					alreadySame, err := atomicHardlinkReplace(keeper, dup)
-					if err != nil {
-						item.SkipReason = err.Error()
-					} else if alreadySame {
-						rep.AlreadyLinked++
-						item.SkipReason = "already linked"
-					} else {
-						item.Applied = true
-						rep.DuplicatesLinked++
-						rep.ReclaimedBytes += reclaim
+				allSucceeded := true
+				anyLinked := false
+				for _, dup := range dupGroup.paths {
+					item := dedupeDuplicate{
+						KeeperPath: keeper.rep.path,
+						TargetPath: dup.path,
+						SHA256:     pk.sha,
+						SizeBytes:  sz,
 					}
+					rep.DuplicatesFound++
+					if opts.Apply {
+						alreadySame, err := atomicHardlinkReplace(keeper.rep, dup)
+						if err != nil {
+							item.SkipReason = err.Error()
+							allSucceeded = false
+						} else if alreadySame {
+							rep.AlreadyLinked++
+							item.SkipReason = "already linked"
+						} else {
+							item.Applied = true
+							rep.DuplicatesLinked++
+							anyLinked = true
+						}
+					}
+					rep.Items = append(rep.Items, item)
 				}
-				rep.Items = append(rep.Items, item)
+				if opts.Apply && allLinksScanned && allSucceeded && anyLinked {
+					rep.ReclaimedBytes += sz
+				}
 			}
 		}
 	}

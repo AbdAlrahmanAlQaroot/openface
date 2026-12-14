@@ -2,8 +2,10 @@ package crossseed
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -230,5 +232,83 @@ func TestScanEcosystemAnchorGuardCacheAndTraversal(t *testing.T) {
 	}
 	if torB.BytesCompleted() < int64(len(gguf1)) {
 		t.Fatalf("expected partial GGUF verified >= %d bytes (including boundary .pad piece), got %d", len(gguf1), torB.BytesCompleted())
+	}
+}
+
+func TestScanContextCancellationAndStageOptions(t *testing.T) {
+	root := t.TempDir()
+	f1 := filepath.Join(root, "w1.safetensors")
+	f2 := filepath.Join(root, "w2.safetensors")
+	payload := bytes.Repeat([]byte("CANCEL-TEST"), 20*1024)
+	if err := os.WriteFile(f1, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f2, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	idx := snapshotcache.BuildFileIndex([]catalog.Entry{{
+		HasTorrentBlob: true,
+		Manifest: manifest.Manifest{
+			RepoID:         "org/cancel-demo",
+			RepoType:       "model",
+			InfoHashV2:     strings.Repeat("a", 64),
+			TotalSizeBytes: int64(len(payload)),
+			Files: []manifest.FileEntry{
+				{Path: "w1.safetensors", SizeBytes: int64(len(payload)), SHA256: sha256Hex(payload)},
+			},
+		},
+	}})
+
+	// Pre-canceled context returns context.Canceled immediately.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := ScanContext(ctx, idx, ScanOptions{Dirs: []string{root}}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on pre-canceled context, got %v", err)
+	}
+
+	// Cancel mid-scan via OnProgress callback.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	_, err := ScanContext(ctx2, idx, ScanOptions{
+		Dirs: []string{root},
+		OnProgress: func(hashedFiles int, hashedBytes int64, currentPath string) {
+			cancel2()
+		},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled mid-scan, got %v", err)
+	}
+
+	// StageMatchWithOptions PreferHardlinks creates true hardlinks (same inode) for Docker clients.
+	stageBase := filepath.Join(root, "stage-hardlink")
+	linkRoot, stats, err := StageMatchWithOptions(stageBase, "demo-torrent", []MatchedFile{
+		{ManifestPath: "w1.safetensors", LocalPath: f1, SizeBytes: int64(len(payload))},
+	}, StageOptions{PreferHardlinks: true, PreferRelativeSymlinks: true})
+	if err != nil {
+		t.Fatalf("StageMatchWithOptions hardlink failed: %v", err)
+	}
+	if stats.Hardlinked != 1 || stats.AbsoluteSymlinks != 0 {
+		t.Fatalf("expected 1 hardlinked file, got %+v", stats)
+	}
+	stSrc, _ := os.Lstat(f1)
+	stDst, err := os.Lstat(filepath.Join(linkRoot, "w1.safetensors"))
+	if err != nil || !os.SameFile(stSrc, stDst) || stDst.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("expected hardlinked regular file sharing inode with source, err=%v", err)
+	}
+
+	// StageMatchWithOptions PreferRelativeSymlinks creates relative symlinks.
+	relBase := filepath.Join(root, "stage-relsym")
+	relRoot, relStats, err := StageMatchWithOptions(relBase, "demo-rel", []MatchedFile{
+		{ManifestPath: "nested/w1.safetensors", LocalPath: f1, SizeBytes: int64(len(payload))},
+	}, StageOptions{PreferRelativeSymlinks: true})
+	if err != nil {
+		t.Fatalf("StageMatchWithOptions relative symlink failed: %v", err)
+	}
+	if relStats.RelativeSymlinks != 1 {
+		t.Fatalf("expected 1 relative symlink, got %+v", relStats)
+	}
+	target, err := os.Readlink(filepath.Join(relRoot, "nested", "w1.safetensors"))
+	if err != nil || filepath.IsAbs(target) {
+		t.Fatalf("expected relative symlink target, got %q err=%v", target, err)
 	}
 }

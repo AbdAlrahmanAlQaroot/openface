@@ -33,7 +33,7 @@ func cmdUpdate(args []string) error {
 	signingKeys := fs.String("signing-keys", "", "Optional comma-separated Ed25519 public keys (hex) to verify SHA256SUMS.txt.sig")
 	requireSigned := fs.Bool("require-signed", false, "Fail closed if SHA256SUMS.txt.sig is missing or invalid")
 	quiet := fs.Bool("quiet", false, "Only print output when an upgrade occurs or an error happens (ideal for cron/systemd timers)")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"check": true, "all": true, "require-signed": true, "quiet": true})); err != nil {
+	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
 
@@ -101,6 +101,12 @@ func cmdUpdate(args []string) error {
 		exe = resolved
 	}
 	binDir := filepath.Dir(exe)
+	if err := checkUpdateTargetWritable(exe); err != nil {
+		return err
+	}
+	if isPythonManagedBinaryPath(exe) && !*quiet {
+		fmt.Fprintf(os.Stderr, "[openface] note: binary lives inside a Python package (%s); prefer `pip install -U openface-ai` so Python hooks stay in sync.\n", exe)
+	}
 	ext := ""
 	if runtime.GOOS == "windows" {
 		ext = ".exe"
@@ -147,6 +153,29 @@ func cmdUpdate(args []string) error {
 		} else {
 			fmt.Fprintf(os.Stderr, "[openface] warning: upgraded binary, but could not restart background seeder: %v\n", err)
 		}
+	}
+	return nil
+}
+
+func isPythonManagedBinaryPath(exePath string) bool {
+	norm := strings.ToLower(filepath.ToSlash(strings.TrimSpace(exePath)))
+	return strings.Contains(norm, "/site-packages/") ||
+		strings.Contains(norm, "/dist-packages/") ||
+		strings.Contains(norm, "/openface_ai/")
+}
+
+// checkUpdateTargetWritable verifies that the destination binary directory is writable BEFORE
+// downloading release artifacts, giving an actionable fix command on permission failures.
+func checkUpdateTargetWritable(exePath string) error {
+	binDir := filepath.Dir(exePath)
+	if err := updater.CheckDirWritable(binDir); err != nil {
+		if isPythonManagedBinaryPath(exePath) {
+			return fmt.Errorf("cannot write to %s (%w); this binary is managed by Python — upgrade with: pip install -U openface-ai", binDir, err)
+		}
+		if runtime.GOOS == "windows" {
+			return fmt.Errorf("cannot write to %s (%w); re-run `openface update` from an elevated Administrator terminal", binDir, err)
+		}
+		return fmt.Errorf("cannot write to %s (%w); re-run with: sudo openface update", binDir, err)
 	}
 	return nil
 }

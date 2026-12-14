@@ -5,6 +5,7 @@ package main
 import (
 	"os"
 	"os/exec"
+	"strconv"
 	"syscall"
 	"time"
 )
@@ -52,4 +53,27 @@ func terminateProcess(pid int, wait time.Duration) error {
 		time.Sleep(100 * time.Millisecond)
 	}
 	return nil
+}
+
+// terminateDaemonProcess signals a clean graceful shutdown via the daemon stop sentinel
+// file so the running Windows daemon loop flushes seeder_stats.json cleanly before exiting,
+// falling back to proc.Kill() if it does not exit within wait.
+func terminateDaemonProcess(home string, pid int, wait time.Duration) error {
+	if pid <= 0 {
+		return nil
+	}
+	if home != "" {
+		stopPath := seedStopSentinelPath(home)
+		_ = os.MkdirAll(home, 0o755)
+		_ = os.WriteFile(stopPath, []byte(strconv.Itoa(pid)+"\n"), 0o600)
+		defer func() { _ = os.Remove(stopPath) }()
+		deadline := time.Now().Add(wait)
+		for time.Now().Before(deadline) {
+			if !isProcessAlive(pid) {
+				return nil
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	return terminateProcess(pid, time.Second)
 }

@@ -127,6 +127,16 @@ type TrackerCounts struct {
 	Leechers int
 }
 
+// HeldMeta summarizes live catalog telemetry for an infohash reported in a seeder heartbeat,
+// allowing self-healing rebalancing even when the catalog exceeds the /endangered page limit.
+type HeldMeta struct {
+	SeederCount    int             `json:"seeder_count"`
+	Tier           int             `json:"tier"`
+	Health         HealthStatus    `json:"health"`
+	UpstreamStatus string          `json:"upstream_status,omitempty"`
+	DHTRecord      *dhtkeep.Record `json:"dht_record,omitempty"`
+}
+
 // ArchiveJob tracks community submissions to archive any Hugging Face repo ("Wayback Machine for AI").
 type ArchiveJob struct {
 	ID          string    `json:"id"`
@@ -134,6 +144,7 @@ type ArchiveJob struct {
 	RepoType    string    `json:"repo_type"`
 	Revision    string    `json:"revision"`
 	SubmittedBy string    `json:"submitted_by,omitempty"`
+	ClaimedBy   string    `json:"claimed_by,omitempty"`
 	SourceKey   string    `json:"-"` // Ephemeral salted subnet hash for per-source queue quotas (never persisted)
 	Status      string    `json:"status"` // "queued", "indexing", "completed", "failed"
 	Error       string    `json:"error,omitempty"`
@@ -253,6 +264,11 @@ type Store struct {
 	snapCachedVer      uint64
 	snapBytes          []byte
 	snapETag           string
+
+	// Cached aggregate active node counts synced from upstream gateway on read-only mirrors (protected by mu).
+	upstreamActiveSeedNodes    int
+	upstreamActiveSyncingNodes int
+	upstreamStatsSyncedAt      time.Time
 }
 
 // NewStore opens or initializes an OpenFace catalog directory.
@@ -1899,6 +1915,86 @@ func (s *Store) RecordHeartbeatV3(peerID, region, sourceIP string, infoHashes []
 	return updated
 }
 
+// LookupHeldMeta returns live seeder/tier/health/upstream/DHT metadata for the requested
+// verified infohash_v2 values so seeders can rebalance even when the catalog exceeds 500 repos.
+func (s *Store) LookupHeldMeta(hashes []string) map[string]HeldMeta {
+	if len(hashes) == 0 {
+		return nil
+	}
+	if len(hashes) > 1500 {
+		hashes = hashes[:1500]
+	}
+	want := make(map[string]struct{}, len(hashes))
+	for _, raw := range hashes {
+		h := strings.ToLower(strings.TrimSpace(raw))
+		if isHex64Lower(h) {
+			want[h] = struct{}{}
+		}
+	}
+	if len(want) == 0 {
+		return nil
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	out := make(map[string]HeldMeta, len(want))
+	fill := func(h string, e *Entry) {
+		if e == nil || !e.HasTorrentBlob {
+			return
+		}
+		var dhtCopy *dhtkeep.Record
+		if e.DHTRecord != nil {
+			cp := *e.DHTRecord
+			dhtCopy = &cp
+		}
+		out[h] = HeldMeta{
+			SeederCount:    e.SeederCount,
+			Tier:           e.Manifest.Tier,
+			Health:         e.Health,
+			UpstreamStatus: e.UpstreamStatus,
+			DHTRecord:      dhtCopy,
+		}
+	}
+	if s.byInfoHashV2 != nil {
+		for h := range want {
+			if e, ok := s.byInfoHashV2[h]; ok {
+				fill(h, e)
+			}
+		}
+		return out
+	}
+	for _, e := range s.entries {
+		if !e.HasTorrentBlob {
+			continue
+		}
+		h := strings.ToLower(strings.TrimSpace(e.Manifest.InfoHashV2))
+		if _, needed := want[h]; needed {
+			fill(h, e)
+		}
+	}
+	return out
+}
+
+// SetUpstreamSwarmStats caches aggregate active seed/syncing node counts synced from an upstream
+// OpenFace primary gateway so read-only mirrors report accurate global node telemetry.
+func (s *Store) SetUpstreamSwarmStats(activeSeedNodes, activeSyncingNodes int, syncedAt time.Time) {
+	if activeSeedNodes < 0 {
+		activeSeedNodes = 0
+	}
+	if activeSyncingNodes < 0 {
+		activeSyncingNodes = 0
+	}
+	if syncedAt.IsZero() {
+		syncedAt = time.Now().UTC()
+	}
+	s.mu.Lock()
+	s.upstreamActiveSeedNodes = activeSeedNodes
+	s.upstreamActiveSyncingNodes = activeSyncingNodes
+	s.upstreamStatsSyncedAt = syncedAt.UTC()
+	s.mu.Unlock()
+}
+
 func (s *Store) peerOwnedByOtherSourceOnHashLocked(h, peerID, sourceKey string, cutoff time.Time) bool {
 	if sourceKey == "" {
 		return false
@@ -2129,11 +2225,27 @@ func (s *Store) recomputeEntryHealthLocked(e *Entry, now time.Time) {
 	}
 
 	var totalBytes int64
+	for i := range sh.Slices {
+		totalBytes += sh.Slices[i].SizeBytes
+	}
+	archiveTotal := e.Manifest.TotalSizeBytes
+	if totalBytes > archiveTotal {
+		archiveTotal = totalBytes
+	}
+	hasNonDust := false
+	if archiveTotal >= (1 << 30) {
+		for i := range sh.Slices {
+			if sh.Slices[i].SizeBytes >= (10 << 20) {
+				hasNonDust = true
+				break
+			}
+		}
+	}
+
 	minRep := -1
 	maxRep := 0
 	for i := range sh.Slices {
 		sl := &sh.Slices[i]
-		totalBytes += sl.SizeBytes
 
 		// Deduplicate peers covering this slice by Sybil-resistant subnet key (full peers + slice peers).
 		seenSlice := make(map[string]bool, len(fullPeers))
@@ -2155,7 +2267,10 @@ func (s *Store) recomputeEntryHealthLocked(e *Entry, now time.Time) {
 			sh.CoveredSlices++
 			sh.CoveredBytes += sl.SizeBytes
 		}
-		if minRep < 0 || count < minRep {
+		// Ignore dust/metadata-only slices (<10 MiB on >=1 GiB archives when at least one non-dust
+		// slice exists) so a 370 B README slice never forces a seeded archive to SeederCount = 0.
+		isDust := hasNonDust && sl.SizeBytes < (10<<20)
+		if !isDust && (minRep < 0 || count < minRep) {
 			minRep = count
 		}
 		if count > maxRep {
@@ -2266,7 +2381,9 @@ func (s *Store) SubmitArchiveJobFromSource(repoType, repoID, revision, submitted
 
 	activeQueued := 0
 	sourceQueued := 0
-	// Deduplicate active queued/indexing submissions for the exact same repo@revision.
+	nowCheck := time.Now().UTC()
+	// Deduplicate active queued/indexing submissions for the exact same repo@revision,
+	// and enforce a 24h cooldown on recent terminal failures (401/403/404/oversized).
 	for _, existing := range s.jobs {
 		if existing.Status == "queued" || existing.Status == "indexing" {
 			activeQueued++
@@ -2279,6 +2396,16 @@ func (s *Store) SubmitArchiveJobFromSource(repoType, repoID, revision, submitted
 				cp := *existing
 				return &cp, nil
 			}
+			continue
+		}
+		if existing.Status == "failed" &&
+			strings.EqualFold(existing.RepoType, repoType) &&
+			strings.EqualFold(existing.RepoID, repoID) &&
+			strings.EqualFold(existing.Revision, revision) &&
+			!existing.UpdatedAt.IsZero() && nowCheck.Sub(existing.UpdatedAt) < failedJobCooldown &&
+			isTerminalArchiveJobError(existing.Error) {
+			return nil, fmt.Errorf("catalog: %s@%s recently failed permanently (%s); retry cooldown active for 24h",
+				repoID, revision, existing.Error)
 		}
 	}
 	if sourceKey != "" && sourceQueued >= 5 {
@@ -2303,9 +2430,11 @@ func (s *Store) SubmitArchiveJobFromSource(repoType, repoID, revision, submitted
 	}
 
 	now := time.Now().UTC().Truncate(time.Second)
-	idSum := sha256.Sum256([]byte(fmt.Sprintf("%s:%s@%s:%d", repoType, repoID, revision, now.UnixNano())))
+	var rndSuffix [4]byte
+	_, _ = rand.Read(rndSuffix[:])
+	idSum := sha256.Sum256([]byte(fmt.Sprintf("%s:%s@%s:%d:%x", repoType, repoID, revision, time.Now().UTC().UnixNano(), rndSuffix)))
 	job := &ArchiveJob{
-		ID:          hex.EncodeToString(idSum[:8]),
+		ID:          hex.EncodeToString(idSum[:8]) + hex.EncodeToString(rndSuffix[:]),
 		RepoID:      repoID,
 		RepoType:    repoType,
 		Revision:    revision,
@@ -2321,6 +2450,37 @@ func (s *Store) SubmitArchiveJobFromSource(repoType, repoID, revision, submitted
 	}
 	cp := *job
 	return &cp, nil
+}
+
+const failedJobCooldown = 24 * time.Hour
+
+func isTerminalArchiveJobError(errMsg string) bool {
+	lower := strings.ToLower(strings.TrimSpace(errMsg))
+	if lower == "" {
+		return false
+	}
+	if strings.Contains(lower, "exceeds max limit") {
+		return true
+	}
+	return containsHTTPCode(lower, "401") || containsHTTPCode(lower, "403") || containsHTTPCode(lower, "404")
+}
+
+func containsHTTPCode(s, code string) bool {
+	isHexOrDigit := func(b byte) bool {
+		return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+	}
+	for i := 0; i <= len(s)-len(code); i++ {
+		if s[i:i+len(code)] != code {
+			continue
+		}
+		beforeOK := i == 0 || !isHexOrDigit(s[i-1])
+		afterIdx := i + len(code)
+		afterOK := afterIdx == len(s) || !isHexOrDigit(s[afterIdx])
+		if beforeOK && afterOK {
+			return true
+		}
+	}
+	return false
 }
 
 func isSafeRepoPart(s string) bool {
@@ -2440,6 +2600,14 @@ func (s *Store) Stats() Stats {
 	}
 	st.ActiveSeedNodes = len(uniquePeers)
 	st.ActiveSyncingNodes = len(syncingPeers)
+	if !s.upstreamStatsSyncedAt.IsZero() && now.Sub(s.upstreamStatsSyncedAt) <= s.peerTTL {
+		if s.upstreamActiveSeedNodes > st.ActiveSeedNodes {
+			st.ActiveSeedNodes = s.upstreamActiveSeedNodes
+		}
+		if s.upstreamActiveSyncingNodes > st.ActiveSyncingNodes {
+			st.ActiveSyncingNodes = s.upstreamActiveSyncingNodes
+		}
+	}
 	st.VerifiedWitnessCount = len(witnessKeys)
 
 	for _, j := range s.jobs {
@@ -2713,7 +2881,7 @@ func (s *Store) ClaimNextArchiveJob(workerID string) (*ArchiveJob, bool) {
 		return nil, false
 	}
 	oldest.Status = "indexing"
-	oldest.SubmittedBy = workerID
+	oldest.ClaimedBy = workerID
 	oldest.UpdatedAt = time.Now().UTC().Truncate(time.Second)
 	_ = s.saveLocked()
 	cp := *oldest
@@ -2742,8 +2910,13 @@ func (s *Store) CompleteArchiveJobForWorker(jobID, workerID, status, errMsg stri
 		if len(w) > 64 {
 			w = w[:64]
 		}
-		if j.SubmittedBy != "" && j.SubmittedBy != w {
-			return nil, fmt.Errorf("%w (claimed by %q)", ErrArchiveJobOwnership, j.SubmittedBy)
+		owner := j.ClaimedBy
+		if owner == "" {
+			// Legacy compatibility for in-flight jobs claimed before ClaimedBy existed.
+			owner = j.SubmittedBy
+		}
+		if owner != "" && owner != w {
+			return nil, fmt.Errorf("%w (claimed by %q)", ErrArchiveJobOwnership, owner)
 		}
 	}
 	if status != "completed" && status != "failed" {
@@ -3419,11 +3592,13 @@ func validateTorrentOuterDict(raw []byte) error {
 		if err != nil || u.Host == "" || u.User != nil {
 			return fmt.Errorf("catalog: malformed torrent tracker URL %q", rawURL)
 		}
-		if u.Scheme != "udp" && u.Scheme != "https" && u.Scheme != "http" {
+		scheme := strings.ToLower(u.Scheme)
+		if scheme != "udp" && scheme != "https" {
 			return fmt.Errorf("catalog: unsupported torrent tracker scheme %q", u.Scheme)
 		}
-		host := strings.ToLower(u.Hostname())
-		if host == "" || host == "localhost" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		host := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+		if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+			strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
 			return fmt.Errorf("catalog: unsafe torrent tracker host %q", host)
 		}
 		if ip := net.ParseIP(host); ip != nil && isPrivateOrReservedIP(ip) {
@@ -3471,6 +3646,12 @@ func isSafePublicWebSeedURL(raw string) bool {
 }
 
 func isPrivateOrReservedIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+		return true
+	}
 	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
 		ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
 }

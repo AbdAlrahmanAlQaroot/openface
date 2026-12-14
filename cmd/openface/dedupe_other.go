@@ -5,6 +5,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 )
 
 func openNoFollow(path string) (*os.File, error) {
@@ -29,4 +30,8 @@ func openNoFollow(path string) (*os.File, error) {
 
 func fileSystemMeta(_ os.FileInfo) (dev uint64, uid, gid uint32, nlink uint64, ok bool) {
 	return 0, 0, 0, 1, false
+}
+
+func dedupeVolumeKey(path string) string {
+	return normalizeDedupeVolume(filepath.VolumeName(filepath.Clean(path)))
 }

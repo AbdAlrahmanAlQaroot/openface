@@ -59,6 +59,10 @@ func TestFindSinglePullGGUFAndDeriveOllamaName(t *testing.T) {
 	if err != nil || got3 != s1 {
 		t.Fatalf("expected shard 1 %s, got %q err=%v", s1, got3, err)
 	}
+	splitDerived := deriveOllamaModelName("unsloth/Qwen3-235B-GGUF", "Qwen3-235B-Q4_K_M-00001-of-00004.gguf")
+	if splitDerived != "qwen3-235b-q4_k_m" {
+		t.Fatalf("expected split suffix stripped from derived ollama name, got %q", splitDerived)
+	}
 
 	// Mixed split GGUF + unrelated quant must fail (regression for H9).
 	_ = os.WriteFile(filepath.Join(dir3, "other-Q4_K_M.gguf"), []byte("GGUF"), 0o644)
