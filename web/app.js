@@ -1,6 +1,7 @@
 const state = {
-  view: "home", // "home", "models", "datasets", "repo", "swarm", "archive", "node"
+  view: "home", // "home", "models", "datasets", "repo", "swarm", "archive", "node", "guides"
   type: "model", // "model" or "dataset" when in Explore
+  openGuide: "",
   q: "",
   status: "",
   official: "",
@@ -232,6 +233,9 @@ function updateDocumentTitle() {
     document.title = `Archive Queue — ${base}`;
   } else if (state.view === "node") {
     document.title = `Run a Node — ${base}`;
+  } else if (state.view === "guides") {
+    const gTitle = window.OpenFaceGuides?.titleFor(state.openGuide);
+    document.title = gTitle ? `${gTitle} · Guides — ${base}` : `Guides — ${base}`;
   } else {
     document.title = "OpenFace — The Permanent Archive for Open-Source AI";
   }
@@ -259,7 +263,9 @@ function writeURLState(push = false) {
     if (state.limit !== 25) params.set("limit", String(state.limit));
   }
   const qs = params.toString();
-  const hash = (state.view === "home" || state.view === "repo") ? "" : `#${state.view}`;
+  const hash = (state.view === "home" || state.view === "repo")
+    ? ""
+    : (state.view === "guides" && state.openGuide ? `#guides/${state.openGuide}` : `#${state.view}`);
   safeUpdateHistoryURL(window.location.pathname + (qs ? `?${qs}` : "") + hash, push);
   updateDocumentTitle();
 }
@@ -315,6 +321,9 @@ function readInitialURLState() {
     state.view = "archive";
   } else if (rawHash === "node" || rawHash === "contribute") {
     state.view = "node";
+  } else if (rawHash === "guides" || rawHash.startsWith("guides/")) {
+    state.view = "guides";
+    state.openGuide = rawHash.startsWith("guides/") ? rawHash.slice("guides/".length) : "";
   } else if (hasExploreParams(params)) {
     state.view = state.type === "dataset" ? "datasets" : "models";
   } else {
@@ -332,13 +341,18 @@ function hasExploreParams(params) {
 function navigate(view, opts = {}) {
   if (view === "explore") view = "models";
   if (view === "contribute") view = "node";
-  if (!["home", "models", "datasets", "repo", "swarm", "archive", "node"].includes(view)) view = "home";
+  if (!["home", "models", "datasets", "repo", "swarm", "archive", "node", "guides"].includes(view)) view = "home";
 
   const prevType = state.type;
   state.view = view;
   if (view === "models") state.type = "model";
   if (view === "datasets") state.type = "dataset";
   if (opts.role) state.nodeRole = opts.role;
+  if (view === "guides" && opts.guide !== undefined) {
+    state.openGuide = opts.guide;
+  } else if (view !== "guides") {
+    state.openGuide = "";
+  }
   if (view !== "repo") {
     state.openRepo = "";
     state.openSubset = "";
@@ -383,8 +397,25 @@ function navigate(view, opts = {}) {
     fetchArchiveJobs();
   } else if (view === "node") {
     renderNodeRole();
+  } else if (view === "guides") {
+    window.OpenFaceGuides?.render(state.openGuide);
   }
 }
+
+window.__openfaceJumpFilter = function (f) {
+  state.q = "";
+  state.status = "";
+  state.official = f?.official || "";
+  state.tier = "-1";
+  state.license = "";
+  state.health = "";
+  state.tag = "";
+  state.org = "";
+  state.format = f?.format || "";
+  state.size = "";
+  state.page = 1;
+  navigate("models", { keepFilters: true });
+};
 
 /* ==================== SITE CONFIG & FUNDING ==================== */
 async function loadSiteConfig() {
@@ -2006,7 +2037,7 @@ function wireEvents() {
     const navEl = e.target.closest("[data-nav]");
     if (navEl) {
       e.preventDefault();
-      navigate(navEl.dataset.nav, { role: navEl.dataset.role, scroll: navEl.dataset.scroll });
+      navigate(navEl.dataset.nav, { role: navEl.dataset.role, scroll: navEl.dataset.scroll, guide: navEl.dataset.guide ?? "" });
       return;
     }
     const jumpFmt = e.target.closest("[data-jump-format]");

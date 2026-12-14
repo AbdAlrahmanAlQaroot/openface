@@ -28,7 +28,7 @@
   <meta name="twitter:image" content="https://openface.co/og-card.png?v=3" />
   <meta name="twitter:image:alt" content="OpenFace — The permanent archive for open-source AI." />
   <script src="/theme-init.js?v=41"></script>
-  <link rel="stylesheet" href="/styles.css?v=43" />
+  <link rel="stylesheet" href="/styles.css?v=44" />
 </head>
 <body>
   <!-- Clean Top Navigation -->
@@ -46,6 +46,7 @@
           <button type="button" class="nav-link" data-nav="swarm" role="tab" aria-selected="false">Swarm</button>
           <button type="button" class="nav-link" data-nav="archive" role="tab" aria-selected="false">Archive</button>
           <button type="button" class="nav-link" data-nav="node" role="tab" aria-selected="false">Run a Node</button>
+          <button type="button" class="nav-link" data-nav="guides" role="tab" aria-selected="false">Guides</button>
         </nav>
       </div>
       <div class="topbar-right">
@@ -532,6 +533,11 @@
         </div>
       </div>
     </section>
+
+    <!-- ==================== VIEW 7: VISUAL HOW-TO GUIDES ==================== -->
+    <section class="view" id="view-guides">
+      <div class="shell guides-shell" id="guides-root"></div>
+    </section>
   </main>
 
   <footer class="footer">
@@ -542,6 +548,7 @@
         <span class="muted">· MIT Licensed · Zero central model binaries</span>
       </div>
       <div class="footer-links">
+        <a href="#guides" data-nav="guides">Guides</a>
         <a href="https://github.com/openface-ai/openface" target="_blank" rel="noopener">GitHub</a>
         <a href="#node" data-nav="node" data-scroll="support">Donate / Sponsor</a>
         <a href="/terms.html">Terms</a>
@@ -566,6 +573,7 @@
   </div>
 
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
-  <script src="/app.js?v=43"></script>
+  <script src="/guides.js?v=44"></script>
+  <script src="/app.js?v=44"></script>
 </body>
 </html>
