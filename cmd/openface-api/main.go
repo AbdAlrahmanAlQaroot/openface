@@ -801,35 +801,8 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 		}
 	})
 
-	mux.HandleFunc("/api/v1/swarm/endangered", func(w http.ResponseWriter, r *http.Request) {
-		if !endangeredLimiter.allow(clientIP(r, cfg)) {
-			writeError(w, http.StatusTooManyRequests, "endangered list rate limit exceeded; retry shortly")
-			return
-		}
-		q := r.URL.Query()
-		limit := 50
-		if ls := q.Get("limit"); ls != "" {
-			if v, err := strconv.Atoi(ls); err == nil && v > 0 && v <= 500 {
-				limit = v
-			}
-		}
-		verifiedOnly := q.Get("verified") == "true" || q.Get("verified") == "1"
-		slim := q.Get("slim") == "1" || strings.EqualFold(q.Get("slim"), "true")
-		includeSlices := q.Get("include_slices") == "1" || strings.EqualFold(q.Get("include_slices"), "true")
-		items := store.Search(catalog.QueryFilters{
-			Tier:          -1,
-			VerifiedOnly:  verifiedOnly,
-			Slim:          slim,
-			IncludeSlices: includeSlices,
-			SortBy:        "endangered",
-			Limit:         limit,
-		})
-		writeJSON(w, http.StatusOK, map[string]any{
-			"strategy": "endangered-first",
-			"count":    len(items),
-			"items":    items,
-		})
-	})
+	endangeredSvc := newEndangeredService(store, endangeredLimiter, cfg)
+	mux.HandleFunc("/api/v1/swarm/endangered", endangeredSvc.handleEndangered)
 
 	mux.HandleFunc("/api/v1/swarm/heartbeat", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {

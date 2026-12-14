@@ -486,3 +486,53 @@ func TestSeederSelfHealsUnsanitizableLocalTorrentCache(t *testing.T) {
 		t.Fatalf("healed local torrent on disk failed sanitization: %v", sErr)
 	}
 }
+
+func TestSyncOnceStillSendsHeartbeatWhenEndangeredFetchFails(t *testing.T) {
+	dataDir := t.TempDir()
+	d, err := NewDaemon(Config{
+		PeerID:          "resilient-hb-node",
+		CatalogAPI:      "https://openface.local",
+		DataDir:         dataDir,
+		StorageBudget:   50_000_000_000,
+		AllowUnverified: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	ih := strings.Repeat("a", 64)
+	d.adopted[ih] = adoptedRepo{
+		RepoID:     "org/held-model",
+		RepoType:   "model",
+		InfoHashV2: ih,
+		SizeBytes:  1024,
+		Full:       true,
+	}
+
+	var hbCalls int
+	d.httpClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			switch r.URL.Path {
+			case "/api/v1/swarm/endangered":
+				rec.WriteHeader(http.StatusServiceUnavailable)
+			case "/api/v1/swarm/heartbeat":
+				hbCalls++
+				rec.Header().Set("Content-Type", "application/json")
+				rec.WriteHeader(http.StatusOK)
+				_, _ = rec.WriteString(`{"status":"ok","updated":1}`)
+			default:
+				rec.WriteHeader(http.StatusNotFound)
+			}
+			return rec.Result(), nil
+		}),
+	}
+
+	if err := d.SyncOnce(context.Background()); err == nil {
+		t.Fatal("expected SyncOnce to surface endangered fetch error")
+	}
+	if hbCalls != 1 {
+		t.Fatalf("expected fallback heartbeat to still fire once on endangered fetch failure, got %d", hbCalls)
+	}
+}

@@ -195,7 +195,7 @@ func NewDaemon(cfg Config) (*Daemon, error) {
 
 	d := &Daemon{
 		cfg:              cfg,
-		httpClient:       &http.Client{Timeout: 30 * time.Second},
+		httpClient:       &http.Client{Timeout: 60 * time.Second},
 		trustedWitnesses: trusted,
 		enforceWitness:   enforce,
 		adopted:          make(map[string]adoptedRepo),
@@ -480,6 +480,14 @@ func (d *Daemon) remainingBudget() int64 {
 func (d *Daemon) SyncOnce(ctx context.Context) error {
 	entries, err := d.fetchEndangeredList(ctx)
 	if err != nil {
+		// Even if /api/v1/swarm/endangered fails or times out transiently, still send a heartbeat
+		// for our already-adopted archives so healthy volunteer seeders never falsely expire from
+		// active_seed_nodes.
+		if !d.cfg.DryRun && len(d.adopted) > 0 {
+			if _, hbErr := d.sendHeartbeatWithMeta(ctx); hbErr != nil {
+				log.Printf("[openface-seeder] fallback heartbeat after endangered fetch error also failed: %v", hbErr)
+			}
+		}
 		return err
 	}
 
