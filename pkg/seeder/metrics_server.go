@@ -27,6 +27,8 @@ type MetricsSnapshot struct {
 	Strategy         string           `json:"strategy"`
 	StorageBudget    int64            `json:"storage_budget_bytes"`
 	UsedBytes        int64            `json:"used_bytes"`
+	DiskTotalBytes   int64            `json:"disk_total_bytes"`
+	DiskUsedBytes    int64            `json:"disk_used_bytes"`
 	DiskFreeBytes    int64            `json:"disk_free_bytes"`
 	MinFreeDiskBytes int64            `json:"min_free_disk_bytes"`
 	ActiveSchedule   string           `json:"active_schedule,omitempty"`
@@ -66,9 +68,12 @@ func (d *Daemon) MetricsSnapshot() MetricsSnapshot {
 	maxDown := d.activeMaxDownBps
 	d.mu.RUnlock()
 
-	diskFree, err := d.availableDiskBytes()
+	diskUsage, err := d.volumeDiskUsage()
 	if err != nil {
-		diskFree = 0
+		diskUsage = DiskUsage{}
+		if free, ferr := d.availableDiskBytes(); ferr == nil {
+			diskUsage.FreeBytes = free
+		}
 	}
 	var pinned []string
 	if len(d.pinnedList) > 0 {
@@ -106,7 +111,9 @@ func (d *Daemon) MetricsSnapshot() MetricsSnapshot {
 		Strategy:         d.cfg.Strategy,
 		StorageBudget:    d.cfg.StorageBudget,
 		UsedBytes:        used,
-		DiskFreeBytes:    diskFree,
+		DiskTotalBytes:   diskUsage.TotalBytes,
+		DiskUsedBytes:    diskUsage.UsedBytes,
+		DiskFreeBytes:    diskUsage.FreeBytes,
 		MinFreeDiskBytes: d.cfg.MinFreeDiskBytes,
 		ActiveSchedule:   activeSched,
 		MaxUploadBps:     maxUp,
@@ -156,6 +163,8 @@ func (d *Daemon) MetricsHandler() http.Handler {
 		fmt.Fprintf(w, "openface_seeder_adopted_archives %d\n", snap.AdoptedCount)
 		fmt.Fprintf(w, "openface_seeder_used_bytes %d\n", snap.UsedBytes)
 		fmt.Fprintf(w, "openface_seeder_budget_bytes %d\n", snap.StorageBudget)
+		fmt.Fprintf(w, "openface_seeder_disk_total_bytes %d\n", snap.DiskTotalBytes)
+		fmt.Fprintf(w, "openface_seeder_disk_used_bytes %d\n", snap.DiskUsedBytes)
 		fmt.Fprintf(w, "openface_seeder_disk_free_bytes %d\n", snap.DiskFreeBytes)
 		fmt.Fprintf(w, "openface_seeder_min_free_disk_bytes %d\n", snap.MinFreeDiskBytes)
 		natOpen := 0
@@ -198,6 +207,35 @@ func (d *Daemon) MetricsHandler() http.Handler {
 			if pct > 100 {
 				pct = 100
 			}
+		}
+
+		diskPanelHTML := ""
+		if snap.DiskTotalBytes > 0 {
+			diskPct := float64(snap.DiskUsedBytes) * 100 / float64(snap.DiskTotalBytes)
+			if diskPct < 0 {
+				diskPct = 0
+			} else if diskPct > 100 {
+				diskPct = 100
+			}
+			diskFillClass := "progress-fill"
+			if diskPct >= 95 {
+				diskFillClass = "progress-fill danger"
+			} else if diskPct >= 85 {
+				diskFillClass = "progress-fill warn"
+			}
+			floorSuffix := ""
+			if snap.MinFreeDiskBytes > 0 {
+				floorSuffix = fmt.Sprintf(` · <span class="nowrap">Guard floor: %s</span>`, html.EscapeString(formatHumanBytes(snap.MinFreeDiskBytes)))
+			}
+			diskPanelHTML = fmt.Sprintf(`<section class="panel disk-panel" aria-label="Actual data volume disk usage"><div class="disk-head"><div class="disk-title"><strong>Actual Disk Usage</strong> <span class="muted">· Data volume</span></div><div class="disk-meta"><span class="nowrap"><strong>%s</strong> used of <strong>%s</strong> (%.1f%%)</span> · <span class="nowrap text-safe"><strong>%s</strong> free</span>%s</div></div><div class="progress-track"><div class="%s" style="width:%.1f%%"></div></div></section>`,
+				html.EscapeString(formatHumanBytes(snap.DiskUsedBytes)),
+				html.EscapeString(formatHumanBytes(snap.DiskTotalBytes)),
+				diskPct,
+				html.EscapeString(formatHumanBytes(snap.DiskFreeBytes)),
+				floorSuffix,
+				diskFillClass,
+				diskPct,
+			)
 		}
 
 		// Tangible impact callout
@@ -429,6 +467,13 @@ main{padding:28px 0 48px}
 .progress-track{height:6px;background:var(--surface-hover);border-radius:999px;overflow:hidden;margin-top:6px}
 .progress-fill{height:100%%;background:var(--safe);border-radius:999px}
 .progress-fill.warn{background:var(--warn)}
+.progress-fill.danger{background:var(--danger)}
+.disk-panel{padding:14px 20px;margin:0 0 22px}
+.disk-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:8px;font-size:.84rem}
+.disk-title{color:var(--text)}
+.disk-meta{font-family:var(--mono);font-size:.79rem;color:var(--text-secondary)}
+.disk-meta strong{color:var(--text);font-weight:600}
+.disk-meta .text-safe strong{color:var(--safe)}
 .dash-grid{display:grid;grid-template-columns:1.15fr 1fr;gap:16px;margin-bottom:22px}
 .panel{background:var(--bg-elevated);border:1px solid var(--border);border-radius:12px;padding:18px 20px;box-shadow:var(--shadow-sm);min-width:0}
 .panel-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:14px}
@@ -547,12 +592,14 @@ footer{margin-top:26px;padding-top:16px;border-top:1px solid var(--border);font-
       <span class="stat-sub"><span class="nowrap">Live: %s/s</span> · <span class="nowrap">%d torrents</span></span>
     </div>
     <div class="stat-cell">
-      <span class="stat-lbl">Storage Budget (%.1f%%)</span>
+      <span class="stat-lbl">Assigned Budget (%.1f%%)</span>
       <strong class="stat-val">%s</strong>
       <div class="progress-track"><div class="progress-fill" style="width:%.1f%%"></div></div>
       <span class="stat-sub" style="margin-top:4px;">Cap: %s · %d archives</span>
     </div>
   </div>
+
+  %s
 
   <div class="dash-grid">
     <section class="panel">
@@ -613,6 +660,7 @@ footer{margin-top:26px;padding-top:16px;border-top:1px solid var(--border);font-
 			pct,
 			html.EscapeString(formatHumanBytes(snap.StorageBudget)),
 			snap.AdoptedCount,
+			diskPanelHTML,
 			html.EscapeString(chartMeta),
 			chartBars.String(),
 			earnedCount,

@@ -478,3 +478,87 @@ func TestLocalMilestonesPersistenceAndDashboardChart(t *testing.T) {
 		}
 	}
 }
+
+func TestDashboardShowsActualDiskUsageAndAssignedBudgetLabel(t *testing.T) {
+	d, err := NewDaemon(Config{
+		DataDir:          t.TempDir(),
+		StorageBudget:    400_000_000_000,
+		MinFreeDiskBytes: 25_000_000_000,
+		DryRun:           true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	d.diskUsageFn = func(string) (DiskUsage, error) {
+		return DiskUsage{
+			TotalBytes: 2_000_000_000_000, // 2.00 TB
+			UsedBytes:  1_200_000_000_000, // 1.20 TB (60.0%)
+			FreeBytes:  800_000_000_000,   // 800.00 GB
+		}, nil
+	}
+
+	// 1. /api/stats exposes disk_total_bytes, disk_used_bytes, and disk_free_bytes.
+	recJSON := httptest.NewRecorder()
+	d.MetricsHandler().ServeHTTP(recJSON, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/api/stats", nil))
+	if recJSON.Code != http.StatusOK {
+		t.Fatalf("/api/stats status=%d", recJSON.Code)
+	}
+	var snap MetricsSnapshot
+	if err := json.NewDecoder(recJSON.Body).Decode(&snap); err != nil {
+		t.Fatalf("decode /api/stats: %v", err)
+	}
+	if snap.DiskTotalBytes != 2_000_000_000_000 || snap.DiskUsedBytes != 1_200_000_000_000 || snap.DiskFreeBytes != 800_000_000_000 {
+		t.Fatalf("unexpected disk metrics in /api/stats: total=%d used=%d free=%d", snap.DiskTotalBytes, snap.DiskUsedBytes, snap.DiskFreeBytes)
+	}
+
+	// 2. /metrics Prometheus exposes disk total & used gauges.
+	recProm := httptest.NewRecorder()
+	d.MetricsHandler().ServeHTTP(recProm, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/metrics", nil))
+	promBody := recProm.Body.String()
+	for _, want := range []string{
+		"openface_seeder_disk_total_bytes 2000000000000",
+		"openface_seeder_disk_used_bytes 1200000000000",
+		"openface_seeder_disk_free_bytes 800000000000",
+	} {
+		if !strings.Contains(promBody, want) {
+			t.Fatalf("/metrics missing %q", want)
+		}
+	}
+
+	// 3. HTML labels assigned budget clearly and renders actual disk usage.
+	recHTML := httptest.NewRecorder()
+	d.MetricsHandler().ServeHTTP(recHTML, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/", nil))
+	body := recHTML.Body.String()
+	for _, want := range []string{
+		"Assigned Budget",
+		"Actual Disk Usage",
+		"1.20 TB",
+		"2.00 TB",
+		"60.0%",
+		"800.00 GB",
+		"Guard floor: 25.00 GB",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("dashboard HTML missing %q", want)
+		}
+	}
+	if strings.Contains(body, "Storage Budget (") {
+		t.Fatalf("expected 'Storage Budget' label to be replaced with 'Assigned Budget'")
+	}
+
+	// 4. High occupancy (>=95%) switches progress fill to danger state.
+	d.diskUsageFn = func(string) (DiskUsage, error) {
+		return DiskUsage{
+			TotalBytes: 1_000_000_000_000,
+			UsedBytes:  960_000_000_000,
+			FreeBytes:  40_000_000_000,
+		}, nil
+	}
+	recDanger := httptest.NewRecorder()
+	d.MetricsHandler().ServeHTTP(recDanger, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/", nil))
+	if !strings.Contains(recDanger.Body.String(), `class="progress-fill danger"`) {
+		t.Fatalf("expected danger progress bar class at 96%% disk usage")
+	}
+}

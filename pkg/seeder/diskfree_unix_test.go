@@ -40,6 +40,35 @@ func TestCalcAvailableDiskBytesNegativeBSDAndOverflow(t *testing.T) {
 	}
 }
 
+func TestCalcDiskUsageEdgeCases(t *testing.T) {
+	// Standard case: 1000 blocks total, 300 free (250 unprivileged free), 4096 B/block.
+	u, err := calcDiskUsage(uint64(1000), uint64(300), uint64(250), uint32(4096))
+	if err != nil {
+		t.Fatalf("calcDiskUsage normal: %v", err)
+	}
+	if u.TotalBytes != 4_096_000 || u.UsedBytes != 2_867_200 || u.FreeBytes != 1_024_000 {
+		t.Fatalf("unexpected normal DiskUsage: %+v", u)
+	}
+
+	// BSD negative Bavail clamps free to 0 while keeping total/used sane.
+	uNeg, err := calcDiskUsage(int64(1000), int64(20), int64(-50), int64(4096))
+	if err != nil {
+		t.Fatalf("calcDiskUsage negative Bavail: %v", err)
+	}
+	if uNeg.FreeBytes != 0 || uNeg.TotalBytes != 4_096_000 || uNeg.UsedBytes != 980*4096 {
+		t.Fatalf("unexpected negative-Bavail DiskUsage: %+v", uNeg)
+	}
+
+	// Corrupt/synthetic bfree > blocks clamps used to 0 instead of going negative.
+	uClamp, err := calcDiskUsage(uint64(100), uint64(200), uint64(100), uint32(4096))
+	if err != nil {
+		t.Fatalf("calcDiskUsage bfree>blocks: %v", err)
+	}
+	if uClamp.UsedBytes != 0 {
+		t.Fatalf("expected clamped UsedBytes=0 when bfree>blocks, got %d", uClamp.UsedBytes)
+	}
+}
+
 func TestAllocatedFileBytesSparseAndHardlink(t *testing.T) {
 	dir := t.TempDir()
 
