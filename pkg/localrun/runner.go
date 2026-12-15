@@ -706,8 +706,12 @@ func startBuiltProcess(
 		cmd.Stderr = errW
 	}
 
+	planSnap := *plan
+	planSnap.Args = append([]string(nil), plan.Args...)
+	planSnap.TempFiles = nil
+
 	p := &RunningProcess{
-		plan:              plan,
+		plan:              &planSnap,
 		cmd:               cmd,
 		cancel:            runCancel,
 		waitDone:          make(chan struct{}),

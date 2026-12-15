@@ -60,7 +60,11 @@ func TestScanUnifiedEcosystemsAndSeedCrossReference(t *testing.T) {
 			t.Fatal(err)
 		}
 	} else {
-		writeBytes(t, hfSnapFile, make([]byte, 16384))
+		// Windows without Developer Mode cannot create symlinks; hardlink exercises
+		// links_windows.go VolumeSerialNumber+FileIndex deduplication cleanly.
+		if err := os.Link(hfBlob, hfSnapFile); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// Hardlink the HF blob into seedHome/data/qwen-hardlinked/model.safetensors (NO file_map entry!).

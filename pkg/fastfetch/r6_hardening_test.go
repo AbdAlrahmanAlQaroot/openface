@@ -231,6 +231,11 @@ func TestDownloadSingleStreamAndParallelRangesFailoverOnTarpitStall(t *testing.T
 	rangeClient := &http.Client{
 		Transport: stubRT(func(r *http.Request) (*http.Response, error) {
 			if r.Method == http.MethodHead {
+				if r.URL.Host == "good-range.example" {
+					// Ensure probeMirrors deterministically ranks tarpit-range.example first
+					// so chunk workers always exercise the idle-stall failover path.
+					time.Sleep(25 * time.Millisecond)
+				}
 				hdr := make(http.Header)
 				hdr.Set("Accept-Ranges", "bytes")
 				hdr.Set("Content-Length", strconv.Itoa(len(rangePayload)))

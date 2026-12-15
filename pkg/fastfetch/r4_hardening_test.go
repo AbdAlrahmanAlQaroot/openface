@@ -88,12 +88,15 @@ func TestFastFetchRedactsPresignedCDNURLInChunkErrors(t *testing.T) {
 }
 
 func TestIsConfiguredEnvProxyAddrExactHostPort(t *testing.T) {
-	t.Setenv("HTTP_PROXY", "socks5h://127.0.0.1:9050")
-	t.Setenv("HTTPS_PROXY", "http://10.0.0.2")
-	t.Setenv("ALL_PROXY", "")
+	// Clear lowercase vars BEFORE setting uppercase ones (Windows env vars are case-insensitive).
 	t.Setenv("http_proxy", "")
 	t.Setenv("https_proxy", "")
 	t.Setenv("all_proxy", "")
+	t.Setenv("no_proxy", "")
+	t.Setenv("ALL_PROXY", "")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("HTTP_PROXY", "socks5h://127.0.0.1:9050")
+	t.Setenv("HTTPS_PROXY", "http://10.0.0.2")
 
 	if !isConfiguredEnvProxyAddr("127.0.0.1:9050") {
 		t.Fatal("expected exact configured proxy host:port 127.0.0.1:9050 to be allowed")

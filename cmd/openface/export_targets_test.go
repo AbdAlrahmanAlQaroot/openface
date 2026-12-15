@@ -917,6 +917,12 @@ func TestZeroConfigVerifyRejectsModelfileAndPadBypassAndReportsSkippedMetadata(t
 		{".pad/16", make([]byte, 32)},
 	}
 	for _, tc := range badCases {
+		if runtime.GOOS == "windows" && strings.HasSuffix(tc.rel, ".") {
+			// Windows NTFS silently strips trailing dots on file creation, turning
+			// "Modelfile.openface." into valid "Modelfile.openface". The trailing-dot
+			// string rejection is still verified directly via isBenignVerifyMetadataFile below.
+			continue
+		}
 		d := makeBaseDir()
 		full := filepath.Join(d, filepath.FromSlash(tc.rel))
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
@@ -951,6 +957,7 @@ func TestZeroConfigVerifyRejectsModelfileAndPadBypassAndReportsSkippedMetadata(t
 		"Modelfile.openface.pkl",
 		"Modelfile.openface.bin",
 		"Modelfile.openface.py.",
+		"Modelfile.openface.",
 		"Modelfile.openface.extra",
 	} {
 		if isBenignVerifyMetadataFile(disallowed) {
