@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -228,6 +229,8 @@ func TestDownloadSingleStreamAndParallelRangesFailoverOnTarpitStall(t *testing.T
 	wantRangeSHA := hex.EncodeToString(rSum[:])
 
 	var rm1Hits, rm2Hits atomic.Int32
+	tarpitStarted := make(chan struct{})
+	var tarpitStartedOnce sync.Once
 	rangeClient := &http.Client{
 		Transport: stubRT(func(r *http.Request) (*http.Response, error) {
 			if r.Method == http.MethodHead {
@@ -255,6 +258,7 @@ func TestDownloadSingleStreamAndParallelRangesFailoverOnTarpitStall(t *testing.T
 			hdr.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", s, e, len(rangePayload)))
 			if r.URL.Host == "tarpit-range.example" {
 				rm1Hits.Add(1)
+				tarpitStartedOnce.Do(func() { close(tarpitStarted) })
 				return &http.Response{
 					StatusCode:    http.StatusPartialContent,
 					Header:        hdr,
@@ -262,6 +266,16 @@ func TestDownloadSingleStreamAndParallelRangesFailoverOnTarpitStall(t *testing.T
 					Body:          &tarpitBody{ctx: r.Context(), prefix: rangePayload[s : s+32]},
 					Request:       r,
 				}, nil
+			}
+			// Prevent the fast worker on good-range.example from draining all 4 in-memory
+			// chunks before the sibling worker on tarpit-range.example gets scheduled.
+			if rm1Hits.Load() == 0 {
+				select {
+				case <-tarpitStarted:
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				case <-time.After(500 * time.Millisecond):
+				}
 			}
 			rm2Hits.Add(1)
 			return &http.Response{
