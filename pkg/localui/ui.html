@@ -10,7 +10,8 @@
     :root {
       color-scheme: dark;
       --bg: #09090b;
-      --surface: #111114;
+      --surface: rgba(17, 17, 20, 0.88);
+      --surface-solid: #111114;
       --surface-2: #18181c;
       --hover: #1d1d23;
       --border: rgba(255, 255, 255, 0.085);
@@ -36,7 +37,8 @@
     html[data-theme="light"] {
       color-scheme: light;
       --bg: #f8f9fb;
-      --surface: #ffffff;
+      --surface: rgba(255, 255, 255, 0.94);
+      --surface-solid: #ffffff;
       --surface-2: #eef1f5;
       --hover: #f1f4f8;
       --border: rgba(15, 23, 42, 0.09);
@@ -62,18 +64,23 @@
     body {
       margin: 0;
       font-family: var(--sans);
-      background: var(--bg);
+      background:
+        radial-gradient(circle at 12% -10%, rgba(56, 189, 248, 0.07), transparent 42%),
+        radial-gradient(circle at 88% -5%, rgba(34, 197, 94, 0.055), transparent 40%),
+        var(--bg);
       color: var(--text);
       line-height: 1.5;
       -webkit-font-smoothing: antialiased;
+      min-height: 100vh;
     }
-    .shell { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+    .shell { max-width: 1160px; margin: 0 auto; padding: 0 24px; }
     .topbar {
       position: sticky; top: 0; z-index: 20;
-      background: var(--bg);
+      background: rgba(9, 9, 11, 0.82);
       border-bottom: 1px solid var(--border);
-      backdrop-filter: blur(10px);
+      backdrop-filter: blur(14px);
     }
+    html[data-theme="light"] .topbar { background: rgba(248, 249, 251, 0.88); }
     .topbar-inner {
       display: flex; align-items: center; justify-content: space-between;
       gap: 10px 12px; min-height: 58px; flex-wrap: wrap; padding: 8px 0;
@@ -94,13 +101,13 @@
       padding: 6px 10px; font-size: 0.84rem; font-weight: 600; cursor: pointer;
     }
     .tab-btn:hover { color: var(--text); background: var(--surface-2); }
-    .tab-btn.active { color: var(--text); background: var(--surface); border-color: var(--border-strong); }
+    .tab-btn.active { color: var(--text); background: var(--surface-solid); border-color: var(--border-strong); }
     .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; flex-shrink: 0; }
     .top-actions .btn { white-space: nowrap; }
     .btn {
       display: inline-flex; align-items: center; justify-content: center; gap: 6px;
       padding: 7px 13px; border-radius: 8px; border: 1px solid var(--border-strong);
-      background: var(--surface); color: var(--text); font-size: 0.84rem; font-weight: 600;
+      background: var(--surface-solid); color: var(--text); font-size: 0.84rem; font-weight: 600;
       cursor: pointer; text-decoration: none;
     }
     .btn:hover { background: var(--hover); }
@@ -111,6 +118,9 @@
     .btn-primary:hover { opacity: 0.9; background: var(--text); }
     .btn-safe {
       background: var(--safe-bg); color: var(--safe-text); border-color: rgba(34, 197, 94, 0.35);
+    }
+    .btn-warn {
+      background: var(--warn-bg); color: var(--warn-text); border-color: rgba(245, 158, 11, 0.35);
     }
     .btn-danger {
       background: var(--danger-bg); color: var(--danger-text); border-color: rgba(239, 68, 68, 0.35);
@@ -123,6 +133,7 @@
     .panel {
       background: var(--surface); border: 1px solid var(--border);
       border-radius: 12px; padding: 18px 20px; margin-bottom: 16px;
+      backdrop-filter: blur(10px);
     }
     h1 { margin: 0 0 6px; font-size: 1.45rem; letter-spacing: -0.025em; }
     h2 { margin: 0 0 10px; font-size: 1.04rem; letter-spacing: -0.015em; }
@@ -133,38 +144,56 @@
     /* Search bar & catalog grid */
     .search-row { display: flex; gap: 8px; flex-wrap: wrap; margin: 14px 0 12px; }
     .input {
-      flex: 1 1 260px; min-width: 0;
+      flex: 1 1 240px; min-width: 0;
       padding: 9px 12px; border-radius: 8px;
       border: 1px solid var(--border-strong); background: var(--code-bg);
       color: var(--text); font-size: 0.9rem; font-family: var(--sans);
     }
+    .input-sm { padding: 6px 10px; font-size: 0.82rem; }
     .input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
-    .filter-pills { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
+    .filter-pills { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; align-items: center; }
+    .hwfit-bar {
+      display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
+      padding: 10px 12px; border-radius: 10px; margin-bottom: 14px;
+      background: var(--code-bg); border: 1px solid var(--border);
+    }
+    .hwfit-label { font-size: 0.78rem; font-weight: 700; color: var(--muted); margin-right: 4px; white-space: nowrap; }
     .pill {
       padding: 5px 11px; border-radius: 999px; font-size: 0.78rem; font-weight: 600;
-      background: var(--surface); border: 1px solid var(--border); color: var(--muted); cursor: pointer;
+      background: var(--surface-solid); border: 1px solid var(--border); color: var(--muted); cursor: pointer;
     }
     .pill:hover { color: var(--text); border-color: var(--border-strong); }
     .pill.active { background: var(--accent-bg); border-color: var(--accent); color: var(--accent); }
+    .pill-safe.active { background: var(--safe-bg); border-color: var(--safe); color: var(--safe-text); }
     .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
     .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
     .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
     .card {
-      background: var(--surface); border: 1px solid var(--border); border-radius: 11px;
+      background: var(--surface-solid); border: 1px solid var(--border); border-radius: 11px;
       padding: 15px; display: flex; flex-direction: column; gap: 8px;
     }
     .card:hover { border-color: var(--border-strong); }
     .card-title { font-weight: 700; font-size: 0.92rem; word-break: break-word; }
-    .card-meta { display: flex; gap: 8px; flex-wrap: wrap; font-size: 0.75rem; color: var(--muted); }
+    .card-meta { display: flex; gap: 8px; flex-wrap: wrap; font-size: 0.75rem; color: var(--muted); align-items: center; }
     .badge {
       display: inline-flex; align-items: center; gap: 4px;
-      padding: 2px 7px; border-radius: 999px; font-size: 0.71rem; font-weight: 600;
+      padding: 2px 8px; border-radius: 999px; font-size: 0.71rem; font-weight: 600;
       background: var(--surface-2); color: var(--muted);
     }
     .badge-safe { background: var(--safe-bg); color: var(--safe-text); }
     .badge-accent { background: var(--accent-bg); color: var(--accent); }
     .badge-warn { background: var(--warn-bg); color: var(--warn-text); }
     .badge-danger { background: var(--danger-bg); color: var(--danger-text); }
+
+    .nat-pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 4px 10px; border-radius: 999px; font-size: 0.75rem; font-weight: 600;
+      font-family: var(--mono); border: 1px solid var(--border);
+      background: var(--surface-2); color: var(--muted); cursor: pointer;
+    }
+    .nat-pill.open { background: var(--safe-bg); color: var(--safe-text); border-color: rgba(34, 197, 94, 0.35); }
+    .nat-pill.firewalled { background: var(--warn-bg); color: var(--warn-text); border-color: rgba(245, 158, 11, 0.35); }
+    .nat-pill i { width: 7px; height: 7px; border-radius: 50%; background: currentColor; display: block; }
 
     .pager {
       display: flex; align-items: center; justify-content: space-between;
@@ -178,7 +207,7 @@
 
     /* Stat cards & 14-day chart */
     .stat-card {
-      background: var(--surface); border: 1px solid var(--border); border-radius: 11px; padding: 14px 16px;
+      background: var(--surface-solid); border: 1px solid var(--border); border-radius: 11px; padding: 14px 16px;
     }
     .stat-label { font-size: 0.76rem; color: var(--muted); }
     .stat-val { font-size: 1.45rem; font-weight: 700; font-family: var(--mono); margin: 4px 0 2px; }
@@ -199,11 +228,11 @@
     }
     .ms-pill.earned { background: var(--safe-bg); color: var(--safe-text); border-color: rgba(34, 197, 94, 0.35); }
 
-    /* Seeded archives table */
+    /* Seeded archives & local models rows */
     .archive-list { display: flex; flex-direction: column; gap: 8px; }
     .archive-row {
       display: flex; align-items: center; justify-content: space-between;
-      gap: 12px; flex-wrap: wrap; padding: 11px 14px;
+      gap: 12px; flex-wrap: wrap; padding: 12px 14px;
       border: 1px solid var(--border); border-radius: 10px; background: var(--code-bg);
     }
     .archive-main { min-width: 0; flex: 1 1 280px; display: flex; flex-direction: column; gap: 4px; }
@@ -212,7 +241,7 @@
       font-family: var(--mono); font-size: 0.74rem; color: var(--dim);
       overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%;
     }
-    .archive-right { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+    .archive-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; flex-wrap: wrap; }
 
     /* Jobs, progress bars & logs */
     .job-item {
@@ -222,8 +251,12 @@
     .job-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
     .job-progress { margin-top: 8px; }
     .job-progress-meta {
-      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;
       font-size: 0.74rem; font-family: var(--mono); color: var(--muted); margin-bottom: 4px;
+    }
+    .job-split-bar {
+      font-size: 0.74rem; font-family: var(--mono); color: var(--accent);
+      margin: 4px 0 6px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
     }
     .job-progress-track {
       width: 100%; height: 7px; border-radius: 999px;
@@ -248,27 +281,36 @@
       margin: 8px 0 0; padding: 10px; border-radius: 8px;
       background: var(--bg); border: 1px solid var(--border);
       font-family: var(--mono); font-size: 0.75rem; color: var(--muted);
-      max-height: 150px; overflow: auto; white-space: pre-wrap; word-break: break-word;
+      max-height: 160px; overflow: auto; white-space: pre-wrap; word-break: break-word;
     }
 
-    /* Download modal */
+    /* Modals */
     .modal-backdrop {
-      position: fixed; inset: 0; background: rgba(0, 0, 0, 0.65); z-index: 40;
+      position: fixed; inset: 0; background: rgba(0, 0, 0, 0.7); z-index: 40;
       display: none; align-items: center; justify-content: center; padding: 16px;
     }
     .modal-backdrop.open { display: flex; }
     .modal {
-      width: 100%; max-width: 560px; max-height: 90vh; overflow-y: auto;
-      background: var(--surface); border: 1px solid var(--border-strong);
+      width: 100%; max-width: 610px; max-height: 92vh; overflow-y: auto;
+      background: var(--surface-solid); border: 1px solid var(--border-strong);
       border-radius: 14px; padding: 20px;
     }
-    .modal-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; }
+    .modal-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 12px; }
     .field { margin-bottom: 12px; }
     .field label { display: block; font-size: 0.82rem; font-weight: 600; margin-bottom: 5px; }
     .check-row { display: flex; align-items: center; gap: 8px; font-size: 0.85rem; margin: 7px 0; cursor: pointer; }
     .check-row.disabled { opacity: 0.6; cursor: not-allowed; }
     .helper-note { font-size: 0.76rem; color: var(--dim); margin: 4px 0 6px 22px; }
     .helper-warn { font-size: 0.76rem; color: var(--warn-text); margin: 4px 0 6px 22px; }
+    .warn-box {
+      padding: 10px 12px; border-radius: 9px; margin: 10px 0;
+      background: var(--warn-bg); border: 1px solid rgba(245, 158, 11, 0.35);
+      color: var(--warn-text); font-size: 0.82rem;
+    }
+    .variant-bar {
+      display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 12px; align-items: center;
+      padding: 8px 10px; border-radius: 9px; background: var(--code-bg); border: 1px solid var(--border);
+    }
     .select {
       width: 100%; padding: 8px 10px; border-radius: 8px;
       border: 1px solid var(--border-strong); background: var(--code-bg); color: var(--text); font-size: 0.86rem;
@@ -282,7 +324,7 @@
     .toast.show { display: block; }
     .hidden { display: none !important; }
 
-    /* Update banner & local file verify */
+    /* Update banner, file verify & advanced seeder controls */
     .update-banner {
       display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
       padding: 10px 14px; margin-bottom: 16px; border-radius: 10px;
@@ -305,6 +347,15 @@
       display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
     }
     .budget-presets { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .controls-grid {
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px;
+      margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);
+    }
+    .impact-card-preview {
+      width: 100%; max-width: 720px; border-radius: 12px;
+      border: 1px solid var(--border-strong); display: block; margin-top: 10px;
+      background: #09090b;
+    }
 
     @media (max-width: 960px) {
       .topbar-inner { gap: 8px 12px; }
@@ -313,7 +364,7 @@
     @media (max-width: 900px) {
       .grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .grid-2 { grid-template-columns: 1fr; }
+      .grid-2, .controls-grid { grid-template-columns: 1fr; }
     }
     @media (max-width: 600px) {
       .shell { padding: 0 16px; }
@@ -332,6 +383,7 @@
       </div>
       <nav class="tabs" role="tablist" aria-label="OpenFace Local Views">
         <button type="button" class="tab-btn active" data-tab="discover" role="tab" aria-selected="true">Discover &amp; Download</button>
+        <button type="button" class="tab-btn" data-tab="models" role="tab" aria-selected="false">My Models</button>
         <button type="button" class="tab-btn" data-tab="scan" role="tab" aria-selected="false">Scan My PC</button>
         <button type="button" class="tab-btn" data-tab="seeder" role="tab" aria-selected="false">My Seeder &amp; Impact</button>
       </nav>
@@ -343,7 +395,7 @@
   </header>
 
   <main class="shell">
-    <!-- Subtle In-App Update Banner (populated asynchronously from GET /api/update-check) -->
+    <!-- Subtle In-App Update Banner -->
     <div class="update-banner hidden" id="update-banner" role="status">
       <div class="update-banner-left">
         <span class="badge badge-accent">Update</span>
@@ -372,7 +424,22 @@
           <button type="button" class="pill" id="pill-gguf">GGUF Quants</button>
           <button type="button" class="pill" id="pill-tier0">Tier-0 Flagships</button>
           <button type="button" class="pill" id="pill-rescued">Rescued</button>
+          <button type="button" class="pill pill-safe" id="pill-fits-only">Fits My Hardware</button>
         </div>
+
+        <!-- Fits My Hardware VRAM / Unified RAM Picker -->
+        <div class="hwfit-bar" id="discover-vram-bar">
+          <span class="hwfit-label">VRAM / Unified RAM:</span>
+          <button type="button" class="pill active" data-vram="auto" id="vram-btn-auto">Auto</button>
+          <button type="button" class="pill" data-vram="8">8 GB</button>
+          <button type="button" class="pill" data-vram="16">16 GB</button>
+          <button type="button" class="pill" data-vram="24">24 GB</button>
+          <button type="button" class="pill" data-vram="32">32 GB</button>
+          <button type="button" class="pill" data-vram="64">64 GB</button>
+          <button type="button" class="pill" data-vram="128">128 GB</button>
+          <span class="muted mono" style="font-size:0.74rem;margin-left:auto;" id="hwfit-summary">Detecting memory…</span>
+        </div>
+
         <div id="catalog-status" class="muted" style="font-size:0.82rem;margin-bottom:10px;">Loading verified catalog…</div>
         <div class="grid-3" id="catalog-grid"></div>
         <div class="pager hidden" id="catalog-pager">
@@ -393,7 +460,60 @@
       </div>
     </section>
 
-    <!-- TAB 2: SCAN MY PC (CROSS-SEED + DEDUPE) -->
+    <!-- TAB 2: MY MODELS + LOCAL INFERENCE RUNNER -->
+    <section class="pane" id="pane-models">
+      <div class="panel">
+        <div class="job-head">
+          <div>
+            <h1 style="margin-bottom:2px;">My Local Models &amp; Verified Inference</h1>
+            <p class="muted" style="margin:0;font-size:0.86rem;">Unified view across OpenFace, Hugging Face cache, Ollama, and LM Studio — with SHA-256 pre-launch verification and active seed protection.</p>
+          </div>
+          <div class="top-actions">
+            <button type="button" class="btn btn-sm" id="btn-refresh-models">Refresh Models</button>
+          </div>
+        </div>
+        <div class="grid-4" style="margin-top:14px;">
+          <div class="stat-card"><div class="stat-label">Local Models</div><div class="stat-val" id="mm-count">0</div><div class="stat-sub" id="mm-sources">All local stores</div></div>
+          <div class="stat-card"><div class="stat-label">Disk Used</div><div class="stat-val" id="mm-bytes">0 B</div><div class="stat-sub">Deduplicated across links</div></div>
+          <div class="stat-card"><div class="stat-label">Actively Seeding</div><div class="stat-val green" id="mm-seeding">0</div><div class="stat-sub">Protected against accidental delete</div></div>
+          <div class="stat-card"><div class="stat-label">Installed Runners</div><div class="stat-val" id="mm-runners-count">0</div><div class="stat-sub" id="mm-runners-list">Probing PATH…</div></div>
+        </div>
+      </div>
+
+      <!-- Running Local Inference Processes -->
+      <div class="panel" id="running-servers-panel">
+        <div class="job-head" style="margin-bottom:8px;">
+          <h2 style="margin:0;">Running Local Inference Servers (Loopback <code>127.0.0.1</code>)</h2>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span class="muted mono" style="font-size:0.76rem;" id="run-status-summary">0 running</span>
+            <button type="button" class="btn btn-sm btn-danger hidden" id="btn-stop-all-runs">Stop All</button>
+          </div>
+        </div>
+        <div id="run-processes-list">
+          <p class="muted" style="margin:4px 0 0;font-size:0.84rem;">No local inference servers running. Click <strong>Run Locally</strong> on any verified model below to launch on <code>127.0.0.1</code>.</p>
+        </div>
+      </div>
+
+      <!-- Local Model Inventory -->
+      <div class="panel">
+        <div class="job-head" style="margin-bottom:10px;">
+          <h2 style="margin:0;">Discovered Local Models</h2>
+          <div class="filter-pills" style="margin:0;" id="models-filter-pills">
+            <button type="button" class="pill active" data-model-src="all">All</button>
+            <button type="button" class="pill" data-model-src="openface">OpenFace</button>
+            <button type="button" class="pill" data-model-src="hf-cache">HF Cache</button>
+            <button type="button" class="pill" data-model-src="ollama">Ollama</button>
+            <button type="button" class="pill" data-model-src="lmstudio">LM Studio</button>
+            <button type="button" class="pill" data-model-src="seeding">Seeding Only</button>
+          </div>
+        </div>
+        <div class="archive-list" id="local-models-list">
+          <p class="muted" style="margin:4px 0 0;font-size:0.84rem;">Scanning local model directories…</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: SCAN MY PC (CROSS-SEED + DEDUPE) -->
     <section class="pane" id="pane-scan">
       <div class="panel">
         <h1>Scan My PC — Seed Existing Weights (0 Extra Disk)</h1>
@@ -441,13 +561,16 @@
       </div>
     </section>
 
-    <!-- TAB 3: MY SEEDER & IMPACT -->
+    <!-- TAB 4: MY SEEDER & IMPACT -->
     <section class="pane" id="pane-seeder">
       <div class="panel">
         <div class="job-head">
           <div>
-            <h1 style="margin-bottom:2px;">Local Seeder &amp; Archival Impact</h1>
-            <p class="muted" style="margin:0;font-size:0.86rem;">100% local telemetry stored on your disk — zero accounts, zero central tracking.</p>
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+              <h1 style="margin:0;">Local Seeder &amp; Archival Impact</h1>
+              <button type="button" class="nat-pill" id="nat-status-pill" title="Click to re-probe local UPnP / NAT reachability (default port 6883 for openface seed; 6881 for openface-seeder)"><i></i><span id="nat-status-text">Port 6883: Checking NAT…</span></button>
+            </div>
+            <p class="muted" style="margin:4px 0 0;font-size:0.86rem;">100% local telemetry stored on your disk — zero accounts, zero central tracking.</p>
           </div>
           <div class="top-actions">
             <button type="button" class="btn btn-safe" id="btn-seed-toggle">Resume Seeding</button>
@@ -481,6 +604,44 @@
             <button type="button" class="btn btn-sm" id="btn-copy-seeder-cmd">Copy Seeder CLI</button>
           </div>
         </div>
+
+        <!-- Upgraded Seeder Controls (v0.4.4) -->
+        <div class="controls-grid">
+          <div class="field" style="margin-bottom:0;">
+            <label for="seed-max-download">Download Bandwidth Cap (<code>--max-download</code>)</label>
+            <input type="text" class="input input-sm" id="seed-max-download" placeholder="Unlimited (e.g. 10MB, 50MB, 0)" style="width:100%;" />
+          </div>
+          <div class="field" style="margin-bottom:0;">
+            <label for="seed-min-free-disk">Minimum Free Disk Floor (<code>--min-free-disk</code>)</label>
+            <input type="text" class="input input-sm" id="seed-min-free-disk" placeholder="10GB (e.g. 20GB, 50GiB, 0)" style="width:100%;" />
+          </div>
+          <div class="field" style="margin-bottom:0;">
+            <label for="seed-schedule">Quiet Hours Schedule (<code>--schedule</code>)</label>
+            <input type="text" class="input input-sm" id="seed-schedule" placeholder="23:00-07:00=unlimited,07:00-23:00=5MB" style="width:100%;" />
+          </div>
+          <div class="field" style="margin-bottom:0;">
+            <label for="seed-only-org">Only Seed Orgs (<code>--only-org</code>)</label>
+            <input type="text" class="input input-sm" id="seed-only-org" placeholder="All orgs (e.g. Qwen,meta-llama)" style="width:100%;" />
+          </div>
+          <div class="field" style="margin-bottom:0;grid-column:1 / -1;">
+            <label for="seed-pin">Pinned Repositories (<code>--pin</code>, comma-separated)</label>
+            <input type="text" class="input input-sm" id="seed-pin" placeholder="e.g. Qwen/Qwen3-32B,deepseek-ai/DeepSeek-R1" style="width:100%;" />
+          </div>
+          <div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap;">
+            <label class="check-row" style="margin:0;font-size:0.82rem;">
+              <input type="checkbox" id="seed-models-only" />
+              <span>Models only (<code>--models-only</code>)</span>
+            </label>
+            <label class="check-row" style="margin:0;font-size:0.82rem;">
+              <input type="checkbox" id="seed-upnp" checked />
+              <span>UPnP port forwarding (<code>--upnp</code>)</span>
+            </label>
+          </div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;align-items:center;">
+            <button type="button" class="btn btn-sm" id="btn-save-seed-controls">Save Controls</button>
+            <button type="button" class="btn btn-sm btn-primary" id="btn-apply-seed-controls">Save &amp; Apply to Daemon</button>
+          </div>
+        </div>
       </div>
 
       <div class="grid-4" style="margin-bottom:16px;" id="seeder-stats-cards">
@@ -488,6 +649,21 @@
         <div class="stat-card"><div class="stat-label">Lifetime Uploaded</div><div class="stat-val" id="st-up">0 B</div><div class="stat-sub" id="st-days">0 active days</div></div>
         <div class="stat-card"><div class="stat-label">Seeded Archives</div><div class="stat-val" id="st-repos">0</div><div class="stat-sub" id="st-tier">0 Tier-0 · 0 Rescued</div></div>
         <div class="stat-card"><div class="stat-label">Background Daemon</div><div class="stat-val" id="st-daemon">Stopped</div><div class="stat-sub" id="st-cap">Cap: default</div></div>
+      </div>
+
+      <!-- 1-Click Local Preservation Impact Card (SVG + PNG Export) -->
+      <div class="panel">
+        <div class="job-head">
+          <div>
+            <h2 style="margin-bottom:2px;">Preservation Impact Card (100% Local Export)</h2>
+            <p class="muted" style="margin:0;font-size:0.82rem;">Generated entirely in your browser from local disk telemetry — zero accounts, zero network requests.</p>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-sm btn-primary" id="btn-export-impact-png">Download PNG</button>
+            <button type="button" class="btn btn-sm" id="btn-export-impact-svg">Download SVG</button>
+          </div>
+        </div>
+        <img id="impact-card-img" class="impact-card-preview" alt="OpenFace Local Preservation Impact Card" />
       </div>
 
       <div class="panel">
@@ -521,7 +697,7 @@
     </section>
   </main>
 
-  <!-- Download Drawer Modal -->
+  <!-- Download / Repo Detail Drawer Modal -->
   <div class="modal-backdrop" id="pull-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="pull-modal-title">
     <div class="modal">
       <div class="modal-head">
@@ -531,10 +707,39 @@
         </div>
         <button type="button" class="btn btn-sm" id="pull-modal-close">Close</button>
       </div>
-      <div class="field" id="pull-quant-wrap">
-        <label for="pull-quant-select">Choose Files / GGUF Quant</label>
-        <select class="select" id="pull-quant-select"></select>
+
+      <!-- Format & Quantization Switcher -->
+      <div class="variant-bar hidden" id="pull-variants-bar">
+        <span class="hwfit-label">Formats:</span>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;" id="pull-variants-list"></div>
       </div>
+
+      <!-- Modal Hardware Fit Strip -->
+      <div class="hwfit-bar" id="modal-vram-bar" style="margin-bottom:12px;">
+        <span class="hwfit-label">VRAM:</span>
+        <button type="button" class="pill" data-vram="auto">Auto</button>
+        <button type="button" class="pill" data-vram="8">8 GB</button>
+        <button type="button" class="pill" data-vram="16">16 GB</button>
+        <button type="button" class="pill" data-vram="24">24 GB</button>
+        <button type="button" class="pill" data-vram="32">32 GB</button>
+        <button type="button" class="pill" data-vram="64">64 GB</button>
+        <button type="button" class="pill" data-vram="128">128 GB</button>
+      </div>
+
+      <div class="field" id="pull-quant-wrap">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:5px;flex-wrap:wrap;">
+          <label for="pull-quant-select" style="margin:0;">Choose Files / GGUF Quant</label>
+          <span id="pull-fit-badge" class="badge hidden"></span>
+        </div>
+        <select class="select" id="pull-quant-select"></select>
+        <div class="helper-note hidden" id="pull-rec-note" style="margin-left:0;"></div>
+      </div>
+
+      <!-- Auto-include mmproj for VLM repos -->
+      <div class="field hidden" id="pull-mmproj-wrap">
+        <label class="check-row"><input type="checkbox" id="pull-mmproj" checked /> <span id="pull-mmproj-label">Auto-include vision projector (<code>mmproj*.gguf</code>)</span></label>
+      </div>
+
       <div class="field">
         <label class="check-row"><input type="checkbox" id="pull-p2p" checked /> Download via BitTorrent v2 P2P + WebSeed (<code>--p2p</code>)</label>
         <label class="check-row"><input type="checkbox" id="pull-hf-cache" checked /> Write directly to Hugging Face cache (<code>--hf-cache</code>)</label>
@@ -543,6 +748,8 @@
           <input type="text" class="input" id="pull-out-dir" style="width:100%;padding:7px 10px;font-size:0.84rem;" placeholder="Defaults to ./<repo-name> (e.g. ~/models/qwen)" />
         </div>
         <label class="check-row"><input type="checkbox" id="pull-seed" /> Zero-copy seed in background after download (<code>--seed</code>)</label>
+
+        <!-- Quick Local Ecosystem Export Checkboxes -->
         <label class="check-row hidden" id="pull-ollama-row"><input type="checkbox" id="pull-ollama" /> Auto-import pulled GGUF into local Ollama (<code>--ollama</code>)</label>
         <div class="helper-note hidden" id="pull-ollama-hint">Pick a single GGUF quant to auto-import into Ollama.</div>
         <div class="field hidden" id="pull-ollama-name-wrap" style="margin:6px 0 8px 22px;">
@@ -550,10 +757,86 @@
           <input type="text" class="input" id="pull-ollama-name" style="width:100%;padding:7px 10px;font-size:0.84rem;" placeholder="Auto-derived if blank (e.g. qwen3-q4)" />
         </div>
         <div class="helper-warn hidden" id="pull-ollama-cache-note">Note: Ollama copies GGUF weights into its own store in addition to the HF cache.</div>
+        <label class="check-row"><input type="checkbox" id="pull-lmstudio" /> Export to LM Studio models folder (<code>--lmstudio</code>)</label>
+        <label class="check-row"><input type="checkbox" id="pull-comfyui" /> Export to ComfyUI models folder (<code>--comfyui</code>)</label>
       </div>
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px;">
         <button type="button" class="btn" id="pull-modal-cancel">Cancel</button>
         <button type="button" class="btn btn-primary" id="pull-modal-go">Download Verified Weights</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Run Locally Modal -->
+  <div class="modal-backdrop" id="run-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="run-modal-title">
+    <div class="modal">
+      <div class="modal-head">
+        <div>
+          <strong id="run-modal-title">Run Model Locally</strong>
+          <div class="muted mono" style="font-size:0.76rem;" id="run-modal-sub"></div>
+        </div>
+        <button type="button" class="btn btn-sm" id="run-modal-close">Close</button>
+      </div>
+      <p class="muted" style="margin:0 0 12px;font-size:0.82rem;">Binds strictly to loopback <code>127.0.0.1</code> and re-verifies SHA-256 checksums on disk before spawning.</p>
+      <div class="field">
+        <label for="run-runner-select">Local Inference Runner</label>
+        <select class="select" id="run-runner-select">
+          <option value="auto">Auto-detect best installed runner</option>
+          <option value="llama-server">llama-server (GGUF OpenAI API)</option>
+          <option value="mlx_lm">mlx_lm.server (Apple Silicon MLX)</option>
+          <option value="ollama">ollama (GGUF import &amp; serve)</option>
+          <option value="vllm">vllm (Safetensors GPU server)</option>
+          <option value="llama-cli">llama-cli (GGUF CLI)</option>
+        </select>
+      </div>
+      <div class="field hidden" id="run-quant-field">
+        <label for="run-quant-select">GGUF Quantization (on disk)</label>
+        <select class="select" id="run-quant-select"></select>
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="run-port-input">Loopback Port (<code>0</code> = auto)</label>
+          <input type="number" class="input input-sm" id="run-port-input" min="0" max="65535" value="0" style="width:100%;" />
+        </div>
+        <div class="field">
+          <label for="run-ctx-input">Context Size (optional)</label>
+          <input type="number" class="input input-sm" id="run-ctx-input" min="0" max="1000000" placeholder="Default (e.g. 8192)" style="width:100%;" />
+        </div>
+      </div>
+      <label class="check-row"><input type="checkbox" id="run-include-mmproj" checked /> Auto-attach VLM vision projector (<code>--mmproj</code>) if present on disk</label>
+
+      <div class="warn-box hidden" id="run-unsafe-warning">
+        <strong>Unsafe Model Artifacts Detected:</strong>
+        <div id="run-unsafe-reason" style="margin-top:4px;"></div>
+      </div>
+      <label class="check-row" id="run-unsafe-row">
+        <input type="checkbox" id="run-allow-unsafe" />
+        <span>Allow unsafe pickle / custom Python code (<code>allow_unsafe_code</code>)</span>
+      </label>
+
+      <div id="run-modal-error" class="warn-box hidden" style="background:var(--danger-bg);border-color:rgba(239,68,68,0.35);color:var(--danger-text);"></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px;">
+        <button type="button" class="btn" id="run-modal-cancel">Cancel</button>
+        <button type="button" class="btn btn-safe" id="run-modal-go">Verify SHA-256 &amp; Launch</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Active Seed Force-Remove Confirmation Modal -->
+  <div class="modal-backdrop" id="rm-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="rm-modal-title">
+    <div class="modal" style="max-width:500px;">
+      <div class="modal-head">
+        <div>
+          <strong id="rm-modal-title">Model Actively Seeding</strong>
+          <div class="muted mono" style="font-size:0.76rem;" id="rm-modal-sub"></div>
+        </div>
+        <button type="button" class="btn btn-sm" id="rm-modal-close">Close</button>
+      </div>
+      <div class="warn-box" id="rm-modal-msg"></div>
+      <p class="muted" style="font-size:0.82rem;margin:0;">Deleting these files will interrupt your active OpenFace seed / cross-seed. Stop seeding first or explicitly confirm force deletion below.</p>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px;">
+        <button type="button" class="btn" id="rm-modal-cancel">Keep Files</button>
+        <button type="button" class="btn btn-danger" id="rm-modal-force">Force Remove Anyway</button>
       </div>
     </div>
   </div>

@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/anacrolix/torrent"
+
 	"github.com/openface-ai/openface/pkg/btclient"
 	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/crossseed"
@@ -362,7 +364,10 @@ func cmdCrossSeed(args []string) error {
 				fmt.Fprintf(os.Stderr, "  [daemon] skipped %s: stage symlinks: %v\n", m.RepoID, err)
 				continue
 			}
-			_ = crossseed.StagePadFiles(linkRoot, m.Entry.Manifest, m.MatchedFiles)
+			if perr := crossseed.StagePadFiles(linkRoot, m.Entry.Manifest, m.MatchedFiles); perr != nil {
+				fmt.Fprintf(os.Stderr, "  [daemon] skipped %s: stage BEP-47 pad files: %v\n", m.RepoID, perr)
+				continue
+			}
 
 			fmap := make(map[string]string, len(m.MatchedFiles))
 			for _, mf := range m.MatchedFiles {
@@ -480,7 +485,10 @@ func cmdCrossSeed(args []string) error {
 			fmt.Fprintf(os.Stderr, "  [cross-seed] skipped %s: stage symlinks: %v\n", m.RepoID, err)
 			continue
 		}
-		_ = crossseed.StagePadFiles(linkRoot, m.Entry.Manifest, m.MatchedFiles)
+		if perr := crossseed.StagePadFiles(linkRoot, m.Entry.Manifest, m.MatchedFiles); perr != nil {
+			fmt.Fprintf(os.Stderr, "  [cross-seed] skipped %s: stage BEP-47 pad files: %v\n", m.RepoID, perr)
+			continue
+		}
 
 		tor, err := eng.SeedExistingLocal(tBytes)
 		if err != nil {
@@ -493,11 +501,7 @@ func cmdCrossSeed(args []string) error {
 			continue
 		}
 		activeCount++
-		if m.FullMatch && tor.BytesCompleted() >= tor.Length() {
-			fullHashes[m.InfoHashV2] = true
-		} else if len(m.CoveredSliceIDs) > 0 {
-			sliceReports[m.InfoHashV2] = m.CoveredSliceIDs
-		}
+		recordCrossSeedVerifiedCoverage(tor, m, fullHashes, sliceReports)
 		pct := 0.0
 		if tor.Length() > 0 {
 			pct = float64(tor.BytesCompleted()) * 100 / float64(tor.Length())
@@ -564,6 +568,22 @@ func cmdCrossSeed(args []string) error {
 			st := eng.Stats()
 			fmt.Printf("[openface cross-seed] active=%d peers=%d uploaded=%.1f MB\n",
 				st.ActiveTorrents, st.ConnectedPeers, float64(st.BytesWritten)/1e6)
+		}
+	}
+}
+
+// recordCrossSeedVerifiedCoverage records full or piece-verified slice coverage for
+// foreground `openface cross-seed --seed` heartbeats, filtering claimed slices through
+// verifiedCoveredSlices so partially verified slices are never falsely advertised.
+func recordCrossSeedVerifiedCoverage(tor *torrent.Torrent, m crossseed.RepoMatch, fullHashes map[string]bool, sliceReports map[string][]string) {
+	if tor == nil {
+		return
+	}
+	if m.FullMatch && tor.BytesCompleted() >= tor.Length() {
+		fullHashes[m.InfoHashV2] = true
+	} else if len(m.CoveredSliceIDs) > 0 {
+		if verified := verifiedCoveredSlices(tor, m.CoveredSliceIDs); len(verified) > 0 {
+			sliceReports[m.InfoHashV2] = verified
 		}
 	}
 }

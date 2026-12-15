@@ -31,8 +31,17 @@ services:
       ENABLE_P2P: "true"
       TORRENT_PORT: "6881"
       MAX_UPLOAD_RATE: "25MB"           # Optional polite upload cap (e.g. 10MB, 50MB, 0=unlimited)
+      MAX_DOWNLOAD_RATE: "0"            # Optional download cap (e.g. 25MB, 0=unlimited)
+      # BANDWIDTH_SCHEDULE: "23:00-07:00=unlimited,07:00-23:00=5MB"  # Optional Quiet Hours schedule
+      # PIN_REPOS: "Qwen/Qwen3-0.6B-FP8"                             # Optional comma-separated repos to never evict
+      # MODELS_ONLY: "false"                                         # Set "true" to skip datasets unless pinned
+      # ONLY_ORGS: ""                                                # Optional org allowlist (e.g. Qwen,deepseek-ai)
+      # EXCLUDE_REPOS: ""                                            # Optional glob/prefix exclusions
+      MIN_FREE_DISK: "10GB"             # Safety floor before adopting new archives/slices (0 disables)
+      ENABLE_UPNP: "true"               # Automatic UPnP port mapping for TORRENT_PORT
       ENABLE_REBALANCE: "true"          # Swaps >25-seeder repos to rescue endangered Tier-0 / RESCUED archives
       OPENFACE_METRICS_ADDR: ":9090"    # Local status dashboard + Prometheus /metrics (bound to 127.0.0.1 below)
+      # OPENFACE_METRICS_ALLOW_REMOTE: "false"  # Default false enforces loopback-only Host headers (DNS-rebinding protection); set "true" only on a trusted firewalled LAN/VPN
     ports:
       - "6881:6881/tcp"
       - "6881:6881/udp"

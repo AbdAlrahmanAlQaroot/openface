@@ -5,6 +5,7 @@ package localui
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -31,7 +32,11 @@ import (
 
 	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/crossseed"
+	"github.com/openface-ai/openface/pkg/localmodels"
+	"github.com/openface-ai/openface/pkg/localrun"
 	"github.com/openface-ai/openface/pkg/manifest"
+	"github.com/openface-ai/openface/pkg/p2p"
+	"github.com/openface-ai/openface/pkg/seeder"
 	"github.com/openface-ai/openface/pkg/snapshotcache"
 	"github.com/openface-ai/openface/pkg/updater"
 )
@@ -55,7 +60,8 @@ var (
 )
 
 var (
-	validRepoIDRe        = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	validRepoIDRe        = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,127})?$`)
+	validSubsetRe        = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 	validHex64Re         = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 	validGlobRe          = regexp.MustCompile(`^[A-Za-z0-9._/*? +@()\[\]-]{1,256}$`)
 	validUploadCap       = regexp.MustCompile(`^(?i)(0|[1-9][0-9]{0,5}(B|KB|KIB|MB|MIB|GB|GIB|TB|TIB)?)$`)
@@ -63,12 +69,17 @@ var (
 	validOllamaName      = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$`)
 )
 
+func isValidRepoID(id string) bool {
+	return validRepoIDRe.MatchString(id) && !strings.Contains(id, "..")
+}
+
 // Config configures the local interactive OpenFace UI server.
 type Config struct {
 	ListenAddr       string // Must be loopback (default "127.0.0.1:8787")
 	CatalogAPI       string // e.g. "https://openface.co"
 	Version          string
 	SeedHome         string // Optional `--home` state dir forwarded to `seed` and `cross-seed --daemon`
+	SeederDataDir    string // Optional autonomous `openface-seeder` data dir (defaults to OPENFACE_DATA_DIR or ~/.openface-seeder)
 	SnapshotCacheDir string // Optional catalog snapshot cache dir override (defaults to ~/.openface/cache)
 	TrustedWitnesses string // Optional comma-separated Ed25519 witness keys for self-hosted catalogs
 	AllowUnverified  bool   // Optional opt-out for unsigned self-hosted catalogs
@@ -79,11 +90,20 @@ type Config struct {
 	UpdateHTTPClient *http.Client // optional override for testing release update check
 }
 
-// SeedUIConfig persists local UI spare-disk pledge presets and pause state.
+// SeedUIConfig persists local UI spare-disk pledge presets, seeder controls, and pause state.
 type SeedUIConfig struct {
-	StorageBudget string    `json:"storage_budget"`
-	Paused        bool      `json:"paused"`
-	UpdatedAt     time.Time `json:"updated_at,omitempty"`
+	StorageBudget    string    `json:"storage_budget"`
+	Paused           bool      `json:"paused"`
+	MaxDownload      string    `json:"max_download"`
+	Schedule         string    `json:"schedule"`
+	Pin              []string  `json:"pin"`
+	ModelsOnly       bool      `json:"models_only"`
+	OnlyOrg          string    `json:"only_org"`
+	MinFreeDisk      string    `json:"min_free_disk"`
+	UPnP             *bool     `json:"upnp,omitempty"`
+	UpdatedAt        time.Time `json:"updated_at,omitempty"`
+	ExplicitControls []string  `json:"explicit_controls"`
+	DaemonPolicyHash string    `json:"daemon_policy_hash,omitempty"`
 }
 
 type updateCheckResult struct {
@@ -104,16 +124,25 @@ type updateCheckFlight struct {
 
 // Job represents an asynchronous local CLI task (pull, cross-seed, seed, dedupe).
 type Job struct {
-	ID         string    `json:"id"`
-	Kind       string    `json:"kind"`   // "pull", "cross-seed", "seed", "dedupe"
-	Title      string    `json:"title"`
-	Status     string    `json:"status"` // "running", "completed", "failed", "canceled"
-	StartedAt  time.Time `json:"started_at"`
-	FinishedAt time.Time `json:"finished_at,omitempty"`
-	Error      string    `json:"error,omitempty"`
-	Logs       []string  `json:"logs"`
+	ID             string    `json:"id"`
+	Kind           string    `json:"kind"`   // "pull", "cross-seed", "seed", "dedupe"
+	Title          string    `json:"title"`
+	Status         string    `json:"status"` // "running", "completed", "failed", "canceled"
+	StartedAt      time.Time `json:"started_at"`
+	FinishedAt     time.Time `json:"finished_at,omitempty"`
+	Error          string    `json:"error,omitempty"`
+	Logs           []string  `json:"logs"`
+	P2PBps         int64     `json:"p2p_bps,omitempty"`
+	WebSeedBps     int64     `json:"webseed_bps,omitempty"`
+	ConnectedPeers int       `json:"connected_peers,omitempty"`
+	ResumedBytes   int64     `json:"resumed_bytes,omitempty"`
 
 	cancel context.CancelFunc
+}
+
+type pendingPolicyUpdate struct {
+	prevHash   string
+	targetHash string
 }
 
 // Server serves the localhost interactive UI and protected local control API.
@@ -128,6 +157,10 @@ type Server struct {
 	baseCancel context.CancelFunc
 	jobWG      sync.WaitGroup
 	findSem    chan struct{}
+	runMgr     *localrun.Manager
+
+	runStartMu     sync.Mutex
+	inFlightStarts int
 
 	mu         sync.Mutex
 	jobs       map[string]*Job
@@ -144,6 +177,25 @@ type Server struct {
 	updateCachedAt time.Time
 	updateCacheTTL time.Duration
 	updateInFlight *updateCheckFlight
+
+	natMu       sync.Mutex
+	natCache    *p2p.NATStatus
+	natCachedAt time.Time
+	natPort     int
+	natUPnP     bool
+	natInFlight *natProbeFlight
+
+	pendingPolicyMu      sync.Mutex
+	pendingPolicyUpdates map[string]pendingPolicyUpdate
+
+	// Optional unexported overrides for deterministic unit testing.
+	runBinOverride   string
+	scanOptsOverride *localmodels.ScanOptions
+	natProbeFn       func(ctx context.Context, listenPort int, upnpEnabled bool) p2p.NATStatus
+	hwMemGBFn        func() int
+	detectRunnersFn  func() []localrun.RunnerInfo
+	ollamaLookPathFn func(string) (string, error)
+	ollamaRemoveFn   func(ctx context.Context, bin, repoID, ollamaDir string) error
 }
 
 type scanSummary struct {
@@ -193,7 +245,7 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 
 	if cfg.Version == "" {
-		cfg.Version = "0.4.3"
+		cfg.Version = "0.4.4"
 	}
 	if cfg.ExecutablePath == "" {
 		if exe, err := os.Executable(); err == nil {
@@ -265,20 +317,25 @@ func NewServer(cfg Config) (*Server, error) {
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &Server{
-		cfg:          cfg,
-		csrfToken:    csrf,
-		httpClient:   client,
-		updateClient: updateClient,
-		indexHTML:    []byte(rendered),
-		baseCtx:      baseCtx,
-		baseCancel:   baseCancel,
-		findSem:      make(chan struct{}, maxConcurrentFindReqs),
-		jobs:         make(map[string]*Job),
+		cfg:                  cfg,
+		csrfToken:            csrf,
+		httpClient:           client,
+		updateClient:         updateClient,
+		indexHTML:            []byte(rendered),
+		baseCtx:              baseCtx,
+		baseCancel:           baseCancel,
+		findSem:              make(chan struct{}, maxConcurrentFindReqs),
+		runMgr:               localrun.NewManager(),
+		jobs:                 make(map[string]*Job),
+		pendingPolicyUpdates: make(map[string]pendingPolicyUpdate),
 	}, nil
 }
 
-// Close cancels all running subprocess jobs and waits briefly for them to exit cleanly.
+// Close terminates all running local inference servers and subprocess jobs cleanly.
 func (s *Server) Close() {
+	if s.runMgr != nil {
+		s.runMgr.StopAll()
+	}
 	if s.baseCancel != nil {
 		s.baseCancel()
 	}
@@ -317,6 +374,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/dedupe", s.handleDedupe)
 	mux.HandleFunc("/api/find", s.handleFindFile)
 	mux.HandleFunc("/api/update-check", s.handleUpdateCheck)
+	mux.HandleFunc("/api/run/start", s.handleRunStart)
+	mux.HandleFunc("/api/run/stop", s.handleRunStop)
+	mux.HandleFunc("/api/run/status", s.handleRunStatus)
+	mux.HandleFunc("/api/models", s.handleModelsList)
+	mux.HandleFunc("/api/models/remove", s.handleModelsRemove)
+	mux.HandleFunc("/api/hwfit", s.handleHWFit)
+	mux.HandleFunc("/api/nat", s.handleNATStatus)
 	return s.withSecurityMiddleware(mux)
 }
 
@@ -495,7 +559,7 @@ func (s *Server) handleCatalogRepo(w http.ResponseWriter, r *http.Request) {
 		repoType = "model"
 	}
 	repoID := strings.TrimSpace(r.URL.Query().Get("repo"))
-	if !validRepoIDRe.MatchString(repoID) {
+	if !isValidRepoID(repoID) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid repo_id"})
 		return
 	}
@@ -554,24 +618,29 @@ func (s *Server) handlePullJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		RepoID     string `json:"repo_id"`
-		RepoType   string `json:"repo_type"`
-		Include    string `json:"include"`
-		ExactFile  string `json:"exact_file"`
-		OutDir     string `json:"out_dir"`
-		UseP2P     bool   `json:"p2p"`
-		HFCache    bool   `json:"hf_cache"`
-		SeedAfter  bool   `json:"seed"`
-		Ollama     bool   `json:"ollama"`
-		OllamaName string `json:"ollama_name"`
+		RepoID        string `json:"repo_id"`
+		RepoType      string `json:"repo_type"`
+		Subset        string `json:"subset"`
+		Include       string `json:"include"`
+		ExactFile     string `json:"exact_file"`
+		MMProjFile    string `json:"mmproj_file"`
+		IncludeMMProj *bool  `json:"include_mmproj"`
+		OutDir        string `json:"out_dir"`
+		UseP2P        bool   `json:"p2p"`
+		HFCache       bool   `json:"hf_cache"`
+		SeedAfter     bool   `json:"seed"`
+		Ollama        bool   `json:"ollama"`
+		OllamaName    string `json:"ollama_name"`
+		LMStudio      bool   `json:"lmstudio"`
+		ComfyUI       bool   `json:"comfyui"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 		return
 	}
 	repoID := strings.TrimSpace(req.RepoID)
-	if !validRepoIDRe.MatchString(repoID) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid repository ID (expected org/repo)"})
+	if !isValidRepoID(repoID) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid repository ID (expected repo or org/repo)"})
 		return
 	}
 	repoType := strings.TrimSpace(req.RepoType)
@@ -580,6 +649,11 @@ func (s *Server) handlePullJob(w http.ResponseWriter, r *http.Request) {
 	}
 	if repoType != "model" && repoType != "dataset" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "repo_type must be model or dataset"})
+		return
+	}
+	subset := strings.TrimSpace(req.Subset)
+	if subset != "" && (!validSubsetRe.MatchString(subset) || strings.Contains(subset, "..")) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid subset label"})
 		return
 	}
 	inc := strings.TrimSpace(req.Include)
@@ -598,6 +672,9 @@ func (s *Server) handlePullJob(w http.ResponseWriter, r *http.Request) {
 		outDir = cleaned
 	}
 	args := []string{"pull", "--catalog", s.cfg.CatalogAPI, "--type", repoType, "--repo", repoID}
+	if subset != "" {
+		args = append(args, "--subset", subset)
+	}
 	if strings.TrimSpace(s.cfg.TrustedWitnesses) != "" {
 		args = append(args, "--trusted-witnesses", strings.TrimSpace(s.cfg.TrustedWitnesses))
 	}
@@ -614,18 +691,37 @@ func (s *Server) handlePullJob(w http.ResponseWriter, r *http.Request) {
 	} else if outDir != "" {
 		args = append(args, "--out", outDir)
 	}
+	mmprojFile := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(req.MMProjFile)), "/")
+	wantMMProj := req.IncludeMMProj == nil || *req.IncludeMMProj
+	if mmprojFile != "" && wantMMProj {
+		lowerMM := strings.ToLower(mmprojFile)
+		if len(mmprojFile) > 256 || strings.Contains(mmprojFile, "..") || strings.ContainsAny(mmprojFile, "\\\x00\r\n:") ||
+			strings.HasPrefix(mmprojFile, "-") || !strings.HasSuffix(lowerMM, ".gguf") || !strings.Contains(lowerMM, "mmproj") {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid mmproj_file path"})
+			return
+		}
+	}
 	if exactFile != "" {
 		if len(exactFile) > 256 || strings.Contains(exactFile, "..") || strings.ContainsAny(exactFile, "\\\x00\r\n:") || strings.HasPrefix(exactFile, "-") {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid exact_file path"})
 			return
 		}
 		args = append(args, "--file", exactFile)
+		if mmprojFile != "" && wantMMProj && mmprojFile != exactFile {
+			args = append(args, "--file", mmprojFile)
+		}
 	} else if inc != "" {
 		if !validGlobRe.MatchString(inc) || strings.Contains(inc, "..") || strings.HasPrefix(inc, "-") {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid include pattern"})
 			return
 		}
 		args = append(args, "--include", inc)
+		if mmprojFile != "" && wantMMProj && mmprojFile != inc {
+			args = append(args, "--include", mmprojFile)
+		}
+	}
+	if req.IncludeMMProj != nil && !*req.IncludeMMProj {
+		args = append(args, "--no-mmproj")
 	}
 	if req.SeedAfter {
 		args = append(args, "--seed")
@@ -642,8 +738,17 @@ func (s *Server) handlePullJob(w http.ResponseWriter, r *http.Request) {
 			args = append(args, "--ollama-name", on)
 		}
 	}
+	if req.LMStudio {
+		args = append(args, "--lmstudio")
+	}
+	if req.ComfyUI {
+		args = append(args, "--comfyui")
+	}
 
 	title := "Pull " + repoID
+	if subset != "" {
+		title += " [" + subset + "]"
+	}
 	if exactFile != "" {
 		title += " (" + filepath.Base(exactFile) + ")"
 	} else if inc != "" {
@@ -675,6 +780,9 @@ func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request) {
 		j.Status = "canceled"
 		j.FinishedAt = time.Now().UTC()
 		j.cancel()
+		if upd, hasPending := s.getPendingPolicyUpdate(j.ID); hasPending {
+			s.reconcilePendingPolicyLocked(upd, context.Canceled)
+		}
 	}
 	s.mu.Unlock()
 	if !ok {
@@ -1018,11 +1126,43 @@ func (s *Server) handleSeedControl(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 		return
 	}
+	capStr := strings.TrimSpace(req.MaxUpload)
+	switch req.Action {
+	case "on":
+		if capStr != "" && !validUploadCap.MatchString(capStr) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid max_upload value"})
+			return
+		}
+	case "off":
+	case "cap":
+		if !validUploadCap.MatchString(capStr) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid max_upload value (e.g. 5MB, 25MB, 0)"})
+			return
+		}
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "action must be on, off, or cap"})
+		return
+	}
+
+	s.mu.Lock()
+	if running := s.countRunningJobsLocked(); running >= maxConcurrentJobs {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{
+			"error": fmt.Sprintf("too many active jobs (%d running); wait for one to finish or cancel an active task", running),
+		})
+		return
+	}
+	prevDaemonHash := s.currentDaemonPolicyHash()
+	savedSeedCfg := s.loadSeedUIConfig()
+	pendingResets := s.computePendingDaemonResets(savedSeedCfg)
+
 	var args []string
 	var title string
 	var nextPaused *bool
+	spawningSeedOn := false
 	switch req.Action {
 	case "on":
+		spawningSeedOn = true
 		args = []string{"seed", "on", "--api", s.cfg.CatalogAPI}
 		if strings.TrimSpace(s.cfg.SeedHome) != "" {
 			args = append(args, "--home", filepath.Clean(s.cfg.SeedHome))
@@ -1030,13 +1170,10 @@ func (s *Server) handleSeedControl(w http.ResponseWriter, r *http.Request) {
 		if req.Autostart {
 			args = append(args, "--autostart")
 		}
-		if capStr := strings.TrimSpace(req.MaxUpload); capStr != "" {
-			if !validUploadCap.MatchString(capStr) {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid max_upload value"})
-				return
-			}
+		if capStr != "" {
 			args = append(args, "--max-upload", capStr)
 		}
+		args = appendSeedControlFlagsWithResets(args, savedSeedCfg, pendingResets)
 		title = "Start Background Seeder"
 		p := false
 		nextPaused = &p
@@ -1049,30 +1186,44 @@ func (s *Server) handleSeedControl(w http.ResponseWriter, r *http.Request) {
 		p := true
 		nextPaused = &p
 	case "cap":
-		capStr := strings.TrimSpace(req.MaxUpload)
-		if !validUploadCap.MatchString(capStr) {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid max_upload value (e.g. 5MB, 25MB, 0)"})
-			return
-		}
+		spawningSeedOn = true
 		args = []string{"seed", "on", "--api", s.cfg.CatalogAPI, "--max-upload", capStr}
 		if strings.TrimSpace(s.cfg.SeedHome) != "" {
 			args = append(args, "--home", filepath.Clean(s.cfg.SeedHome))
 		}
+		args = appendSeedControlFlagsWithResets(args, savedSeedCfg, pendingResets)
 		title = "Update Upload Cap (" + capStr + ")"
 		p := false
 		nextPaused = &p
-	default:
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "action must be on, off, or cap"})
-		return
 	}
-	job, err := s.startSubprocessJob("seed", title, args)
+
+	job, ctx, cancel, err := s.registerSubprocessJobLocked("seed", title, args)
 	if err != nil {
+		s.mu.Unlock()
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": err.Error()})
 		return
 	}
 	if nextPaused != nil {
-		s.updateSeedPausedState(*nextPaused)
+		oldDiskHash := strings.TrimSpace(savedSeedCfg.DaemonPolicyHash)
+		hadExplicit := len(savedSeedCfg.ExplicitControls) > 0
+		savedSeedCfg.Paused = *nextPaused
+		if hadExplicit {
+			savedSeedCfg.DaemonPolicyHash = prevDaemonHash
+		}
+		if s.saveSeedUIConfig(savedSeedCfg) == nil && hadExplicit && oldDiskHash != savedSeedCfg.DaemonPolicyHash {
+			s.advancePendingPolicyPrevHash(oldDiskHash, savedSeedCfg.DaemonPolicyHash)
+		}
 	}
+	if spawningSeedOn {
+		targetHash := computePolicyHashFromSeedUIConfig(savedSeedCfg)
+		s.setPendingPolicyUpdate(job.ID, pendingPolicyUpdate{
+			prevHash:   prevDaemonHash,
+			targetHash: targetHash,
+		})
+	}
+	s.mu.Unlock()
+
+	s.launchSubprocessJob(job.ID, ctx, cancel, args)
 	writeJSON(w, http.StatusAccepted, job)
 }
 
@@ -1089,8 +1240,8 @@ func (s *Server) handleSeedRemove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target := strings.TrimSpace(req.Repo)
-	if !validRepoIDRe.MatchString(target) && !validHex64Re.MatchString(target) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid repo identifier (expected org/repo or 64-char hex infohash)"})
+	if !isValidRepoID(target) && !validHex64Re.MatchString(target) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid repo identifier (expected repo, org/repo, or 64-char hex infohash)"})
 		return
 	}
 	args := []string{"seed", "rm"}
@@ -1171,20 +1322,627 @@ func (s *Server) seedUIConfigPath() string {
 	return filepath.Join(s.resolveSeedHome(), "localui_config.json")
 }
 
+func formatDecimalByteValue(val float64, suffix string) string {
+	s := fmt.Sprintf("%.2f", val)
+	if strings.Contains(s, ".") {
+		s = strings.TrimRight(s, "0")
+		s = strings.TrimRight(s, ".")
+	}
+	return s + suffix
+}
+
+func formatSeedConfigByteSize(n int64) string {
+	if n <= 0 {
+		return ""
+	}
+	type unitDef struct {
+		suffix string
+		mult   int64
+		clean  int64
+	}
+	exactUnits := []unitDef{
+		{"TB", 1_000_000_000_000, 999999},
+		{"TiB", 1 << 40, 999999},
+		{"GB", 1_000_000_000, 999},
+		{"GiB", 1 << 30, 1023},
+		{"MB", 1_000_000, 999},
+		{"MiB", 1 << 20, 1023},
+		{"KB", 1_000, 999},
+		{"KiB", 1 << 10, 1023},
+	}
+	// 1. Clean exact binary/decimal integer multiples first (e.g. 15MB, 10GB, 1MiB, 2KiB).
+	for _, u := range exactUnits {
+		if n%u.mult == 0 {
+			q := n / u.mult
+			if q > 0 && q <= u.clean {
+				return fmt.Sprintf("%d%s", q, u.suffix)
+			}
+		}
+	}
+	// 2. Exact bytes when within the 6-digit validator ceiling (e.g. 1500 -> "1500B", 1536 -> "1536B").
+	if n <= 999999 {
+		return fmt.Sprintf("%dB", n)
+	}
+	// 3. Exact 2-decimal formatting (e.g. 1500000 -> "1.5MB", 1500000000 -> "1.5GB"),
+	// verified against seeder.ParseByteSize and validMinFreeDiskRe so float64 truncation
+	// can never silently lose bytes.
+	for _, u := range exactUnits {
+		if n >= u.mult {
+			cand := formatDecimalByteValue(float64(n)/float64(u.mult), u.suffix)
+			if validMinFreeDiskRe.MatchString(cand) {
+				if parsed, err := seeder.ParseByteSize(cand); err == nil && parsed == n {
+					return cand
+				}
+			}
+		}
+	}
+	// 4. Exact integer multiples up to 999999 (e.g. 1140000 -> "1140KB" where 1.14MB truncates in float64).
+	for _, u := range exactUnits {
+		if n%u.mult == 0 {
+			q := n / u.mult
+			if q > 0 && q <= 999999 {
+				return fmt.Sprintf("%d%s", q, u.suffix)
+			}
+		}
+	}
+	// 5. High-precision 2-decimal fallback (finest fitting decimal unit first, e.g. 1234567 -> "1234.57KB")
+	// before falling back to lossy integer division.
+	for _, u := range []unitDef{
+		{"KB", 1_000, 999999},
+		{"MB", 1_000_000, 999999},
+		{"GB", 1_000_000_000, 999999},
+		{"TB", 1_000_000_000_000, 999999},
+	} {
+		if n >= u.mult {
+			cand := formatDecimalByteValue(float64(n)/float64(u.mult), u.suffix)
+			if validMinFreeDiskRe.MatchString(cand) {
+				if parsed, err := seeder.ParseByteSize(cand); err == nil && parsed > 0 {
+					return cand
+				}
+			}
+		}
+	}
+	// 6. Defensive integer fallback.
+	for _, u := range []unitDef{
+		{"TB", 1_000_000_000_000, 999999},
+		{"GB", 1_000_000_000, 999999},
+		{"MB", 1_000_000, 999999},
+		{"KB", 1_000, 999999},
+		{"B", 1, 999999},
+	} {
+		if n >= u.mult {
+			q := n / u.mult
+			if q > 0 && q <= 999999 {
+				return fmt.Sprintf("%d%s", q, u.suffix)
+			}
+		}
+	}
+	return ""
+}
+
+var knownSeedControlKeys = map[string]bool{
+	"max_download":  true,
+	"schedule":      true,
+	"pin":           true,
+	"models_only":   true,
+	"only_org":      true,
+	"min_free_disk": true,
+	"upnp":          true,
+}
+
+func hasNonNullRawKey(rawFields map[string]json.RawMessage, key string) bool {
+	rawVal, ok := rawFields[key]
+	if !ok {
+		return false
+	}
+	trimmed := strings.TrimSpace(string(rawVal))
+	return trimmed != "" && trimmed != "null"
+}
+
+func sortedControlKeys(set map[string]bool) []string {
+	if len(set) == 0 {
+		return []string{}
+	}
+	out := make([]string, 0, len(set))
+	for k := range set {
+		if knownSeedControlKeys[k] {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func mergeExplicitControls(existing, added []string) []string {
+	set := make(map[string]bool, len(existing)+len(added))
+	for _, k := range existing {
+		if knownSeedControlKeys[k] {
+			set[k] = true
+		}
+	}
+	for _, k := range added {
+		if knownSeedControlKeys[k] {
+			set[k] = true
+		}
+	}
+	return sortedControlKeys(set)
+}
+
+func computePolicyHashFromValues(
+	maxDownBps int64,
+	schedule string,
+	pins []string,
+	modelsOnly bool,
+	onlyOrgs []string,
+	minFreeBytes int64,
+	disableUPnP bool,
+) string {
+	if maxDownBps < 0 {
+		maxDownBps = 0
+	}
+	if minFreeBytes < 0 {
+		minFreeBytes = 0
+	}
+	normStrList := func(vals []string) []string {
+		seen := make(map[string]bool, len(vals))
+		out := make([]string, 0, len(vals))
+		for _, entry := range vals {
+			for _, part := range strings.Split(entry, ",") {
+				s := strings.ToLower(strings.TrimSpace(part))
+				if s == "" || s == "none" || seen[s] {
+					continue
+				}
+				seen[s] = true
+				out = append(out, s)
+			}
+		}
+		sort.Strings(out)
+		return out
+	}
+	payload := struct {
+		MaxDownloadBps    int64    `json:"max_download_bps"`
+		BandwidthSchedule string   `json:"bandwidth_schedule"`
+		PinnedRepos       []string `json:"pinned_repos"`
+		ModelsOnly        bool     `json:"models_only"`
+		OnlyOrgs          []string `json:"only_orgs"`
+		MinFreeDiskBytes  int64    `json:"min_free_disk_bytes"`
+		DisableUPnP       bool     `json:"disable_upnp"`
+	}{
+		MaxDownloadBps:    maxDownBps,
+		BandwidthSchedule: strings.TrimSpace(schedule),
+		PinnedRepos:       normStrList(pins),
+		ModelsOnly:        modelsOnly,
+		OnlyOrgs:          normStrList(onlyOrgs),
+		MinFreeDiskBytes:  minFreeBytes,
+		DisableUPnP:       disableUPnP,
+	}
+	raw, _ := json.Marshal(payload)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// computeDaemonPolicyHash parses <seedHome>/config.json and computes a deterministic SHA-256
+// hex digest over ONLY the seeder policy fields (excluding enabled, prompted, autostart,
+// max_upload_bps, api, peer_id, region, listen_port, storage_budget, etc.).
+// If config.json is empty or unreadable/invalid JSON, it returns "".
+func computeDaemonPolicyHash(rawConfigJSON []byte) string {
+	if len(bytes.TrimSpace(rawConfigJSON)) == 0 {
+		return ""
+	}
+	var cliCfg struct {
+		MaxDownloadBytesPerS int64    `json:"max_download_bps"`
+		BandwidthSchedule    string   `json:"bandwidth_schedule"`
+		PinnedRepos          []string `json:"pinned_repos"`
+		ModelsOnly           bool     `json:"models_only"`
+		OnlyOrgs             []string `json:"only_orgs"`
+		MinFreeDiskBytes     int64    `json:"min_free_disk_bytes"`
+		DisableUPnP          bool     `json:"disable_upnp"`
+	}
+	if json.Unmarshal(rawConfigJSON, &cliCfg) != nil {
+		return ""
+	}
+	return computePolicyHashFromValues(
+		cliCfg.MaxDownloadBytesPerS,
+		cliCfg.BandwidthSchedule,
+		cliCfg.PinnedRepos,
+		cliCfg.ModelsOnly,
+		cliCfg.OnlyOrgs,
+		cliCfg.MinFreeDiskBytes,
+		cliCfg.DisableUPnP,
+	)
+}
+
+func computePolicyHashFromSeedUIConfig(cfg SeedUIConfig) string {
+	var maxDownBps int64
+	if md := strings.TrimSpace(cfg.MaxDownload); md != "" && md != "0" {
+		if n, err := seeder.ParseByteSize(md); err == nil && n > 0 {
+			maxDownBps = n
+		}
+	}
+	var minFreeBytes int64
+	if mfd := strings.TrimSpace(cfg.MinFreeDisk); mfd != "" && mfd != "0" {
+		if n, err := seeder.ParseByteSize(mfd); err == nil && n > 0 {
+			minFreeBytes = n
+		}
+	}
+	var onlyOrgs []string
+	if strings.TrimSpace(cfg.OnlyOrg) != "" {
+		onlyOrgs = []string{cfg.OnlyOrg}
+	}
+	disableUPnP := cfg.UPnP != nil && !*cfg.UPnP
+	return computePolicyHashFromValues(
+		maxDownBps,
+		cfg.Schedule,
+		cfg.Pin,
+		cfg.ModelsOnly,
+		onlyOrgs,
+		minFreeBytes,
+		disableUPnP,
+	)
+}
+
+func (s *Server) currentDaemonPolicyHash() string {
+	rawDaemon, err := os.ReadFile(filepath.Join(s.resolveSeedHome(), "config.json"))
+	if err != nil {
+		return ""
+	}
+	return computeDaemonPolicyHash(rawDaemon)
+}
+
+func (s *Server) setPendingPolicyUpdate(jobID string, upd pendingPolicyUpdate) {
+	if strings.TrimSpace(jobID) == "" {
+		return
+	}
+	s.pendingPolicyMu.Lock()
+	if s.pendingPolicyUpdates == nil {
+		s.pendingPolicyUpdates = make(map[string]pendingPolicyUpdate)
+	}
+	s.pendingPolicyUpdates[jobID] = upd
+	s.pendingPolicyMu.Unlock()
+}
+
+func (s *Server) getPendingPolicyUpdate(jobID string) (pendingPolicyUpdate, bool) {
+	s.pendingPolicyMu.Lock()
+	upd, ok := s.pendingPolicyUpdates[jobID]
+	s.pendingPolicyMu.Unlock()
+	return upd, ok
+}
+
+func (s *Server) popPendingPolicyUpdate(jobID string) (pendingPolicyUpdate, bool) {
+	s.pendingPolicyMu.Lock()
+	upd, ok := s.pendingPolicyUpdates[jobID]
+	if ok {
+		delete(s.pendingPolicyUpdates, jobID)
+	}
+	s.pendingPolicyMu.Unlock()
+	return upd, ok
+}
+
+func (s *Server) advancePendingPolicyPrevHash(oldHash, newHash string) {
+	if oldHash == newHash {
+		return
+	}
+	s.pendingPolicyMu.Lock()
+	for id, upd := range s.pendingPolicyUpdates {
+		if upd.prevHash == oldHash {
+			upd.prevHash = newHash
+			s.pendingPolicyUpdates[id] = upd
+		}
+	}
+	s.pendingPolicyMu.Unlock()
+}
+
+func (s *Server) snapshotPendingPolicyUpdates() []pendingPolicyUpdate {
+	s.pendingPolicyMu.Lock()
+	if len(s.pendingPolicyUpdates) == 0 {
+		s.pendingPolicyMu.Unlock()
+		return nil
+	}
+	out := make([]pendingPolicyUpdate, 0, len(s.pendingPolicyUpdates))
+	for _, upd := range s.pendingPolicyUpdates {
+		out = append(out, upd)
+	}
+	s.pendingPolicyMu.Unlock()
+	return out
+}
+
+// reconcilePendingPolicyLocked reconciles localui_config.json's DaemonPolicyHash after a
+// `seed on` job finishes or is canceled. Caller MUST hold s.mu.
+func (s *Server) reconcilePendingPolicyLocked(upd pendingPolicyUpdate, jobErr error) {
+	currentHash := s.currentDaemonPolicyHash()
+	raw, err := os.ReadFile(s.seedUIConfigPath())
+	if err != nil {
+		return
+	}
+	var disk SeedUIConfig
+	if json.Unmarshal(raw, &disk) != nil {
+		return
+	}
+	oldDiskHash := strings.TrimSpace(disk.DaemonPolicyHash)
+	if jobErr == nil {
+		if oldDiskHash == upd.prevHash || (upd.targetHash != "" && oldDiskHash == upd.targetHash) {
+			if oldDiskHash != currentHash {
+				disk.DaemonPolicyHash = currentHash
+				if s.saveSeedUIConfig(disk) == nil {
+					s.advancePendingPolicyPrevHash(oldDiskHash, currentHash)
+				}
+			}
+		}
+		return
+	}
+	// Failed or canceled: only advance DaemonPolicyHash if config.json actually reached
+	// upd.targetHash (e.g. `seed on` wrote config.json before a later daemon-launch error).
+	// Otherwise leave DaemonPolicyHash intact at upd.prevHash so saved UI controls are never wiped.
+	if upd.targetHash != "" && currentHash == upd.targetHash && oldDiskHash == upd.prevHash && oldDiskHash != currentHash {
+		disk.DaemonPolicyHash = currentHash
+		if s.saveSeedUIConfig(disk) == nil {
+			s.advancePendingPolicyPrevHash(oldDiskHash, currentHash)
+		}
+	}
+}
+
+// resolveEffectiveUIControls determines which control fields in localui_config.json remain
+// authoritative over CLI <seedHome>/config.json using deterministic DaemonPolicyHash matching.
+// Unrelated writes (storage_budget / paused) do not mark control fields as explicit, non-policy
+// rewrites of <seedHome>/config.json (e.g. `seed off`, `cross-seed --daemon`) preserve unsynced
+// UI controls because the policy hash is unchanged, and any CLI policy edit changes the hash so
+// CLI values take precedence cleanly regardless of filesystem mtime granularity or clock skew.
+func resolveEffectiveUIControls(
+	rawFields map[string]json.RawMessage,
+	disk SeedUIConfig,
+	hasDaemonCfg bool,
+	currentDaemonHash string,
+	pendingUpdates []pendingPolicyUpdate,
+) map[string]bool {
+	savedHash := strings.TrimSpace(disk.DaemonPolicyHash)
+	hasMeta := hasNonNullRawKey(rawFields, "explicit_controls") || savedHash != ""
+	if hasMeta {
+		explicit := make(map[string]bool, len(disk.ExplicitControls))
+		for _, k := range disk.ExplicitControls {
+			if knownSeedControlKeys[k] {
+				explicit[k] = true
+			}
+		}
+		if len(explicit) == 0 {
+			return nil
+		}
+		if !hasDaemonCfg || currentDaemonHash == "" {
+			return explicit
+		}
+		if savedHash == currentDaemonHash {
+			return explicit
+		}
+		for _, upd := range pendingUpdates {
+			if upd.prevHash == savedHash && upd.targetHash != "" && upd.targetHash == currentDaemonHash {
+				return explicit
+			}
+		}
+		return nil
+	}
+
+	// Legacy localui_config.json without explicit_controls / daemon_policy_hash metadata.
+	if hasDaemonCfg && currentDaemonHash != "" {
+		return nil
+	}
+	explicit := make(map[string]bool)
+	for k := range knownSeedControlKeys {
+		if hasNonNullRawKey(rawFields, k) {
+			explicit[k] = true
+		}
+	}
+	if len(explicit) == 0 {
+		return nil
+	}
+	return explicit
+}
+
 func (s *Server) loadSeedUIConfig() SeedUIConfig {
 	cfg := SeedUIConfig{StorageBudget: "500GB"}
-	raw, err := os.ReadFile(s.seedUIConfigPath())
+
+	// 1. Hydrate from CLI daemon <seedHome>/config.json when present so CLI-configured
+	// policies are surfaced in the UI and preserved when localui_config.json is missing,
+	// omits explicit overrides for a control field, or has a stale DaemonPolicyHash.
+	daemonExplicitNoMinFreeDisk := false
+	hasDaemonCfg := false
+	currentDaemonHash := ""
+	daemonCfgPath := filepath.Join(s.resolveSeedHome(), "config.json")
+	if rawDaemon, err := os.ReadFile(daemonCfgPath); err == nil {
+		hasDaemonCfg = true
+		currentDaemonHash = computeDaemonPolicyHash(rawDaemon)
+		var rawDaemonFields map[string]json.RawMessage
+		_ = json.Unmarshal(rawDaemon, &rawDaemonFields)
+		var cliCfg struct {
+			Enabled               bool     `json:"enabled"`
+			MaxDownloadBytesPerS  int64    `json:"max_download_bps"`
+			BandwidthSchedule     string   `json:"bandwidth_schedule"`
+			PinnedRepos           []string `json:"pinned_repos"`
+			ModelsOnly            bool     `json:"models_only"`
+			OnlyOrgs              []string `json:"only_orgs"`
+			MinFreeDiskBytes      int64    `json:"min_free_disk_bytes"`
+			MinFreeDiskConfigured bool     `json:"min_free_disk_configured,omitempty"`
+			DisableUPnP           bool     `json:"disable_upnp"`
+		}
+		if json.Unmarshal(rawDaemon, &cliCfg) == nil {
+			if cliCfg.MaxDownloadBytesPerS > 0 {
+				if md, nErr := normalizeRateCap(formatSeedConfigByteSize(cliCfg.MaxDownloadBytesPerS)); nErr == nil && md != "" {
+					cfg.MaxDownload = md
+				}
+			}
+			if strings.TrimSpace(cliCfg.BandwidthSchedule) != "" {
+				if sched, nErr := normalizeBandwidthSchedule(cliCfg.BandwidthSchedule); nErr == nil && sched != "" {
+					cfg.Schedule = sched
+				}
+			}
+			if len(cliCfg.PinnedRepos) > 0 {
+				if pins, nErr := normalizePinList(cliCfg.PinnedRepos); nErr == nil && len(pins) > 0 {
+					cfg.Pin = pins
+				}
+			}
+			if cliCfg.ModelsOnly {
+				cfg.ModelsOnly = true
+			}
+			if len(cliCfg.OnlyOrgs) > 0 {
+				if orgs, nErr := normalizeOnlyOrgCSV(strings.Join(cliCfg.OnlyOrgs, ",")); nErr == nil && orgs != "" {
+					cfg.OnlyOrg = orgs
+				}
+			}
+			if cliCfg.MinFreeDiskBytes > 0 {
+				if mfd, nErr := normalizeMinFreeDisk(formatSeedConfigByteSize(cliCfg.MinFreeDiskBytes)); nErr == nil && mfd != "" {
+					cfg.MinFreeDisk = mfd
+				}
+			} else if cliCfg.MinFreeDiskBytes == 0 && (hasNonNullRawKey(rawDaemonFields, "min_free_disk_bytes") || cliCfg.MinFreeDiskConfigured || cliCfg.Enabled) {
+				daemonExplicitNoMinFreeDisk = true
+				cfg.MinFreeDisk = "0"
+			}
+			if cliCfg.DisableUPnP {
+				v := false
+				cfg.UPnP = &v
+			}
+		}
+	}
+
+	// 2. Overlay explicit localui_config.json values.
+	localUISetMinFreeDisk := false
+	uiCfgPath := s.seedUIConfigPath()
+	raw, err := os.ReadFile(uiCfgPath)
 	if err == nil {
 		var disk SeedUIConfig
+		var rawFields map[string]json.RawMessage
 		if json.Unmarshal(raw, &disk) == nil {
+			_ = json.Unmarshal(raw, &rawFields)
 			if b := normalizeStorageBudget(disk.StorageBudget); b != "" {
 				cfg.StorageBudget = b
 			}
 			cfg.Paused = disk.Paused
 			cfg.UpdatedAt = disk.UpdatedAt
+
+			explicit := resolveEffectiveUIControls(rawFields, disk, hasDaemonCfg, currentDaemonHash, s.snapshotPendingPolicyUpdates())
+			if len(explicit) > 0 {
+				cfg.ExplicitControls = sortedControlKeys(explicit)
+				cfg.DaemonPolicyHash = strings.TrimSpace(disk.DaemonPolicyHash)
+				if explicit["max_download"] {
+					if md, err := normalizeRateCap(disk.MaxDownload); err == nil {
+						cfg.MaxDownload = md
+					}
+				}
+				if explicit["schedule"] {
+					if sched, err := normalizeBandwidthSchedule(disk.Schedule); err == nil {
+						cfg.Schedule = sched
+					}
+				}
+				if explicit["pin"] {
+					if pins, err := normalizePinList(disk.Pin); err == nil {
+						cfg.Pin = pins
+					}
+				}
+				if explicit["models_only"] {
+					cfg.ModelsOnly = disk.ModelsOnly
+				}
+				if explicit["only_org"] {
+					if orgs, err := normalizeOnlyOrgCSV(disk.OnlyOrg); err == nil {
+						cfg.OnlyOrg = orgs
+					}
+				}
+				if explicit["min_free_disk"] {
+					if mfd, err := normalizeMinFreeDisk(disk.MinFreeDisk); err == nil {
+						localUISetMinFreeDisk = true
+						if mfd == "" {
+							cfg.MinFreeDisk = "0"
+						} else {
+							cfg.MinFreeDisk = mfd
+						}
+					}
+				}
+				if explicit["upnp"] && disk.UPnP != nil {
+					v := *disk.UPnP
+					cfg.UPnP = &v
+				}
+			}
 		}
 	}
+
+	// Default MinFreeDisk to 10GB only when neither localui_config.json explicitly set
+	// min_free_disk nor daemon config.json explicitly configured min_free_disk_bytes: 0.
+	if cfg.MinFreeDisk == "" && !localUISetMinFreeDisk && !daemonExplicitNoMinFreeDisk {
+		cfg.MinFreeDisk = "10GB"
+	}
+	if cfg.Pin == nil {
+		cfg.Pin = []string{}
+	}
+	if cfg.ExplicitControls == nil {
+		cfg.ExplicitControls = []string{}
+	}
 	return cfg
+}
+
+func hasNonEmptyTrimmed(vals []string) bool {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// computePendingDaemonResets detects control keys that the user explicitly saved as
+// cleared/empty in localui_config.json (e.g. via Save with apply_daemon=false) while
+// the daemon's <seedHome>/config.json still retains non-default restrictions.
+// When localui_config.json or <seedHome>/config.json is absent, or when CLI policy fields
+// changed (DaemonPolicyHash mismatch), or when only storage_budget/paused was saved,
+// zero reset flags are returned so CLI-configured policies and safety floors stay untouched.
+func (s *Server) computePendingDaemonResets(cfg SeedUIConfig) seedControlResets {
+	var resets seedControlResets
+	uiCfgPath := s.seedUIConfigPath()
+	rawUI, err := os.ReadFile(uiCfgPath)
+	if err != nil {
+		return resets
+	}
+	var disk SeedUIConfig
+	var rawFields map[string]json.RawMessage
+	if json.Unmarshal(rawUI, &disk) != nil || json.Unmarshal(rawUI, &rawFields) != nil || len(rawFields) == 0 {
+		return resets
+	}
+	daemonCfgPath := filepath.Join(s.resolveSeedHome(), "config.json")
+	rawDaemon, err := os.ReadFile(daemonCfgPath)
+	if err != nil {
+		return resets
+	}
+	currentDaemonHash := computeDaemonPolicyHash(rawDaemon)
+	var cliCfg struct {
+		MaxDownloadBytesPerS int64    `json:"max_download_bps"`
+		BandwidthSchedule    string   `json:"bandwidth_schedule"`
+		PinnedRepos          []string `json:"pinned_repos"`
+		ModelsOnly           bool     `json:"models_only"`
+		OnlyOrgs             []string `json:"only_orgs"`
+		MinFreeDiskBytes     int64    `json:"min_free_disk_bytes"`
+	}
+	if json.Unmarshal(rawDaemon, &cliCfg) != nil {
+		return resets
+	}
+	explicit := resolveEffectiveUIControls(rawFields, disk, true, currentDaemonHash, s.snapshotPendingPolicyUpdates())
+	if len(explicit) == 0 {
+		return resets
+	}
+
+	if explicit["max_download"] && (cfg.MaxDownload == "" || cfg.MaxDownload == "0") && cliCfg.MaxDownloadBytesPerS > 0 {
+		resets.MaxDownload = true
+	}
+	if explicit["schedule"] && cfg.Schedule == "" && strings.TrimSpace(cliCfg.BandwidthSchedule) != "" {
+		resets.Schedule = true
+	}
+	if explicit["pin"] && len(cfg.Pin) == 0 && hasNonEmptyTrimmed(cliCfg.PinnedRepos) {
+		resets.Pin = true
+	}
+	if explicit["models_only"] && !cfg.ModelsOnly && cliCfg.ModelsOnly {
+		resets.ModelsOnly = true
+	}
+	if explicit["only_org"] && cfg.OnlyOrg == "" && hasNonEmptyTrimmed(cliCfg.OnlyOrgs) {
+		resets.OnlyOrg = true
+	}
+	if explicit["min_free_disk"] && (cfg.MinFreeDisk == "" || cfg.MinFreeDisk == "0") && cliCfg.MinFreeDiskBytes > 0 {
+		resets.MinFreeDisk = true
+	}
+	return resets
 }
 
 func (s *Server) saveSeedUIConfig(cfg SeedUIConfig) error {
@@ -1192,6 +1950,12 @@ func (s *Server) saveSeedUIConfig(cfg SeedUIConfig) error {
 	dir := filepath.Dir(dst)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
+	}
+	if cfg.Pin == nil {
+		cfg.Pin = []string{}
+	}
+	if cfg.ExplicitControls == nil {
+		cfg.ExplicitControls = []string{}
 	}
 	cfg.UpdatedAt = time.Now().UTC()
 	raw, err := json.MarshalIndent(cfg, "", "  ")
@@ -1259,12 +2023,19 @@ func (s *Server) handleSeedConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		StorageBudget string `json:"storage_budget"`
-		Paused        *bool  `json:"paused"`
-		ApplyDaemon   bool   `json:"apply_daemon"`
-		Autostart     bool   `json:"autostart"`
+		StorageBudget string    `json:"storage_budget"`
+		Paused        *bool     `json:"paused"`
+		ApplyDaemon   bool      `json:"apply_daemon"`
+		Autostart     bool      `json:"autostart"`
+		MaxDownload   *string   `json:"max_download"`
+		Schedule      *string   `json:"schedule"`
+		Pin           *[]string `json:"pin"`
+		ModelsOnly    *bool     `json:"models_only"`
+		OnlyOrg       *string   `json:"only_org"`
+		MinFreeDisk   *string   `json:"min_free_disk"`
+		UPnP          *bool     `json:"upnp"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 		return
 	}
@@ -1277,58 +2048,240 @@ func (s *Server) handleSeedConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	var normMaxDown string
+	if req.MaxDownload != nil {
+		var err error
+		normMaxDown, err = normalizeRateCap(*req.MaxDownload)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+	var normSchedule string
+	if req.Schedule != nil {
+		var err error
+		normSchedule, err = normalizeBandwidthSchedule(*req.Schedule)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid schedule: " + err.Error()})
+			return
+		}
+	}
+	var normPins []string
+	if req.Pin != nil {
+		var err error
+		normPins, err = normalizePinList(*req.Pin)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+	var normOnlyOrg string
+	if req.OnlyOrg != nil {
+		var err error
+		normOnlyOrg, err = normalizeOnlyOrgCSV(*req.OnlyOrg)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+	var normMinFree string
+	if req.MinFreeDisk != nil {
+		var err error
+		normMinFree, err = normalizeMinFreeDisk(*req.MinFreeDisk)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if normMinFree == "" {
+			normMinFree = "0"
+		}
+	}
 	if req.Paused != nil && !req.ApplyDaemon {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "apply_daemon must be true when toggling paused state"})
 		return
 	}
 
-	var job *Job
-	if req.Paused != nil {
-		var args []string
-		var title string
-		if *req.Paused {
-			args = []string{"seed", "off", "--keep-autostart"}
-			if strings.TrimSpace(s.cfg.SeedHome) != "" {
-				args = append(args, "--home", filepath.Clean(s.cfg.SeedHome))
-			}
-			title = "Pause Background Seeder"
-		} else {
-			args = []string{"seed", "on", "--api", s.cfg.CatalogAPI}
-			if strings.TrimSpace(s.cfg.SeedHome) != "" {
-				args = append(args, "--home", filepath.Clean(s.cfg.SeedHome))
-			}
-			if req.Autostart {
-				args = append(args, "--autostart")
-			}
-			title = "Resume Background Seeder"
-		}
-		j, err := s.startSubprocessJob("seed", title, args)
-		if err != nil {
-			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": err.Error()})
-			return
-		}
-		job = &j
+	var submittedControls []string
+	if req.MaxDownload != nil {
+		submittedControls = append(submittedControls, "max_download")
+	}
+	if req.Schedule != nil {
+		submittedControls = append(submittedControls, "schedule")
+	}
+	if req.Pin != nil {
+		submittedControls = append(submittedControls, "pin")
+	}
+	if req.ModelsOnly != nil {
+		submittedControls = append(submittedControls, "models_only")
+	}
+	if req.OnlyOrg != nil {
+		submittedControls = append(submittedControls, "only_org")
+	}
+	if req.MinFreeDisk != nil {
+		submittedControls = append(submittedControls, "min_free_disk")
+	}
+	if req.UPnP != nil {
+		submittedControls = append(submittedControls, "upnp")
 	}
 
+	// Build candidate config, persist localui_config.json with factual prevDaemonHash
+	// (NEVER speculatively overwriting DaemonPolicyHash with targetHash before `seed on` succeeds),
+	// and register pending policy updates atomically under s.mu BEFORE launching the subprocess
+	// goroutine so fast-exiting `seed on` jobs have zero race window with finishJob.
+	var (
+		job            *Job
+		launchArgs     []string
+		launchCtx      context.Context
+		launchCancel   context.CancelFunc
+		saved          SeedUIConfig
+		spawningSeedOn bool
+	)
+
 	s.mu.Lock()
+	if req.ApplyDaemon {
+		if running := s.countRunningJobsLocked(); running >= maxConcurrentJobs {
+			s.mu.Unlock()
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{
+				"error": fmt.Sprintf("too many active jobs (%d running); wait for one to finish or cancel an active task", running),
+			})
+			return
+		}
+	}
+	prevDaemonHash := s.currentDaemonPolicyHash()
 	cfg := s.loadSeedUIConfig()
+	pendingResets := s.computePendingDaemonResets(cfg)
+	oldDiskHash := strings.TrimSpace(cfg.DaemonPolicyHash)
+	hadExplicit := len(cfg.ExplicitControls) > 0
+
 	if normBudget != "" {
 		cfg.StorageBudget = normBudget
 	}
 	if req.Paused != nil {
 		cfg.Paused = *req.Paused
 	}
+	if req.MaxDownload != nil {
+		cfg.MaxDownload = normMaxDown
+	}
+	if req.Schedule != nil {
+		cfg.Schedule = normSchedule
+	}
+	if req.Pin != nil {
+		cfg.Pin = normPins
+	}
+	if req.ModelsOnly != nil {
+		cfg.ModelsOnly = *req.ModelsOnly
+	}
+	if req.OnlyOrg != nil {
+		cfg.OnlyOrg = normOnlyOrg
+	}
+	if req.MinFreeDisk != nil {
+		cfg.MinFreeDisk = normMinFree
+	}
+	if req.UPnP != nil {
+		v := *req.UPnP
+		cfg.UPnP = &v
+	}
+
+	applyResets := pendingResets
+	if req.MaxDownload != nil {
+		applyResets.MaxDownload = true
+	}
+	if req.Schedule != nil {
+		applyResets.Schedule = true
+	}
+	if req.Pin != nil {
+		applyResets.Pin = true
+	}
+	if req.ModelsOnly != nil {
+		applyResets.ModelsOnly = true
+	}
+	if req.OnlyOrg != nil {
+		applyResets.OnlyOrg = true
+	}
+	if req.MinFreeDisk != nil {
+		applyResets.MinFreeDisk = true
+	}
+
+	if len(submittedControls) > 0 {
+		cfg.ExplicitControls = mergeExplicitControls(cfg.ExplicitControls, submittedControls)
+		cfg.DaemonPolicyHash = prevDaemonHash
+	} else if hadExplicit {
+		cfg.DaemonPolicyHash = prevDaemonHash
+	}
+	if cfg.Pin == nil {
+		cfg.Pin = []string{}
+	}
+
+	var title string
+	if req.ApplyDaemon {
+		if req.Paused != nil && *req.Paused {
+			launchArgs = []string{"seed", "off", "--keep-autostart"}
+			if strings.TrimSpace(s.cfg.SeedHome) != "" {
+				launchArgs = append(launchArgs, "--home", filepath.Clean(s.cfg.SeedHome))
+			}
+			title = "Pause Background Seeder"
+		} else {
+			spawningSeedOn = true
+			launchArgs = []string{"seed", "on", "--api", s.cfg.CatalogAPI}
+			if strings.TrimSpace(s.cfg.SeedHome) != "" {
+				launchArgs = append(launchArgs, "--home", filepath.Clean(s.cfg.SeedHome))
+			}
+			if req.Autostart {
+				launchArgs = append(launchArgs, "--autostart")
+			}
+			launchArgs = appendSeedControlFlagsWithResets(launchArgs, cfg, applyResets)
+			if req.Paused != nil {
+				title = "Resume Background Seeder"
+			} else {
+				title = "Apply Background Seeder Settings"
+			}
+		}
+	}
+
 	if err := s.saveSeedUIConfig(cfg); err != nil {
 		s.mu.Unlock()
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "save seeder config: " + err.Error()})
 		return
 	}
-	saved := cfg
+	if hadExplicit && oldDiskHash != cfg.DaemonPolicyHash {
+		s.advancePendingPolicyPrevHash(oldDiskHash, cfg.DaemonPolicyHash)
+	}
+	saved = cfg
+
+	if req.ApplyDaemon {
+		j, ctx, cancel, err := s.registerSubprocessJobLocked("seed", title, launchArgs)
+		if err != nil {
+			s.mu.Unlock()
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": err.Error()})
+			return
+		}
+		job = &j
+		launchCtx = ctx
+		launchCancel = cancel
+		if spawningSeedOn {
+			targetHash := computePolicyHashFromSeedUIConfig(cfg)
+			s.setPendingPolicyUpdate(job.ID, pendingPolicyUpdate{
+				prevHash:   prevDaemonHash,
+				targetHash: targetHash,
+			})
+		}
+	}
 	s.mu.Unlock()
+
+	if job != nil {
+		s.launchSubprocessJob(job.ID, launchCtx, launchCancel, launchArgs)
+	}
 
 	resp := map[string]any{
 		"storage_budget": saved.StorageBudget,
 		"paused":         saved.Paused,
+		"max_download":   saved.MaxDownload,
+		"schedule":       saved.Schedule,
+		"pin":            saved.Pin,
+		"models_only":    saved.ModelsOnly,
+		"only_org":       saved.OnlyOrg,
+		"min_free_disk":  saved.MinFreeDisk,
+		"upnp":           saved.UPnP,
 		"updated_at":     saved.UpdatedAt,
 	}
 	if job != nil {
@@ -1670,7 +2623,23 @@ func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (s *Server) startSubprocessJob(kind, title string, args []string) (Job, error) {
+func (s *Server) countRunningJobsLocked() int {
+	running := 0
+	for _, existing := range s.jobs {
+		if existing.Status == "running" {
+			running++
+		}
+	}
+	return running
+}
+
+// registerSubprocessJobLocked checks concurrency limits and inserts a running Job into s.jobs.
+// Caller MUST hold s.mu.
+func (s *Server) registerSubprocessJobLocked(kind, title string, args []string) (Job, context.Context, context.CancelFunc, error) {
+	if running := s.countRunningJobsLocked(); running >= maxConcurrentJobs {
+		return Job{}, nil, nil, fmt.Errorf("too many active jobs (%d running); wait for one to finish or cancel an active task", running)
+	}
+
 	var idBytes [6]byte
 	_, _ = rand.Read(idBytes[:])
 	id := hex.EncodeToString(idBytes[:])
@@ -1686,18 +2655,6 @@ func (s *Server) startSubprocessJob(kind, title string, args []string) (Job, err
 		cancel:    cancel,
 	}
 
-	s.mu.Lock()
-	running := 0
-	for _, existing := range s.jobs {
-		if existing.Status == "running" {
-			running++
-		}
-	}
-	if running >= maxConcurrentJobs {
-		s.mu.Unlock()
-		cancel()
-		return Job{}, fmt.Errorf("too many active jobs (%d running); wait for one to finish or cancel an active task", running)
-	}
 	s.jobs[id] = j
 	s.jobOrder = append(s.jobOrder, id)
 	// Evict only completed/failed/canceled entries beyond maxRetainedJobs so running jobs
@@ -1718,8 +2675,10 @@ func (s *Server) startSubprocessJob(kind, title string, args []string) (Job, err
 	}
 	snap := *j
 	snap.Logs = append([]string(nil), j.Logs...)
-	s.mu.Unlock()
+	return snap, ctx, cancel, nil
+}
 
+func (s *Server) launchSubprocessJob(id string, ctx context.Context, cancel context.CancelFunc, args []string) {
 	s.jobWG.Add(1)
 	go func() {
 		defer s.jobWG.Done()
@@ -1774,7 +2733,16 @@ func (s *Server) startSubprocessJob(kind, title string, args []string) (Job, err
 		<-readDone
 		s.finishJob(id, waitErr)
 	}()
+}
 
+func (s *Server) startSubprocessJob(kind, title string, args []string) (Job, error) {
+	s.mu.Lock()
+	snap, ctx, cancel, err := s.registerSubprocessJobLocked(kind, title, args)
+	s.mu.Unlock()
+	if err != nil {
+		return Job{}, err
+	}
+	s.launchSubprocessJob(snap.ID, ctx, cancel, args)
 	return snap, nil
 }
 
@@ -1800,10 +2768,17 @@ func (s *Server) appendJobLog(id, line string) {
 	if !ok {
 		return
 	}
+	if j.Kind == "pull" {
+		parseJobTelemetryLine(j, line)
+	}
 	// Replace trailing live progress line instead of flooding memory.
-	if len(j.Logs) > 0 && (strings.HasPrefix(line, "[p2p]") && strings.HasPrefix(j.Logs[len(j.Logs)-1], "[p2p]")) {
-		j.Logs[len(j.Logs)-1] = line
-		return
+	if len(j.Logs) > 0 {
+		prev := j.Logs[len(j.Logs)-1]
+		if (strings.HasPrefix(line, "[p2p]") && strings.HasPrefix(prev, "[p2p]")) ||
+			(strings.Contains(line, "% (") && strings.Contains(prev, "% (") && strings.Contains(line, "ETA ") && strings.Contains(prev, "ETA ")) {
+			j.Logs[len(j.Logs)-1] = line
+			return
+		}
 	}
 	j.Logs = append(j.Logs, line)
 	if len(j.Logs) > 200 {
@@ -1814,12 +2789,19 @@ func (s *Server) appendJobLog(id, line string) {
 func (s *Server) finishJob(id string, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	upd, hasPending := s.popPendingPolicyUpdate(id)
 	j, ok := s.jobs[id]
 	if !ok {
+		if hasPending {
+			s.reconcilePendingPolicyLocked(upd, err)
+		}
 		return
 	}
 	j.FinishedAt = time.Now().UTC()
 	if j.Status == "canceled" {
+		if hasPending {
+			s.reconcilePendingPolicyLocked(upd, context.Canceled)
+		}
 		return
 	}
 	if err != nil {
@@ -1827,6 +2809,9 @@ func (s *Server) finishJob(id string, err error) {
 		j.Error = err.Error()
 	} else {
 		j.Status = "completed"
+	}
+	if hasPending {
+		s.reconcilePendingPolicyLocked(upd, err)
 	}
 }
 

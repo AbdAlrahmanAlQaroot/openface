@@ -9,11 +9,13 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -45,6 +47,7 @@ func TestBEP19WebSeedRedirector(t *testing.T) {
 		RepoType:       "model",
 		Revision:       "abc123def",
 		TotalSizeBytes: pack.TotalBytes,
+		PieceLength:    pack.PieceLength,
 		InfoHashV1:     pack.InfoHashV1,
 		InfoHashV2:     pack.InfoHashV2,
 		MagnetURI:      pack.MagnetURI,
@@ -291,6 +294,7 @@ func TestV02SubsetEndpointAndSliceHeartbeat(t *testing.T) {
 		Subset:         "eng_Latn",
 		Tier:           0,
 		TotalSizeBytes: 24_000_000_000,
+		PieceLength:    pack.PieceLength,
 		InfoHashV1:     pack.InfoHashV1,
 		InfoHashV2:     pack.InfoHashV2,
 		MagnetURI:      pack.MagnetURI,
@@ -381,6 +385,7 @@ func TestAdminPatchDeleteAndTakedownDisablesWebSeed(t *testing.T) {
 		Revision:       "rev1",
 		Tier:           1,
 		TotalSizeBytes: pack.TotalBytes,
+		PieceLength:    pack.PieceLength,
 		InfoHashV1:     pack.InfoHashV1,
 		InfoHashV2:     pack.InfoHashV2,
 		MagnetURI:      pack.MagnetURI,
@@ -722,6 +727,7 @@ func TestV032SlimSlicesOfficialDedupeAndScopedFacets(t *testing.T) {
 		License:        "apache-2.0",
 		Tags:           []string{"reasoning", "moe"},
 		TotalSizeBytes: 32_000_000_000,
+		PieceLength:    pModelOfficial.PieceLength,
 		InfoHashV1:     pModelOfficial.InfoHashV1,
 		InfoHashV2:     pModelOfficial.InfoHashV2,
 		MagnetURI:      pModelOfficial.MagnetURI,
@@ -743,6 +749,7 @@ func TestV032SlimSlicesOfficialDedupeAndScopedFacets(t *testing.T) {
 		License:        "mit",
 		Tags:           []string{"eval"},
 		TotalSizeBytes: 5_000_000_000,
+		PieceLength:    pModelCommunity.PieceLength,
 		InfoHashV1:     pModelCommunity.InfoHashV1,
 		InfoHashV2:     pModelCommunity.InfoHashV2,
 		MagnetURI:      pModelCommunity.MagnetURI,
@@ -764,6 +771,7 @@ func TestV032SlimSlicesOfficialDedupeAndScopedFacets(t *testing.T) {
 			License:        "odc-by",
 			Tags:           []string{"web-corpus", "multilingual"},
 			TotalSizeBytes: 24_000_000_000,
+			PieceLength:    pk.PieceLength,
 			InfoHashV1:     pk.InfoHashV1,
 			InfoHashV2:     pk.InfoHashV2,
 			MagnetURI:      pk.MagnetURI,
@@ -880,6 +888,7 @@ func TestV033SyncingHeartbeatHonestyAndTransition(t *testing.T) {
 		Revision:       "rev1",
 		Tier:           0,
 		TotalSizeBytes: 50_000_000_000,
+		PieceLength:    pack.PieceLength,
 		InfoHashV1:     pack.InfoHashV1,
 		InfoHashV2:     pack.InfoHashV2,
 		MagnetURI:      pack.MagnetURI,
@@ -1329,4 +1338,433 @@ func (rt roundTripHandler) RoundTrip(r *http.Request) (*http.Response, error) {
 	rec := httptest.NewRecorder()
 	rt.h.ServeHTTP(rec, r)
 	return rec.Result(), nil
+}
+
+func TestParsePadLengthAndEffectivePadRequestBytes(t *testing.T) {
+	valid := map[string]int64{
+		"1":                 1,
+		"245759":            245759,
+		"67108863":          (64 << 20) - 1,
+		"134217727":         (128 << 20) - 1,
+		"268435455":         (256 << 20) - 1,
+		"1-245759":          245759,
+		"2-262139":          262139,
+		"42-67108863":       (64 << 20) - 1,
+		"1000000-268435455": (256 << 20) - 1,
+	}
+	for raw, want := range valid {
+		got, ok := parsePadLength(raw)
+		if !ok || got != want {
+			t.Errorf("parsePadLength(%q) = (%d, %v), want (%d, true)", raw, got, ok, want)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"0",
+		"01",
+		"0100",
+		"0-100",
+		"01-100",
+		"1-0100",
+		"1-0",
+		"-100",
+		"1-",
+		"1-2-3",
+		"9999999999",
+		"1000001-100",
+		"268435456",
+		"1-268435456",
+		"1-268435457",
+		"268435457",
+		"1/100",
+		"1-+100",
+		"1- 100",
+		"abc",
+	}
+	for _, raw := range invalid {
+		if got, ok := parsePadLength(raw); ok {
+			t.Errorf("parsePadLength(%q) = (%d, true), want invalid", raw, got)
+		}
+	}
+
+	const padLen int64 = (256 << 20) - 1
+	rangeCases := []struct {
+		hdr     string
+		ifRange string
+		want    int64
+	}{
+		{"", "", padLen},
+		{"bytes=0-0", "", 1},
+		{"bytes=0-0", "   ", padLen},
+		{"bytes=0-0", "\xc2\xa0", padLen},
+		{"bytes=0-0", "\u2003", padLen},
+		{"bytes=0-0", `"anything"`, padLen},
+		{"bytes=0-1023", "Mon, 01 Jan 2024 00:00:00 GMT", padLen},
+		{"bytes=0-1023", "", 1024},
+		{"bytes=0-65535", "", 65536},
+		{"bytes=100-199", "", 100},
+		{"bytes=100-9999999999", "", padLen - 100},
+		{"bytes=268435000-", "", padLen - 268435000},
+		{"bytes=-4096", "", 4096},
+		{"bytes=-999999999", "", padLen},
+		{"bytes=0-10, 20-30", "", padLen}, // multi-range conservative fallback
+		{"bytes=50-10", "", padLen},       // invalid range falls back to full padLen
+		{"bytes=invalid", "", padLen},
+		{"bytes=999999999-999999999", "", 1}, // unsatisfiable range -> 416
+	}
+	for _, tc := range rangeCases {
+		if got := effectivePadRequestBytes(tc.hdr, tc.ifRange, padLen); got != tc.want {
+			t.Errorf("effectivePadRequestBytes(%q, %q, %d) = %d, want %d", tc.hdr, tc.ifRange, padLen, got, tc.want)
+		}
+	}
+}
+
+func TestWebSeedPadV1_1IndexedAndLargePieceLengths(t *testing.T) {
+	store, err := catalog.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	repos := []struct {
+		repoID   string
+		pieceLen int64
+	}{
+		{"Qwen/SmallV11", 256 << 10},
+		{"Qwen/Large64M", 64 << 20},
+		{"Qwen/Huge128M", 128 << 20},
+		{"Qwen/Mega256M", 256 << 20},
+	}
+	for _, r := range repos {
+		pack, err := torrentpack.PackStream([]torrentpack.FileSpec{
+			{
+				RelPath: "a.bin",
+				Size:    10,
+				Open:    func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("a"), 10))), nil },
+			},
+			{
+				RelPath: "b.bin",
+				Size:    5,
+				Open:    func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("b"), 5))), nil },
+			},
+		}, torrentpack.PackOptions{
+			Name:        torrentpack.CanonicalRepoName(r.repoID, "rev1"),
+			Profile:     torrentpack.PackProfileV1_1,
+			PieceLength: r.pieceLen,
+		})
+		if err != nil {
+			t.Fatalf("PackStream(%s): %v", r.repoID, err)
+		}
+		if _, err := store.UpsertManifest(manifest.Manifest{
+			SchemaVersion:  manifest.SchemaVersion,
+			PackingVersion: torrentpack.PackProfileV1_1,
+			RepoID:         r.repoID,
+			RepoType:       "model",
+			Revision:       "rev1",
+			TotalSizeBytes: pack.TotalBytes,
+			PieceLength:    pack.PieceLength,
+			InfoHashV1:     pack.InfoHashV1,
+			InfoHashV2:     pack.InfoHashV2,
+			MagnetURI:      pack.MagnetURI,
+		}, pack.TorrentBytes); err != nil {
+			t.Fatalf("UpsertManifest(%s): %v", r.repoID, err)
+		}
+	}
+
+	h := buildRouter(store, "", apiConfig{upstreamHF: "https://huggingface.co"})
+
+	// 1. Small 256 KiB repo serves both legacy .pad/<len> and v1.1 .pad/<n>-<len>, and enforces PieceLength-1 ceiling.
+	for _, padPath := range []string{".pad/245759", ".pad/1-245759", ".pad/2-262139"} {
+		req := httptest.NewRequest(http.MethodGet, "/ws/model/Qwen/SmallV11/rev1/Qwen--SmallV11@rev1/"+padPath, nil)
+		req.Header.Set("Range", "bytes=0-1023")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusPartialContent {
+			t.Fatalf("%s: expected 206, got %d (%s)", padPath, rec.Code, rec.Body.String())
+		}
+		if !bytes.Equal(rec.Body.Bytes(), make([]byte, 1024)) {
+			t.Fatalf("%s: expected 1024 zero bytes, got len=%d", padPath, rec.Body.Len())
+		}
+	}
+	for _, badPath := range []string{".pad/262144", ".pad/1-262144", ".pad/0-100", ".pad/01-100", ".pad/1-0100", ".pad/1-0", ".pad/-100", ".pad/1-2-3"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ws/model/Qwen/SmallV11/rev1/Qwen--SmallV11@rev1/"+badPath, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("%s: expected 404, got %d", badPath, rec.Code)
+		}
+	}
+
+	// 2. Large 64 MiB, 128 MiB, and 256 MiB v1.1 repos serve indexed .pad/<n>-<len> up to PieceLength-1
+	//    with accurate Range byte-limiter accounting (zero false 429s) and reject PieceLength itself.
+	largeChecks := []struct {
+		repoID  string
+		padName string
+		padLen  int64
+		badName string
+	}{
+		{"Qwen/Large64M", "1-67108863", (64 << 20) - 1, "1-67108864"},
+		{"Qwen/Huge128M", "2-134217727", (128 << 20) - 1, "2-134217728"},
+		{"Qwen/Mega256M", "3-268435455", (256 << 20) - 1, "3-268435456"},
+	}
+	for _, lc := range largeChecks {
+		// HEAD succeeds with exact Content-Length.
+		headRec := httptest.NewRecorder()
+		h.ServeHTTP(headRec, httptest.NewRequest(http.MethodHead, "/ws/model/"+lc.repoID+"/rev1/root/.pad/"+lc.padName, nil))
+		if headRec.Code != http.StatusOK {
+			t.Fatalf("HEAD %s/.pad/%s: expected 200, got %d", lc.repoID, lc.padName, headRec.Code)
+		}
+		if gotCL := headRec.Header().Get("Content-Length"); gotCL != strconv.FormatInt(lc.padLen, 10) {
+			t.Fatalf("HEAD %s/.pad/%s: Content-Length=%q want %d", lc.repoID, lc.padName, gotCL, lc.padLen)
+		}
+
+		// Range GET succeeds with 206 Partial Content and exact Content-Range.
+		for range 5 {
+			req := httptest.NewRequest(http.MethodGet, "/ws/model/"+lc.repoID+"/rev1/root/.pad/"+lc.padName, nil)
+			req.Header.Set("Range", "bytes=0-16383")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusPartialContent {
+				t.Fatalf("GET Range %s/.pad/%s: expected 206, got %d (%s)", lc.repoID, lc.padName, rec.Code, rec.Body.String())
+			}
+			wantCR := fmt.Sprintf("bytes 0-16383/%d", lc.padLen)
+			if gotCR := rec.Header().Get("Content-Range"); gotCR != wantCR {
+				t.Fatalf("GET Range %s/.pad/%s: Content-Range=%q want %q", lc.repoID, lc.padName, gotCR, wantCR)
+			}
+			if !bytes.Equal(rec.Body.Bytes(), make([]byte, 16384)) {
+				t.Fatalf("GET Range %s/.pad/%s: non-zero or wrong-length body (%d)", lc.repoID, lc.padName, rec.Body.Len())
+			}
+		}
+
+		// Pad length == PieceLength MUST return 404.
+		badRec := httptest.NewRecorder()
+		h.ServeHTTP(badRec, httptest.NewRequest(http.MethodGet, "/ws/model/"+lc.repoID+"/rev1/root/.pad/"+lc.badName, nil))
+		if badRec.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for %s/.pad/%s, got %d", lc.repoID, lc.badName, badRec.Code)
+		}
+	}
+}
+
+func TestWebSeedPadIfRangeChargesFullPadLen(t *testing.T) {
+	store, err := catalog.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pack, err := torrentpack.PackStream([]torrentpack.FileSpec{
+		{
+			RelPath: "a.bin",
+			Size:    10,
+			Open:    func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("a"), 10))), nil },
+		},
+		{
+			RelPath: "b.bin",
+			Size:    5,
+			Open:    func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("b"), 5))), nil },
+		},
+	}, torrentpack.PackOptions{
+		Name:        torrentpack.CanonicalRepoName("Qwen/IfRangeTest", "rev1"),
+		Profile:     torrentpack.PackProfileV1_1,
+		PieceLength: 256 << 10,
+	})
+	if err != nil {
+		t.Fatalf("PackStream: %v", err)
+	}
+	if _, err := store.UpsertManifest(manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		PackingVersion: torrentpack.PackProfileV1_1,
+		RepoID:         "Qwen/IfRangeTest",
+		RepoType:       "model",
+		Revision:       "rev1",
+		TotalSizeBytes: pack.TotalBytes,
+		PieceLength:    pack.PieceLength,
+		InfoHashV1:     pack.InfoHashV1,
+		InfoHashV2:     pack.InfoHashV2,
+		MagnetURI:      pack.MagnetURI,
+	}, pack.TorrentBytes); err != nil {
+		t.Fatalf("UpsertManifest: %v", err)
+	}
+
+	cfg := apiConfig{upstreamHF: "https://huggingface.co"}
+	padLimiter := newRateLimiter(240, time.Minute)
+	// Budget is 256 KiB total: a 200 KiB pad with Range: bytes=0-0 + If-Range: "anything"
+	// returns HTTP 200 (full 200 KiB) on the first request and MUST charge 200 KiB,
+	// so the second identical request exhausts padByteLimiter with HTTP 429 (no 1 KiB bypass!).
+	padByteLimiter := newRateLimiter(256, time.Minute)
+	const padURL = "/ws/model/Qwen/IfRangeTest/rev1/root/.pad/1-204800"
+
+	// Normal Range: bytes=0-0 without If-Range charges only 1 KiB and returns 206 with 1 byte.
+	reqRange := httptest.NewRequest(http.MethodGet, padURL, nil)
+	reqRange.RemoteAddr = "198.51.100.77:12345"
+	reqRange.Header.Set("Range", "bytes=0-0")
+	recRange := httptest.NewRecorder()
+	handleWebSeedRedirect(recRange, reqRange, store, cfg, padLimiter, padByteLimiter)
+	if recRange.Code != http.StatusPartialContent || recRange.Body.Len() != 1 {
+		t.Fatalf("expected 206 with 1 byte for plain Range, got status=%d len=%d", recRange.Code, recRange.Body.Len())
+	}
+
+	// First Range: bytes=0-0 + If-Range: "anything" causes http.ServeContent to send full 200 KiB
+	// and consumes 200 KiB from padByteLimiter (leaving 55 KiB).
+	req1 := httptest.NewRequest(http.MethodGet, padURL, nil)
+	req1.RemoteAddr = "198.51.100.77:12345"
+	req1.Header.Set("Range", "bytes=0-0")
+	req1.Header.Set("If-Range", `"anything"`)
+	rec1 := httptest.NewRecorder()
+	handleWebSeedRedirect(rec1, req1, store, cfg, padLimiter, padByteLimiter)
+	if rec1.Code != http.StatusOK || rec1.Body.Len() != 204800 {
+		t.Fatalf("expected 200 full 204800 bytes on first If-Range request, got status=%d len=%d", rec1.Code, rec1.Body.Len())
+	}
+
+	// Second identical request MUST be blocked with 429 because 200 KiB > remaining 55 KiB.
+	req2 := httptest.NewRequest(http.MethodGet, padURL, nil)
+	req2.RemoteAddr = "198.51.100.77:12345"
+	req2.Header.Set("Range", "bytes=0-0")
+	req2.Header.Set("If-Range", `"anything"`)
+	rec2 := httptest.NewRecorder()
+	handleWebSeedRedirect(rec2, req2, store, cfg, padLimiter, padByteLimiter)
+	if rec2.Code != http.StatusTooManyRequests {
+		t.Fatalf("SECURITY: If-Range bypassed padByteLimiter (expected 429, got status=%d len=%d)", rec2.Code, rec2.Body.Len())
+	}
+}
+
+func TestWebSeedPadNonASCIIWhitespaceIfRangeChargesFullPadLen(t *testing.T) {
+	store, err := catalog.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pack, err := torrentpack.PackStream([]torrentpack.FileSpec{
+		{
+			RelPath: "a.bin",
+			Size:    10,
+			Open:    func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("a"), 10))), nil },
+		},
+		{
+			RelPath: "b.bin",
+			Size:    5,
+			Open:    func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("b"), 5))), nil },
+		},
+	}, torrentpack.PackOptions{
+		Name:        torrentpack.CanonicalRepoName("Qwen/NBSP-IfRange", "rev1"),
+		Profile:     torrentpack.PackProfileV1_1,
+		PieceLength: 256 << 10,
+	})
+	if err != nil {
+		t.Fatalf("PackStream: %v", err)
+	}
+	if _, err := store.UpsertManifest(manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		PackingVersion: torrentpack.PackProfileV1_1,
+		RepoID:         "Qwen/NBSP-IfRange",
+		RepoType:       "model",
+		Revision:       "rev1",
+		TotalSizeBytes: pack.TotalBytes,
+		PieceLength:    pack.PieceLength,
+		InfoHashV1:     pack.InfoHashV1,
+		InfoHashV2:     pack.InfoHashV2,
+		MagnetURI:      pack.MagnetURI,
+	}, pack.TorrentBytes); err != nil {
+		t.Fatalf("UpsertManifest: %v", err)
+	}
+
+	cfg := apiConfig{upstreamHF: "https://huggingface.co"}
+	padLimiter := newRateLimiter(240, time.Minute)
+	const padURL = "/ws/model/Qwen/NBSP-IfRange/rev1/root/.pad/1-204800"
+
+	// Subcase 1: single If-Range header containing UTF-8 NBSP ("\xc2\xa0").
+	// http.ServeContent checks raw r.Header.Get("If-Range") != "" (no strings.TrimSpace), so it
+	// sends HTTP 200 with full 204,800 bytes. padByteLimiter MUST charge the full 200 KiB and
+	// block the second request with HTTP 429!
+	padByteLimiter1 := newRateLimiter(256, time.Minute)
+	req1 := httptest.NewRequest(http.MethodGet, padURL, nil)
+	req1.RemoteAddr = "198.51.100.88:12345"
+	req1.Header.Set("Range", "bytes=0-0")
+	req1.Header.Set("If-Range", "\xc2\xa0")
+	rec1 := httptest.NewRecorder()
+	handleWebSeedRedirect(rec1, req1, store, cfg, padLimiter, padByteLimiter1)
+	if rec1.Code != http.StatusOK || rec1.Body.Len() != 204800 {
+		t.Fatalf("expected 200 with full 204800 bytes for NBSP If-Range, got status=%d len=%d", rec1.Code, rec1.Body.Len())
+	}
+	req2 := httptest.NewRequest(http.MethodGet, padURL, nil)
+	req2.RemoteAddr = "198.51.100.88:12345"
+	req2.Header.Set("Range", "bytes=0-0")
+	req2.Header.Set("If-Range", "\xc2\xa0")
+	rec2 := httptest.NewRecorder()
+	handleWebSeedRedirect(rec2, req2, store, cfg, padLimiter, padByteLimiter1)
+	if rec2.Code != http.StatusTooManyRequests {
+		t.Fatalf("SECURITY: non-ASCII whitespace If-Range bypassed padByteLimiter (expected 429, got status=%d len=%d)", rec2.Code, rec2.Body.Len())
+	}
+
+	// Subcase 2: multi-valued If-Range headers where first is empty and second is "\xc2\xa0".
+	padByteLimiter2 := newRateLimiter(256, time.Minute)
+	req3 := httptest.NewRequest(http.MethodGet, padURL, nil)
+	req3.RemoteAddr = "198.51.100.89:12345"
+	req3.Header.Set("Range", "bytes=0-0")
+	req3.Header["If-Range"] = []string{"", "\xc2\xa0"}
+	rec3 := httptest.NewRecorder()
+	handleWebSeedRedirect(rec3, req3, store, cfg, padLimiter, padByteLimiter2)
+	if rec3.Code != http.StatusOK && rec3.Code != http.StatusPartialContent {
+		t.Fatalf("unexpected status on first multi-header request: %d", rec3.Code)
+	}
+	req4 := httptest.NewRequest(http.MethodGet, padURL, nil)
+	req4.RemoteAddr = "198.51.100.89:12345"
+	req4.Header.Set("Range", "bytes=0-0")
+	req4.Header["If-Range"] = []string{"", "\xc2\xa0"}
+	rec4 := httptest.NewRecorder()
+	handleWebSeedRedirect(rec4, req4, store, cfg, padLimiter, padByteLimiter2)
+	if rec4.Code != http.StatusTooManyRequests {
+		t.Fatalf("SECURITY: multi-header empty+NBSP If-Range bypassed padByteLimiter (expected 429, got status=%d)", rec4.Code)
+	}
+}
+
+func TestEnvBoolAndStrictSecurityFlagParsing(t *testing.T) {
+	truthy := []string{"1", "true", "TRUE", "True", "yes", "YES", "on", "ON", " 1 ", "  yes  "}
+	falsy := []string{"0", "false", "FALSE", "False", "no", "NO", "off", "OFF", " 0 ", "  false  "}
+	invalid := []string{"maybe", "2", "tru", "enabled", "y"}
+
+	// Fail-closed strict security env vars: OPENFACE_ONION_MODE, OPENFACE_READ_ONLY, OPENFACE_PREVIEW_OFFLINE_ONLY.
+	for _, key := range []string{"OPENFACE_ONION_MODE", "OPENFACE_READ_ONLY", "OPENFACE_PREVIEW_OFFLINE_ONLY"} {
+		for _, raw := range truthy {
+			t.Setenv(key, raw)
+			got, err := envBoolStrictOr(key, false)
+			if err != nil || !got {
+				t.Errorf("envBoolStrictOr(%s=%q, false) = (%v, %v), want (true, nil)", key, raw, got, err)
+			}
+		}
+		for _, raw := range falsy {
+			t.Setenv(key, raw)
+			got, err := envBoolStrictOr(key, true)
+			if err != nil || got {
+				t.Errorf("envBoolStrictOr(%s=%q, true) = (%v, %v), want (false, nil)", key, raw, got, err)
+			}
+		}
+		t.Setenv(key, "")
+		if got, err := envBoolStrictOr(key, false); err != nil || got {
+			t.Errorf("envBoolStrictOr(%s=\"\", false) = (%v, %v), want (false, nil)", key, got, err)
+		}
+		if got, err := envBoolStrictOr(key, true); err != nil || !got {
+			t.Errorf("envBoolStrictOr(%s=\"\", true) = (%v, %v), want (true, nil)", key, got, err)
+		}
+		for _, bad := range invalid {
+			t.Setenv(key, bad)
+			if _, err := envBoolStrictOr(key, false); err == nil {
+				t.Errorf("SECURITY: envBoolStrictOr(%s=%q) silently accepted unrecognized value instead of failing closed", key, bad)
+			}
+		}
+	}
+
+	// Non-strict envBoolOr accepts the same canonical truthy/falsy forms and falls back on unrecognized values.
+	for _, raw := range truthy {
+		t.Setenv("OPENFACE_TEST_BOOL", raw)
+		if !envBoolOr("OPENFACE_TEST_BOOL", false) {
+			t.Errorf("envBoolOr(%q, false) = false, want true", raw)
+		}
+	}
+	for _, raw := range falsy {
+		t.Setenv("OPENFACE_TEST_BOOL", raw)
+		if envBoolOr("OPENFACE_TEST_BOOL", true) {
+			t.Errorf("envBoolOr(%q, true) = true, want false", raw)
+		}
+	}
+	t.Setenv("OPENFACE_TEST_BOOL", "maybe")
+	if !envBoolOr("OPENFACE_TEST_BOOL", true) || envBoolOr("OPENFACE_TEST_BOOL", false) {
+		t.Error("envBoolOr did not return fallback on unrecognized value")
+	}
 }

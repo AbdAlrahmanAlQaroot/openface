@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -49,7 +50,8 @@ const hashCacheVersion = 1
 
 // hashCacheKey binds a cached result to the file identity and to the parameters that change
 // StreamHashFile's output: the piece length and whether the final v1 piece is zero-padded
-// (true for every file except the last non-empty one in a torrent).
+// (in v1.0: true for every file except the last non-empty one; in v1.1: true for every file
+// in a multi-file torrent and false for single-file torrents).
 func hashCacheKey(cacheID string, pieceLen int64, padFinalPiece bool) string {
 	sum := sha256.Sum256([]byte(fmt.Sprintf("openface-hashcache-v%d\x00%s\x00%d\x00%t",
 		hashCacheVersion, cacheID, pieceLen, padFinalPiece)))
@@ -59,7 +61,7 @@ func hashCacheKey(cacheID string, pieceLen int64, padFinalPiece bool) string {
 // validCachedResult rejects a cached entry whose shape cannot belong to a file of this size
 // and piece length (a truncated or hand-edited cache file, or a key collision).
 func validCachedResult(res FileHashResult, size, pieceLen int64) bool {
-	if res.SizeBytes != size || len(res.SHA256Hex) != 64 {
+	if size < 0 || pieceLen <= 0 || res.SizeBytes != size || len(res.SHA256Hex) != 64 {
 		return false
 	}
 	if _, err := hex.DecodeString(res.SHA256Hex); err != nil {
@@ -68,7 +70,10 @@ func validCachedResult(res FileHashResult, size, pieceLen int64) bool {
 	if size == 0 {
 		return len(res.PiecesRoot) == 0 && len(res.PieceLayer) == 0 && len(res.V1PieceSHA1) == 0
 	}
-	numPieces := (size + pieceLen - 1) / pieceLen
+	numPieces := (size-1)/pieceLen + 1
+	if numPieces > math.MaxInt64/32 {
+		return false
+	}
 	if len(res.PiecesRoot) != 32 || int64(len(res.V1PieceSHA1)) != numPieces*20 {
 		return false
 	}
@@ -90,17 +95,27 @@ func hashFileSpec(s FileSpec, pieceLen int64, padFinalPiece bool, cache HashCach
 			}
 		}
 	}
+	if s.Open == nil {
+		return FileHashResult{}, false, fmt.Errorf("torrentpack: nil Open reader factory for %s", s.RelPath)
+	}
 	rc, err := s.Open()
 	if err != nil {
 		return FileHashResult{}, false, fmt.Errorf("torrentpack: open %s: %w", s.RelPath, err)
 	}
-	res, hashErr := StreamHashFile(rc, pieceLen, padFinalPiece)
+	var src io.Reader = rc
+	if s.Size >= 0 && s.Size < math.MaxInt64 {
+		src = io.LimitReader(rc, s.Size+1)
+	}
+	res, hashErr := StreamHashFile(src, pieceLen, padFinalPiece)
 	closeErr := rc.Close()
 	if hashErr != nil {
 		return FileHashResult{}, false, fmt.Errorf("torrentpack: hash %s: %w", s.RelPath, hashErr)
 	}
 	if closeErr != nil {
 		return FileHashResult{}, false, fmt.Errorf("torrentpack: close %s: %w", s.RelPath, closeErr)
+	}
+	if s.Size >= 0 && res.SizeBytes != s.Size {
+		return FileHashResult{}, false, fmt.Errorf("torrentpack: size mismatch for %s: read=%d expected=%d", s.RelPath, res.SizeBytes, s.Size)
 	}
 	if s.ExpectedSHA256 != "" && !strings.EqualFold(res.SHA256Hex, s.ExpectedSHA256) {
 		return FileHashResult{}, false, fmt.Errorf("torrentpack: SHA-256 mismatch for %s: got=%s want=%s", s.RelPath, res.SHA256Hex, s.ExpectedSHA256)

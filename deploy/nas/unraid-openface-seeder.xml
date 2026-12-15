@@ -12,7 +12,7 @@
   <Overview>OpenFace self-healing community seeder for open-source AI models and datasets. Automatically adopts endangered Tier-0 and upstream-deleted RESCUED archives up to your strict STORAGE_BUDGET cap, cryptographically verifies Ed25519 witnesses and BEP-52 SHA-256 Merkle trees, and serves a local status dashboard on port 9090.</Overview>
   <Category>Backup: Network:Other</Category>
   <WebUI>http://[IP]:[PORT:9090]/</WebUI>
-  <ExtraParams>--user 99:100 --security-opt no-new-privileges:true --cap-drop=ALL</ExtraParams>
+  <ExtraParams>--user 99:100 --read-only --tmpfs /tmp:size=64m,noexec,nosuid --security-opt no-new-privileges:true --cap-drop=ALL</ExtraParams>
   <Config Name="Storage Path (/data)" Target="/data" Default="/mnt/user/appdata/openface-seeder" Mode="rw" Description="Host directory storing verified archived models, torrents, and local seeder_stats.json" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/openface-seeder</Config>
   <Config Name="BitTorrent TCP Port" Target="6881" Default="6881" Mode="tcp" Description="BitTorrent P2P listen port (TCP)" Type="Port" Display="always" Required="true" Mask="false">6881</Config>
   <Config Name="BitTorrent UDP/DHT Port" Target="6881" Default="6881" Mode="udp" Description="BitTorrent Mainline DHT &amp; uTP listen port (UDP)" Type="Port" Display="always" Required="true" Mask="false">6881</Config>
@@ -23,4 +23,5 @@
   <Config Name="OPENFACE_REGION" Target="OPENFACE_REGION" Default="unraid" Description="Optional region label reported in anonymous heartbeats" Type="Variable" Display="always" Required="false" Mask="false">unraid</Config>
   <Config Name="OPENFACE_API" Target="OPENFACE_API" Default="https://openface.co" Description="OpenFace catalog gateway URL" Type="Variable" Display="advanced" Required="true" Mask="false">https://openface.co</Config>
   <Config Name="OPENFACE_METRICS_ADDR" Target="OPENFACE_METRICS_ADDR" Default=":9090" Description="Listen address inside container for local status dashboard (loopback 127.0.0.1:9090 is default on native installs; keep container port 9090 restricted to loopback/trusted LAN or leave empty to disable)" Type="Variable" Display="advanced" Required="false" Mask="false">:9090</Config>
+  <Config Name="OPENFACE_METRICS_ALLOW_REMOTE" Target="OPENFACE_METRICS_ALLOW_REMOTE" Default="true" Description="Allow LAN Host headers on the port 9090 dashboard for Unraid bridge WebUI access (http://[IP]:[PORT:9090]/). Keep port 9090 firewalled to your trusted LAN — never expose to the public internet; set false for loopback-only DNS-rebinding protection." Type="Variable" Display="advanced" Required="false" Mask="false">true</Config>
 </Container>

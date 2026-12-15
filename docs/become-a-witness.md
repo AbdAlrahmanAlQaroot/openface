@@ -8,7 +8,7 @@ When multiple independent witnesses co-sign the exact same commit (`InfoHashV2`,
 
 ## What a Witness Does (and Does Not Need)
 
-- **Zero model storage required:** `openface co-sign --from-hf` streams every file directly from Hugging Face at the exact pinned Git commit SHA, computes BitTorrent v1/v2 infohashes and SHA-256 digests in RAM (~64 MB), and compares every byte against the catalog manifest before signing.
+- **Zero model storage required:** `openface co-sign --from-hf` streams every file directly from Hugging Face at the exact pinned Git commit SHA, computes BitTorrent v1/v2 infohashes and SHA-256 digests in bounded RAM (<= 32 MiB/worker even at 256 MiB piece lengths), and automatically matches each manifest's `packing_version` (supporting both legacy OpenFace v1.0 and Packing Standard v1.1 archives) before signing.
 - **Or verify local disks:** If you already host verified weights on a lab cluster or NAS, run `openface co-sign --dir <path>` to co-sign directly from local storage without re-downloading.
 - **Strictly append-only:** Co-signing (`POST /api/v1/witnesses/cosign`) **only** appends your domain-separated Ed25519 v2 attestation (`openface-witness-v2\n<witness_id>\n<signed_at>\n<canonical_digest>`). It can never alter files, summaries, tiers, or other witnesses' signatures.
 - **No private keys on public servers:** Your witness private key stays offline or on a locked-down verification workstation (`0600` permissions).

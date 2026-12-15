@@ -1,16 +1,16 @@
-# OpenFace Canonical Packing Specification (v1)
+# OpenFace Canonical Packing Specification (v1.1 & Legacy v1.0)
 
-**Status:** Draft v1.0  
-**Purpose:** Guarantee that any two independent nodes packing the same open-source AI repository snapshot (`repo_id@revision`) produce the **exact same BitTorrent `infohash_v1` and `infohash_v2`**, enabling trustless, coordinator-free peer discovery over Mainline DHT even if `openface.co` is offline.
+**Status:** Packing Standard v1.1 (cross-ecosystem alignment with Issue #12 / `pirateface/pirateface_cli#417`), with full backward-compatible preservation of OpenFace Spec v1.0 legacy swarms.  
+**Purpose:** Guarantee that any two independent nodes — across OpenFace and compatible Packing Standard v1.1 implementations — packing the same open-source AI repository snapshot (`repo_id@revision`) produce the **exact same BitTorrent `infohash_v1` and `infohash_v2`**, enabling trustless, coordinator-free peer discovery over Mainline DHT even if `openface.co` is offline.
 
 ---
 
-## 1. Core Invariant
+## 1. Core Invariant & Versioned Profiles
 
-Given identical repository contents at a Git commit (`revision`) and identical `name`:
+Given identical repository contents at a Git commit (`revision`), identical `name`, and the same packing profile (`packing_version`):
 
 ```text
-openface pack(node_A, repo@rev) == openface pack(node_B, repo@rev)
+openface pack(node_A, repo@rev, profile) == openface pack(node_B, repo@rev, profile)
   => identical bencoded `info` dictionary
   => identical `infohash_v2` (SHA-256 of bencoded `info`)
   => identical `infohash_v1` (SHA-1 of bencoded `info`)
@@ -18,29 +18,64 @@ openface pack(node_A, repo@rev) == openface pack(node_B, repo@rev)
 
 Non-deterministic fields (`creation date`, `created by`, `comment`, `announce`, `announce-list`, `url-list`) live **strictly outside** the `info` dictionary and therefore never change the infohash.
 
+- **`packing_version: "1.1"` (Default for newly indexed & packed repos):** Implements Packing Standard v1.1 (piece-length curve up to `256 MiB`, indexed `.pad/<n>-<pad_length>` on multi-file torrents including the final non-empty file, no `.pad` on single-file torrents, and unified dotfile/secret exclusions).
+- **`packing_version` omitted or `"1.0"` (Legacy v1.0 swarms):** Preserved **bit-for-bit** for all existing OpenFace v1 archives and Ed25519 witness attestations (`--packing-version 1.0` opt-in override on CLI/worker/indexer; `openface co-sign` automatically selects the matching profile from `manifest.packing_version`).
+
 ---
 
 ## 2. Canonical File Inclusion & Ordering
 
 1. **Root Directory Name (`info.name`):**  
-   Normalized repository identifier using `--` separator and optional short commit suffix, or canonical `<org>--<repo>@<commit_12>` when revision-pinned (e.g., `Qwen--Qwen2.5-7B-Instruct@a09a35458c70`).
-2. **Excluded Paths:**
-   - `.git/` directory and `.git` pointer files
-   - `.huggingface/` and `.no_exist/` internal Hugging Face client cache directories
-   - `.DS_Store`, `Thumbs.db`, `*.tmp`, `*.part`, `*.incomplete`, `*.lock`, `*.metadata`
-   - OpenFace sidecar files (`openface.manifest.v1.json`, `*.openface.torrent`)
+   Normalized repository identifier using `--` separator and short 12-char commit suffix (`<org>--<repo>@<commit_12>`, or `<model>@<commit_12>` for bare repo IDs, e.g. `unsloth--Qwen4-35B-A3B-GGUF@3ef64303abd0`). Multi-TB dataset partitions retain OpenFace's `--<subset>` suffix (`<org>--<repo>--<subset>@<commit_12>`).
+2. **Excluded Paths (Packing Standard v1.1 Section 3):**
+   - Any path component starting with `.` (all dotfiles and dot-directories: `.git/`, `.gitattributes`, `.pad/`, `.DS_Store`, `.huggingface/`, `.no_exist/`, `.env`, etc.)
+   - Any path component equal to `__pycache__` (e.g. `__pycache__/foo.pyc`, `a/__pycache__/b`)
+   - Any path component starting with `id_rsa` (matching `(^|/)id_rsa`, e.g. `id_rsa`, `id_rsa.pub`, `keys/id_rsa`)
+   - Case-sensitive lowercase filename suffixes `.pem`, `.key`, `.incomplete`, `.lock`, `.part`
+   - OpenFace local sidecar & junk files: `Thumbs.db`, `*.tmp`, `*.metadata`, `*.openface.torrent`, `openface.manifest.v1.json`
+
+   *Legacy v1.0 exclusions:* `.git/`, `.huggingface/`, `.no_exist/`, `.DS_Store`, `Thumbs.db`, `*.tmp`, `*.part`, `*.incomplete`, `*.lock`, `*.metadata`, `*.openface.torrent`, `openface.manifest.v1.json` (retaining dotfiles such as `.gitattributes` for existing v1.0 swarm compatibility).
 3. **Symlink Handling:**  
    Symlinks inside snapshots (such as Hugging Face's `~/.cache/huggingface/hub/models--*/snapshots/<rev>/` symlinks pointing to `../../blobs/<sha256>`) MUST be dereferenced to their target regular files before packing.
 4. **Canonical Path Normalization & Sorting:**
    - Paths use forward slashes (`/`) only, relative to the snapshot root, UTF-8 encoded, no leading `./` or `/`.
-   - Files are sorted strictly lexicographically **per path component** (splitting on `/`, comparing each segment by raw UTF-8 byte order). This guarantees that the v1 `info.files` list matches the exact depth-first traversal order of the BEP-52 bencoded v2 `info["file tree"]` (e.g., `20231101.be/...` precedes `20231101.be-x-old/...`).
+   - Files are sorted strictly lexicographically **per path component** (splitting on `/`, comparing each segment by raw UTF-8 byte order). This guarantees that the v1 `info.files` list matches the exact depth-first traversal order of the BEP-52 bencoded v2 `info["file tree"]` (e.g., `20231101.be/...` precedes `20231101.be-x-old/...`, and `a/b` precedes `a.txt`).
    - Empty directories are ignored.
 
 ---
 
 ## 3. Deterministic Piece Length Formula
 
-Piece length $L$ MUST be a power of two, at least `16 KiB` (BEP-52 block size), chosen deterministically from total payload size $S$ (in bytes):
+Piece length $L$ MUST be a power of two, at least `16 KiB` (BEP-52 block size) and at most `256 MiB`, chosen deterministically from total payload size $S$ (in bytes).
+
+### 3.1 Packing Standard v1.1 (Section 4 Curve — Default)
+
+Using exact integer comparisons (`MIN_EXP = 18`, `MAX_EXP = 26`, `TARGET_PIECES = 2000`, `MAX_PIECES = 57000`, ceiling `exp = 28`):
+
+```text
+exp = 18
+while exp < 26 and total_bytes > 2000 * (1 << exp):
+    exp += 1
+while exp < 28 and total_bytes > 57000 * (1 << exp):
+    exp += 1
+piece_length = 1 << exp
+```
+
+| Total Payload Size $S$ (bytes) | Canonical Piece Length $L$ |
+| :--- | :--- |
+| `0` .. `524,288,000` | `256 KiB` (`262144`) |
+| `524,288,001` .. `1,048,576,000` | `512 KiB` (`524288`) |
+| `1,048,576,001` .. `2,097,152,000` | `1 MiB` (`1048576`) |
+| `2,097,152,001` .. `4,194,304,000` | `2 MiB` (`2097152`) |
+| `4,194,304,001` .. `8,388,608,000` | `4 MiB` (`4194304`) |
+| `8,388,608,001` .. `16,777,216,000` | `8 MiB` (`8388608`) |
+| `16,777,216,001` .. `33,554,432,000` | `16 MiB` (`16777216`) |
+| `33,554,432,001` .. `67,108,864,000` | `32 MiB` (`33554432`) |
+| `67,108,864,001` .. `3,825,205,248,000` | `64 MiB` (`67108864`) |
+| `3,825,205,248,001` .. `7,650,410,496,000` | `128 MiB` (`134217728`) |
+| `7,650,410,496,001` .. unbounded | `256 MiB` (`268435456`) |
+
+### 3.2 Legacy OpenFace v1.0 Formula
 
 | Total Payload Size $S$ | Canonical Piece Length $L$ |
 | :--- | :--- |
@@ -68,10 +103,18 @@ OpenFace generates **Hybrid v1+v2** torrents so every archive works simultaneous
   5. For files strictly larger than `piece length`, emit the **`piece layers`** entry keyed by `pieces root` containing the concatenation of the hashes at the piece-length tree layer (without trailing padding nodes beyond the actual piece count of the file).
 - Zero-byte files have `length: 0` and omit `pieces root`.
 
-### 4.2 Hybrid v1 Alignment Padding
-- In `info.files` (v1 list), every non-empty file whose size is not an exact multiple of `piece length` — **provided at least one non-empty file follows it in canonical sort order** (`hasLaterNonEmpty`) — is followed by a virtual padding file under `.pad/<pad_length>` with `"attr": "p"` and `"length": pad_length` so each subsequent real file begins on a piece boundary matching BEP-52 alignment.
-- Trailing zero-byte files after the last non-empty file never trigger trailing padding after the last non-empty file.
+### 4.2 Hybrid v1 Alignment Padding (`BEP-47`)
+- **Packing Standard v1.1:**
+  - **Single-file torrents (`len(files) == 1`):** Emit **no** `.pad` entries and do **not** zero-pad the final v1 SHA-1 piece.
+  - **Multi-file torrents (`len(files) > 1`):** Every real file with `length > 0` (including the final real file) whose size is not an exact multiple of `piece length` is immediately followed by a virtual padding entry:
+    ```text
+    {"attr": "p", "length": pad_length, "path": [".pad", "<n>-<pad_length>"]}
+    ```
+    where `<n>` is the **1-based index** of that real file in canonical sorted order (counting zero-byte real files). Zero-byte files emit no `.pad` entry.
+- **Legacy OpenFace v1.0:**
+  - Every non-empty file whose size is not an exact multiple of `piece length` — **provided at least one non-empty file follows it in canonical sort order** (`hasLaterNonEmpty`) — is followed by `.pad/<pad_length>` with `"attr": "p"` and `"length": pad_length`. Trailing zero-byte files never trigger trailing padding after the last non-empty file.
 - `info.pieces` contains the concatenated 20-byte `SHA-1` hashes of each aligned piece (with padding bytes treated as `0x00`).
+- OpenFace's `/ws/` BEP-19 WebSeed redirector synthetically serves zero bytes with RFC 7233 `Range` support for both `.pad/<len>` (v1.0) and `.pad/<n>-<len>` (v1.1), up to each verified archive's `piece_length - 1` (max `256 MiB`).
 
 ### 4.3 `info` Dictionary Fields (Sorted Keys per Bencode)
 - `file tree`: BEP-52 nested directory/file map (`""` -> `{"length": N, "pieces root": <32 bytes>}`)
@@ -130,15 +173,17 @@ To enable zero-DNS, zero-HTTP fallback resolution (`openface pull --dht`, `openf
 
 ## 9. Normative Test Vectors & Zero-Dependency Reference Verifier
 
-Any independent implementation of OpenFace Spec v1 (Go, Python, Rust, C++) MUST reproduce the exact `infohash_v1`, `infohash_v2`, per-file `pieces_root`, and canonical file ordering in [`spec/test_vectors.json`](./test_vectors.json).
+Any independent implementation of OpenFace Spec v1.0 or Packing Standard v1.1 (Go, Python, Rust, C++) MUST reproduce the exact `infohash_v1`, `infohash_v2`, per-file `pieces_root`, and canonical file ordering in [`spec/test_vectors.json`](./test_vectors.json).
 
 The normative vectors cover:
-1. **Prefix-collision directory sorting (`Issue #4` regression):** `20231101.be/a.txt` MUST sort before `20231101.be-x-old/b.txt` in both v1 `info.files` and v2 `info["file tree"]`.
-2. **Sibling directory vs. file ordering & nested `.pad` alignment:** `a/z.bin` vs `a.txt` with exact BEP-47 padding between non-empty files.
-3. **Trailing zero-byte files:** Verifies zero-byte files omit `pieces root` and do not introduce trailing `.pad` entries after the final non-empty file.
-4. **Multi-piece BEP-52 Merkle tree & `piece layers`:** Verifies non-power-of-two block counts spanning multiple pieces (`piece length = 256 KiB` with `> 256 KiB` payload) produce identical `pieces root`, `piece layers`, v1 SHA-1 pieces, and hybrid infohashes.
+1. **Prefix-collision directory sorting (`Issue #4` regression, v1.0 legacy):** `20231101.be/a.txt` MUST sort before `20231101.be-x-old/b.txt` in both v1 `info.files` and v2 `info["file tree"]`.
+2. **Sibling directory vs. file ordering & nested `.pad` alignment (v1.0 legacy):** `a/z.bin` vs `a.txt` with exact BEP-47 padding between non-empty files.
+3. **Trailing zero-byte files (v1.0 legacy):** Verifies zero-byte files omit `pieces root` and do not introduce trailing `.pad` entries after the final non-empty file.
+4. **Multi-piece BEP-52 Merkle tree & `piece layers` (v1.0 legacy):** Verifies non-power-of-two block counts spanning multiple pieces (`piece length = 256 KiB` with `> 256 KiB` payload) produce identical `pieces root`, `piece layers`, v1 SHA-1 pieces, and hybrid infohashes.
+5. **Packing Standard v1.1 Golden Conformance Vector (`Issue #12` / `pirateface_cli#417`):** `name = "unsloth--Qwen4-35B-A3B-GGUF@3ef64303abd0"`, `a/b = "x" * 16385`, `a.txt = "hello"` → exact 477-byte `info` dict with `.pad/1-245759` and `.pad/2-262139`, `btih = 74315edc8eadb7c1473b4d10134190175f932a36`, `btmh = d0ec013e7d72f63c5e181f81e1d0defffdb2a0343fb1d72621c678af412d0815`.
+6. **Packing Standard v1.1 Single-File Vector:** Verifies single-file v1.1 torrents emit zero `.pad` entries and do not zero-pad the final v1 SHA-1 piece.
 
-Run the zero-dependency Python 3 standard-library reference verifier (or `go test ./pkg/torrentpack`) to validate both the test vectors and any live `.torrent` file:
+Run the zero-dependency Python 3 standard-library reference verifier (or `go test ./pkg/torrentpack`) to validate both the test vectors and any live `.torrent` file (v1.0 or v1.1):
 
 ```bash
 python3 spec/verify_packing.py

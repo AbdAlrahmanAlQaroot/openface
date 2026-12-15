@@ -71,5 +71,5 @@ OpenFace is designed so that **no single gateway, mirror, tracker, or peer needs
 - **Model Safety Auditing:** Every manifest is audited for custom Python code (`trust_remote_code`) and legacy executable Pickle weight formats (`.bin`, `.pkl`, `.pt`, `.pth`, `.ckpt`), with official publisher allowlists and typosquatting guards surfaced in search and CLI output.
 - **Operator Controls (`openface-api`):**
   - Admin moderation endpoints (`PATCH` / `DELETE`) require a distinct `OPENFACE_ADMIN_TOKEN` separate from `OPENFACE_PUBLISH_TOKEN` (fail-closed when unset).
-  - Reverse-proxy IP extraction restricts trusted proxies via `--trusted-proxy-cidrs` / `OPENFACE_TRUSTED_PROXY_CIDRS` (defaulting to loopback + RFC 1918 private networks).
+  - Reverse-proxy IP extraction restricts trusted proxies via `--trusted-proxy-cidrs` / `OPENFACE_TRUSTED_PROXY_CIDRS` (defaulting to loopback-only `127.0.0.0/8,::1/128`; empty list fails closed).
   - Cross-site `POST` requests to API endpoints are blocked via read-only CORS + `Origin`/`Sec-Fetch-Site` enforcement.

@@ -22,6 +22,8 @@ import (
 
 	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/manifest"
+	"github.com/openface-ai/openface/pkg/p2p"
+	"github.com/openface-ai/openface/pkg/seeder"
 	"github.com/openface-ai/openface/pkg/torrentpack"
 )
 
@@ -458,7 +460,7 @@ func TestPullHFCacheEmitsRevisionMarker(t *testing.T) {
 }
 
 func TestDoctorChecksAndCompletionScripts(t *testing.T) {
-	// 1. Offline doctor check succeeds and covers all 6 sections.
+	// 1. Offline doctor check succeeds and covers all 8 sections (including disk_space & nat_reachability).
 	rep := runDoctorChecks(context.Background(), doctorOptions{
 		APIURL:           "https://openface.co",
 		SeedHome:         t.TempDir(),
@@ -469,11 +471,11 @@ func TestDoctorChecksAndCompletionScripts(t *testing.T) {
 	if !rep.Passed {
 		t.Fatalf("expected offline doctor check to pass, got:\n%s", renderDoctorReport(rep))
 	}
-	if len(rep.Checks) != 6 {
-		t.Fatalf("expected 6 doctor checks, got %d", len(rep.Checks))
+	if len(rep.Checks) != 8 {
+		t.Fatalf("expected 8 doctor checks, got %d", len(rep.Checks))
 	}
 
-	// 2. Online doctor check with mocked HTTP 200 gateway succeeds; invalid witness key fails!
+	// 2. Online doctor check with mocked HTTP 200 gateway & NAT reachability probes!
 	mockClient := &http.Client{
 		Transport: handlerRoundTripper(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
@@ -486,9 +488,37 @@ func TestDoctorChecksAndCompletionScripts(t *testing.T) {
 		HFCacheDir:       t.TempDir(),
 		HTTPClient:       mockClient,
 		LinkProbeBaseDir: t.TempDir(),
+		NATProbeFn: func(_ context.Context, port int, upnpEnabled bool) p2p.NATStatus {
+			return p2p.NATStatus{
+				ListenPort:        port,
+				UPnPEnabled:       upnpEnabled,
+				UPnPMapped:        true,
+				ExternalReachable: p2p.NATReachableOpen,
+				ExternalIP:        "203.0.113.10",
+			}
+		},
 	})
 	if !repOnline.Passed || repOnline.Checks[0].Status != "ok" {
 		t.Fatalf("expected online mock doctor check to pass, got:\n%s", renderDoctorReport(repOnline))
+	}
+	if !strings.Contains(renderDoctorReport(repOnline), "Open (UPnP)") {
+		t.Fatalf("expected Open (UPnP) in online doctor report, got:\n%s", renderDoctorReport(repOnline))
+	}
+
+	// Firewalled NAT probe reports actionable forward TCP/UDP port hint.
+	fwCheck := doctorCheckNATReachability(context.Background(), doctorOptions{
+		SeedHome: t.TempDir(),
+		NATProbeFn: func(_ context.Context, port int, upnpEnabled bool) p2p.NATStatus {
+			return p2p.NATStatus{
+				ListenPort:        port,
+				UPnPEnabled:       upnpEnabled,
+				ExternalReachable: p2p.NATReachableFirewalled,
+				Detail:            "double NAT",
+			}
+		},
+	})
+	if fwCheck.Status != "warn" || !strings.Contains(fwCheck.Summary, "Firewalled/NAT — forward TCP/UDP") {
+		t.Fatalf("unexpected firewalled NAT check: %+v", fwCheck)
 	}
 
 	repBadKey := runDoctorChecks(context.Background(), doctorOptions{
@@ -503,13 +533,34 @@ func TestDoctorChecksAndCompletionScripts(t *testing.T) {
 		t.Fatal("expected doctor to fail on invalid --trusted-witnesses key")
 	}
 
-	// 3. Completion scripts for bash, zsh, fish, powershell cover key commands & flags.
+	// 3. Seeder controls: schedule parsing, rate-limit switching, and additive seedConfig round-trip.
+	sched, err := seeder.ParseBandwidthSchedule("23:00-07:00=unlimited,07:00-23:00=up:5MB/down:10MB")
+	if err != nil {
+		t.Fatalf("ParseBandwidthSchedule failed: %v", err)
+	}
+	type capRec struct{ up, down int64 }
+	var rec capRec
+	stubLim := rateLimitFunc(func(u, d int64) { rec = capRec{u, d} })
+	cfg := seedConfig{MaxUploadBytesPerS: 1_000_000, MaxDownloadBytesPerS: 2_000_000}
+	uDay, dDay, ruleDay := applySeedBandwidthSchedule(stubLim, cfg, sched, time.Date(2026, 12, 14, 14, 0, 0, 0, time.UTC))
+	if uDay != 5_000_000 || dDay != 10_000_000 || rec.up != 5_000_000 || rec.down != 10_000_000 || ruleDay == "" {
+		t.Fatalf("unexpected daytime schedule limits: up=%d down=%d rule=%q rec=%+v", uDay, dDay, ruleDay, rec)
+	}
+	uNight, dNight, _ := applySeedBandwidthSchedule(stubLim, cfg, sched, time.Date(2026, 12, 14, 2, 0, 0, 0, time.UTC))
+	if uNight != 0 || dNight != 0 || rec.up != 0 || rec.down != 0 {
+		t.Fatalf("unexpected quiet-hours unlimited limits: up=%d down=%d rec=%+v", uNight, dNight, rec)
+	}
+	if err := cmdSeedOn([]string{"--home", t.TempDir(), "--schedule", "invalid-spec"}); err == nil {
+		t.Fatal("expected invalid --schedule in seed on to fail")
+	}
+
+	// 4. Completion scripts for bash, zsh, fish, powershell cover key commands & flags.
 	for _, sh := range []string{"bash", "zsh", "fish", "powershell"} {
 		script, err := generateCompletionScript(sh)
 		if err != nil {
 			t.Fatalf("generateCompletionScript(%q) failed: %v", sh, err)
 		}
-		for _, tok := range []string{"doctor", "completion", "publish", "dht-backfill", "upgrade", "mode"} {
+		for _, tok := range []string{"doctor", "completion", "publish", "dht-backfill", "upgrade", "mode", "run", "list", "rm", "archive", "sync", "lmstudio", "comfyui", "ipns", "catalog-torrent", "git-mirror", "dns-txt", "ipns-bundle", "bluesky"} {
 			if !strings.Contains(script, tok) {
 				t.Fatalf("completion(%s) missing token %q", sh, tok)
 			}
@@ -522,3 +573,7 @@ func TestDoctorChecksAndCompletionScripts(t *testing.T) {
 		t.Fatal("expected unsupported shell csh to return error")
 	}
 }
+
+type rateLimitFunc func(up, down int64)
+
+func (f rateLimitFunc) SetRateLimits(up, down int64) { f(up, down) }

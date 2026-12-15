@@ -18,6 +18,9 @@ services:
       MAX_UPLOAD_RATE: "25MB"
       OPENFACE_REGION: "casaos"
       OPENFACE_METRICS_ADDR: ":9090"
+      # Set "true" (and update port 9090 host_ip below) to open the CasaOS WebUI from a LAN browser;
+      # keep "false" for loopback-only DNS-rebinding protection, and never expose port 9090 publicly.
+      OPENFACE_METRICS_ALLOW_REMOTE: "false"
     ports:
       - target: 6881
         published: "6881"
@@ -45,6 +48,9 @@ services:
         - container: STRATEGY
           description:
             en_us: "endangered-first (recommended) or tier0-only"
+        - container: OPENFACE_METRICS_ALLOW_REMOTE
+          description:
+            en_us: "Allow non-loopback Host headers on port 9090 dashboard (set true alongside LAN port binding for CasaOS WebUI; keep false for loopback-only DNS-rebinding protection)"
       ports:
         - container: "6881"
           description:

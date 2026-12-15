@@ -4,6 +4,28 @@ All notable releases and features shipped in **OpenFace** (`https://openface.co`
 
 ---
 
+## [v0.4.4] — 1-Command Verified Local Runner, Hardware-Fit Quant & Auto-`mmproj` Picker, Polite Seeder Controls, Clean URLs/Badges, Multi-Protocol Federation & Packing Standard v1.1
+
+- **Track A — 1-Command Verified Local Runner, Hardware-Fit Picker, Auto-`mmproj` & `My Models`:**
+  - **Verified Local Runner (`openface run`, `pkg/localrun`):** Pulls, verifies Ed25519 witnesses + per-file SHA-256 digests, and launches local inference servers strictly on loopback (`127.0.0.1`) auto-detecting `llama-server`, `mlx_lm.server`, `ollama`, and `vllm` — gating custom `.py` / legacy Pickle repos behind explicit `--allow-unsafe-code` opt-in.
+  - **Hardware VRAM Fit, Auto-`mmproj` & Cross-Format Variants (`pkg/hwfit`, `pkg/catalog/variants.go`, `web/app.js`, `pkg/localui`):** Detects system memory/VRAM buckets (`8`–`128 GB`), classifies quant fit (`Fits comfortably` / `Tight fit` / `Too large`) with ~18% KV-cache overhead, auto-selects the best GGUF quant and matching VRAM-aware/same-directory VLM vision projector (`mmproj-*.gguf`, opt-out via `--no-mmproj`), and links sibling formats (`GGUF`, `MLX`, `FP8`, `NVFP4`, `BF16`, `Safetensors`).
+  - **Desktop App Exports & Local Inventory (`openface list`, `openface rm`, `pkg/localmodels`, `openface ui`):** Added zero-copy verified exports (`--lmstudio`, `--comfyui`, `--ollama`), unified local model inventory across OpenFace, Hugging Face, Ollama, and LM Studio caches with active-seed deletion locks and `ollama rm` delegation, plus the new **`My Models`** tab in `openface ui` with Run Locally modal and live runner logs.
+- **Track B — Resumable Pulls, Live Speed Split & CLI Sync/Archive Workflows:**
+  - Added crash-safe byte-exact `.part` resume verification in `pkg/fastfetch`, live P2P vs. WebSeed speed-split and resumed-bytes telemetry across CLI and `openface ui`, and first-class `openface sync` and `openface archive` subcommands.
+- **Track C — Polite Home & Homelab Seeder Controls, NAT Probe & Shareable Impact Card:**
+  - Added Quiet Hours bandwidth scheduling (`--schedule` / `BANDWIDTH_SCHEDULE`), `--max-download` / `MAX_DOWNLOAD_RATE`, `--pin` / `PIN_REPOS`, `--models-only` / `MODELS_ONLY`, `--only-org` / `ONLY_ORGS`, `--exclude` / `EXCLUDE_REPOS`, `--min-free-disk` / `MIN_FREE_DISK` safety floor, `--upnp` / `ENABLE_UPNP`, `--latency-pad` / `LATENCY_PAD_MS`, live NAT/UPnP/IPv6 reachability diagnostics (`pkg/p2p/nat.go`, `/api/nat`), shareable SVG/PNG Impact Card export in `openface ui`, and full `docker-compose.yml` + NAS template environment passthroughs.
+- **Track D — Clean Shareable URLs, Embeddable SVG Badges & SEO Metadata:**
+  - Added clean repository URLs (`/models/{org}/{repo}`, `/datasets/{org}/{repo}`, plus canonical 1-segment `/models/{repo}` and `/datasets/{repo}` support across CLI, API, Web UI, and Python `hf_hook`), server-rendered OpenGraph/Twitter Card/JSON-LD tags and dynamic `/sitemap.xml` (`cmd/openface-api/seo.go`), and live swarm-status SVG badges (`/api/v1/badge/{type}/{org}/{repo}.svg`).
+- **Track E — Decentralized Discovery & Censorship-Resistant Federation (`pkg/syndicate`):**
+  - Added read-only ActivityPub (`/.well-known/webfinger`, `/ap/actor`, `/ap/outbox`), AT Protocol / Bluesky DID (`/.well-known/did.json`), signed catalog-as-a-torrent distribution (`catalog_torrent.go`), DNS TXT bootstrap (`dnsbootstrap.go`), static Git catalog mirror workflow (`.github/workflows/catalog-mirror.yml`), IPNS publishing (`ipns.go`), HMAC-SHA256 signed outbound webhooks (`webhooks.go`), and strict Tor `.onion` clearnet-isolation enforcement (`OPENFACE_ONION_MODE`).
+- **Track F — Packing Standard v1.1 Alignment & Ecosystem Activation:**
+  - Adopted **Packing Standard v1.1** (`spec/CANONICAL_PACKING.md`, `spec/manifest.v1.schema.json`, `spec/test_vectors.json`, `spec/verify_packing.py`) as the default `packing_version: "1.1"` for newly packed/indexed repos (piece-length curve up to `256 MiB`, indexed `.pad/<n>-<pad_length>` multi-file padding, unified dotfile/secret exclusions) while preserving legacy `v1.0` swarms and attestations bit-for-bit (`--packing-version 1.0`, automatic profile selection in `openface co-sign`).
+  - Added [docs/ecosystem-activation.md](docs/ecosystem-activation.md), updated all 18 localized Visual Guides with the 4-tab `openface ui` walkthrough (`My Models`), and updated `web/install.sh` / `web/install.ps1` release version hints to `v0.4.4`.
+- **Security & Reliability Hardening:**
+  - Hardened `openface ui` runner startup against TOCTOU concurrency races and manifest repo/type/subset substitution; added strict `DaemonPolicyHash` / `ExplicitControls` reconciliation so unrelated UI budget/pause saves and non-policy daemon rewrites never mask or wipe CLI-configured seeder policies; enforced strict 1-or-2-segment repo ID validation in `python/openface_ai/hf_hook.py` and `pkg/localui`; hardened `openface-api` security boolean env parsing (`OPENFACE_READ_ONLY`, `OPENFACE_PREVIEW_OFFLINE_ONLY`, `OPENFACE_ONION_MODE`), `O_NOFOLLOW` cache/file opens, and strict canonical bdecode validation in `spec/verify_packing.py`.
+
+---
+
 ## [v0.4.3] — 10×–100× Performance Overhaul, Protocol-Agnostic Syndication (RSS/Torznab/Nostr NIP-35), Verified In-Browser File Previewer, Security Follow-Ups & DeepSeek-V4.1-Flash-1214
 
 - **10×–100× Core Performance Overhaul (Downloader, Catalog API, Hashing, Seeder & Python Hook):**

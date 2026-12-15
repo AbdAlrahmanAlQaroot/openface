@@ -138,6 +138,7 @@ func TestAdversarialManifestPoisoningAndQueueQuotas(t *testing.T) {
 		RepoType:       "model",
 		Revision:       "rev1",
 		TotalSizeBytes: pack.TotalBytes,
+		PieceLength:    pack.PieceLength,
 		InfoHashV1:     pack.InfoHashV1,
 		InfoHashV2:     pack.InfoHashV2,
 		MagnetURI:      pack.MagnetURI,

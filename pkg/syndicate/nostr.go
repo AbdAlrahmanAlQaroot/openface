@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -626,6 +627,12 @@ func VerifyNIP35Witness(ev *NostrEvent, trustedWitnessKeys map[string]bool) (*dh
 			if (repoType != "model" && repoType != "dataset") || repoID == "" || revision == "" {
 				return nil, errors.New("syndicate: openface_repo tag requires valid repo_type, repo_id, and revision")
 			}
+			if strings.ContainsAny(tag[2], "\r\n\x00") || !isValidNIP35RepoID(repoID) {
+				return nil, fmt.Errorf("syndicate: invalid openface_repo repo_id %q", repoID)
+			}
+			if strings.ContainsAny(tag[3], "\r\n\x00") || !isValidNIP35Subset(subset) {
+				return nil, fmt.Errorf("syndicate: invalid openface_repo subset %q", subset)
+			}
 		case "d":
 			dTags = append(dTags, tag)
 		case "x":
@@ -795,7 +802,7 @@ func ValidateRelayURL(relayURL string, allowInsecure bool) (*url.URL, error) {
 	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
-		return nil, fmt.Errorf("%w: malformed relay URL %q", ErrRelayBlocked, relayURL)
+		return nil, fmt.Errorf("%w: malformed relay URL %q", ErrRelayBlocked, RedactWebhookURL(relayURL))
 	}
 	if u.User != nil {
 		return nil, fmt.Errorf("%w: relay URL must not contain credentials", ErrRelayBlocked)
@@ -818,14 +825,22 @@ func ValidateRelayURL(relayURL string, allowInsecure bool) (*url.URL, error) {
 	if strings.Contains(host, "%") {
 		return nil, fmt.Errorf("%w: blocked IPv6 zone identifier in relay host %q", ErrRelayBlocked, host)
 	}
-	if ip := net.ParseIP(host); ip != nil {
+	if host == "metadata.google.internal" || host == "onion" || strings.HasSuffix(host, ".onion") {
+		return nil, fmt.Errorf("%w: blocked relay host %q", ErrRelayBlocked, host)
+	}
+	if strings.Contains(host, ":") {
+		if _, err := netip.ParseAddr(host); err != nil {
+			return nil, fmt.Errorf("%w: blocked malformed/non-canonical IPv6 relay host %q", ErrRelayBlocked, host)
+		}
+	}
+	if fastfetch.IsNonCanonicalIPv4Literal(host) {
+		return nil, fmt.Errorf("%w: blocked non-canonical numeric relay host %q", ErrRelayBlocked, host)
+	}
+	if ip := fastfetch.ParseHostIP(host); ip != nil {
 		if fastfetch.IsBlockedIP(ip, allowInsecure) {
 			return nil, fmt.Errorf("%w: blocked non-public/reserved relay IP %s", ErrRelayBlocked, ip)
 		}
 	} else if !allowInsecure {
-		if isNonCanonicalIPv4Literal(host) {
-			return nil, fmt.Errorf("%w: blocked non-canonical numeric relay host %q", ErrRelayBlocked, host)
-		}
 		if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
 			host == "local" || strings.HasSuffix(host, ".local") ||
 			host == "internal" || strings.HasSuffix(host, ".internal") ||
@@ -854,53 +869,181 @@ var relayDialClientFn = func(opts RelayClientOptions) (*http.Client, func()) {
 	return client, tr.CloseIdleConnections
 }
 
-// PublishEventToRelay dials a Nostr relay with SSRF protections, sends ["EVENT", ev],
-// and awaits the relay's ["OK", id, accepted, message] or ["NOTICE", message] frame.
-// Works keylessly on any pre-signed, verified NostrEvent (zero private keys needed).
-func PublishEventToRelay(ctx context.Context, relayURL string, ev *NostrEvent, opts RelayClientOptions) (*PublishResult, error) {
+// RelayPublisher maintains a single persistent SSRF-safe WebSocket connection to a Nostr relay,
+// reusing it across multiple Publish calls to avoid per-event WebSocket handshakes and relay
+// connection burst limits (HTTP 429/503). Close() immediately cancels any in-flight Publish()
+// dial/write/read without blocking on Publish's serialization mutex.
+type RelayPublisher struct {
+	opMu       sync.Mutex // serializes Publish calls; never acquired by Close()
+	stateMu    sync.Mutex // short critical sections protecting closed, conn, httpClient, cleanup
+	relayURL   string
+	opts       RelayClientOptions
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+	httpClient *http.Client
+	cleanup    func()
+	conn       *websocket.Conn
+	closed     bool
+}
+
+// NewRelayPublisher validates relayURL against SSRF safety policy and returns a reusable
+// 1-WebSocket-per-relay publisher. The connection is dialed lazily on the first Publish call
+// and reused across subsequent Publish calls until Close is invoked.
+func NewRelayPublisher(relayURL string, opts RelayClientOptions) (*RelayPublisher, error) {
 	opts = normalizeRelayOptions(opts)
+	cleanURL := strings.TrimSpace(relayURL)
+	if _, err := ValidateRelayURL(cleanURL, opts.AllowInsecureRelay); err != nil {
+		return nil, err
+	}
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	return &RelayPublisher{
+		relayURL:   cleanURL,
+		opts:       opts,
+		baseCtx:    baseCtx,
+		baseCancel: baseCancel,
+	}, nil
+}
+
+// Publish sends ["EVENT", ev] over the persistent WebSocket connection and awaits the
+// matching ["OK", ev.ID, accepted, message] frame (skipping unrelated NOTICE and non-matching
+// OK frames). On a write/read failure on an existing socket, it closes the broken socket,
+// reconnects cleanly ONCE, and retries the event.
+func (p *RelayPublisher) Publish(ctx context.Context, ev *NostrEvent) (*PublishResult, error) {
+	if p == nil {
+		return nil, errors.New("syndicate: nil RelayPublisher")
+	}
 	if err := VerifyEvent(ev); err != nil {
 		return nil, fmt.Errorf("syndicate: refusing to publish invalid event: %w", err)
 	}
-	if _, err := ValidateRelayURL(relayURL, opts.AllowInsecureRelay); err != nil {
-		return nil, err
-	}
-
-	frame, err := marshalJSONNoEscape([]any{"EVENT", ev})
+	rawEv, err := marshalJSONNoEscape(ev)
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(frame)) > opts.MaxFrameBytes {
-		return nil, fmt.Errorf("syndicate: outbound EVENT frame %d bytes exceeds MaxFrameBytes %d", len(frame), opts.MaxFrameBytes)
+	if p.opts.MaxFrameBytes > MaxEventWireMargin && int64(len(rawEv))+MaxEventWireMargin > p.opts.MaxFrameBytes {
+		return nil, fmt.Errorf("syndicate: outbound EVENT size %d (+%dB wire frame margin) exceeds MaxFrameBytes %d",
+			len(rawEv), MaxEventWireMargin, p.opts.MaxFrameBytes)
+	}
+	frame := make([]byte, 0, len(rawEv)+10)
+	frame = append(frame, `["EVENT",`...)
+	frame = append(frame, rawEv...)
+	frame = append(frame, ']')
+	if int64(len(frame)) > p.opts.MaxFrameBytes {
+		return nil, fmt.Errorf("syndicate: outbound EVENT frame %d bytes exceeds MaxFrameBytes %d", len(frame), p.opts.MaxFrameBytes)
 	}
 
-	opCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
-	defer cancel()
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
 
-	httpClient, cleanup := relayDialClientFn(opts)
-	defer cleanup()
+	p.stateMu.Lock()
+	if p.closed {
+		p.stateMu.Unlock()
+		return nil, errors.New("syndicate: relay publisher is closed")
+	}
+	if p.baseCtx == nil {
+		p.baseCtx, p.baseCancel = context.WithCancel(context.Background())
+	}
+	baseCtx := p.baseCtx
+	wasReused := p.conn != nil
+	p.stateMu.Unlock()
 
-	conn, _, err := websocket.Dial(opCtx, relayURL, &websocket.DialOptions{
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	pubCtx, pubCancel := context.WithCancel(ctx)
+	stopWatch := context.AfterFunc(baseCtx, pubCancel)
+	defer func() {
+		stopWatch()
+		pubCancel()
+	}()
+
+	opCtx, cancel := context.WithTimeout(pubCtx, p.opts.Timeout)
+	res, ioErr, err := p.publishOnce(opCtx, ev.ID, frame)
+	cancel()
+	if err == nil || !ioErr || !wasReused || pubCtx.Err() != nil {
+		return res, err
+	}
+
+	// Write/read failed on an existing persistent socket (already dropped by publishOnce).
+	// Reconnect cleanly ONCE and retry the event with a fresh bounded timeout.
+	retryCtx, retryCancel := context.WithTimeout(pubCtx, p.opts.Timeout)
+	defer retryCancel()
+	res, _, err = p.publishOnce(retryCtx, ev.ID, frame)
+	return res, err
+}
+
+func (p *RelayPublisher) ensureConn(ctx context.Context) (*websocket.Conn, error) {
+	p.stateMu.Lock()
+	if p.closed {
+		p.stateMu.Unlock()
+		return nil, errors.New("syndicate: relay publisher is closed")
+	}
+	if p.conn != nil {
+		conn := p.conn
+		p.stateMu.Unlock()
+		return conn, nil
+	}
+	if p.httpClient == nil {
+		p.httpClient, p.cleanup = relayDialClientFn(p.opts)
+	}
+	httpClient := p.httpClient
+	p.stateMu.Unlock()
+
+	if _, err := ValidateRelayURL(p.relayURL, p.opts.AllowInsecureRelay); err != nil {
+		return nil, err
+	}
+	safeRelay := RedactWebhookURL(p.relayURL)
+	conn, _, err := websocket.Dial(ctx, p.relayURL, &websocket.DialOptions{
 		HTTPClient: httpClient,
 		HTTPHeader: http.Header{
 			"User-Agent": []string{"openface-syndicate/0.4 (+https://openface.co)"},
 		},
 	})
 	if err != nil {
-		return nil, fmt.Errorf("syndicate: dial relay %s: %w", relayURL, err)
+		return nil, fmt.Errorf("syndicate: dial relay %s: %w", safeRelay, redactRelayError(p.relayURL, safeRelay, err))
 	}
-	defer conn.CloseNow()
-	conn.SetReadLimit(opts.MaxFrameBytes)
+	conn.SetReadLimit(p.opts.MaxFrameBytes)
 
+	p.stateMu.Lock()
+	if p.closed {
+		p.stateMu.Unlock()
+		_ = conn.CloseNow()
+		return nil, errors.New("syndicate: relay publisher is closed")
+	}
+	p.conn = conn
+	p.stateMu.Unlock()
+	return conn, nil
+}
+
+func (p *RelayPublisher) dropConn(conn *websocket.Conn) {
+	p.stateMu.Lock()
+	if p.conn == conn {
+		p.conn = nil
+	}
+	p.stateMu.Unlock()
+	if conn != nil {
+		_ = conn.CloseNow()
+	}
+}
+
+func (p *RelayPublisher) publishOnce(opCtx context.Context, evID string, frame []byte) (*PublishResult, bool, error) {
+	safeRelay := RedactWebhookURL(p.relayURL)
+	conn, err := p.ensureConn(opCtx)
+	if err != nil {
+		return nil, false, err
+	}
 	if err := conn.Write(opCtx, websocket.MessageText, frame); err != nil {
-		return nil, fmt.Errorf("syndicate: write EVENT to %s: %w", relayURL, err)
+		p.dropConn(conn)
+		return nil, true, fmt.Errorf("syndicate: write EVENT to %s: %w", safeRelay, redactRelayError(p.relayURL, safeRelay, err))
 	}
 
-	const maxControlFrames = 16
+	const maxControlFrames = 32
+	var lastNotice string
 	for i := 0; i < maxControlFrames; i++ {
 		msgType, raw, err := conn.Read(opCtx)
 		if err != nil {
-			return nil, fmt.Errorf("syndicate: read relay response from %s: %w", relayURL, err)
+			p.dropConn(conn)
+			return nil, true, fmt.Errorf("syndicate: read relay response from %s: %w", safeRelay, redactRelayError(p.relayURL, safeRelay, err))
 		}
 		if msgType != websocket.MessageText {
 			continue
@@ -920,22 +1063,19 @@ func PublishEventToRelay(ctx context.Context, relayURL string, ev *NostrEvent, o
 			}
 			var eventID string
 			var accepted bool
-			var msg string
-			if err := json.Unmarshal(arr[1], &eventID); err != nil {
-				continue
-			}
-			if eventID != ev.ID {
+			var rawMsg string
+			if err := json.Unmarshal(arr[1], &eventID); err != nil || eventID != evID {
 				continue
 			}
 			if err := json.Unmarshal(arr[2], &accepted); err != nil {
 				continue
 			}
 			if len(arr) >= 4 {
-				_ = json.Unmarshal(arr[3], &msg)
+				_ = json.Unmarshal(arr[3], &rawMsg)
 			}
-			_ = conn.Close(websocket.StatusNormalClosure, "")
+			msg := sanitizeRelayMessage(rawMsg)
 			res := &PublishResult{
-				Relay:       relayURL,
+				Relay:       safeRelay,
 				EventID:     eventID,
 				Accepted:    accepted,
 				Duplicate:   isDuplicateRelayMessage(msg),
@@ -943,31 +1083,81 @@ func PublishEventToRelay(ctx context.Context, relayURL string, ev *NostrEvent, o
 				Message:     msg,
 			}
 			if accepted {
-				return res, nil
+				return res, false, nil
 			}
 			if res.RateLimited {
-				return res, fmt.Errorf("%w (%s): %s", ErrRelayRateLimited, relayURL, msg)
+				return res, false, fmt.Errorf("%w (%s): %s", ErrRelayRateLimited, safeRelay, msg)
 			}
-			return res, fmt.Errorf("syndicate: relay %s rejected event %s: %s", relayURL, ev.ID, msg)
+			return res, false, fmt.Errorf("syndicate: relay %s rejected event %s: %s", safeRelay, evID, msg)
 
 		case "NOTICE":
-			var msg string
-			_ = json.Unmarshal(arr[1], &msg)
-			_ = conn.Close(websocket.StatusNormalClosure, "")
-			res := &PublishResult{
-				Relay:       relayURL,
-				EventID:     ev.ID,
-				Accepted:    false,
-				RateLimited: isRateLimitRelayMessage(msg),
-				Message:     msg,
+			var rawMsg string
+			_ = json.Unmarshal(arr[1], &rawMsg)
+			msg := sanitizeRelayMessage(rawMsg)
+			if isRateLimitRelayMessage(msg) {
+				res := &PublishResult{
+					Relay:       safeRelay,
+					EventID:     evID,
+					Accepted:    false,
+					RateLimited: true,
+					Message:     msg,
+				}
+				return res, false, fmt.Errorf("%w (%s): %s", ErrRelayRateLimited, safeRelay, msg)
 			}
-			if res.RateLimited {
-				return res, fmt.Errorf("%w (%s): %s", ErrRelayRateLimited, relayURL, msg)
-			}
-			return res, fmt.Errorf("syndicate: relay %s notice: %s", relayURL, msg)
+			lastNotice = msg
 		}
 	}
-	return nil, fmt.Errorf("syndicate: relay %s did not return OK/NOTICE within %d frames", relayURL, maxControlFrames)
+	p.dropConn(conn)
+	if lastNotice != "" {
+		return nil, false, fmt.Errorf("syndicate: relay %s did not return OK for %s within %d frames (last notice: %s)", safeRelay, evID, maxControlFrames, lastNotice)
+	}
+	return nil, false, fmt.Errorf("syndicate: relay %s did not return OK for %s within %d frames", safeRelay, evID, maxControlFrames)
+}
+
+// Close immediately interrupts any in-flight Publish() call, closes the persistent WebSocket
+// connection without blocking on Publish's mutex, and releases transport resources.
+// Safe to call multiple times or on a nil receiver.
+func (p *RelayPublisher) Close() error {
+	if p == nil {
+		return nil
+	}
+	p.stateMu.Lock()
+	p.closed = true
+	cancel := p.baseCancel
+	conn := p.conn
+	p.conn = nil
+	cleanup := p.cleanup
+	p.cleanup = nil
+	p.httpClient = nil
+	p.stateMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	var closeErr error
+	if conn != nil {
+		closeErr = conn.CloseNow()
+		if errors.Is(closeErr, net.ErrClosed) {
+			closeErr = nil
+		}
+	}
+	if cleanup != nil {
+		cleanup()
+	}
+	return closeErr
+}
+
+// PublishEventToRelay dials a Nostr relay with SSRF protections, sends ["EVENT", ev],
+// and awaits the relay's ["OK", id, accepted, message] or rate-limit ["NOTICE", message] frame.
+// Delegates directly to RelayPublisher so wire-margin, NOTICE-skipping, and SSRF policies stay identical.
+// Works keylessly on any pre-signed, verified NostrEvent (zero private keys needed).
+func PublishEventToRelay(ctx context.Context, relayURL string, ev *NostrEvent, opts RelayClientOptions) (*PublishResult, error) {
+	pub, err := NewRelayPublisher(relayURL, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = pub.Close() }()
+	return pub.Publish(ctx, ev)
 }
 
 // QueryNIP35FromRelays queries one or more Nostr relays for NIP-35 (kind:2003) events tagged
@@ -1092,6 +1282,7 @@ func querySingleRelay(
 	httpClient, cleanup := relayDialClientFn(opts)
 	defer cleanup()
 
+	safeRelay := RedactWebhookURL(relayURL)
 	dial := func(dialCtx context.Context) (*websocket.Conn, error) {
 		conn, _, err := websocket.Dial(dialCtx, relayURL, &websocket.DialOptions{
 			HTTPClient: httpClient,
@@ -1100,13 +1291,13 @@ func querySingleRelay(
 			},
 		})
 		if err != nil {
-			return nil, fmt.Errorf("syndicate: dial relay %s: %w", relayURL, err)
+			return nil, fmt.Errorf("syndicate: dial relay %s: %w", safeRelay, redactRelayError(relayURL, safeRelay, err))
 		}
 		conn.SetReadLimit(opts.MaxFrameBytes)
 		return conn, nil
 	}
 
-	return queryRelayWithDialer(opCtx, relayURL, dial, authors, allowedSet, wantType, wantRepo, opts)
+	return queryRelayWithDialer(opCtx, safeRelay, dial, authors, allowedSet, wantType, wantRepo, opts)
 }
 
 func queryRelayWithDialer(
@@ -1240,12 +1431,13 @@ func runRelaySubscription(
 		filter["authors"] = authors
 	}
 
+	safeRelay := RedactWebhookURL(relayURL)
 	reqFrame, err := marshalJSONNoEscape([]any{"REQ", subID, filter})
 	if err != nil {
 		return nil, false, false, err
 	}
 	if err := conn.Write(opCtx, websocket.MessageText, reqFrame); err != nil {
-		return nil, false, false, fmt.Errorf("syndicate: write REQ to %s: %w", relayURL, err)
+		return nil, false, false, fmt.Errorf("syndicate: write REQ to %s: %w", safeRelay, redactRelayError(relayURL, safeRelay, err))
 	}
 
 	seenIDs := make(map[string]bool, opts.MaxEvents)
@@ -1257,7 +1449,7 @@ func runRelaySubscription(
 	for frames := 0; frames < maxFrames; frames++ {
 		msgType, raw, err := conn.Read(opCtx)
 		if err != nil {
-			return nil, false, readAnyFrame, fmt.Errorf("syndicate: read from relay %s: %w", relayURL, err)
+			return nil, false, readAnyFrame, fmt.Errorf("syndicate: read from relay %s: %w", safeRelay, redactRelayError(relayURL, safeRelay, err))
 		}
 		readAnyFrame = true
 		if msgType != websocket.MessageText {
@@ -1637,6 +1829,48 @@ func marshalJSONNoEscape(v any) ([]byte, error) {
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
+func isValidNIP35Segment(seg string) bool {
+	if seg == "" || seg == "." || seg == ".." || strings.Contains(seg, "..") {
+		return false
+	}
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidNIP35RepoID(repoID string) bool {
+	if strings.ContainsAny(repoID, "\r\n\x00") {
+		return false
+	}
+	if repoID == "" || strings.HasPrefix(repoID, "/") || strings.HasSuffix(repoID, "/") {
+		return false
+	}
+	parts := strings.Split(repoID, "/")
+	if len(parts) != 1 && len(parts) != 2 {
+		return false
+	}
+	for _, seg := range parts {
+		if !isValidNIP35Segment(seg) {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidNIP35Subset(subset string) bool {
+	if subset == "" {
+		return true
+	}
+	if strings.ContainsAny(subset, "\r\n\x00") {
+		return false
+	}
+	return isValidNIP35Segment(subset)
+}
+
 func isLowerHex(s string, wantLen int) bool {
 	if len(s) != wantLen {
 		return false
@@ -1650,63 +1884,52 @@ func isLowerHex(s string, wantLen int) bool {
 	return true
 }
 
-func isInetAtonPart(s string) bool {
-	if s == "" {
-		return false
-	}
-	if len(s) > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
-		for i := 2; i < len(s); i++ {
-			c := s[i]
-			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
-				return false
-			}
-		}
-		return true
-	}
+func hasASCIIControl(s string) bool {
 	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
 		}
 	}
-	return true
-}
-
-func isNonCanonicalIPv4Literal(host string) bool {
-	if net.ParseIP(host) != nil {
-		return false
-	}
-	parts := strings.Split(host, ".")
-	if len(parts) == 0 || len(parts) > 4 {
-		return false
-	}
-	for _, p := range parts {
-		if !isInetAtonPart(p) {
-			return false
-		}
-	}
-	return true
+	return false
 }
 
 func isPublicHost(host string) bool {
 	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
-	if h == "" || strings.Contains(h, "%") ||
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		inner := strings.TrimRight(strings.TrimSpace(h[1:len(h)-1]), ".")
+		if !strings.Contains(inner, ":") {
+			return false
+		}
+		h = inner
+	}
+	if h == "" || strings.HasPrefix(h, ".") || strings.Contains(h, "..") || strings.Contains(h, "%") ||
+		h == "onion" || strings.HasSuffix(h, ".onion") ||
 		h == "localhost" || strings.HasSuffix(h, ".localhost") ||
 		h == "local" || strings.HasSuffix(h, ".local") ||
 		h == "internal" || strings.HasSuffix(h, ".internal") ||
 		h == "home.arpa" || strings.HasSuffix(h, ".home.arpa") {
 		return false
 	}
-	if ip := net.ParseIP(h); ip != nil {
-		return !fastfetch.IsBlockedIP(ip, false)
+	if strings.Contains(h, ":") {
+		if _, err := netip.ParseAddr(h); err != nil {
+			return false
+		}
 	}
-	if isNonCanonicalIPv4Literal(h) {
+	if fastfetch.IsNonCanonicalIPv4Literal(h) {
 		return false
+	}
+	if ip := fastfetch.ParseHostIP(h); ip != nil {
+		return !fastfetch.IsBlockedIP(ip, false)
 	}
 	return true
 }
 
 func isSafePublicTrackerURL(raw string) bool {
-	u, err := url.Parse(raw)
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 2048 || hasASCIIControl(trimmed) {
+		return false
+	}
+	u, err := url.Parse(trimmed)
 	if err != nil || u.Host == "" || u.User != nil {
 		return false
 	}
@@ -1715,21 +1938,35 @@ func isSafePublicTrackerURL(raw string) bool {
 	default:
 		return false
 	}
-	return isPublicHost(u.Hostname())
+	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	if h == "onion" || strings.HasSuffix(h, ".onion") {
+		return false
+	}
+	return isPublicHost(h)
 }
 
 func isSafePublicWebSeedURL(raw string) bool {
-	u, err := url.Parse(raw)
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 2048 || hasASCIIControl(trimmed) {
+		return false
+	}
+	u, err := url.Parse(trimmed)
 	if err != nil || u.Host == "" || u.User != nil {
+		return false
+	}
+	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	if h == "" || h == "onion" {
 		return false
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "https":
-		return isPublicHost(u.Hostname())
+		if strings.HasSuffix(h, ".onion") {
+			return len(h) > len(".onion") && isSafeDomainName(h)
+		}
+		return isPublicHost(h)
 	case "http":
-		// Allow Tor .onion mirrors over HTTP; refuse clearnet HTTP or private IPs.
-		h := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
-		return strings.HasSuffix(h, ".onion") && !strings.Contains(h, "..")
+		// Allow valid Tor .onion mirrors over HTTP; refuse bare "onion"/".onion", clearnet HTTP, or private IPs.
+		return strings.HasSuffix(h, ".onion") && len(h) > len(".onion") && isSafeDomainName(h)
 	default:
 		return false
 	}
@@ -1837,10 +2074,16 @@ func eventMatchesRepo(ev *NostrEvent, wantType, wantRepo, wantSubset string) boo
 			if wantRepo != "" && !strings.EqualFold(gotRepo, wantRepo) {
 				return false
 			}
+			evSub := ""
+			if len(tag) >= 4 {
+				evSub = strings.TrimSpace(tag[3])
+			}
 			if wantSubset != "" {
-				if len(tag) < 4 || strings.TrimSpace(tag[3]) != wantSubset {
+				if !strings.EqualFold(evSub, wantSubset) {
 					return false
 				}
+			} else if wantRepo != "" && evSub != "" {
+				return false
 			}
 			return true
 		}
@@ -1857,16 +2100,69 @@ func eventMatchesRepo(ev *NostrEvent, wantType, wantRepo, wantSubset string) boo
 				if wantRepo != "" && !strings.EqualFold(gotRepo, wantRepo) {
 					return false
 				}
+				evSub := ""
+				if len(parts) >= 4 {
+					evSub = strings.TrimSpace(parts[2])
+				}
 				if wantSubset != "" {
-					if len(parts) < 4 || strings.TrimSpace(parts[2]) != wantSubset {
+					if len(parts) < 4 || !strings.EqualFold(evSub, wantSubset) {
 						return false
 					}
+				} else if wantRepo != "" && evSub != "" {
+					return false
 				}
 				return true
 			}
 		}
 	}
 	return false
+}
+
+const maxRelayMessageBytes = 256
+
+func sanitizeRelayMessage(raw string) string {
+	var b strings.Builder
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			if r == '\n' || r == '\r' || r == '\t' {
+				if b.Len() < maxRelayMessageBytes {
+					b.WriteByte(' ')
+				}
+			}
+			continue
+		}
+		rLen := utf8.RuneLen(r)
+		if rLen < 0 || b.Len()+rLen > maxRelayMessageBytes {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+type redactedRelayErr struct {
+	msg   string
+	cause error
+}
+
+func (e *redactedRelayErr) Error() string { return e.msg }
+func (e *redactedRelayErr) Unwrap() error { return e.cause }
+
+func redactRelayError(rawURL, safeURL string, err error) error {
+	if err == nil {
+		return nil
+	}
+	err = redactURLError(err)
+	if rawURL != "" && safeURL != "" && rawURL != safeURL {
+		msg := err.Error()
+		if strings.Contains(msg, rawURL) {
+			return &redactedRelayErr{
+				msg:   strings.ReplaceAll(msg, rawURL, safeURL),
+				cause: err,
+			}
+		}
+	}
+	return err
 }
 
 func isDuplicateRelayMessage(msg string) bool {

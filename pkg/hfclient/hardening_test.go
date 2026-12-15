@@ -183,9 +183,11 @@ func TestHFClientSafeTransportLoopbackBaseURLAndPrefetchScaling(t *testing.T) {
 			parts := strings.SplitN(rng, "-", 2)
 			start, _ := strconv.Atoi(parts[0])
 			end, _ := strconv.Atoi(parts[1])
+			hdr := make(http.Header)
+			hdr.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
 			return &http.Response{
 				StatusCode: http.StatusPartialContent,
-				Header:     make(http.Header),
+				Header:     hdr,
 				Body:       io.NopCloser(bytes.NewReader(payload[start : end+1])),
 				Request:    req,
 			}, nil
@@ -303,9 +305,11 @@ func TestParallelRangeReaderRefreshesExpiredPresignedURLOn400And410(t *testing.T
 						parts := strings.SplitN(rng, "-", 2)
 						start, _ := strconv.Atoi(parts[0])
 						end, _ := strconv.Atoi(parts[1])
+						hdr := make(http.Header)
+						hdr.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
 						return &http.Response{
 							StatusCode: http.StatusPartialContent,
-							Header:     make(http.Header),
+							Header:     hdr,
 							Body:       io.NopCloser(bytes.NewReader(payload[start : end+1])),
 							Request:    req,
 						}, nil

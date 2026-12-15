@@ -1,9 +1,10 @@
 {
-  "spec_version": "openface.packing.v1",
+  "spec_version": "openface.packing.v1.1",
   "vectors": [
     {
       "id": "prefix-collision-directories",
-      "description": "Issue #4 regression: 20231101.be/... MUST precede 20231101.be-x-old/... in both v1 files and v2 file tree.",
+      "profile": "1.0",
+      "description": "Issue #4 regression (v1.0 legacy): 20231101.be/... MUST precede 20231101.be-x-old/... in both v1 files and v2 file tree.",
       "name": "wikimedia--wikipedia@deadbeef1234",
       "files": [
         {
@@ -48,7 +49,8 @@
     },
     {
       "id": "sibling-dir-vs-file-and-padding",
-      "description": "Per-component sort places a/z.bin before a.txt and inserts BEP-47 .pad between non-empty files.",
+      "profile": "1.0",
+      "description": "Per-component sort places a/z.bin before a.txt and inserts BEP-47 .pad between non-empty files (v1.0 legacy).",
       "name": "openface--vector-sibling@0123456789ab",
       "files": [
         {
@@ -103,7 +105,8 @@
     },
     {
       "id": "trailing-zero-byte-files",
-      "description": "Zero-byte files omit pieces_root and never trigger trailing BEP-47 .pad after the last non-empty file.",
+      "profile": "1.0",
+      "description": "Zero-byte files omit pieces_root and never trigger trailing BEP-47 .pad after the last non-empty file (v1.0 legacy).",
       "name": "openface--vector-empty@abcdef012345",
       "files": [
         {
@@ -148,7 +151,8 @@
     },
     {
       "id": "multi-piece-bep52-merkle",
-      "description": "Multi-piece file (> 256 KiB, non-power-of-two 16 KiB blocks) exercises BEP-52 piece layers and zero-subtree padding.",
+      "profile": "1.0",
+      "description": "Multi-piece file (> 256 KiB, non-power-of-two 16 KiB blocks) exercises BEP-52 piece layers and zero-subtree padding (v1.0 legacy).",
       "name": "openface--vector-multipiece@fedcba987654",
       "files": [
         {
@@ -180,6 +184,73 @@
             "size_bytes": 600000,
             "sha256": "0aa85d3d807cec4e83f4575b3ea3e09c072b1da40beae35aa38fe94a54b14b1a",
             "pieces_root": "0655717f1e8523c40412e51419e15a48450c170e7bc8fae64a3353594f344573"
+          }
+        ]
+      }
+    },
+    {
+      "id": "packing-standard-v1.1-golden",
+      "profile": "1.1",
+      "description": "Official Packing Standard v1.1 cross-ecosystem golden conformance vector (Issue #12 / pirateface_cli#417): 477-byte info dict with indexed .pad/1-245759 and .pad/2-262139.",
+      "name": "unsloth--Qwen4-35B-A3B-GGUF@3ef64303abd0",
+      "files": [
+        {
+          "path": "a.txt",
+          "content_utf8": "hello"
+        },
+        {
+          "path": "a/b",
+          "repeat": {
+            "utf8": "x",
+            "count": 16385
+          }
+        }
+      ],
+      "expected": {
+        "piece_length": 262144,
+        "info_dict_len": 477,
+        "infohash_v1": "74315edc8eadb7c1473b4d10134190175f932a36",
+        "infohash_v2": "d0ec013e7d72f63c5e181f81e1d0defffdb2a0343fb1d72621c678af412d0815",
+        "piece_layers_sha256": "959a45d44e6fcf58361ed004681556fe50129f2109e817dec098c00c9e5d2578",
+        "files": [
+          {
+            "path": "a/b",
+            "size_bytes": 16385,
+            "sha256": "39061532d423f2d385027b9d40fc07e2bedf7bf3151e8f8bdd5ff005cd5136d1",
+            "pieces_root": "5d7e3b4a9671335a93efe56675ef83c9c3ff053ee0bf575edda7b7af8f7d39b1"
+          },
+          {
+            "path": "a.txt",
+            "size_bytes": 5,
+            "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+            "pieces_root": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+          }
+        ]
+      }
+    },
+    {
+      "id": "packing-standard-v1.1-single-file",
+      "profile": "1.1",
+      "description": "Packing Standard v1.1 single-file torrent omits BEP-47 .pad entries and does not zero-pad the final v1 SHA-1 piece.",
+      "name": "bartowski--single-gguf@123456789abc",
+      "files": [
+        {
+          "path": "model-Q4_K_M.gguf",
+          "content_utf8": "packing-standard-v1.1-single-file-payload\n"
+        }
+      ],
+      "expected": {
+        "piece_length": 262144,
+        "info_dict_len": 269,
+        "infohash_v1": "eada3abb3398ca4d5619fa51584db235fc7d80a6",
+        "infohash_v2": "8793f686cf8aec2134233b1c4eb854e10c9d013d898378e7c130445036ebecf7",
+        "piece_layers_sha256": "959a45d44e6fcf58361ed004681556fe50129f2109e817dec098c00c9e5d2578",
+        "files": [
+          {
+            "path": "model-Q4_K_M.gguf",
+            "size_bytes": 42,
+            "sha256": "0f8a5ee367f67be69b7b40fd5591e4316e0835ab29da05149ee9f8b3767e756f",
+            "pieces_root": "0f8a5ee367f67be69b7b40fd5591e4316e0835ab29da05149ee9f8b3767e756f"
           }
         ]
       }

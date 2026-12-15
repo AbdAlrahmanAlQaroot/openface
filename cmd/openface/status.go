@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -12,6 +13,8 @@ import (
 	"time"
 
 	"github.com/openface-ai/openface/pkg/catalog"
+	"github.com/openface-ai/openface/pkg/hwfit"
+	"github.com/openface-ai/openface/pkg/p2p"
 	"github.com/openface-ai/openface/pkg/seeder"
 	"github.com/openface-ai/openface/pkg/snapshotcache"
 )
@@ -26,6 +29,13 @@ type localStatusReport struct {
 	Tier0Count        int                   `json:"tier0_count"`
 	EndangeredCount   int                   `json:"endangered_count"`
 	RescuedCount      int                   `json:"rescued_count"`
+	NATStatus         *p2p.NATStatus        `json:"nat_status,omitempty"`
+	DownloadCapBytes  int64                 `json:"download_cap_bytes,omitempty"`
+	BandwidthSchedule string                `json:"bandwidth_schedule,omitempty"`
+	PinnedRepos       []string              `json:"pinned_repos,omitempty"`
+	MinFreeDiskBytes  int64                 `json:"min_free_disk_bytes,omitempty"`
+	DiskFreeBytes     int64                 `json:"disk_free_bytes,omitempty"`
+	SystemMemoryGB    int                   `json:"system_memory_gb,omitempty"`
 	Transfer          seeder.StatsSummary   `json:"transfer"`
 	Milestones        []seeder.Milestone    `json:"milestones,omitempty"`
 	NextMilestone     *seeder.NextMilestone `json:"next_milestone,omitempty"`
@@ -33,15 +43,17 @@ type localStatusReport struct {
 }
 
 type statusArchiveItem struct {
-	RepoID     string `json:"repo_id"`
-	RepoType   string `json:"repo_type,omitempty"`
-	Subset     string `json:"subset,omitempty"`
-	InfoHashV2 string `json:"infohash_v2"`
-	SizeBytes  int64  `json:"size_bytes"`
-	Source     string `json:"source"` // "seed-daemon" or "openface-seeder"
-	Tier       *int   `json:"tier,omitempty"`
-	Rescued    bool   `json:"rescued,omitempty"`
-	Endangered bool   `json:"endangered,omitempty"`
+	RepoID            string `json:"repo_id"`
+	RepoType          string `json:"repo_type,omitempty"`
+	Subset            string `json:"subset,omitempty"`
+	InfoHashV2        string `json:"infohash_v2"`
+	SizeBytes         int64  `json:"size_bytes"`
+	Source            string `json:"source"` // "seed-daemon" or "openface-seeder"
+	Tier              *int   `json:"tier,omitempty"`
+	Rescued           bool   `json:"rescued,omitempty"`
+	Endangered        bool   `json:"endangered,omitempty"`
+	UpstreamAhead     bool   `json:"upstream_ahead,omitempty"`
+	UpstreamCommitSHA string `json:"upstream_commit_sha,omitempty"`
 }
 
 func cmdStatus(args []string) error {
@@ -76,6 +88,11 @@ func cmdStatus(args []string) error {
 	}
 
 	report := buildLocalStatusReport(*home, resolvedSeederDir, defaultSnapshotCachePath(), time.Now().UTC())
+	seedCfg := loadSeedConfig(*home)
+	probeCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	natSt := p2p.ProbePortNAT(probeCtx, seedCfg.ListenPort, !seedCfg.DisableUPnP)
+	cancel()
+	report.NATStatus = &natSt
 
 	if *jsonOut {
 		raw, err := json.MarshalIndent(report, "", "  ")
@@ -128,10 +145,23 @@ func buildLocalStatusReport(seedHome, seederDataDir, snapshotPath string, now ti
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	seedCfg := loadSeedConfig(seedHome)
 	rep := localStatusReport{
-		SeedHome:      seedHome,
-		SeederDataDir: seederDataDir,
+		SeedHome:          seedHome,
+		SeederDataDir:     seederDataDir,
+		DownloadCapBytes:  seedCfg.MaxDownloadBytesPerS,
+		BandwidthSchedule: seedCfg.BandwidthSchedule,
+		PinnedRepos:       append([]string(nil), seedCfg.PinnedRepos...),
+		MinFreeDiskBytes:  seedCfg.MinFreeDiskBytes,
+		SystemMemoryGB:    hwfit.DetectSystemMemoryGB(),
 	}
+	if freeB, err := seeder.AvailableDiskBytes(nearestExistingPath(seedHome)); err == nil && freeB >= 0 {
+		rep.DiskFreeBytes = freeB
+	}
+	// Non-blocking NAT snapshot (zero UPnP multicast delay inside report builder; cmdStatus enriches with live UPnP probe).
+	natSnap := p2p.ProbePortNAT(context.Background(), seedCfg.ListenPort, false)
+	natSnap.UPnPEnabled = !seedCfg.DisableUPnP
+	rep.NATStatus = &natSnap
 
 	if pid, running := isSeedDaemonRunning(seedHome); running {
 		rep.SeedDaemonRunning = true
@@ -168,6 +198,14 @@ func buildLocalStatusReport(seedHome, seederDataDir, snapshotPath string, now ti
 			if catalog.IsRescuedUpstream(entry.UpstreamStatus) {
 				item.Rescued = true
 				rep.RescuedCount++
+			}
+			if entry.UpstreamAhead {
+				item.UpstreamAhead = true
+				sha := strings.TrimSpace(entry.UpstreamCommitSHA)
+				if sha == "" {
+					sha = strings.TrimSpace(entry.UpstreamLatestRev)
+				}
+				item.UpstreamCommitSHA = sha
 			}
 		} else {
 			if fallbackTier != nil {
@@ -326,6 +364,35 @@ func renderStatusText(r localStatusReport) string {
 		fmt.Fprintf(&b, "  Preservation Tier : %d Tier-0 Noah's Ark · %d Endangered · %d Rescued\n",
 			r.Tier0Count, r.EndangeredCount, r.RescuedCount)
 	}
+	if r.NATStatus != nil {
+		natLabel := r.NATStatus.ExternalReachable
+		if natLabel == "" {
+			natLabel = p2p.NATReachableUnknown
+		}
+		if r.NATStatus.UPnPMapped {
+			natLabel = "open (UPnP)"
+		}
+		fmt.Fprintf(&b, "  NAT / Port        : %s (port %d)\n", natLabel, r.NATStatus.ListenPort)
+	}
+	if r.DownloadCapBytes > 0 {
+		fmt.Fprintf(&b, "  Download Cap      : %s/s\n", formatSeedBytes(r.DownloadCapBytes))
+	}
+	if r.BandwidthSchedule != "" {
+		fmt.Fprintf(&b, "  Schedule          : %s\n", r.BandwidthSchedule)
+	}
+	if len(r.PinnedRepos) > 0 {
+		fmt.Fprintf(&b, "  Pinned Repos      : %s\n", strings.Join(r.PinnedRepos, ", "))
+	}
+	if r.DiskFreeBytes > 0 {
+		floorNote := ""
+		if r.MinFreeDiskBytes > 0 {
+			floorNote = fmt.Sprintf(" (min floor %s)", formatSeedBytes(r.MinFreeDiskBytes))
+		}
+		fmt.Fprintf(&b, "  Disk Free         : %s%s\n", formatSeedBytes(r.DiskFreeBytes), floorNote)
+	}
+	if r.SystemMemoryGB > 0 {
+		fmt.Fprintf(&b, "  System Memory     : %d GB (tier %d GB)\n", r.SystemMemoryGB, hwfit.NearestVRAMBucket(r.SystemMemoryGB))
+	}
 	fmt.Fprintf(&b, "\nTransfer Totals (Local Persistent Counters)\n")
 	fmt.Fprintf(&b, "  Today             : ↑ %-10s  ↓ %s\n", formatSeedBytes(r.Transfer.TodayUploaded), formatSeedBytes(r.Transfer.TodayDownloaded))
 	fmt.Fprintf(&b, "  Last 7 Days       : ↑ %-10s  ↓ %s\n", formatSeedBytes(r.Transfer.Last7DaysUploaded), formatSeedBytes(r.Transfer.Last7DaysDownloaded))
@@ -374,6 +441,9 @@ func renderStatusText(r localStatusReport) string {
 			}
 			if a.Endangered {
 				badges = append(badges, "Endangered")
+			}
+			if a.UpstreamAhead {
+				badges = append(badges, "UPSTREAM AHEAD")
 			}
 			tag := ""
 			if len(badges) > 0 {

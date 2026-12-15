@@ -47,39 +47,45 @@ Examples:
 }
 
 var allCompletionCommands = []string{
-	"pull", "ui", "search", "find", "resolve", "dedupe", "doctor",
+	"pull", "run", "list", "rm", "verify", "archive", "sync",
+	"ui", "search", "find", "resolve", "dedupe", "doctor",
 	"update", "upgrade", "completion", "version",
 	"seed", "daemon", "status", "cross-seed", "seed-hf-cache",
-	"serve", "pack", "verify", "co-sign", "publish", "index-hf",
+	"serve", "pack", "co-sign", "publish", "index-hf",
 	"worker", "mirror-sync", "dht-backfill", "syndicate", "keygen",
 }
 
 var completionSubcommandFlags = map[string][]string{
-	"pull":          {"--repo", "--type", "--subset", "--catalog", "--api", "--out", "--hf-cache", "--concurrency", "--mode", "--p2p", "--http", "--no-p2p", "--dht", "--no-dht", "--nostr", "--nostr-relays", "--nostr-pubkey", "--allow-nostr-webseeds", "--include", "--include-case-sensitive", "--file", "--catalog-only", "--revision", "--rev", "--no-clobber-ref", "--latency-pad", "--seed", "--no-seed", "--trusted-witnesses", "--allow-unverified", "--verify-hf", "--ollama", "--ollama-name", "--hf-token"},
+	"pull":          {"--repo", "--type", "--subset", "--catalog", "--api", "--out", "--hf-cache", "--concurrency", "--mode", "--p2p", "--http", "--no-p2p", "--dht", "--no-dht", "--nostr", "--nostr-relays", "--nostr-pubkey", "--allow-nostr-webseeds", "--allow-insecure-relay", "--include", "--include-case-sensitive", "--file", "--quant", "--vram", "--no-mmproj", "--no-resume", "--catalog-only", "--revision", "--rev", "--no-clobber-ref", "--latency-pad", "--seed", "--no-seed", "--trusted-witnesses", "--allow-unverified", "--verify-hf", "--ollama", "--ollama-name", "--lmstudio", "--lmstudio-dir", "--comfyui", "--comfyui-dir", "--hf-token"},
+	"run":           {"--repo", "--api", "--catalog", "--type", "--subset", "--out", "--vram", "--file", "--quant", "--runner", "--port", "--host", "--allow-unsafe-code", "--no-mmproj", "--trusted-witnesses", "--allow-unverified", "--dry-run", "--hf-token", "--ctx-size", "--gpu-layers", "--threads", "--ollama-name"},
+	"list":          {"--json", "--source", "--home", "--data-dir", "--hf-cache-dir", "--lmstudio-dir", "--ollama-dir"},
+	"rm":            {"--force", "--dry-run", "--source", "--home", "--data-dir", "--hf-cache-dir", "--lmstudio-dir", "--ollama-dir"},
+	"archive":       {"--api", "--catalog", "--repo", "--type", "--revision", "--rev", "--submitted-by", "--wait", "--json", "--timeout"},
+	"sync":          {"--dht", "--api", "--catalog", "--out", "--trusted-witnesses", "--timeout", "--json"},
 	"ui":            {"--addr", "--api", "--home", "--data-dir", "--trusted-witnesses", "--allow-unverified", "--no-open"},
 	"search":        {"--api", "--catalog", "--type", "--official", "--tier", "--limit", "--refresh", "--offline", "--json", "--trusted-witnesses", "--allow-unverified"},
 	"find":          {"--api", "--catalog", "--refresh", "--offline", "--json", "--trusted-witnesses", "--allow-unverified"},
-	"resolve":       {"--type", "--subset", "--api", "--catalog", "--dht", "--nostr", "--nostr-relays", "--nostr-pubkey", "--allow-nostr-webseeds", "--timeout", "--json", "--trusted-witnesses", "--allow-unverified"},
+	"resolve":       {"--type", "--subset", "--api", "--catalog", "--dht", "--nostr", "--nostr-relays", "--nostr-pubkey", "--allow-nostr-webseeds", "--allow-insecure-relay", "--dns", "--doh", "--require-dnssec", "--ipns", "--ipfs-gateway", "--timeout", "--json", "--trusted-witnesses", "--allow-unverified"},
 	"dedupe":        {"--dir", "--cache-dir", "--min-size", "--apply", "--json"},
 	"doctor":        {"--api", "--catalog", "--home", "--cache-dir", "--dir", "--trusted-witnesses", "--timeout", "--offline", "--json"},
 	"update":        {"--check", "--version", "--all", "--signing-keys", "--require-signed", "--quiet"},
 	"upgrade":       {"--check", "--version", "--all", "--signing-keys", "--require-signed", "--quiet"},
 	"completion":    {"bash", "zsh", "fish", "powershell"},
-	"seed":          {"on", "off", "pause", "status", "rm", "run", "--home", "--api", "--region", "--port", "--listen-port", "--max-upload", "--latency-pad", "--autostart", "--keep-autostart"},
-	"daemon":        {"on", "off", "pause", "status", "rm", "run", "--home", "--api", "--region", "--port", "--listen-port", "--max-upload", "--latency-pad", "--autostart", "--keep-autostart"},
+	"seed":          {"on", "off", "pause", "status", "rm", "run", "--home", "--api", "--region", "--port", "--listen-port", "--max-upload", "--max-download", "--schedule", "--pin", "--models-only", "--only-org", "--exclude", "--min-free-disk", "--upnp", "--latency-pad", "--autostart", "--keep-autostart"},
+	"daemon":        {"on", "off", "pause", "status", "rm", "run", "--home", "--api", "--region", "--port", "--listen-port", "--max-upload", "--max-download", "--schedule", "--pin", "--models-only", "--only-org", "--exclude", "--min-free-disk", "--upnp", "--latency-pad", "--autostart", "--keep-autostart"},
 	"status":        {"--home", "--data-dir", "--json", "--markdown"},
 	"cross-seed":    {"--dir", "--auto", "--api", "--catalog", "--seed", "--daemon", "--home", "--qbt-url", "--qbt-user", "--qbt-pass", "--transmission-url", "--transmission-user", "--transmission-pass", "--remote-save-dir", "--stage-mode", "--bt-category", "--refresh", "--follow-symlinks", "--json", "--stage-dir", "--listen-port", "--port", "--max-upload", "--latency-pad", "--peer-id", "--region", "--trusted-witnesses", "--allow-unverified"},
-	"seed-hf-cache": {"--cache-dir", "--dir", "--out", "--api", "--webseed-gateway", "--seed", "--auto-submit", "--sync-interval", "--include-unverified", "--listen-port", "--port", "--latency-pad", "--peer-id", "--region", "--publish", "--publish-token", "--trusted-witnesses", "--allow-unverified", "--sign-key", "--witness-id", "--dry-run", "--hash-cache", "--no-hash-cache"},
+	"seed-hf-cache": {"--cache-dir", "--dir", "--out", "--api", "--webseed-gateway", "--seed", "--auto-submit", "--sync-interval", "--include-unverified", "--listen-port", "--port", "--latency-pad", "--peer-id", "--region", "--publish", "--publish-token", "--trusted-witnesses", "--allow-unverified", "--sign-key", "--witness-id", "--dry-run", "--hash-cache", "--no-hash-cache", "--packing-version"},
 	"serve":         {"--addr", "--catalog", "--api", "--cache-dir", "--concurrency", "--p2p", "--latency-pad", "--trusted-witnesses", "--allow-unverified", "--hf-token"},
-	"pack":          {"--dir", "--repo", "--type", "--rev", "--revision", "--license", "--tier", "--webseed", "--out", "--sign-key", "--witness-id", "--publish", "--publish-token"},
-	"verify":        {"--torrent", "--manifest", "--dir", "--trusted-witnesses", "--allow-unverified"},
+	"pack":          {"--dir", "--repo", "--type", "--rev", "--revision", "--license", "--tier", "--webseed", "--out", "--sign-key", "--witness-id", "--publish", "--publish-token", "--packing-version"},
+	"verify":        {"--torrent", "--manifest", "--dir", "--api", "--catalog", "--refresh", "--offline", "--json", "--trusted-witnesses", "--allow-unverified"},
 	"co-sign":       {"--repo", "--type", "--subset", "--api", "--sign-key", "--witness-id", "--dir", "--from-hf", "--hf-token", "--trusted-witnesses", "--allow-unverified", "--dry-run"},
 	"publish":       {"--manifest", "--torrent", "--api", "--publish-token"},
-	"index-hf":      {"--repo", "--type", "--rev", "--revision", "--tier", "--include-prefix", "--subset", "--max-archive-size", "--part", "--out", "--publish", "--publish-token", "--webseed-gateway", "--hf-token", "--sign-key", "--witness-id", "--hashing-threads", "--checkpoint-dir"},
-	"worker":        {"--api", "--webseed-gateway", "--worker-id", "--witness-id", "--sign-key", "--publish-token", "--hf-token", "--max-repo-size", "--hashing-threads", "--checkpoint-dir", "--poll-seconds", "--once"},
+	"index-hf":      {"--repo", "--type", "--rev", "--revision", "--tier", "--include-prefix", "--subset", "--max-archive-size", "--part", "--out", "--publish", "--publish-token", "--webseed-gateway", "--hf-token", "--sign-key", "--witness-id", "--packing-version", "--hashing-threads", "--checkpoint-dir"},
+	"worker":        {"--api", "--webseed-gateway", "--worker-id", "--witness-id", "--sign-key", "--publish-token", "--hf-token", "--max-repo-size", "--packing-version", "--hashing-threads", "--checkpoint-dir", "--poll-seconds", "--once"},
 	"mirror-sync":   {"--upstream", "--api", "--data-dir", "--with-torrents", "--trusted-witnesses", "--allow-unverified"},
 	"dht-backfill":  {"--api", "--publish-token", "--sign-key", "--force", "--dry-run", "--trusted-witnesses", "--allow-unverified"},
-	"syndicate":     {"nostr", "--api", "--sign-key", "--relays", "--publish-api", "--publish-token", "--dedup-file", "--tier", "--official", "--dry-run", "--limit", "--allow-insecure-relay", "--trusted-witnesses", "--allow-unverified"},
+	"syndicate":     {"nostr", "catalog-torrent", "git-mirror", "dns-txt", "ipns-bundle", "bluesky", "--api", "--base-url", "--sign-key", "--out", "--seq", "--domain", "--catalog-infohash", "--dht-pubkey", "--mirrors", "--relays", "--publish-api", "--publish-token", "--dedup-file", "--tier", "--official", "--dry-run", "--limit", "--handle", "--app-password-env", "--pds", "--disable-outbound", "--allow-insecure-local", "--allow-insecure-relay", "--json", "--trusted-witnesses", "--allow-unverified"},
 	"keygen":        {"--out"},
 }
 
@@ -118,6 +124,18 @@ func renderBashCompletion() string {
 	b.WriteString("    COMPREPLY=( $(compgen -W \"model dataset\" -- \"${cur}\") )\n")
 	b.WriteString("    return 0\n")
 	b.WriteString("  fi\n")
+	b.WriteString("  if [[ \"${prev}\" == \"--runner\" ]]; then\n")
+	b.WriteString("    COMPREPLY=( $(compgen -W \"auto llama-server llama-cli mlx_lm ollama vllm\" -- \"${cur}\") )\n")
+	b.WriteString("    return 0\n")
+	b.WriteString("  fi\n")
+	b.WriteString("  if [[ \"${prev}\" == \"--source\" ]]; then\n")
+	b.WriteString("    COMPREPLY=( $(compgen -W \"all openface hf-cache ollama lmstudio\" -- \"${cur}\") )\n")
+	b.WriteString("    return 0\n")
+	b.WriteString("  fi\n")
+	b.WriteString("  if [[ \"${prev}\" == \"--packing-version\" ]]; then\n")
+	b.WriteString("    COMPREPLY=( $(compgen -W \"1.1 1.0\" -- \"${cur}\") )\n")
+	b.WriteString("    return 0\n")
+	b.WriteString("  fi\n")
 	b.WriteString("  case \"${cmd}\" in\n")
 	for _, cmd := range allCompletionCommands {
 		if opts, ok := completionSubcommandFlags[cmd]; ok {
@@ -138,31 +156,36 @@ func renderZshCompletion() string {
 	b.WriteString("  commands=(\n")
 	descriptions := map[string]string{
 		"pull":          "Download verified model or dataset via P2P or 16x WebSeeds",
+		"run":           "Pull, verify, and run a local model on loopback",
+		"list":          "List local models across OpenFace, HF cache, Ollama, and LM Studio",
+		"rm":            "Safely remove a local model with active-seed protection",
+		"archive":       "Submit a Hugging Face repo to the OpenFace archive queue",
+		"sync":          "Sync verified catalog snapshot via BEP-44 DHT + BitTorrent",
 		"ui":            "Launch interactive local web app",
 		"search":        "Search verified OpenFace catalog",
 		"find":          "Reverse-identify a local file or SHA-256",
-		"resolve":       "Resolve a repo via HTTPS mirrors or BEP-44 DHT",
+		"resolve":       "Resolve a repo via HTTPS, DHT, Nostr, DNS TXT, or IPNS",
 		"dedupe":        "Hardlink duplicate model blobs in HF cache",
-		"doctor":        "Run environment and connectivity diagnostics",
+		"doctor":        "Run environment, NAT, disk, and connectivity diagnostics",
 		"update":        "Self-upgrade openface via verified GitHub Releases",
 		"upgrade":       "Alias for update",
 		"completion":    "Generate shell completion script",
 		"version":       "Print version information",
 		"seed":          "Manage zero-copy background seeding daemon",
 		"daemon":        "Alias for seed",
-		"status":        "Display local upload/download impact stats",
+		"status":        "Display local upload/download impact and NAT stats",
 		"cross-seed":    "Scan local model caches and cross-seed by SHA-256",
 		"seed-hf-cache": "Scan HF hub cache and seed verified snapshots",
 		"serve":         "Start drop-in HF_ENDPOINT local proxy",
 		"pack":          "Pack a local directory into Hybrid BT v1+v2 torrent",
-		"verify":        "Verify torrent infohashes, witnesses, and SHA-256",
+		"verify":        "Zero-config SHA-256 verification against catalog or manifest",
 		"co-sign":       "Independently re-hash and co-sign a manifest",
 		"publish":       "Publish signed manifest and torrent to catalog API",
 		"index-hf":      "Zero-disk streaming Hugging Face indexer",
 		"worker":        "Run distributed witness indexer worker",
 		"mirror-sync":   "Clone OpenFace catalog snapshot for mirroring",
 		"dht-backfill":  "Sign and upload pre-signed BEP-44 DHT records",
-		"syndicate":     "Sign and broadcast NIP-35 Nostr archive events locally",
+		"syndicate":     "Syndicate catalog via Nostr, torrent, Git, DNS, IPNS, or Bluesky",
 		"keygen":        "Generate an Ed25519 witness keypair",
 	}
 	for _, cmd := range allCompletionCommands {

@@ -37,6 +37,7 @@ import importlib.abc
 import importlib.machinery
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -98,6 +99,9 @@ def _is_hex40(value: Any) -> bool:
     return isinstance(value, str) and len(value) == 40 and all(c in _HEX_CHARS for c in value)
 
 
+_REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
 def _is_safe_cli_value(value: Any) -> bool:
     if not isinstance(value, str):
         return False
@@ -105,6 +109,21 @@ def _is_safe_cli_value(value: Any) -> bool:
     if not s or s.startswith("-"):
         return False
     return not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _is_valid_openface_repo_id(repo_id: Any) -> bool:
+    """Validate canonical 1-segment (e.g. gpt2, squad) or 2-segment (e.g. Qwen/Qwen3-8B) repo IDs."""
+    if not isinstance(repo_id, str):
+        return False
+    if not repo_id or repo_id != repo_id.strip() or repo_id.startswith("-") or ".." in repo_id:
+        return False
+    parts = repo_id.split("/")
+    if len(parts) not in (1, 2):
+        return False
+    for seg in parts:
+        if not seg or seg in (".", "..") or ".." in seg or not _REPO_SEGMENT_RE.match(seg):
+            return False
+    return True
 
 
 def _parse_hf_cache_revision(text: str) -> Optional[str]:
@@ -133,12 +152,9 @@ def _default_hf_hub_cache() -> Optional[str]:
 
 def _repo_cache_dir(hub_cache_dir: Optional[str], repo_type: str, repo_id: str) -> Optional[str]:
     base = hub_cache_dir if hub_cache_dir else _default_hf_hub_cache()
-    if not base or not isinstance(repo_id, str):
+    if not base or not _is_valid_openface_repo_id(repo_id):
         return None
-    clean_id = repo_id.strip().strip("/")
-    parts = clean_id.split("/")
-    if len(parts) != 2 or any(not p or p in (".", "..") or "\\" in p or "\x00" in p or ":" in p for p in parts):
-        return None
+    parts = repo_id.split("/")
     prefix = "datasets--" if repo_type == "dataset" else "models--"
     return os.path.join(base, prefix + "--".join(parts))
 
@@ -546,8 +562,8 @@ def _build_pull_cmd(
     rel_filename: Optional[str] = None,
     include_patterns: Optional[list[str]] = None,
 ) -> list[str]:
-    if not _is_safe_cli_value(repo_id):
-        raise ValueError(f"unsafe repo_id: {repo_id!r}")
+    if not _is_safe_cli_value(repo_id) or not _is_valid_openface_repo_id(repo_id):
+        raise ValueError(f"unsafe or invalid repo_id: {repo_id!r}")
     clean_repo = repo_id.strip()
     if rel_filename is not None and not _is_safe_cli_value(rel_filename):
         raise ValueError(f"unsafe filename: {rel_filename!r}")
@@ -565,6 +581,7 @@ def _build_pull_cmd(
         "--catalog-only",
         "--hf-cache",
         "--no-clobber-ref",
+        "--no-mmproj",
     ]
     if rel_filename is not None:
         cmd.append(f"--file={rel_filename.strip()}")
@@ -696,6 +713,10 @@ def _make_wrapper(orig_fn: Callable[..., Any], hf_mod: Any) -> Callable[..., Any
 
         if not _is_safe_cli_value(repo_id):
             _debug_log(f"bypass {repo_id}/{filename}: reason=unsafe_repo_id")
+            return orig_fn(repo_id, filename, *args, **kwargs)
+
+        if not _is_valid_openface_repo_id(repo_id):
+            _debug_log(f"bypass {repo_id}/{filename}: reason=invalid_repo_id")
             return orig_fn(repo_id, filename, *args, **kwargs)
 
         if not _is_safe_cli_value(filename):
@@ -861,6 +882,10 @@ def _make_snapshot_wrapper(orig_fn: Callable[..., Any], hf_mod: Any) -> Callable
 
         if not _is_safe_cli_value(repo_id):
             _debug_log(f"bypass snapshot_download {repo_id}: reason=unsafe_repo_id")
+            return orig_fn(*args, **kwargs)
+
+        if not _is_valid_openface_repo_id(repo_id):
+            _debug_log(f"bypass snapshot_download {repo_id}: reason=invalid_repo_id")
             return orig_fn(*args, **kwargs)
 
         reason = _snapshot_bypass_reason(hf_mod, kwargs)

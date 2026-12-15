@@ -61,6 +61,7 @@ type Meta struct {
 	ETag      string    `json:"etag,omitempty"`
 	FetchedAt time.Time `json:"fetched_at"`
 	SourceURL string    `json:"source_url,omitempty"`
+	DHTSeq    int64     `json:"dht_seq,omitempty"`
 }
 
 // LoadInfo describes how the snapshot was obtained and verified.
@@ -306,6 +307,7 @@ func Load(ctx context.Context, opts Options) ([]catalog.Entry, LoadInfo, error) 
 			ETag:      strings.TrimSpace(resp.Header.Get("ETag")),
 			FetchedAt: now,
 			SourceURL: apiBase,
+			DHTSeq:    meta.DHTSeq,
 		})
 		_ = saveVerifiedIndexCache(verifiedPath, raw, trustedKeys, enforceWitness, entries, stats)
 	}
@@ -761,6 +763,14 @@ func readMaybeGzipBounded(r io.Reader, limit int64) ([]byte, error) {
 }
 
 func writeMetaAtomic(path string, meta Meta) error {
+	// Preserve any higher monotonic BEP-44 DHTSeq written by `openface sync --dht`
+	// across HTTP 304 Not Modified and HTTP 200 OK snapshot refreshes.
+	if rawPrev, err := readRegularFileBounded(path, 64<<10, false); err == nil {
+		var prev Meta
+		if json.Unmarshal(rawPrev, &prev) == nil && prev.DHTSeq > meta.DHTSeq {
+			meta.DHTSeq = prev.DHTSeq
+		}
+	}
 	raw, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
 		return err

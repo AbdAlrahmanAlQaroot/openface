@@ -4,7 +4,9 @@
 package catalog
 
 import (
+	"bufio"
 	"bytes"
+	"compress/gzip"
 	"crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -12,17 +14,23 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/openface-ai/openface/pkg/bencode"
 	"github.com/openface-ai/openface/pkg/dhtkeep"
@@ -110,30 +118,178 @@ type Entry struct {
 	HasPythonCode       bool              `json:"has_python_code,omitempty"`
 	PythonFiles         []string          `json:"python_files,omitempty"`
 	FileCount           int               `json:"file_count,omitempty"`
+	MinQuantBytes       int64             `json:"min_quant_bytes,omitempty"`
+	BaseModel           string            `json:"base_model,omitempty"`
 	SubsetCount         int               `json:"subset_count,omitempty"`
 	Subsets             []SubsetSummary   `json:"subsets,omitempty"`
+	Variants            []VariantSummary  `json:"variants,omitempty"`
 	HasTorrentBlob      bool              `json:"has_torrent_blob"`
-	SliceHealth         *SliceHealth    `json:"slice_health,omitempty"`
-	DHTRecord           *dhtkeep.Record `json:"dht_record,omitempty"`
-	UpstreamStatus      string          `json:"upstream_status,omitempty"`
-	UpstreamCheckedAt   time.Time       `json:"upstream_checked_at,omitzero"`
-	UpstreamLatestRev   string          `json:"upstream_latest_rev,omitempty"`
-	UpstreamFailStreak  int             `json:"upstream_fail_streak,omitempty"`
-	UpstreamFirstFailAt time.Time       `json:"upstream_first_fail_at,omitzero"`
-	UpstreamPendingKind string          `json:"upstream_pending_kind,omitempty"`
-	UpdatedAt           time.Time       `json:"updated_at"`
+	SliceHealth         *SliceHealth      `json:"slice_health,omitempty"`
+	DHTRecord           *dhtkeep.Record   `json:"dht_record,omitempty"`
+	UpstreamStatus      string            `json:"upstream_status,omitempty"`
+	UpstreamCheckedAt   time.Time         `json:"upstream_checked_at,omitzero"`
+	UpstreamLatestRev   string            `json:"upstream_latest_rev,omitempty"`
+	UpstreamCommitSHA   string            `json:"upstream_commit_sha,omitempty"`
+	UpstreamAhead       bool              `json:"upstream_ahead,omitempty"`
+	UpstreamFailStreak  int               `json:"upstream_fail_streak,omitempty"`
+	UpstreamFirstFailAt time.Time         `json:"upstream_first_fail_at,omitzero"`
+	UpstreamPendingKind string            `json:"upstream_pending_kind,omitempty"`
+	UpdatedAt           time.Time         `json:"updated_at"`
 
 	// Precomputed read-only search/clone/slice metadata (never persisted to catalog.json).
 	cachedSecurity      manifest.SecurityAudit `json:"-"`
 	cachedOfficial      bool                   `json:"-"`
+	cachedFormat        string                 `json:"-"`
+	cachedFamily        string                 `json:"-"`
 	cachedReady         bool                   `json:"-"`
 	cachedSlices        []SliceSpec            `json:"-"`
 	cachedSliceTarget   int64                  `json:"-"`
 	cachedSliceOverride int64                  `json:"-"`
 	cachedValidSliceIDs map[string]bool        `json:"-"`
 	cachedSlicesReady   bool                   `json:"-"`
+	cachedDigest        [32]byte               `json:"-"`
+	cachedDigestReady   bool                   `json:"-"`
 	hbAppliedSeq        uint64                 `json:"-"` // highest hbSeq applied to this entry's live health counters (protected by s.mu)
 	attVersion          uint64                 `json:"-"` // monotonic per-entry attestation version for race-free CoSignEntry rollback
+}
+
+var splitGGUFShardRe = regexp.MustCompile(`(?i)^(.+?)-(\d{4,5})-of-(\d{4,5})\.gguf$`)
+
+func safeAddInt64Bytes(a, b int64) int64 {
+	if a <= 0 {
+		return b
+	}
+	if b <= 0 {
+		return a
+	}
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+func hasGGUFSuffixASCII(s string) bool {
+	if len(s) < 5 {
+		return false
+	}
+	tail := s[len(s)-5:]
+	return tail[0] == '.' &&
+		(tail[1] == 'g' || tail[1] == 'G') &&
+		(tail[2] == 'g' || tail[2] == 'G') &&
+		(tail[3] == 'u' || tail[3] == 'U') &&
+		(tail[4] == 'f' || tail[4] == 'F')
+}
+
+type ggufQuantGroup struct {
+	expectedTotal int
+	totalBytes    int64
+	shardCount    int
+	seenIdx       map[int]bool
+}
+
+// ComputeMinQuantBytes returns the smallest viable non-mmproj, non-imatrix GGUF quantization
+// size in bytes across files (summing complete 1..N split shard sets matching
+// `*-00001-of-0000N.gguf` and skipping invalid/incomplete shard sets), plus the smallest
+// `mmproj*.gguf` projector if the repository is a VLM. Returns 0 with zero allocations for
+// non-GGUF repos.
+func ComputeMinQuantBytes(files []manifest.FileEntry) int64 {
+	if len(files) == 0 {
+		return 0
+	}
+	var seenPaths map[string]bool
+	var groupTotals map[string]*ggufQuantGroup
+	var minMMProj int64
+
+	for _, f := range files {
+		if f.SizeBytes <= 0 {
+			continue
+		}
+		trimmed := strings.TrimSpace(f.Path)
+		if !hasGGUFSuffixASCII(trimmed) {
+			continue
+		}
+		norm := strings.TrimLeft(strings.ReplaceAll(trimmed, "\\", "/"), "/")
+		norm = strings.TrimPrefix(path.Clean(norm), "/")
+		if norm == "" || norm == "." {
+			continue
+		}
+		lower := strings.ToLower(norm)
+		if seenPaths == nil {
+			seenPaths = make(map[string]bool)
+		}
+		if seenPaths[lower] {
+			continue
+		}
+		seenPaths[lower] = true
+
+		base := path.Base(norm)
+		baseLower := strings.ToLower(base)
+		if strings.HasPrefix(baseLower, "imatrix") {
+			continue
+		}
+		if strings.Contains(baseLower, "mmproj") {
+			if minMMProj == 0 || f.SizeBytes < minMMProj {
+				minMMProj = f.SizeBytes
+			}
+			continue
+		}
+
+		groupKey := lower
+		shardIdx := 1
+		expectedTotal := 0
+		if m := splitGGUFShardRe.FindStringSubmatch(base); m != nil {
+			idx, _ := strconv.Atoi(m[2])
+			total, _ := strconv.Atoi(m[3])
+			if idx < 1 || total < 1 || idx > total {
+				continue
+			}
+			if total >= 2 {
+				shardIdx = idx
+				expectedTotal = total
+				dir := path.Dir(norm)
+				groupKey = strings.ToLower(dir + "/" + m[1] + "#" + strconv.Itoa(total))
+			}
+		}
+
+		if groupTotals == nil {
+			groupTotals = make(map[string]*ggufQuantGroup)
+		}
+		grp, exists := groupTotals[groupKey]
+		if !exists {
+			grp = &ggufQuantGroup{expectedTotal: expectedTotal}
+			groupTotals[groupKey] = grp
+		}
+		if expectedTotal >= 2 {
+			if grp.seenIdx == nil {
+				grp.seenIdx = make(map[int]bool)
+			}
+			grp.seenIdx[shardIdx] = true
+			grp.shardCount++
+		}
+		grp.totalBytes = safeAddInt64Bytes(grp.totalBytes, f.SizeBytes)
+	}
+
+	var minQuant int64
+	for _, grp := range groupTotals {
+		if grp.totalBytes <= 0 {
+			continue
+		}
+		if grp.expectedTotal >= 2 {
+			if grp.shardCount != grp.expectedTotal || len(grp.seenIdx) != grp.expectedTotal {
+				continue
+			}
+		}
+		if minQuant == 0 || grp.totalBytes < minQuant {
+			minQuant = grp.totalBytes
+		}
+	}
+	if minQuant == 0 {
+		return 0
+	}
+	if minMMProj > 0 {
+		return safeAddInt64Bytes(minQuant, minMMProj)
+	}
+	return minQuant
 }
 
 func (e *Entry) refreshCachedMeta() {
@@ -142,6 +298,13 @@ func (e *Entry) refreshCachedMeta() {
 	}
 	e.cachedSecurity = manifest.EffectiveSecurity(e.Manifest)
 	e.cachedOfficial = IsOfficialOrg(e.Manifest.RepoID)
+	e.cachedFormat = DetectArchiveFormat(e)
+	e.cachedFamily = NormalizeModelFamily(e)
+	if len(e.Manifest.Files) > 0 {
+		e.MinQuantBytes = ComputeMinQuantBytes(e.Manifest.Files)
+	} else if e.MinQuantBytes < 0 {
+		e.MinQuantBytes = 0
+	}
 	e.cachedReady = true
 }
 
@@ -277,6 +440,25 @@ type persistedState struct {
 	SyncingHeartbeats map[string]map[string]peerRecord            `json:"syncing_heartbeats,omitempty"`
 }
 
+type snapCacheSlot struct {
+	cached     bool
+	ver        uint64
+	hbVer      uint64
+	builtAt    time.Time
+	raw        []byte
+	gz         []byte
+	etag       string
+	buildCount uint64
+}
+
+type snapBuildCall struct {
+	done chan struct{}
+	raw  []byte
+	gz   []byte
+	etag string
+	err  error
+}
+
 // Store is a thread-safe, file-backed catalog and Swarm Health engine.
 //
 // Strict lock ordering invariant (NEVER invert):
@@ -302,9 +484,10 @@ type Store struct {
 	dirtyAtomic       atomic.Bool   // Mirrors dirty under s.mu so steady-state heartbeats avoid s.mu.Lock() when flush is already armed
 	flushTimer        *time.Timer
 
-	// Maintained infohash, repo-key & snapshot caches (protected by mu / snapMu).
+	// Maintained infohash, repo-key, family-key & snapshot caches (protected by mu / snapMu).
 	byInfoHashV2          map[string]*Entry
 	byRepoKey             map[string][]*Entry // O(1) secondary index: lower(repoType)+"\x00"+lower(trim(repoID,"/")) -> entries
+	byFamilyKey           map[string][]*Entry // O(1) secondary index: lower(repoType)+"\x00"+family -> entries
 	snapVersion           uint64              // Bumped ONLY on catalog content mutations (protected by mu)
 	hbSnapVersion         atomic.Uint64       // Bumped on heartbeat telemetry changes without busting snapVersion
 	snapHeartbeatCooldown time.Duration       // Minimum interval between heartbeat-only JSONL snapshot rebuilds (default 30s)
@@ -316,6 +499,8 @@ type Store struct {
 	snapBytes             []byte
 	snapETag              string
 	snapBuildCount        uint64
+	snapSlots             [2]snapCacheSlot  // [0]=full, [1]=slim (protected by snapMu)
+	snapInflight          [2]*snapBuildCall // singleflight coalescing per (full, slim) (protected by snapMu)
 
 	// Off-lock serialized disk persistence (never acquire s.mu while holding saveMu, and vice versa).
 	saveMu       sync.Mutex
@@ -337,6 +522,7 @@ func NewStore(dataDir string) (*Store, error) {
 		dataDir:               dataDir,
 		entries:               make(map[string]*Entry),
 		byRepoKey:             make(map[string][]*Entry),
+		byFamilyKey:           make(map[string][]*Entry),
 		jobs:                  make(map[string]*ArchiveJob),
 		heartbeats:            make(map[string]map[string]peerRecord),
 		sliceHeartbeats:       make(map[string]map[string]map[string]peerRecord),
@@ -384,10 +570,11 @@ func entryKey(repoType, repoID string) string {
 }
 
 func entrySubsetKey(repoType, repoID, subset string) string {
-	if repoType == "" {
-		repoType = "model"
+	rt := strings.ToLower(strings.TrimSpace(repoType))
+	if rt == "" {
+		rt = "model"
 	}
-	base := strings.ToLower(repoType + ":" + strings.Trim(repoID, "/"))
+	base := rt + ":" + strings.ToLower(strings.Trim(strings.TrimSpace(repoID), "/"))
 	sub := strings.ToLower(strings.TrimSpace(subset))
 	if sub == "" {
 		return base
@@ -526,6 +713,7 @@ func (s *Store) SeedFromFile(seedJSONPath string) (int, error) {
 				// Remove redundant unindexed parent placeholder once a verified subset archive exists.
 				delete(s.entries, k)
 				s.indexDeleteRepoKeyLocked(existing)
+				s.indexDeleteFamilyLocked(existing)
 				updated++
 				continue
 			}
@@ -545,6 +733,7 @@ func (s *Store) SeedFromFile(seedJSONPath string) (int, error) {
 					existing.Manifest.WebSeeds = []string{item.WebSeedBase}
 				}
 				existing.UpdatedAt = now
+				existing.cachedDigestReady = false
 				existing.refreshCachedMeta()
 				updated++
 			}
@@ -607,10 +796,12 @@ func (s *Store) SeedFromFile(seedJSONPath string) (int, error) {
 		entry.refreshCachedMeta()
 		s.entries[k] = entry
 		s.indexPutRepoKeyLocked(nil, entry)
+		s.indexPutFamilyLocked(nil, entry)
 		added++
 	}
 	if added > 0 || updated > 0 {
 		s.rebuildInfoHashIndexLocked()
+		s.rebuildFamilyIndexLocked()
 		s.invalidateEntryIndexesLocked()
 		seq, snap := s.prepareSaveLocked(true)
 		s.mu.Unlock()
@@ -641,9 +832,6 @@ func (s *Store) UpsertManifest(m manifest.Manifest, torrentBytes []byte) (*Entry
 	if len(m.Files) > 250_000 {
 		return nil, errors.New("catalog: manifest exceeds maximum 250,000 files")
 	}
-	if err := validateAndSanitizeManifest(&m, len(torrentBytes) > 0); err != nil {
-		return nil, err
-	}
 	if m.RepoType == "" {
 		m.RepoType = "model"
 	}
@@ -653,8 +841,17 @@ func (s *Store) UpsertManifest(m manifest.Manifest, torrentBytes []byte) (*Entry
 	if m.CreatedAt.IsZero() && len(m.Attestations) == 0 {
 		m.CreatedAt = time.Now().UTC().Truncate(time.Second)
 	}
+	uploadedTorrent := len(torrentBytes) > 0
+	var rawAttestations []manifest.Attestation
+	if !uploadedTorrent && strings.TrimSpace(m.InfoHashV1) == "" && len(m.Attestations) > 0 {
+		rawAttestations = append([]manifest.Attestation(nil), m.Attestations...)
+	}
+	if err := validateAndSanitizeManifest(&m, uploadedTorrent); err != nil {
+		return nil, err
+	}
 
-	if len(torrentBytes) > 0 {
+	var blobV1 string
+	if uploadedTorrent {
 		if err := validateTorrentOuterDict(torrentBytes); err != nil {
 			return nil, err
 		}
@@ -662,27 +859,21 @@ func (s *Store) UpsertManifest(m manifest.Manifest, torrentBytes []byte) (*Entry
 		if err != nil {
 			return nil, fmt.Errorf("catalog: invalid torrent blob: %w", err)
 		}
-		if v2 != m.InfoHashV2 || (m.InfoHashV1 != "" && v1 != m.InfoHashV1) {
+		blobV1 = strings.ToLower(strings.TrimSpace(v1))
+		if !strings.EqualFold(v2, m.InfoHashV2) || (m.InfoHashV1 != "" && !strings.EqualFold(blobV1, m.InfoHashV1)) {
 			return nil, fmt.Errorf("catalog: torrent infohash mismatch (blob=%s manifest=%s)", v2, m.InfoHashV2)
+		}
+		if blobV1 != "" && m.MagnetURI != "" && !magnetMatchesInfoHashV2(m.MagnetURI, m.InfoHashV2, blobV1) {
+			return nil, errors.New("catalog: magnet_uri infohash_v1 does not match hybrid torrent blob")
 		}
 	}
 
 	s.mu.Lock()
 
-	// Write the validated .torrent blob while holding s.mu so a concurrent GC pass
-	// cannot delete a newly written blob before s.entries[k] references it.
-	if len(torrentBytes) > 0 {
-		tPath := s.torrentPath(m.InfoHashV2)
-		if err := writeFileAtomic(tPath, torrentBytes, 0o644); err != nil {
-			s.mu.Unlock()
-			return nil, err
-		}
-	}
-
 	k := entrySubsetKey(m.RepoType, m.RepoID, m.Subset)
 	existing, exists := s.entries[k]
 	var replacedOldHash string
-	hasTorrent := len(torrentBytes) > 0
+	hasTorrent := uploadedTorrent
 	if exists {
 		// Preserve existing editorial summary and curation tier without invalidating Ed25519
 		// attestations (Summary and Tier are excluded from CanonicalDigest; editorial edits
@@ -695,56 +886,53 @@ func (s *Store) UpsertManifest(m manifest.Manifest, torrentBytes []byte) (*Entry
 		} else if existing.Manifest.Tier == 0 && m.Tier > 0 {
 			m.Tier = 0
 		}
-		sameHash := strings.EqualFold(existing.Manifest.InfoHashV2, m.InfoHashV2)
+		sameHash := strings.EqualFold(strings.TrimSpace(existing.Manifest.InfoHashV2), strings.TrimSpace(m.InfoHashV2))
+		existingV1 := strings.ToLower(strings.TrimSpace(existing.Manifest.InfoHashV1))
+		incomingV1 := strings.ToLower(strings.TrimSpace(m.InfoHashV1))
+		if uploadedTorrent && existing.HasTorrentBlob && sameHash && existingV1 != "" && incomingV1 == "" {
+			s.mu.Unlock()
+			return nil, errors.New("catalog: cannot strip infohash_v1 from existing verified hybrid archive")
+		}
+		if !uploadedTorrent && existing.HasTorrentBlob {
+			if !sameHash {
+				s.mu.Unlock()
+				return nil, errors.New("catalog: cannot replace a verified archive with a different infohash_v2 without uploading the matching .torrent blob")
+			}
+			// Re-publishing an existing verified entry without re-uploading torrentBytes MUST preserve
+			// HasTorrentBlob, enforce InfoHashV1 consistency against the existing verified torrent blob,
+			// and run full verified-manifest validation (valid PieceLength, matching MagnetURI, etc.).
+			if existingV1 != "" {
+				if incomingV1 == "" {
+					m.InfoHashV1 = existingV1
+					if len(rawAttestations) > 0 {
+						// Restore incoming raw attestations so co-signatures signed over existingV1
+						// are re-verified against the restored InfoHashV1 below.
+						m.Attestations = rawAttestations
+					}
+				} else if existingV1 != incomingV1 {
+					s.mu.Unlock()
+					return nil, errors.New("catalog: infohash_v1 does not match existing verified torrent blob")
+				}
+			} else if incomingV1 != "" {
+				s.mu.Unlock()
+				return nil, errors.New("catalog: cannot attach infohash_v1 to existing verified archive without uploading matching .torrent blob")
+			}
+			hasTorrent = true
+			if err := validateAndSanitizeManifest(&m, true); err != nil {
+				s.mu.Unlock()
+				return nil, err
+			}
+		}
 		// Stack unique verified Ed25519 attestations across multiple witnesses signing the exact same archive.
 		// Keep EXISTING stored attestations first so a re-publish can never overwrite stored witness_id or
 		// signed_at; only allow an in-place upgrade from legacy v1 to a cryptographically bound v2 signature
 		// (which requires the real private key), and append genuinely new unique canonical keys.
 		if existing.HasTorrentBlob && sameHash && len(existing.Manifest.Attestations) > 0 {
-			if digest, derr := m.CanonicalDigest(); derr == nil {
-				merged := make([]manifest.Attestation, 0, len(existing.Manifest.Attestations)+len(m.Attestations))
-				idxByKey := make(map[[32]byte]int, len(existing.Manifest.Attestations)+len(m.Attestations))
-				for _, oldAtt := range existing.Manifest.Attestations {
-					if len(merged) >= manifest.MaxAttestations {
-						break
-					}
-					pk, ok := manifest.ParseCanonicalEd25519PublicKey(oldAtt.PublicKeyHex)
-					if !ok {
-						continue
-					}
-					if _, dup := idxByKey[pk]; dup {
-						continue
-					}
-					if manifest.VerifyAttestationWithDigest(oldAtt, digest) {
-						oldAtt.PublicKeyHex = hex.EncodeToString(pk[:])
-						idxByKey[pk] = len(merged)
-						merged = append(merged, oldAtt)
-					}
-				}
-				for _, newAtt := range m.Attestations {
-					pk, ok := manifest.ParseCanonicalEd25519PublicKey(newAtt.PublicKeyHex)
-					if !ok || !manifest.VerifyAttestationWithDigest(newAtt, digest) {
-						continue
-					}
-					newAtt.PublicKeyHex = hex.EncodeToString(pk[:])
-					if prevIdx, existsKey := idxByKey[pk]; existsKey {
-						// Permit upgrading an unsigned-label v1 record to a signed v2 record only.
-						if strings.TrimSpace(merged[prevIdx].SignatureV2Hex) == "" && strings.TrimSpace(newAtt.SignatureV2Hex) != "" {
-							merged[prevIdx] = newAtt
-						}
-						continue
-					}
-					if len(merged) >= manifest.MaxAttestations {
-						break
-					}
-					idxByKey[pk] = len(merged)
-					merged = append(merged, newAtt)
-				}
-				m.Attestations = merged
-			}
+			mergeVerifiedAttestations(existing.Manifest.Attestations, &m)
 		}
-		if !hasTorrent && sameHash {
-			hasTorrent = existing.HasTorrentBlob
+		if existing.HasTorrentBlob && existing.VerifiedWitness > 0 && sameHash && m.VerifiedWitnessCount() == 0 {
+			s.mu.Unlock()
+			return nil, errors.New("catalog: cannot overwrite a witnessed archive with a manifest that drops verified witness count to zero")
 		}
 		if existing.HasTorrentBlob && !sameHash && existing.Manifest.InfoHashV2 != "" {
 			replacedOldHash = strings.ToLower(strings.TrimSpace(existing.Manifest.InfoHashV2))
@@ -763,7 +951,18 @@ func (s *Store) UpsertManifest(m manifest.Manifest, torrentBytes []byte) (*Entry
 			if hasTorrent && !parent.HasTorrentBlob {
 				delete(s.entries, parentKey)
 				s.indexDeleteRepoKeyLocked(parent)
+				s.indexDeleteFamilyLocked(parent)
 			}
+		}
+	}
+	// Write the validated .torrent blob while holding s.mu (after all entry validation checks succeed)
+	// so a rejected upsert never leaves orphan files and concurrent GC cannot delete a newly written blob
+	// before s.entries[k] references it.
+	if uploadedTorrent {
+		tPath := s.torrentPath(m.InfoHashV2)
+		if err := writeFileAtomic(tPath, torrentBytes, 0o644); err != nil {
+			s.mu.Unlock()
+			return nil, err
 		}
 	}
 
@@ -786,18 +985,33 @@ func (s *Store) UpsertManifest(m manifest.Manifest, torrentBytes []byte) (*Entry
 		recCopy := *existing.DHTRecord
 		entry.DHTRecord = &recCopy
 	}
+	if exists && existing.BaseModel != "" {
+		entry.BaseModel = existing.BaseModel
+	}
 	if exists && strings.EqualFold(existing.Manifest.Revision, m.Revision) {
 		entry.UpstreamStatus = existing.UpstreamStatus
 		entry.UpstreamCheckedAt = existing.UpstreamCheckedAt
 		entry.UpstreamLatestRev = existing.UpstreamLatestRev
+		entry.UpstreamCommitSHA = existing.UpstreamCommitSHA
+		entry.UpstreamAhead = existing.UpstreamAhead
+		if entry.UpstreamCommitSHA != "" && strings.EqualFold(entry.UpstreamCommitSHA, m.Revision) {
+			entry.UpstreamAhead = false
+		}
 		entry.UpstreamFailStreak = existing.UpstreamFailStreak
 		entry.UpstreamFirstFailAt = existing.UpstreamFirstFailAt
 		entry.UpstreamPendingKind = existing.UpstreamPendingKind
 	}
 	entry.refreshCachedMeta()
+	if hasTorrent {
+		if d, derr := entry.Manifest.CanonicalDigest(); derr == nil {
+			entry.cachedDigest = d
+			entry.cachedDigestReady = true
+		}
+	}
 	s.recomputeEntryHealthLocked(entry, now)
 	s.entries[k] = entry
 	s.indexPutRepoKeyLocked(existing, entry)
+	s.indexPutFamilyLocked(existing, entry)
 	s.indexPutInfoHashLocked(existing, entry)
 	s.invalidateEntryIndexesLocked()
 	if replacedOldHash != "" {
@@ -1124,6 +1338,21 @@ func (s *Store) Get(repoType, repoID string) (*Entry, bool) {
 	return s.GetSubset(repoType, repoID, "")
 }
 
+// HasRepo checks whether the catalog contains an entry matching (repoType, repoID, subset)
+// without cloning the Entry or its file list. When subset is empty and allowDefaultSubset is true,
+// returns true if any subset partition exists for (repoType, repoID).
+func (s *Store) HasRepo(repoType, repoID, subset string, allowDefaultSubset bool) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if _, ok := s.entries[entrySubsetKey(repoType, repoID, subset)]; ok {
+		return true
+	}
+	if strings.TrimSpace(subset) == "" && allowDefaultSubset {
+		return len(s.byRepoKey[repoLookupKey(repoType, repoID)]) > 0
+	}
+	return false
+}
+
 // GetSubset retrieves a catalog entry by repoType, repoID, and optional v0.2 subset label.
 func (s *Store) GetSubset(repoType, repoID, subset string) (*Entry, bool) {
 	s.mu.RLock()
@@ -1140,6 +1369,7 @@ func (s *Store) GetSubset(repoType, repoID, subset string) (*Entry, bool) {
 // (used only by the Web UI ?default_subset=1 route so CLI/proxy callers never silently resolve
 // an unsubsetted request to a single partition).
 func (s *Store) GetSubsetWithSubsets(repoType, repoID, subset string, fallbackFirst bool) (*Entry, []SubsetSummary, bool) {
+	subset = strings.TrimSpace(subset)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -1229,10 +1459,13 @@ func (s *Store) MaxPadLengthForRepo(repoType, repoID, rev string) (int64, bool) 
 		return 0, false
 	}
 	if maxPiece <= 0 {
-		maxPiece = 32 << 20 // canonical max piece length fallback (32 MiB)
+		maxPiece = torrentpack.MaxPieceLength // canonical max piece length fallback (256 MiB)
 	}
-	if maxPiece > 32<<20 {
-		maxPiece = 32 << 20
+	if maxPiece < torrentpack.BlockSize {
+		maxPiece = torrentpack.BlockSize
+	}
+	if maxPiece > torrentpack.MaxPieceLength {
+		maxPiece = torrentpack.MaxPieceLength
 	}
 	return maxPiece - 1, true
 }
@@ -1287,6 +1520,7 @@ func (s *Store) Delete(repoType, repoID, subset string) (bool, error) {
 	ih := strings.ToLower(strings.TrimSpace(e.Manifest.InfoHashV2))
 	delete(s.entries, k)
 	s.indexDeleteRepoKeyLocked(e)
+	s.indexDeleteFamilyLocked(e)
 	s.indexDeleteInfoHashLocked(e)
 	s.invalidateEntryIndexesLocked()
 	if ih != "" {
@@ -1402,7 +1636,7 @@ func (s *Store) SearchPaginated(f QueryFilters) SearchPage {
 	tokens := tokenizeSearchQuery(f.Query)
 	lic := strings.ToLower(strings.TrimSpace(f.License))
 	tag := strings.ToLower(strings.TrimSpace(f.Tag))
-	org := strings.ToLower(strings.TrimSpace(f.Org))
+	orgSet := parseOrgAllowlist(f.Org)
 	format := strings.ToLower(strings.TrimSpace(f.Format))
 	status := strings.ToLower(strings.TrimSpace(f.Status))
 	if f.VerifiedOnly {
@@ -1472,7 +1706,7 @@ func (s *Store) SearchPaginated(f QueryFilters) SearchPage {
 		if tag != "" && !entryHasTag(e, tag) {
 			continue
 		}
-		if org != "" && !strings.EqualFold(repoOrgPrefix(e.Manifest.RepoID), org) {
+		if len(orgSet) > 0 && !orgSet[strings.ToLower(repoOrgPrefix(e.Manifest.RepoID))] {
 			continue
 		}
 		if format != "" && !entryMatchesFormat(e, format) {
@@ -1751,6 +1985,48 @@ func entryHasTag(e *Entry, wantLower string) bool {
 		}
 	}
 	return false
+}
+
+// MaxOrgFilterEntries caps the number of comma-separated orgs in QueryFilters.Org.
+const MaxOrgFilterEntries = 25
+
+const maxOrgFilterRawBytes = 4096
+
+func parseOrgAllowlist(raw string) map[string]bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	if len(raw) > maxOrgFilterRawBytes {
+		raw = raw[:maxOrgFilterRawBytes]
+		if comma := strings.LastIndexByte(raw, ','); comma >= 0 {
+			raw = raw[:comma]
+		}
+	}
+	var out map[string]bool
+	const maxSegments = MaxOrgFilterEntries * 4
+	scanned := 0
+	for part := range strings.SplitSeq(raw, ",") {
+		scanned++
+		if scanned > maxSegments {
+			break
+		}
+		o := strings.ToLower(strings.TrimSpace(part))
+		if o == "" || len(o) > 120 {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]bool, 4)
+		}
+		if out[o] {
+			continue
+		}
+		out[o] = true
+		if len(out) >= MaxOrgFilterEntries {
+			break
+		}
+	}
+	return out
 }
 
 func repoOrgPrefix(repoID string) string {
@@ -2926,6 +3202,15 @@ func boolToInt(b bool) int {
 	return 0
 }
 
+func hasUnsafeRevisionRune(s string) bool {
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) || unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
 // SubmitArchiveJob enqueues a user-submitted Hugging Face repo for distributed streaming indexing.
 func (s *Store) SubmitArchiveJob(repoType, repoID, revision, submittedBy string) (*ArchiveJob, error) {
 	return s.SubmitArchiveJobFromSource(repoType, repoID, revision, submittedBy, "")
@@ -2934,11 +3219,11 @@ func (s *Store) SubmitArchiveJob(repoType, repoID, revision, submittedBy string)
 // SubmitArchiveJobFromSource enforces per-subnet active job quotas (max 5 active jobs per /24 or /48),
 // deduplicates active jobs, and rejects repositories already verified at the same revision.
 func (s *Store) SubmitArchiveJobFromSource(repoType, repoID, revision, submittedBy, sourceIP string) (*ArchiveJob, error) {
-	repoID = strings.Trim(strings.TrimSpace(repoID), "/")
-	parts := strings.Split(repoID, "/")
-	if len(parts) != 2 || !isSafeRepoPart(parts[0]) || !isSafeRepoPart(parts[1]) {
-		return nil, errors.New("catalog: repo_id must be a valid org/name identifier")
+	cleanID, ok := normalizeAndValidateRepoID(repoID)
+	if !ok {
+		return nil, errors.New("catalog: repo_id must be a valid name or org/name identifier")
 	}
+	repoID = cleanID
 	if err := TyposquatError(repoID); err != nil {
 		return nil, err
 	}
@@ -2949,7 +3234,7 @@ func (s *Store) SubmitArchiveJobFromSource(repoType, repoID, revision, submitted
 	if revision == "" {
 		revision = "main"
 	}
-	if len(revision) > 128 || strings.Contains(revision, "..") || strings.ContainsAny(revision, "/\\?#@\r\n\t ") {
+	if len(revision) > 128 || revision == "." || strings.Contains(revision, "..") || strings.ContainsAny(revision, "/\\?#@\x00") || hasUnsafeRevisionRune(revision) {
 		return nil, errors.New("catalog: invalid revision identifier")
 	}
 	submittedBy = strings.TrimSpace(submittedBy)
@@ -3235,6 +3520,20 @@ func (s *Store) ExportSnapshotJSONL() ([]byte, error) {
 // updates (s.hbSnapVersion) are coalesced behind snapHeartbeatCooldown (default 30s) so
 // unauthenticated heartbeat floods can never bust the snapshot cache (M-10).
 func (s *Store) ExportSnapshotJSONLWithETag() ([]byte, string, error) {
+	raw, _, etag, err := s.ExportSnapshotJSONLEncoded(false)
+	return raw, etag, err
+}
+
+// ExportSnapshotJSONLEncoded returns cached immutable JSONL bytes, pre-gzipped bytes, and ETag
+// for either the full catalog snapshot (slim=false) or fast metadata-only snapshot (slim=true,
+// stripping Manifest.Files and SliceHealth.Slices). Concurrent misses coalesce via singleflight
+// and perform JSON serialization + gzip compression completely off s.mu.
+func (s *Store) ExportSnapshotJSONLEncoded(slim bool) ([]byte, []byte, string, error) {
+	slotIdx := 0
+	if slim {
+		slotIdx = 1
+	}
+
 	s.mu.RLock()
 	curContentVer := s.snapVersion
 	cooldown := s.snapHeartbeatCooldown
@@ -3245,52 +3544,142 @@ func (s *Store) ExportSnapshotJSONLWithETag() ([]byte, string, error) {
 	curHBVer := s.hbSnapVersion.Load()
 
 	s.snapMu.RLock()
-	if s.snapCached && s.snapCachedVer == curContentVer {
-		if s.snapCachedHBVer == curHBVer || time.Since(s.snapBuiltAt) < cooldown {
-			data, etag := s.snapBytes, s.snapETag
-			s.snapMu.RUnlock()
-			return data, etag, nil
-		}
+	slot := &s.snapSlots[slotIdx]
+	if slot.cached && slot.ver == curContentVer &&
+		(slot.hbVer == curHBVer || time.Since(slot.builtAt) < cooldown) {
+		raw, gz, etag := slot.raw, slot.gz, slot.etag
+		s.snapMu.RUnlock()
+		return raw, gz, etag, nil
 	}
 	s.snapMu.RUnlock()
 
-	s.mu.RLock()
-	curContentVer = s.snapVersion
-	curHBVer = s.hbSnapVersion.Load()
-	keys := make([]string, 0, len(s.entries))
-	for k := range s.entries {
-		keys = append(keys, k)
+	s.snapMu.Lock()
+	slot = &s.snapSlots[slotIdx]
+	if slot.cached && slot.ver == curContentVer &&
+		(slot.hbVer == curHBVer || time.Since(slot.builtAt) < cooldown) {
+		raw, gz, etag := slot.raw, slot.gz, slot.etag
+		s.snapMu.Unlock()
+		return raw, gz, etag, nil
 	}
-	sort.Strings(keys)
+	if call := s.snapInflight[slotIdx]; call != nil {
+		s.snapMu.Unlock()
+		<-call.done
+		return call.raw, call.gz, call.etag, call.err
+	}
+	call := &snapBuildCall{done: make(chan struct{})}
+	s.snapInflight[slotIdx] = call
+	s.snapMu.Unlock()
+
+	var (
+		raw       []byte
+		gz        []byte
+		etag      string
+		buildErr  error
+		completed bool
+	)
+	defer func() {
+		builtAt := time.Now()
+		s.snapMu.Lock()
+		if s.snapInflight[slotIdx] == call {
+			s.snapInflight[slotIdx] = nil
+		}
+		if !completed && buildErr == nil {
+			buildErr = errors.New("catalog: snapshot build aborted")
+		}
+		if completed && buildErr == nil {
+			slot := &s.snapSlots[slotIdx]
+			if !slot.cached || curContentVer > slot.ver ||
+				(curContentVer == slot.ver && curHBVer >= slot.hbVer) {
+				slot.cached = true
+				slot.ver = curContentVer
+				slot.hbVer = curHBVer
+				slot.builtAt = builtAt
+				slot.raw = raw
+				slot.gz = gz
+				slot.etag = etag
+				slot.buildCount++
+				if slotIdx == 0 {
+					s.snapCached = true
+					s.snapCachedVer = curContentVer
+					s.snapCachedHBVer = curHBVer
+					s.snapBuiltAt = builtAt
+					s.snapBytes = raw
+					s.snapETag = etag
+					s.snapBuildCount = slot.buildCount
+				}
+			}
+		}
+		call.raw = raw
+		call.gz = gz
+		call.etag = etag
+		call.err = buildErr
+		close(call.done)
+		s.snapMu.Unlock()
+	}()
+
+	// Brief read-locked clone only; JSONL marshaling + gzip compression run completely off-lock.
+	var clones []*Entry
+	func() {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		curContentVer = s.snapVersion
+		curHBVer = s.hbSnapVersion.Load()
+		keys := make([]string, 0, len(s.entries))
+		for k := range s.entries {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		clones = make([]*Entry, 0, len(keys))
+		for _, k := range keys {
+			clones = append(clones, cloneEntryForSearch(s.entries[k], slim, !slim))
+		}
+	}()
 
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
-	for _, k := range keys {
-		if err := enc.Encode(cloneEntry(s.entries[k])); err != nil {
-			s.mu.RUnlock()
-			return nil, "", err
+	for _, cp := range clones {
+		if err := enc.Encode(cp); err != nil {
+			buildErr = err
+			break
 		}
 	}
-	s.mu.RUnlock()
-
-	data := buf.Bytes()
-	sum := sha256.Sum256(data)
-	etag := `W/"` + hex.EncodeToString(sum[:16]) + `"`
-	builtAt := time.Now()
-
-	s.snapMu.Lock()
-	if !s.snapCached || curContentVer > s.snapCachedVer ||
-		(curContentVer == s.snapCachedVer && curHBVer >= s.snapCachedHBVer) {
-		s.snapCached = true
-		s.snapCachedVer = curContentVer
-		s.snapCachedHBVer = curHBVer
-		s.snapBuiltAt = builtAt
-		s.snapBytes = data
-		s.snapETag = etag
-		s.snapBuildCount++
+	if buildErr == nil {
+		raw = buf.Bytes()
+		sum := sha256.Sum256(raw)
+		if slim {
+			etag = `W/"` + hex.EncodeToString(sum[:16]) + `-slim"`
+		} else {
+			etag = `W/"` + hex.EncodeToString(sum[:16]) + `"`
+		}
+		var gzBuf bytes.Buffer
+		gzw, gerr := gzip.NewWriterLevel(&gzBuf, gzip.DefaultCompression)
+		if gerr != nil {
+			buildErr = gerr
+		} else {
+			if _, werr := gzw.Write(raw); werr != nil {
+				_ = gzw.Close()
+				buildErr = werr
+			} else if cerr := gzw.Close(); cerr != nil {
+				buildErr = cerr
+			} else {
+				gz = gzBuf.Bytes()
+			}
+		}
 	}
-	s.snapMu.Unlock()
-	return data, etag, nil
+	completed = true
+	return raw, gz, etag, buildErr
+}
+
+// SnapshotBuildCount reports the cumulative number of snapshot cache builds for full or slim mode.
+func (s *Store) SnapshotBuildCount(slim bool) uint64 {
+	slotIdx := 0
+	if slim {
+		slotIdx = 1
+	}
+	s.snapMu.RLock()
+	n := s.snapSlots[slotIdx].buildCount
+	s.snapMu.RUnlock()
+	return n
 }
 
 // ImportSnapshotJSONL merges a catalog JSONL snapshot from an upstream OpenFace mirror,
@@ -3299,58 +3688,302 @@ func (s *Store) ImportSnapshotJSONL(jsonlData []byte) (int, error) {
 	return s.ImportSnapshotJSONLVerified(jsonlData, nil, false, false)
 }
 
+const (
+	maxSnapshotJSONLLineBytes = 4 << 20 // 4 MiB per JSONL line
+	maxSnapshotJSONLEntries   = 100_000 // hard cap on non-empty entries per snapshot
+)
+
+// readBoundedJSONLLine streams a single '\n'-delimited line from br with a hard memory cap
+// of maxBytes. Blank/whitespace-only lines allocate nothing; oversized lines are drained to
+// '\n' or EOF and reported with oversized=true.
+func readBoundedJSONLLine(br *bufio.Reader, maxBytes int) (line []byte, oversized bool, err error) {
+	frag, rerr := br.ReadSlice('\n')
+	if rerr == nil || rerr == io.EOF {
+		trimmed := bytes.TrimSpace(frag)
+		if len(trimmed) == 0 {
+			return nil, false, rerr
+		}
+		if len(trimmed) > maxBytes {
+			return nil, true, rerr
+		}
+		cp := make([]byte, len(trimmed))
+		copy(cp, trimmed)
+		return cp, false, rerr
+	}
+	if rerr != bufio.ErrBufferFull {
+		return nil, false, rerr
+	}
+	var buf []byte
+	buf = append(buf, frag...)
+	for rerr == bufio.ErrBufferFull {
+		frag, rerr = br.ReadSlice('\n')
+		if !oversized {
+			if len(buf)+len(frag) > maxBytes {
+				oversized = true
+				buf = nil
+			} else {
+				buf = append(buf, frag...)
+			}
+		}
+	}
+	if rerr != nil && rerr != io.EOF {
+		return nil, oversized, rerr
+	}
+	if oversized {
+		return nil, true, rerr
+	}
+	trimmed := bytes.TrimSpace(buf)
+	if len(trimmed) == 0 {
+		return nil, false, rerr
+	}
+	return trimmed, false, rerr
+}
+
+// mergeVerifiedAttestations stacks unique verified Ed25519 attestations from existingAtts
+// and m.Attestations against m.CanonicalDigest(). Existing verified attestations are preserved
+// first so re-publishes and mirror syncs can never downgrade v2 signatures to legacy v1,
+// overwrite stored witness_id/signed_at metadata, or strip co-signers. Only an in-place
+// upgrade from legacy v1 to a cryptographically bound v2 signature is permitted for an existing key.
+func mergeVerifiedAttestations(existingAtts []manifest.Attestation, m *manifest.Manifest) {
+	if len(existingAtts) == 0 {
+		return
+	}
+	digest, derr := m.CanonicalDigest()
+	if derr != nil {
+		return
+	}
+	mergeVerifiedAttestationsWithDigest(existingAtts, m, digest)
+}
+
+func mergeVerifiedAttestationsWithDigest(existingAtts []manifest.Attestation, m *manifest.Manifest, digest [32]byte) {
+	if len(existingAtts) == 0 {
+		return
+	}
+	merged := make([]manifest.Attestation, 0, len(existingAtts)+len(m.Attestations))
+	idxByKey := make(map[[32]byte]int, len(existingAtts)+len(m.Attestations))
+	for _, oldAtt := range existingAtts {
+		if len(merged) >= manifest.MaxAttestations {
+			break
+		}
+		pk, ok := manifest.ParseCanonicalEd25519PublicKey(oldAtt.PublicKeyHex)
+		if !ok {
+			continue
+		}
+		if _, dup := idxByKey[pk]; dup {
+			continue
+		}
+		if manifest.VerifyAttestationWithDigest(oldAtt, digest) {
+			oldAtt.PublicKeyHex = hex.EncodeToString(pk[:])
+			idxByKey[pk] = len(merged)
+			merged = append(merged, oldAtt)
+		}
+	}
+	for _, newAtt := range m.Attestations {
+		pk, ok := manifest.ParseCanonicalEd25519PublicKey(newAtt.PublicKeyHex)
+		if !ok || !manifest.VerifyAttestationWithDigest(newAtt, digest) {
+			continue
+		}
+		newAtt.PublicKeyHex = hex.EncodeToString(pk[:])
+		if prevIdx, existsKey := idxByKey[pk]; existsKey {
+			// Permit upgrading an unsigned-label v1 record to a signed v2 record only.
+			if strings.TrimSpace(merged[prevIdx].SignatureV2Hex) == "" && strings.TrimSpace(newAtt.SignatureV2Hex) != "" {
+				merged[prevIdx] = newAtt
+			}
+			continue
+		}
+		if len(merged) >= manifest.MaxAttestations {
+			break
+		}
+		idxByKey[pk] = len(merged)
+		merged = append(merged, newAtt)
+	}
+	m.Attestations = merged
+}
+
+func attestationsEqual(a, b []manifest.Attestation) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].WitnessID != b[i].WitnessID ||
+			a[i].PublicKeyHex != b[i].PublicKeyHex ||
+			a[i].SignatureHex != b[i].SignatureHex ||
+			a[i].SignatureV2Hex != b[i].SignatureV2Hex ||
+			!a[i].SignedAt.Equal(b[i].SignedAt) {
+			return false
+		}
+	}
+	return true
+}
+
 // ImportSnapshotJSONLVerified merges an upstream JSONL snapshot while optionally enforcing
 // Ed25519 trusted-witness verification (preventing mirror poisoning) and reconciling upstream
 // removals/takedowns (cleaning up delisted entries, .torrent blobs, and heartbeats).
+// All JSONL streaming, unmarshaling, manifest validation, Ed25519 witness verification, and
+// BEP-44 DHT record checks run completely off-lock so read traffic never stalls during sync.
 func (s *Store) ImportSnapshotJSONLVerified(jsonlData []byte, trustedWitnesses map[string]bool, enforceWitness bool, reconcileRemovals bool) (int, error) {
-	lines := strings.Split(strings.TrimSpace(string(jsonlData)), "\n")
+	type preparedEntry struct {
+		key   string
+		entry Entry
+	}
+
+	br := bufio.NewReaderSize(bytes.NewReader(jsonlData), 64*1024)
+	seenKeys := make(map[string]bool)
+	var prepared []preparedEntry
+	nonEmptyCount := 0
+	truncated := false
+
+	var dhtTrusted map[string]bool
+	if enforceWitness {
+		dhtTrusted = trustedWitnesses
+	}
+
+	for {
+		line, oversized, rerr := readBoundedJSONLLine(br, maxSnapshotJSONLLineBytes)
+		if oversized {
+			truncated = true
+			nonEmptyCount++
+			if nonEmptyCount > maxSnapshotJSONLEntries {
+				break
+			}
+			if rerr != nil {
+				break
+			}
+			continue
+		}
+		if len(line) > 0 {
+			nonEmptyCount++
+			if nonEmptyCount > maxSnapshotJSONLEntries {
+				truncated = true
+				break
+			}
+			var incoming Entry
+			if err := json.Unmarshal(line, &incoming); err == nil {
+				listedRepo := strings.TrimSpace(incoming.Manifest.RepoID)
+				if listedRepo != "" {
+					// Upstream still lists this key even if InfoHashV2 is cleared or the line fails validation/witness
+					// checks below, so one bad or tampered line never counts as an upstream removal of a verified entry.
+					listedType := strings.ToLower(strings.TrimSpace(incoming.Manifest.RepoType))
+					if listedType == "" {
+						listedType = "model"
+					}
+					listedSubset := strings.TrimSpace(incoming.Manifest.Subset)
+					seenKeys[entrySubsetKey(listedType, listedRepo, listedSubset)] = true
+					if cleanSub := torrentpack.SanitizeSubsetLabel(listedSubset); cleanSub != "" && cleanSub != listedSubset {
+						seenKeys[entrySubsetKey(listedType, listedRepo, cleanSub)] = true
+					}
+					if incoming.Manifest.InfoHashV2 != "" {
+						if incoming.Manifest.RepoType == "" {
+							incoming.Manifest.RepoType = "model"
+						}
+						if incoming.Manifest.SchemaVersion == "" {
+							incoming.Manifest.SchemaVersion = manifest.SchemaVersion
+						}
+						valid := true
+						if enforceWitness && incoming.HasTorrentBlob && incoming.Manifest.HasInvalidAttestation() {
+							valid = false
+						}
+						var (
+							digest    [32]byte
+							hasDigest bool
+						)
+						if valid {
+							var verr error
+							digest, hasDigest, verr = validateAndSanitizeManifestWithDigest(&incoming.Manifest, incoming.HasTorrentBlob)
+							if verr != nil {
+								valid = false
+							}
+						}
+						if valid && enforceWitness && incoming.HasTorrentBlob {
+							if _, ok := incoming.Manifest.VerifyTrustedWitness(trustedWitnesses); !ok {
+								valid = false
+							}
+						}
+						if valid {
+							k := entrySubsetKey(incoming.Manifest.RepoType, incoming.Manifest.RepoID, incoming.Manifest.Subset)
+							seenKeys[k] = true
+							if incoming.SeederCount < 0 {
+								incoming.SeederCount = 0
+							}
+							if incoming.SyncingCount < 0 {
+								incoming.SyncingCount = 0
+							}
+							if incoming.TrackerSeeders < 0 {
+								incoming.TrackerSeeders = 0
+							}
+							if incoming.TrackerLeechers < 0 {
+								incoming.TrackerLeechers = 0
+							}
+							incoming.Health = ClassifyHealth(incoming.SeederCount)
+							// validateAndSanitizeManifestWithDigest already stripped invalid/duplicate attestations.
+							incoming.VerifiedWitness = len(incoming.Manifest.Attestations)
+							if incoming.HasTorrentBlob && !hasDigest {
+								if d, derr := incoming.Manifest.CanonicalDigest(); derr == nil {
+									digest = d
+									hasDigest = true
+								}
+							}
+							if hasDigest {
+								incoming.cachedDigest = digest
+								incoming.cachedDigestReady = true
+							}
+							incoming.Subsets = nil
+							incoming.SubsetCount = 0
+							incoming.Variants = nil
+							if incoming.HasTorrentBlob {
+								incoming.UpstreamStatus = sanitizeUpstreamStatus(incoming.UpstreamStatus)
+								incoming.UpstreamPendingKind = sanitizeUpstreamStatus(incoming.UpstreamPendingKind)
+								sha := strings.ToLower(strings.TrimSpace(incoming.UpstreamCommitSHA))
+								if isHex40Lower(sha) {
+									incoming.UpstreamCommitSHA = sha
+									incoming.UpstreamAhead = incoming.Manifest.Revision != "" && !strings.EqualFold(sha, incoming.Manifest.Revision)
+								} else {
+									incoming.UpstreamCommitSHA = ""
+									incoming.UpstreamAhead = false
+								}
+							} else {
+								incoming.UpstreamStatus = ""
+								incoming.UpstreamCheckedAt = time.Time{}
+								incoming.UpstreamLatestRev = ""
+								incoming.UpstreamCommitSHA = ""
+								incoming.UpstreamAhead = false
+								incoming.UpstreamFailStreak = 0
+								incoming.UpstreamFirstFailAt = time.Time{}
+								incoming.UpstreamPendingKind = ""
+							}
+							if incoming.DHTRecord != nil {
+								payload, _, derr := incoming.DHTRecord.VerifyForRepo(
+									incoming.Manifest.RepoType, incoming.Manifest.RepoID, incoming.Manifest.Subset,
+									dhtTrusted,
+								)
+								if derr != nil || !strings.EqualFold(payload.InfoHashV2, incoming.Manifest.InfoHashV2) {
+									incoming.DHTRecord = nil
+								}
+							}
+							prepared = append(prepared, preparedEntry{key: k, entry: incoming})
+						}
+					}
+				}
+			} else {
+				truncated = true
+			}
+		}
+		if rerr != nil {
+			if rerr != io.EOF {
+				truncated = true
+			}
+			break
+		}
+	}
+
 	s.mu.Lock()
 
 	imported := 0
-	seenKeys := make(map[string]bool, len(lines))
 	now := time.Now().UTC()
 
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		var incoming Entry
-		if err := json.Unmarshal([]byte(line), &incoming); err != nil {
-			continue
-		}
-		listedRepo := strings.TrimSpace(incoming.Manifest.RepoID)
-		if listedRepo == "" {
-			continue
-		}
-		// Upstream still lists this key even if InfoHashV2 is cleared or the line fails validation/witness
-		// checks below, so one bad or tampered line never counts as an upstream removal of a verified entry.
-		listedType := strings.ToLower(strings.TrimSpace(incoming.Manifest.RepoType))
-		if listedType == "" {
-			listedType = "model"
-		}
-		listedSubset := strings.TrimSpace(incoming.Manifest.Subset)
-		seenKeys[entrySubsetKey(listedType, listedRepo, listedSubset)] = true
-		if cleanSub := torrentpack.SanitizeSubsetLabel(listedSubset); cleanSub != "" && cleanSub != listedSubset {
-			seenKeys[entrySubsetKey(listedType, listedRepo, cleanSub)] = true
-		}
-		if incoming.Manifest.InfoHashV2 == "" {
-			continue
-		}
-		if err := validateAndSanitizeManifest(&incoming.Manifest, incoming.HasTorrentBlob); err != nil {
-			continue
-		}
-		if incoming.Manifest.RepoType == "" {
-			incoming.Manifest.RepoType = "model"
-		}
-		if enforceWitness && incoming.HasTorrentBlob {
-			if _, ok := incoming.Manifest.VerifyTrustedWitness(trustedWitnesses); !ok {
-				continue
-			}
-		}
-
-		k := entrySubsetKey(incoming.Manifest.RepoType, incoming.Manifest.RepoID, incoming.Manifest.Subset)
-		seenKeys[k] = true
+	for _, item := range prepared {
+		k := item.key
+		incoming := item.entry
 
 		var replacedOldHash string
 		if existing, ok := s.entries[k]; ok {
@@ -3358,48 +3991,48 @@ func (s *Store) ImportSnapshotJSONLVerified(jsonlData []byte, trustedWitnesses m
 			if existing.HasTorrentBlob && !incoming.HasTorrentBlob {
 				continue
 			}
-			if existing.HasTorrentBlob && !strings.EqualFold(existing.Manifest.InfoHashV2, incoming.Manifest.InfoHashV2) {
+			sameHash := strings.EqualFold(strings.TrimSpace(existing.Manifest.InfoHashV2), strings.TrimSpace(incoming.Manifest.InfoHashV2))
+			if existing.HasTorrentBlob && sameHash {
+				// Enforce InfoHashV1 consistency on same-hash mirror sync (prevent stripping or injection).
+				existingV1 := strings.ToLower(strings.TrimSpace(existing.Manifest.InfoHashV1))
+				incomingV1 := strings.ToLower(strings.TrimSpace(incoming.Manifest.InfoHashV1))
+				if existingV1 != incomingV1 {
+					continue
+				}
+				// Preserve existing verified v2 attestations and co-signers (v2-upgrade-only merge).
+				if len(existing.Manifest.Attestations) > 0 {
+					if !existing.cachedDigestReady {
+						if d, derr := existing.Manifest.CanonicalDigest(); derr == nil {
+							existing.cachedDigest = d
+							existing.cachedDigestReady = true
+						}
+					}
+					sameDigest := incoming.cachedDigestReady && existing.cachedDigestReady && existing.cachedDigest == incoming.cachedDigest
+					if sameDigest && attestationsEqual(existing.Manifest.Attestations, incoming.Manifest.Attestations) {
+						// Fast path: identical canonical digest & already-verified attestations; zero Ed25519 work under lock.
+						incoming.VerifiedWitness = len(incoming.Manifest.Attestations)
+					} else {
+						if incoming.cachedDigestReady {
+							mergeVerifiedAttestationsWithDigest(existing.Manifest.Attestations, &incoming.Manifest, incoming.cachedDigest)
+						} else {
+							mergeVerifiedAttestations(existing.Manifest.Attestations, &incoming.Manifest)
+						}
+						incoming.VerifiedWitness = len(incoming.Manifest.Attestations)
+					}
+				}
+				if existing.VerifiedWitness > 0 && incoming.VerifiedWitness == 0 {
+					continue
+				}
+				// Never regress an existing verified DHTRecord to an older sequence number on same-hash mirror sync.
+				if existing.DHTRecord != nil && (incoming.DHTRecord == nil || existing.DHTRecord.Seq > incoming.DHTRecord.Seq) {
+					cpDHT := *existing.DHTRecord
+					incoming.DHTRecord = &cpDHT
+				}
+			} else if existing.HasTorrentBlob && !sameHash {
 				replacedOldHash = strings.ToLower(strings.TrimSpace(existing.Manifest.InfoHashV2))
 			}
 		}
 
-		incoming.Health = ClassifyHealth(incoming.SeederCount)
-		incoming.VerifiedWitness = incoming.Manifest.VerifiedWitnessCount()
-		incoming.Subsets = nil
-		incoming.SubsetCount = 0
-		if incoming.HasTorrentBlob {
-			incoming.UpstreamStatus = sanitizeUpstreamStatus(incoming.UpstreamStatus)
-			incoming.UpstreamPendingKind = sanitizeUpstreamStatus(incoming.UpstreamPendingKind)
-		} else {
-			incoming.UpstreamStatus = ""
-			incoming.UpstreamCheckedAt = time.Time{}
-			incoming.UpstreamLatestRev = ""
-			incoming.UpstreamFailStreak = 0
-			incoming.UpstreamFirstFailAt = time.Time{}
-			incoming.UpstreamPendingKind = ""
-		}
-		if incoming.DHTRecord != nil {
-			payload, _, derr := incoming.DHTRecord.VerifyForRepo(
-				incoming.Manifest.RepoType, incoming.Manifest.RepoID, incoming.Manifest.Subset,
-				func() map[string]bool {
-					if enforceWitness {
-						return trustedWitnesses
-					}
-					return nil
-				}(),
-			)
-			if derr != nil || !strings.EqualFold(payload.InfoHashV2, incoming.Manifest.InfoHashV2) {
-				incoming.DHTRecord = nil
-			}
-		}
-		// Never regress an existing verified DHTRecord to an older sequence number on same-hash mirror sync.
-		if existing, ok := s.entries[k]; ok && existing.DHTRecord != nil &&
-			strings.EqualFold(existing.Manifest.InfoHashV2, incoming.Manifest.InfoHashV2) {
-			if incoming.DHTRecord == nil || existing.DHTRecord.Seq > incoming.DHTRecord.Seq {
-				cpDHT := *existing.DHTRecord
-				incoming.DHTRecord = &cpDHT
-			}
-		}
 		cp := incoming
 		cp.refreshCachedMeta()
 		if cp.HasTorrentBlob {
@@ -3412,6 +4045,7 @@ func (s *Store) ImportSnapshotJSONLVerified(jsonlData []byte, trustedWitnesses m
 		prevEntry := s.entries[k]
 		s.entries[k] = &cp
 		s.indexPutRepoKeyLocked(prevEntry, &cp)
+		s.indexPutFamilyLocked(prevEntry, &cp)
 		if replacedOldHash != "" {
 			s.gcUnreferencedInfoHashLocked(replacedOldHash)
 		}
@@ -3419,7 +4053,7 @@ func (s *Store) ImportSnapshotJSONLVerified(jsonlData []byte, trustedWitnesses m
 	}
 
 	removed := 0
-	if reconcileRemovals && imported > 0 {
+	if reconcileRemovals && !truncated && imported > 0 {
 		var toRemove []string
 		for k := range s.entries {
 			if !seenKeys[k] {
@@ -3438,6 +4072,7 @@ func (s *Store) ImportSnapshotJSONLVerified(jsonlData []byte, trustedWitnesses m
 			ih := strings.ToLower(strings.TrimSpace(e.Manifest.InfoHashV2))
 			delete(s.entries, k)
 			s.indexDeleteRepoKeyLocked(e)
+			s.indexDeleteFamilyLocked(e)
 			if ih != "" {
 				s.gcUnreferencedInfoHashLocked(ih)
 			}
@@ -3447,6 +4082,7 @@ func (s *Store) ImportSnapshotJSONLVerified(jsonlData []byte, trustedWitnesses m
 
 	if imported > 0 || removed > 0 {
 		s.rebuildInfoHashIndexLocked()
+		s.rebuildFamilyIndexLocked()
 		s.invalidateEntryIndexesLocked()
 		seq, snap := s.prepareSaveLocked(true)
 		s.mu.Unlock()
@@ -3632,7 +4268,7 @@ func (s *Store) UpdateTrackerScrapeBatch(counts map[string]TrackerCounts) int {
 		}
 	}
 	if matched > 0 {
-		s.markDirtyLocked()
+		s.markHeartbeatDirtyLocked()
 	}
 	return changed
 }
@@ -3774,6 +4410,8 @@ func (s *Store) RecordUpstreamCheck(repoType, repoID, observedStatus, latestRev 
 
 	for _, e := range matching {
 		prevStatus := e.UpstreamStatus
+		prevCommit := e.UpstreamCommitSHA
+		prevAhead := e.UpstreamAhead
 		e.UpstreamCheckedAt = now
 
 		switch obs {
@@ -3783,6 +4421,12 @@ func (s *Store) RecordUpstreamCheck(repoType, repoID, observedStatus, latestRev 
 			e.UpstreamPendingKind = ""
 			if latestRev != "" {
 				e.UpstreamLatestRev = latestRev
+			}
+			if isHex40Lower(latestRev) {
+				e.UpstreamCommitSHA = latestRev
+				e.UpstreamAhead = e.Manifest.Revision != "" && !strings.EqualFold(latestRev, e.Manifest.Revision)
+			} else if latestRev != "" && strings.EqualFold(latestRev, e.Manifest.Revision) {
+				e.UpstreamAhead = false
 			}
 			if latestRev != "" && e.Manifest.Revision != "" && !strings.EqualFold(latestRev, e.Manifest.Revision) {
 				e.UpstreamStatus = UpstreamModified
@@ -3796,10 +4440,11 @@ func (s *Store) RecordUpstreamCheck(repoType, repoID, observedStatus, latestRev 
 			if repoAlreadyConfirmed ||
 				(maxStreak >= CanaryMinConfirmations && now.Sub(earliestFail) >= CanaryMinConfirmSpan) {
 				e.UpstreamStatus = obs
+				e.UpstreamAhead = false
 			}
 		}
 
-		if e.UpstreamStatus != prevStatus {
+		if e.UpstreamStatus != prevStatus || e.UpstreamCommitSHA != prevCommit || e.UpstreamAhead != prevAhead {
 			statusChanged = true
 			e.UpdatedAt = now
 		}
@@ -3814,9 +4459,103 @@ func (s *Store) RecordUpstreamCheck(repoType, repoID, observedStatus, latestRev 
 		_ = s.persistSnapshot(seq, snap)
 		return statusChanged, confirmedStatus
 	}
-	s.markDirtyLocked()
+	s.markHeartbeatDirtyLocked()
 	s.mu.Unlock()
 	return statusChanged, confirmedStatus
+}
+
+// RecordUpstreamDrift records a commit SHA observation from upstream and reports whether
+// the archived repository is behind upstream (UpstreamAhead == true). It ONLY marks
+// UpstreamAhead=true when latestCommitSHA is a valid 40-char lowercase hex SHA that differs
+// from entry.Manifest.Revision, and resets UpstreamAhead=false when they match.
+func (s *Store) RecordUpstreamDrift(repoType, repoID, latestCommitSHA string, checkedAt time.Time) (drifted bool) {
+	if checkedAt.IsZero() {
+		checkedAt = time.Now().UTC()
+	}
+	sha := strings.TrimSpace(latestCommitSHA)
+	if !isHex40Lower(sha) {
+		// Record check timestamp without marking drift on invalid/non-40-hex SHAs.
+		wantType := strings.ToLower(strings.TrimSpace(repoType))
+		if wantType == "" {
+			wantType = "model"
+		}
+		wantRepo := strings.ToLower(strings.Trim(strings.TrimSpace(repoID), "/"))
+		ts := checkedAt.UTC().Truncate(time.Second)
+		s.mu.Lock()
+		for _, e := range s.byRepoKey[repoLookupKey(wantType, wantRepo)] {
+			if e.HasTorrentBlob {
+				e.UpstreamCheckedAt = ts
+			}
+		}
+		s.mu.Unlock()
+		return false
+	}
+	s.RecordUpstreamCheck(repoType, repoID, UpstreamAlive, sha, checkedAt)
+	wantType := strings.ToLower(strings.TrimSpace(repoType))
+	if wantType == "" {
+		wantType = "model"
+	}
+	wantRepo := strings.ToLower(strings.Trim(strings.TrimSpace(repoID), "/"))
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, e := range s.byRepoKey[repoLookupKey(wantType, wantRepo)] {
+		if e.HasTorrentBlob && e.UpstreamAhead {
+			return true
+		}
+	}
+	return false
+}
+
+// SitemapRepo holds minimal verified repository metadata for /sitemap.xml generation.
+type SitemapRepo struct {
+	RepoType  string
+	RepoID    string
+	UpdatedAt time.Time
+}
+
+// ListVerifiedSitemapRepos returns up to 50,000 deduplicated verified repositories sorted
+// deterministically (models then datasets, then RepoID ascending) for XML sitemap rendering.
+func (s *Store) ListVerifiedSitemapRepos() []SitemapRepo {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	byKey := make(map[string]SitemapRepo, len(s.entries))
+	for _, e := range s.entries {
+		if e == nil || !e.HasTorrentBlob || e.Manifest.RepoID == "" {
+			continue
+		}
+		rt := strings.ToLower(strings.TrimSpace(e.Manifest.RepoType))
+		if rt != "dataset" {
+			rt = "model"
+		}
+		ts := e.UpdatedAt
+		if ts.IsZero() {
+			ts = e.Manifest.CreatedAt
+		}
+		k := repoLookupKey(rt, e.Manifest.RepoID)
+		if prev, ok := byKey[k]; !ok || ts.After(prev.UpdatedAt) {
+			byKey[k] = SitemapRepo{
+				RepoType:  rt,
+				RepoID:    e.Manifest.RepoID,
+				UpdatedAt: ts,
+			}
+		}
+	}
+	out := make([]SitemapRepo, 0, len(byKey))
+	for _, item := range byKey {
+		out = append(out, item)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].RepoType != out[j].RepoType {
+			return out[i].RepoType == "model"
+		}
+		return strings.ToLower(out[i].RepoID) < strings.ToLower(out[j].RepoID)
+	})
+	const maxSitemapURLs = 49998 // leaves room for / and /#guides within the 50,000 Sitemap 0.9 limit
+	if len(out) > maxSitemapURLs {
+		out = out[:maxSitemapURLs]
+	}
+	return out
 }
 
 // WitnessSummary summarizes an active cryptographic witness key across the catalog.
@@ -3919,6 +4658,10 @@ func (s *Store) load() error {
 		e.VerifiedWitness = e.Manifest.VerifiedWitnessCount()
 		e.refreshCachedMeta()
 		if e.HasTorrentBlob {
+			if d, derr := e.Manifest.CanonicalDigest(); derr == nil {
+				e.cachedDigest = d
+				e.cachedDigestReady = true
+			}
 			if e.DHTRecord != nil {
 				if payload, _, derr := e.DHTRecord.VerifyForRepo(e.Manifest.RepoType, e.Manifest.RepoID, e.Manifest.Subset, nil); derr != nil ||
 					!strings.EqualFold(payload.InfoHashV2, e.Manifest.InfoHashV2) {
@@ -3940,6 +4683,7 @@ func (s *Store) load() error {
 		}
 	}
 	s.rebuildRepoKeyIndexLocked()
+	s.rebuildFamilyIndexLocked()
 	if len(s.entries) > 0 {
 		s.rebuildInfoHashIndexLocked()
 	}
@@ -3999,9 +4743,9 @@ func (s *Store) markDirtyLocked() {
 	s.armFlushTimerLocked()
 }
 
-// markHeartbeatDirtyLocked schedules a debounced disk flush and records a heartbeat telemetry
-// version bump WITHOUT bumping s.snapVersion (so unauthenticated heartbeats never bust the
-// /api/v1/snapshot/catalog.jsonl or RSS/Torznab caches; M-10).
+// markHeartbeatDirtyLocked schedules a debounced disk flush and records a live telemetry
+// version bump WITHOUT bumping s.snapVersion (so heartbeats, tracker scrape updates, and
+// unchanged upstream canary checks never bust CatalogVersion() or snapshot/feed caches; M-10).
 func (s *Store) markHeartbeatDirtyLocked() {
 	s.dirty = true
 	s.dirtyAtomic.Store(true)
@@ -4179,8 +4923,18 @@ func cloneEntryForSearch(e *Entry, slim, includeSlices bool) *Entry {
 	if len(e.Subsets) > 0 {
 		cp.Subsets = append([]SubsetSummary(nil), e.Subsets...)
 	}
+	if len(e.Variants) > 0 && !slim {
+		cp.Variants = append([]VariantSummary(nil), e.Variants...)
+	} else {
+		cp.Variants = nil
+	}
 	cp.VerifiedOrg = e.isOfficial()
 	cp.FileCount = len(e.Manifest.Files)
+	if !e.cachedReady && len(e.Manifest.Files) > 0 {
+		cp.MinQuantBytes = ComputeMinQuantBytes(e.Manifest.Files)
+	} else if cp.MinQuantBytes < 0 {
+		cp.MinQuantBytes = 0
+	}
 	eff := e.effectiveSecurity()
 	cp.HasPickleFiles = eff.HasPickleFiles
 	cp.HasPythonCode = eff.HasPythonCode
@@ -4248,73 +5002,115 @@ func hashSourceSubnet(salt [16]byte, ipStr string) string {
 	return hex.EncodeToString(h.Sum(nil)[:12])
 }
 
-// validateAndSanitizeManifest rejects poisoned manifests (bad repo IDs/types, file paths,
-// SSRF/non-HTTPS WebSeeds, mismatched magnets, negative sizes, invalid SHA-256 digests) and
-// strips forged or duplicate Ed25519 attestations using a single CanonicalDigest calculation.
-func validateAndSanitizeManifest(m *manifest.Manifest, hasTorrent bool) error {
-	repoParts := strings.Split(strings.Trim(strings.TrimSpace(m.RepoID), "/"), "/")
-	if len(repoParts) != 2 || !isSafeRepoPart(repoParts[0]) || !isSafeRepoPart(repoParts[1]) {
-		return fmt.Errorf("catalog: invalid repo_id %q (must be org/name using [A-Za-z0-9._-])", m.RepoID)
+func normalizeAndValidateRepoID(raw string) (string, bool) {
+	trimmed := strings.Trim(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return "", false
 	}
-	m.RepoID = repoParts[0] + "/" + repoParts[1]
+	parts := strings.Split(trimmed, "/")
+	if len(parts) != 1 && len(parts) != 2 {
+		return "", false
+	}
+	for _, p := range parts {
+		if !isSafeRepoPart(p) {
+			return "", false
+		}
+	}
+	return strings.Join(parts, "/"), true
+}
+
+// validateAndSanitizeManifest rejects poisoned manifests (bad repo IDs/types, file paths,
+// SSRF/non-HTTPS WebSeeds, unsafe trackers, mismatched magnets, negative sizes, invalid SHA-256
+// digests) and strips forged or duplicate Ed25519 attestations using a single CanonicalDigest calculation.
+func validateAndSanitizeManifest(m *manifest.Manifest, hasTorrent bool) error {
+	_, _, err := validateAndSanitizeManifestWithDigest(m, hasTorrent)
+	return err
+}
+
+func validateAndSanitizeManifestWithDigest(m *manifest.Manifest, hasTorrent bool) ([32]byte, bool, error) {
+	var zero [32]byte
+	cleanID, ok := normalizeAndValidateRepoID(m.RepoID)
+	if !ok {
+		return zero, false, fmt.Errorf("catalog: invalid repo_id %q (must be name or org/name using [A-Za-z0-9._-])", m.RepoID)
+	}
+	m.RepoID = cleanID
 	if m.RepoType != "" && m.RepoType != "model" && m.RepoType != "dataset" {
-		return fmt.Errorf("catalog: invalid repo_type %q", m.RepoType)
+		return zero, false, fmt.Errorf("catalog: invalid repo_type %q", m.RepoType)
 	}
 	if m.Subset != "" {
 		cleanSub := torrentpack.SanitizeSubsetLabel(m.Subset)
 		if cleanSub == "" || len(cleanSub) > 80 {
-			return errors.New("catalog: invalid subset label")
+			return zero, false, errors.New("catalog: invalid subset label")
 		}
 		m.Subset = cleanSub
 	}
 	if len(m.Files) > 250_000 {
-		return errors.New("catalog: manifest exceeds maximum 250,000 files")
+		return zero, false, errors.New("catalog: manifest exceeds maximum 250,000 files")
 	}
 	if len(m.Attestations) > manifest.MaxAttestations {
-		return fmt.Errorf("catalog: manifest exceeds maximum %d attestations", manifest.MaxAttestations)
+		return zero, false, fmt.Errorf("catalog: manifest exceeds maximum %d attestations", manifest.MaxAttestations)
 	}
 	if m.TotalSizeBytes < 0 {
-		return errors.New("catalog: negative total_size_bytes")
+		return zero, false, errors.New("catalog: negative total_size_bytes")
+	}
+	if !torrentpack.IsCanonicalManifestPackingVersion(m.PackingVersion) {
+		return zero, false, fmt.Errorf("catalog: non-canonical packing_version %q (expected \"\", %q, or %q)", m.PackingVersion, torrentpack.PackProfileV1, torrentpack.PackProfileV1_1)
+	}
+	if (hasTorrent || m.PieceLength != 0) && !torrentpack.IsValidPieceLength(m.PieceLength) {
+		return zero, false, fmt.Errorf("catalog: invalid piece_length %d (must be a power of 2 in [%d, %d])", m.PieceLength, torrentpack.BlockSize, torrentpack.MaxPieceLength)
+	}
+	m.InfoHashV1 = strings.ToLower(strings.TrimSpace(m.InfoHashV1))
+	if m.InfoHashV1 != "" && !isHex40Lower(m.InfoHashV1) {
+		return zero, false, errors.New("catalog: invalid infohash_v1 (expected 40-hex string)")
 	}
 	if hasTorrent {
 		ih := strings.ToLower(strings.TrimSpace(m.InfoHashV2))
 		if !isHex64Lower(ih) {
-			return errors.New("catalog: verified manifest requires 64-hex infohash_v2")
+			return zero, false, errors.New("catalog: verified manifest requires 64-hex infohash_v2")
 		}
 		m.InfoHashV2 = ih
 		if m.MagnetURI != "" {
-			if !magnetMatchesInfoHashV2(m.MagnetURI, ih, strings.ToLower(strings.TrimSpace(m.InfoHashV1))) {
-				return errors.New("catalog: magnet_uri does not match manifest infohash_v2")
+			if !magnetMatchesInfoHashV2(m.MagnetURI, ih, m.InfoHashV1) {
+				return zero, false, errors.New("catalog: magnet_uri is invalid, unsafe, or does not match manifest infohash_v2")
 			}
+		}
+	} else if m.MagnetURI != "" {
+		if !magnetParamsAreSafe(m.MagnetURI) {
+			return zero, false, errors.New("catalog: magnet_uri contains unsafe tracker/webseed parameters or control characters")
 		}
 	}
 	if len(m.WebSeeds) > 16 {
-		return errors.New("catalog: manifest exceeds maximum 16 webseeds")
+		return zero, false, errors.New("catalog: manifest exceeds maximum 16 webseeds")
 	}
 	for _, ws := range m.WebSeeds {
 		if !isSafePublicWebSeedURL(ws) {
-			return fmt.Errorf("catalog: unsafe or non-HTTPS webseed URL %q", ws)
+			return zero, false, fmt.Errorf("catalog: unsafe or non-HTTPS webseed URL %q", ws)
 		}
 	}
 	if len(m.Trackers) > 32 {
-		return errors.New("catalog: manifest exceeds maximum 32 trackers")
+		return zero, false, errors.New("catalog: manifest exceeds maximum 32 trackers")
+	}
+	for _, tr := range m.Trackers {
+		if !isSafePublicTrackerURL(tr) {
+			return zero, false, fmt.Errorf("catalog: unsafe or unsupported tracker URL %q", tr)
+		}
 	}
 	for _, f := range m.Files {
-		if f.Path == "" || strings.Contains(f.Path, "..") || strings.ContainsAny(f.Path, "\\\r\n") {
-			return fmt.Errorf("catalog: unsafe file path %q", f.Path)
+		if f.Path == "" || strings.HasPrefix(f.Path, "/") || strings.Contains(f.Path, "..") || strings.ContainsAny(f.Path, "\\\r\n\x00") {
+			return zero, false, fmt.Errorf("catalog: unsafe file path %q", f.Path)
 		}
 		if f.SizeBytes < 0 {
-			return fmt.Errorf("catalog: negative size for file %q", f.Path)
+			return zero, false, fmt.Errorf("catalog: negative size for file %q", f.Path)
 		}
 		if f.SHA256 != "" && !isHex64Lower(strings.ToLower(f.SHA256)) {
-			return fmt.Errorf("catalog: invalid SHA-256 digest for file %q", f.Path)
+			return zero, false, fmt.Errorf("catalog: invalid SHA-256 digest for file %q", f.Path)
 		}
 	}
 	// Strip forged, non-canonical, small-order, or duplicate Ed25519 attestations with a single CanonicalDigest calculation.
 	if len(m.Attestations) > 0 {
 		digest, err := m.CanonicalDigest()
 		if err != nil {
-			return fmt.Errorf("catalog: manifest digest error: %w", err)
+			return zero, false, fmt.Errorf("catalog: manifest digest error: %w", err)
 		}
 		valid := make([]manifest.Attestation, 0, len(m.Attestations))
 		seen := make(map[[32]byte]bool, len(m.Attestations))
@@ -4330,8 +5126,9 @@ func validateAndSanitizeManifest(m *manifest.Manifest, hasTorrent bool) error {
 			}
 		}
 		m.Attestations = valid
+		return digest, true, nil
 	}
-	return nil
+	return zero, false, nil
 }
 
 // validateTorrentOuterDict inspects outer .torrent metadata (url-list, httpseeds, announce,
@@ -4373,16 +5170,8 @@ func validateTorrentOuterDict(raw []byte) error {
 		return err
 	}
 	checkTracker := func(rawURL string) error {
-		u, err := url.Parse(strings.TrimSpace(rawURL))
-		if err != nil || u.Host == "" || u.User != nil {
-			return fmt.Errorf("catalog: malformed torrent tracker URL %q", rawURL)
-		}
-		scheme := strings.ToLower(u.Scheme)
-		if scheme != "udp" && scheme != "https" {
-			return fmt.Errorf("catalog: unsupported torrent tracker scheme %q", u.Scheme)
-		}
-		if !isSafePublicHost(u.Hostname()) {
-			return fmt.Errorf("catalog: unsafe torrent tracker host %q", u.Hostname())
+		if !isSafePublicTrackerURL(rawURL) {
+			return fmt.Errorf("catalog: unsafe or unsupported torrent tracker URL %q", rawURL)
 		}
 		return nil
 	}
@@ -4418,55 +5207,119 @@ func validateTorrentOuterDict(raw []byte) error {
 	return nil
 }
 
-func isSafePublicWebSeedURL(raw string) bool {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.User != nil {
+const maxMagnetURIBytes = 16 * 1024
+
+func hasASCIIControl(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func isSafePublicTrackerURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 2048 || hasASCIIControl(trimmed) {
 		return false
 	}
-	return isSafePublicHost(u.Hostname())
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" || u.User != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "udp" && scheme != "https" {
+		return false
+	}
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	if host == "onion" || strings.HasSuffix(host, ".onion") {
+		return false
+	}
+	return isSafePublicHost(host)
+}
+
+func isValidOnionHost(h string) bool {
+	if !strings.HasSuffix(h, ".onion") || len(h) <= len(".onion") || len(h) > 253 {
+		return false
+	}
+	labels := strings.Split(h, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		first, last := label[0], label[len(label)-1]
+		if !((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')) ||
+			!((last >= 'a' && last <= 'z') || (last >= '0' && last <= '9')) {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isSafePublicWebSeedURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 2048 || hasASCIIControl(trimmed) {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" || u.User != nil {
+		return false
+	}
+	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	if h == "" || h == "onion" {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		if strings.HasSuffix(h, ".onion") {
+			return isValidOnionHost(h)
+		}
+		return isSafePublicHost(h)
+	case "http":
+		// Allow valid Tor .onion WebSeed mirrors over HTTP (matching mirror.DefaultTorOnionURL);
+		// keep all clearnet/non-.onion WebSeeds strictly HTTPS.
+		return isValidOnionHost(h)
+	default:
+		return false
+	}
 }
 
 func isSafePublicHost(rawHost string) bool {
 	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(rawHost)), ".")
-	if host == "" || strings.Contains(host, "%") ||
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		inner := strings.TrimRight(strings.TrimSpace(host[1:len(host)-1]), ".")
+		if !strings.Contains(inner, ":") {
+			return false
+		}
+		host = inner
+	}
+	if host == "" || strings.HasPrefix(host, ".") || strings.Contains(host, "..") || strings.Contains(host, "%") ||
+		host == "onion" || strings.HasSuffix(host, ".onion") ||
 		host == "localhost" || strings.HasSuffix(host, ".localhost") ||
 		host == "local" || strings.HasSuffix(host, ".local") ||
 		host == "internal" || strings.HasSuffix(host, ".internal") ||
 		host == "home.arpa" || strings.HasSuffix(host, ".home.arpa") {
 		return false
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		return !isPrivateOrReservedIP(ip)
-	}
-	if isNonCanonicalIPv4Literal(host) {
-		return false
-	}
-	return true
-}
-
-func isNonCanonicalIPv4Literal(host string) bool {
-	parts := strings.Split(host, ".")
-	if len(parts) == 0 || len(parts) > 4 {
-		return false
-	}
-	for _, p := range parts {
-		if p == "" {
+	if strings.Contains(host, ":") {
+		if _, err := netip.ParseAddr(host); err != nil {
 			return false
 		}
-		if len(p) > 2 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X') {
-			for i := 2; i < len(p); i++ {
-				c := p[i]
-				if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
-					return false
-				}
-			}
-			continue
-		}
-		for i := 0; i < len(p); i++ {
-			if p[i] < '0' || p[i] > '9' {
-				return false
-			}
-		}
+	}
+	if fastfetch.IsNonCanonicalIPv4Literal(host) {
+		return false
+	}
+	if ip := fastfetch.ParseHostIP(host); ip != nil {
+		return !isPrivateOrReservedIP(ip)
 	}
 	return true
 }
@@ -4475,7 +5328,22 @@ func isPrivateOrReservedIP(ip net.IP) bool {
 	return fastfetch.IsBlockedIP(ip, false)
 }
 
-func magnetMatchesInfoHashV2(magnetURI, ihV2Lower, ihV1Lower string) bool {
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func magnetParamsAreSafe(magnetURI string) bool {
+	if len(magnetURI) > maxMagnetURIBytes || hasASCIIControl(magnetURI) {
+		return false
+	}
 	if !strings.HasPrefix(magnetURI, "magnet:?") {
 		return false
 	}
@@ -4483,8 +5351,49 @@ func magnetMatchesInfoHashV2(magnetURI, ihV2Lower, ihV1Lower string) bool {
 	if err != nil {
 		return false
 	}
-	xts := q["xt"]
-	if len(xts) == 0 {
+	for k, vals := range q {
+		switch k {
+		case "xt", "dn":
+			for _, v := range vals {
+				if hasASCIIControl(v) {
+					return false
+				}
+			}
+		case "xl":
+			for _, xl := range vals {
+				if !isASCIIDigits(xl) {
+					return false
+				}
+			}
+		case "ws", "as":
+			for _, ws := range vals {
+				if !isSafePublicWebSeedURL(ws) {
+					return false
+				}
+			}
+		case "tr":
+			for _, tr := range vals {
+				if !isSafePublicTrackerURL(tr) {
+					return false
+				}
+			}
+		default:
+			// Strictly reject xs, x.pe, indexed keys (ws.0, tr.0, xt.1), uppercase keys (WS, TR, AS, XT), and unknown params.
+			return false
+		}
+	}
+	return true
+}
+
+func magnetMatchesInfoHashV2(magnetURI, ihV2Lower, ihV1Lower string) bool {
+	if len(magnetURI) > maxMagnetURIBytes || hasASCIIControl(magnetURI) {
+		return false
+	}
+	if !strings.HasPrefix(magnetURI, "magnet:?") {
+		return false
+	}
+	q, err := url.ParseQuery(strings.TrimPrefix(magnetURI, "magnet:?"))
+	if err != nil {
 		return false
 	}
 	wantV2 := "urn:btmh:1220" + ihV2Lower
@@ -4493,20 +5402,66 @@ func magnetMatchesInfoHashV2(magnetURI, ihV2Lower, ihV1Lower string) bool {
 		wantV1 = "urn:btih:" + ihV1Lower
 	}
 	hasV2 := false
-	for _, xt := range xts {
-		norm := strings.ToLower(strings.TrimSpace(xt))
-		switch {
-		case norm == wantV2:
-			hasV2 = true
-		case wantV1 != "" && norm == wantV1:
-			// Matching v1 hybrid hash is permitted alongside v2.
-		case wantV1 == "" && strings.HasPrefix(norm, "urn:btih:") && len(norm) == len("urn:btih:")+40:
-			// Manifest did not record InfoHashV1; allow standard 40-hex v1 xt alongside verified v2.
+	for k, vals := range q {
+		switch k {
+		case "xt":
+			for _, xt := range vals {
+				if hasASCIIControl(xt) {
+					return false
+				}
+				norm := strings.ToLower(strings.TrimSpace(xt))
+				switch {
+				case norm == wantV2:
+					hasV2 = true
+				case wantV1 != "" && norm == wantV1:
+					// Matching v1 hybrid hash is permitted alongside v2 ONLY when manifest records InfoHashV1.
+				default:
+					return false
+				}
+			}
+		case "dn":
+			for _, dn := range vals {
+				if hasASCIIControl(dn) {
+					return false
+				}
+			}
+		case "xl":
+			for _, xl := range vals {
+				if !isASCIIDigits(xl) {
+					return false
+				}
+			}
+		case "ws", "as":
+			for _, ws := range vals {
+				if !isSafePublicWebSeedURL(ws) {
+					return false
+				}
+			}
+		case "tr":
+			for _, tr := range vals {
+				if !isSafePublicTrackerURL(tr) {
+					return false
+				}
+			}
 		default:
+			// Strictly reject xs, x.pe, indexed keys (ws.0, tr.0, xt.1), uppercase keys (WS, TR, AS, XT), and unknown params.
 			return false
 		}
 	}
 	return hasV2
+}
+
+func isHex40Lower(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func isHex64Lower(s string) bool {

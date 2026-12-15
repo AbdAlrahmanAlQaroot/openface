@@ -10,21 +10,29 @@ openface ui
 
 Your default browser opens automatically to `http://127.0.0.1:8787` (if port `8787` is busy, OpenFace automatically falls back to an available loopback port).
 
-## What's Inside the 3 Tabs
+## What's Inside the 4 Tabs
 
 ### 1. Discover & Download
 - Search the live Ed25519-verified OpenFace catalog (`1,500+` models & datasets).
-- One-click filters for **Official Orgs Only**, **GGUF Quants**, and **Tier-0 Flagships**.
-- Pick a full repository or a single GGUF quant and download directly into your Hugging Face cache (`~/.cache/huggingface/hub`) or a custom folder with live job progress and per-file SHA-256 + Ed25519 witness verification.
+- One-click filters for **Models**, **Datasets**, **Official Orgs Only**, **GGUF Quants**, **Tier-0 Flagships**, **Rescued**, and **Fits My Hardware**.
+- **VRAM Picker:** Auto-detects system memory (`Auto`) or lets you pick a target VRAM tier (`8`, `16`, `24`, `32`, `64`, `128 GB`) to show live hardware-fit badges (*Fits comfortably*, *Tight fit*, *Too large*) and automatically recommend the highest-quality GGUF quant that fits.
+- Switch between sibling formats (`BF16`, `FP8`, `GGUF`, `MLX`, `NVFP4`), auto-include VLM vision projectors (`mmproj*.gguf`, with opt-out), and download into your Hugging Face cache (`~/.cache/huggingface/hub`), a custom folder (`--out`), or export directly into **Ollama** (`--ollama`), **LM Studio** (`--lmstudio`), or **ComfyUI** (`--comfyui`) with live P2P vs. WebSeed speed-split progress and per-file SHA-256 + Ed25519 witness verification.
 
-### 2. Scan My PC (0 Extra Disk)
-- Scans your existing local AI caches by SHA-256 (`~/.cache/huggingface/hub`, LM Studio, Ollama, ComfyUI, ModelScope, PirateFace, or any custom folder/NAS mount you type in).
-- Matches verified OpenFace archives and seeds them via zero-copy symlinks (or automatic same-volume hardlinks on Windows without Developer Mode / Admin rights) — **zero bytes duplicated**.
+### 2. My Models (Run Locally & Safe Remove)
+- Unified local model inventory across OpenFace, Hugging Face cache, Ollama, and LM Studio, showing disk footprint, verified badges, active `SEEDING` locks, and installed local inference runners (`llama-server`, `mlx_lm.server`, `ollama`, `vllm`, `llama-cli`).
+- **Run Locally:** Launches verified models strictly on loopback (`127.0.0.1`) with pre-launch SHA-256 verification, on-disk GGUF quantization & VLM `mmproj` auto-selection, an explicit opt-in gate before running repositories containing custom `.py` code or legacy Pickle files, one-click endpoint copy, and a live server log viewer.
+- **Safe Remove:** Containment-checked deletion that refuses to delete actively seeded models unless you explicitly confirm force-removal (and delegates Ollama models safely to `ollama rm` so blobs are never orphaned).
 
-### 3. My Seeder & Impact
-- Start, pause, or stop the background `openface seed` daemon in one click.
-- Set a polite upload bandwidth cap (`2 MB/s`, `5 MB/s`, `25 MB/s`, or `Unlimited`).
-- View 100% local transfer stats (Today, 7-day, 30-day, Lifetime), your **14-day Daily Upload Delivery** bar chart, and **9 Local Milestones** (*Hello, Swarm*, *First Seed*, *100 GB Club*, *Terabyte Club*, *Heavy Hauler*, *Small but Mighty*, *Dependable*, *Quiet Guardian*, *First Rescue*) persisted in `seeder_stats.json` on your disk.
+### 3. Scan My PC (Cross-Seed, Verify Local File & Dedupe)
+- **Scan My PC (0 Extra Disk):** Background read-only SHA-256 scan across `~/.cache/huggingface/hub`, LM Studio, Ollama, ComfyUI, ModelScope, PirateFace, or any custom folder/NAS mount; seeds matched archives via zero-copy symlinks (or automatic same-volume hardlinks on Windows) — **zero bytes duplicated**.
+- **Verify Local File (`openface find`):** Hash any local `.safetensors`, `.gguf`, or weight file by SHA-256 and check its exact Ed25519-witnessed repo, commit, and safety provenance against the verified catalog snapshot.
+- **Reclaim Disk (Dedupe):** Run a safe read-only dry-run scan or apply atomic same-filesystem hardlinks (`openface dedupe --apply`) to reclaim duplicate weight blobs across your Hugging Face cache or custom folders.
+
+### 4. My Seeder & Impact
+- Start, pause (`--keep-autostart`), resume, or stop the background `openface seed` daemon, toggle login autostart (`--autostart`), choose a polite upload bandwidth cap (`2 MB/s`, `5 MB/s`, `25 MB/s`, or `Unlimited`), and set spare-disk pledge presets (`50 GB`–`2 TB`).
+- **Seeder Controls:** Configure `--max-download`, `--min-free-disk` (default `10GB`), Quiet Hours `--schedule`, `--pin`, `--only-org`, `--models-only`, and `--upnp` right from the dashboard and save or apply them atomically to the daemon.
+- **Live NAT Status Pill:** Probes local UPnP / NAT reachability (default port `6883` for `openface seed`; `6881` for `openface-seeder`) with click-to-recheck.
+- **Local Preservation Impact Card (SVG / PNG):** 100% browser-rendered exportable SVG and PNG impact card built strictly from local disk telemetry, alongside Today / 7d / 30d / Lifetime transfer stats, your **14-day Daily Upload Delivery** bar chart, currently seeded archives list, and **9 Local Milestones** (*Hello, Swarm*, *First Seed*, *100 GB Club*, *Terabyte Club*, *Heavy Hauler*, *Small but Mighty*, *Dependable*, *Quiet Guardian*, *First Rescue*) persisted in `seeder_stats.json` on your disk.
 
 ---
 
@@ -34,9 +42,10 @@ Your default browser opens automatically to `http://127.0.0.1:8787` (if port `87
 | :--- | :--- | :--- |
 | `--addr` | `127.0.0.1:8787` | Loopback bind address (must be `127.0.0.1`, `[::1]`, or `localhost`; non-loopback addresses are rejected) |
 | `--api` | `https://openface.co` | Catalog API base URL |
-| `--home` | `~/.openface-seed` | State directory for the background `openface seed` daemon |
+| `--home` | `~/.openface/seed` | State directory for the background `openface seed` daemon |
 | `--data-dir` | *(auto-detected)* | Optional `openface-seeder` data directory for reading `seeder_stats.json` |
 | `--trusted-witnesses` | *(pinned built-in keys)* | Optional comma-separated Ed25519 witness public keys (hex) |
+| `--allow-unverified` | `false` | Allow self-hosted catalogs without trusted Ed25519 witness signatures (unsafe) |
 | `--no-open` | `false` | Start the local dashboard without auto-opening a browser tab (useful over SSH port forwarding) |
 
 ### Accessing `openface ui` on a Headless Linux / NAS Box

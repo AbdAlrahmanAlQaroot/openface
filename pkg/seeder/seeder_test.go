@@ -24,9 +24,13 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { retu
 
 func TestParseByteSize(t *testing.T) {
 	cases := map[string]int64{
-		"500GB": 500_000_000_000,
-		"2TB":   2_000_000_000_000,
-		"100MB": 100_000_000,
+		"500GB":               500_000_000_000,
+		"2TB":                 2_000_000_000_000,
+		"100MB":               100_000_000,
+		"1B":                  1,
+		"1.5KB":               1500,
+		"2.5MiB":              2621440,
+		"9223372036854775807": 9223372036854775807,
 	}
 	for in, want := range cases {
 		got, err := ParseByteSize(in)
@@ -35,6 +39,29 @@ func TestParseByteSize(t *testing.T) {
 		}
 		if got != want {
 			t.Fatalf("ParseByteSize(%q)=%d want=%d", in, got, want)
+		}
+	}
+
+	invalid := []string{
+		"0.1B",
+		"0.99B",
+		"0B",
+		"0GB",
+		"-5GB",
+		"NaNGB",
+		"nanTB",
+		"+InfGB",
+		"-InfGB",
+		"InfMB",
+		"1e30TB",
+		"1e300B",
+		"8388608TiB",           // 2^63 bytes -> int64 overflow
+		"9223372036854775808B", // 2^63 bytes -> int64 overflow
+		"99999999999999999999", // int64 parse overflow
+	}
+	for _, in := range invalid {
+		if got, err := ParseByteSize(in); err == nil {
+			t.Errorf("ParseByteSize(%q) unexpectedly succeeded with %d", in, got)
 		}
 	}
 }
@@ -75,6 +102,7 @@ func TestSeederSkipsUnindexedAndAdoptsVerifiedWithinBudget(t *testing.T) {
 		RepoType:       "model",
 		Revision:       "rev1",
 		Tier:           0,
+		PieceLength:    packSmall.PieceLength,
 		TotalSizeBytes: 1_078_000_000,
 		InfoHashV1:     packSmall.InfoHashV1,
 		InfoHashV2:     packSmall.InfoHashV2,
@@ -88,6 +116,7 @@ func TestSeederSkipsUnindexedAndAdoptsVerifiedWithinBudget(t *testing.T) {
 		RepoType:       "model",
 		Revision:       "rev2",
 		Tier:           0,
+		PieceLength:    packHuge.PieceLength,
 		TotalSizeBytes: 50_000_000_000,
 		InfoHashV1:     packHuge.InfoHashV1,
 		InfoHashV2:     packHuge.InfoHashV2,
@@ -182,6 +211,7 @@ func TestSeederPartialSliceAdoptionAndEndangeredSelection(t *testing.T) {
 		RepoType:       "dataset",
 		Revision:       "rev1",
 		Tier:           0,
+		PieceLength:    pack.PieceLength,
 		TotalSizeBytes: 24_000_000_000, // 24 GB total -> 4 slices of 6 GB each under DefaultSliceTargetBytes(24GB)=8GB
 		InfoHashV1:     pack.InfoHashV1,
 		InfoHashV2:     pack.InfoHashV2,

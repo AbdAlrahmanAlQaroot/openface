@@ -3,3 +3,6 @@ Allow: /
 
 User-agent: *
 Allow: /
+
+Sitemap: https://openface.co/sitemap.xml
+

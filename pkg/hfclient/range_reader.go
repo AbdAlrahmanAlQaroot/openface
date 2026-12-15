@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -32,23 +33,25 @@ type chunkSlot struct {
 // It resolves HTTP 302 CDN redirects (e.g. Hugging Face -> Xet/LFS presigned CDN) once per file
 // so multi-GB shards never hammer the origin resolve endpoint or trip 429 rate limits.
 type parallelRangeReader struct {
-	ctx        context.Context
-	cancel     context.CancelFunc
-	client     *http.Client
-	origURL    string
-	origHost   string
-	token      string
-	totalSize  int64
-	chunkSize  int64
-	numChunks  int
-	workers    int
-	nextChunk  int
-	curBuf     []byte
-	curOffset  int
-	bytesRead  int64
-	startedAt  time.Time
-	lastReport time.Time
-	onProgress func(done, total int64, bytesPerSec float64)
+	ctx             context.Context
+	cancel          context.CancelFunc
+	client          *http.Client
+	origURL         string
+	origHost        string
+	token           string
+	totalSize       int64
+	chunkSize       int64
+	numChunks       int
+	workers         int
+	readIdleTimeout time.Duration
+	initErr         error
+	nextChunk       int
+	curBuf          []byte
+	curOffset       int
+	bytesRead       int64
+	startedAt       time.Time
+	lastReport      time.Time
+	onProgress      func(done, total int64, bytesPerSec float64)
 
 	resolveMu   sync.Mutex
 	resolvedURL string
@@ -86,15 +89,58 @@ func newParallelRangeReaderBounded(
 	sem chan struct{},
 	onProgress func(done, total int64, bytesPerSec float64),
 ) *parallelRangeReader {
+	return newParallelRangeReaderWithTimeout(ctx, client, fileURL, token, totalSize, workers, chunkSize, sem, fastfetch.DefaultReadIdleTimeout, onProgress)
+}
+
+func newParallelRangeReaderWithTimeout(
+	ctx context.Context,
+	client *http.Client,
+	fileURL string,
+	token string,
+	totalSize int64,
+	workers int,
+	chunkSize int64,
+	sem chan struct{},
+	readIdleTimeout time.Duration,
+	onProgress func(done, total int64, bytesPerSec float64),
+) *parallelRangeReader {
 	if workers <= 0 {
 		workers = prefetchWorkers
 	}
 	if chunkSize <= 0 {
 		chunkSize = prefetchChunkSize
 	}
-	numChunks := int((totalSize + chunkSize - 1) / chunkSize)
+
+	cctx, cancel := context.WithCancel(ctx)
+	if totalSize < 0 {
+		return &parallelRangeReader{
+			ctx:     cctx,
+			cancel:  cancel,
+			initErr: fmt.Errorf("hfclient: invalid negative range reader size %d", totalSize),
+		}
+	}
+	if totalSize == 0 {
+		return &parallelRangeReader{
+			ctx:       cctx,
+			cancel:    cancel,
+			numChunks: 0,
+		}
+	}
+	// Overflow-free ceiling division for all totalSize > 0 and chunkSize > 0.
+	numChunks64 := (totalSize-1)/chunkSize + 1
+	if numChunks64 > int64(math.MaxInt) {
+		return &parallelRangeReader{
+			ctx:     cctx,
+			cancel:  cancel,
+			initErr: fmt.Errorf("hfclient: file size %d exceeds addressable range chunks", totalSize),
+		}
+	}
+	numChunks := int(numChunks64)
 	if workers > numChunks {
 		workers = numChunks
+	}
+	if workers < 1 {
+		workers = 1
 	}
 
 	origHost := ""
@@ -102,24 +148,24 @@ func newParallelRangeReaderBounded(
 		origHost = strings.ToLower(u.Host)
 	}
 
-	cctx, cancel := context.WithCancel(ctx)
 	r := &parallelRangeReader{
-		ctx:        cctx,
-		cancel:     cancel,
-		client:     client,
-		origURL:    fileURL,
-		origHost:   origHost,
-		token:      token,
-		totalSize:  totalSize,
-		chunkSize:  chunkSize,
-		numChunks:  numChunks,
-		workers:    workers,
-		startedAt:  time.Now(),
-		lastReport: time.Now(),
-		onProgress: onProgress,
-		slots:      make(map[int]*chunkSlot),
-		dispatchQ:  make(chan int, workers*2),
-		sem:        sem,
+		ctx:             cctx,
+		cancel:          cancel,
+		client:          client,
+		origURL:         fileURL,
+		origHost:        origHost,
+		token:           token,
+		totalSize:       totalSize,
+		chunkSize:       chunkSize,
+		numChunks:       numChunks,
+		workers:         workers,
+		readIdleTimeout: readIdleTimeout,
+		startedAt:       time.Now(),
+		lastReport:      time.Now(),
+		onProgress:      onProgress,
+		slots:           make(map[int]*chunkSlot),
+		dispatchQ:       make(chan int, workers*2),
+		sem:             sem,
 	}
 
 	// Resolve presigned CDN URL once upfront (best effort; falls back to origURL).
@@ -142,11 +188,14 @@ func newParallelRangeReaderBounded(
 }
 
 func isLocalOrPrivateHost(host string) bool {
-	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
+	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(strings.Trim(host, "[]"))), ".")
 	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") {
 		return true
 	}
-	if ip := net.ParseIP(h); ip != nil {
+	if fastfetch.IsNonCanonicalIPv4Literal(host) {
+		return true
+	}
+	if ip := fastfetch.ParseHostIP(host); ip != nil {
 		return fastfetch.IsBlockedIP(ip, false)
 	}
 	return false
@@ -179,7 +228,7 @@ func (r *parallelRangeReader) resolveDirectURL(ctx context.Context) (string, err
 
 	origParsed, _ := url.Parse(r.origURL)
 	origHTTPS := origParsed != nil && strings.EqualFold(origParsed.Scheme, "https")
-	origLocal := origParsed != nil && isLocalOrPrivateHost(origParsed.Hostname())
+	origLocal := origParsed != nil && !fastfetch.IsNonCanonicalIPv4Literal(origParsed.Hostname()) && isLocalOrPrivateHost(origParsed.Hostname())
 
 	cur := r.origURL
 	for hop := 0; hop < 5; hop++ {
@@ -191,7 +240,7 @@ func (r *parallelRangeReader) resolveDirectURL(ctx context.Context) (string, err
 			}
 			req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, cur, nil)
 			if reqErr != nil {
-				return "", reqErr
+				return "", fastfetch.RedactURLError(reqErr)
 			}
 			req.Header.Set("Range", "bytes=0-0")
 			req.Header.Set("User-Agent", "openface-indexer/1.0 (+https://openface.co)")
@@ -200,7 +249,8 @@ func (r *parallelRangeReader) resolveDirectURL(ctx context.Context) (string, err
 			}
 			resp, err = noRedirectClient.Do(req)
 			if err != nil {
-				if err := sleepWithContext(ctx, backoffDelay(attempt, "")); err != nil {
+				err = fastfetch.RedactURLError(err)
+				if err := sleepWithContext(ctx, rangeRetryBackoff(attempt, "")); err != nil {
 					return "", err
 				}
 				continue
@@ -208,7 +258,7 @@ func (r *parallelRangeReader) resolveDirectURL(ctx context.Context) (string, err
 			if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 				ra := resp.Header.Get("Retry-After")
 				resp.Body.Close()
-				if err := sleepWithContext(ctx, backoffDelay(attempt, ra)); err != nil {
+				if err := sleepWithContext(ctx, rangeRetryBackoff(attempt, ra)); err != nil {
 					return "", err
 				}
 				resp = nil
@@ -217,7 +267,7 @@ func (r *parallelRangeReader) resolveDirectURL(ctx context.Context) (string, err
 			break
 		}
 		if err != nil || resp == nil {
-			return "", fmt.Errorf("resolve direct URL failed: %v", err)
+			return "", fmt.Errorf("resolve direct URL failed: %v", fastfetch.RedactURLError(err))
 		}
 
 		loc := resp.Header.Get("Location")
@@ -245,8 +295,15 @@ func (r *parallelRangeReader) resolveDirectURL(ctx context.Context) (string, err
 			if origHTTPS && !strings.EqualFold(nextURL.Scheme, "https") {
 				return "", fmt.Errorf("blocked HTTPS-to-HTTP redirect downgrade to %s", nextURL.Host)
 			}
-			if !origLocal && isLocalOrPrivateHost(nextURL.Hostname()) {
-				return "", fmt.Errorf("blocked redirect to local/private host %q", nextURL.Hostname())
+			nextHost := nextURL.Hostname()
+			if ip := fastfetch.ParseHostIP(nextHost); ip != nil && fastfetch.IsBlockedIP(ip, true) {
+				return "", fmt.Errorf("blocked redirect to reserved/metadata IP %s", ip)
+			}
+			if fastfetch.IsNonCanonicalIPv4Literal(nextHost) {
+				return "", fmt.Errorf("blocked redirect to non-canonical IPv4 literal %q", nextHost)
+			}
+			if !origLocal && isLocalOrPrivateHost(nextHost) {
+				return "", fmt.Errorf("blocked redirect to local/private host %q", nextHost)
 			}
 			cur = nextURL.String()
 			continue
@@ -254,7 +311,7 @@ func (r *parallelRangeReader) resolveDirectURL(ctx context.Context) (string, err
 		if status == http.StatusPartialContent || status == http.StatusOK {
 			return cur, nil
 		}
-		return "", fmt.Errorf("probe HTTP %d for %s", status, cur)
+		return "", fmt.Errorf("probe HTTP %d for %s", status, fastfetch.RedactURLForLog(cur))
 	}
 	return cur, nil
 }
@@ -316,9 +373,11 @@ func (r *parallelRangeReader) workerLoop() {
 				return
 			}
 			start := int64(idx) * r.chunkSize
-			end := start + r.chunkSize - 1
-			if end >= r.totalSize {
+			var end int64
+			if r.totalSize-start <= r.chunkSize {
 				end = r.totalSize - 1
+			} else {
+				end = start + r.chunkSize - 1
 			}
 			data, err := r.fetchRange(start, end)
 			r.mu.Lock()
@@ -359,9 +418,11 @@ func (r *parallelRangeReader) fetchRange(start, end int64) ([]byte, error) {
 			return nil, r.ctx.Err()
 		}
 		targetURL, resolvedAt := r.currentURL()
-		req, err := http.NewRequestWithContext(r.ctx, http.MethodGet, targetURL, nil)
+		reqCtx, reqCancel := context.WithCancel(r.ctx)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
 		if err != nil {
-			return nil, err
+			reqCancel()
+			return nil, fastfetch.RedactURLError(err)
 		}
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
 		req.Header.Set("User-Agent", "openface-indexer/1.0 (+https://openface.co)")
@@ -370,6 +431,7 @@ func (r *parallelRangeReader) fetchRange(start, end int64) ([]byte, error) {
 		}
 
 		if err := r.acquireSem(); err != nil {
+			reqCancel()
 			return nil, err
 		}
 		var (
@@ -378,35 +440,57 @@ func (r *parallelRangeReader) fetchRange(start, end int64) ([]byte, error) {
 			retryAfter string
 			errBody    string
 			doErr      error
+			crErr      error
 			readErr    error
 		)
 		func() {
 			defer r.releaseSem()
 			resp, err := r.client.Do(req)
 			if err != nil {
-				doErr = err
+				reqCancel()
+				doErr = fastfetch.RedactURLError(err)
 				return
 			}
-			defer resp.Body.Close()
+			body := fastfetch.NewIdleWatchdogReadCloser(resp.Body, reqCancel, r.readIdleTimeout)
+			defer body.Close()
 			statusCode = resp.StatusCode
 			retryAfter = resp.Header.Get("Retry-After")
 			if statusCode != http.StatusPartialContent && !(start == 0 && statusCode == http.StatusOK) {
 				if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
-					b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+					b, _ := io.ReadAll(io.LimitReader(body, 512))
 					errBody = string(b)
 				}
 				return
 			}
+			if statusCode == http.StatusPartialContent {
+				cr := resp.Header.Get("Content-Range")
+				if !validateContentRange(cr, start, end, r.totalSize) {
+					crErr = fmt.Errorf("hfclient: invalid Content-Range %q for range %d-%d/%d", cr, start, end, r.totalSize)
+					return
+				}
+			}
 			b := make([]byte, want)
-			_, readErr = io.ReadFull(resp.Body, b)
+			_, readErr = io.ReadFull(body, b)
 			if readErr == nil {
 				buf = b
+			} else {
+				readErr = fastfetch.RedactURLError(readErr)
 			}
 		}()
 
 		if doErr != nil {
-			lastErr = doErr
-			if sErr := sleepWithContext(r.ctx, backoffDelay(attempt, "")); sErr != nil {
+			lastErr = fastfetch.RedactURLError(doErr)
+			if sErr := sleepWithContext(r.ctx, rangeRetryBackoff(attempt, "")); sErr != nil {
+				return nil, sErr
+			}
+			continue
+		}
+		if crErr != nil {
+			lastErr = crErr
+			if targetURL != r.origURL {
+				r.refreshURL(resolvedAt)
+			}
+			if sErr := sleepWithContext(r.ctx, rangeRetryBackoff(attempt, "")); sErr != nil {
 				return nil, sErr
 			}
 			continue
@@ -424,21 +508,21 @@ func (r *parallelRangeReader) fetchRange(start, end int64) ([]byte, error) {
 		}
 		if statusCode == http.StatusTooManyRequests || statusCode >= 500 {
 			lastErr = fmt.Errorf("HTTP %d for range %d-%d", statusCode, start, end)
-			if sErr := sleepWithContext(r.ctx, backoffDelay(attempt, retryAfter)); sErr != nil {
+			if sErr := sleepWithContext(r.ctx, rangeRetryBackoff(attempt, retryAfter)); sErr != nil {
 				return nil, sErr
 			}
 			continue
 		}
 		if statusCode != http.StatusPartialContent && !(start == 0 && statusCode == http.StatusOK) {
 			if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
-				return nil, formatAuthDeniedError(statusCode, targetURL, errBody)
+				return nil, formatAuthDeniedError(statusCode, fastfetch.RedactURLForLog(targetURL), errBody)
 			}
 			lastErr = fmt.Errorf("HTTP %d for range %d-%d", statusCode, start, end)
 			// Fail fast on permanent client errors (400/404/410/451) instead of stalling 60s.
 			if statusCode >= 400 && statusCode < 500 && statusCode != http.StatusRequestTimeout {
 				return nil, lastErr
 			}
-			if sErr := sleepWithContext(r.ctx, backoffDelay(attempt, "")); sErr != nil {
+			if sErr := sleepWithContext(r.ctx, rangeRetryBackoff(attempt, "")); sErr != nil {
 				return nil, sErr
 			}
 			continue
@@ -446,8 +530,8 @@ func (r *parallelRangeReader) fetchRange(start, end int64) ([]byte, error) {
 		if readErr == nil {
 			return buf, nil
 		}
-		lastErr = readErr
-		if sErr := sleepWithContext(r.ctx, backoffDelay(attempt, "")); sErr != nil {
+		lastErr = fastfetch.RedactURLError(readErr)
+		if sErr := sleepWithContext(r.ctx, rangeRetryBackoff(attempt, "")); sErr != nil {
 			return nil, sErr
 		}
 	}
@@ -455,6 +539,9 @@ func (r *parallelRangeReader) fetchRange(start, end int64) ([]byte, error) {
 }
 
 func (r *parallelRangeReader) Read(p []byte) (int, error) {
+	if r.initErr != nil {
+		return 0, r.initErr
+	}
 	for r.curOffset >= len(r.curBuf) {
 		if r.nextChunk >= r.numChunks {
 			return 0, io.EOF
@@ -510,6 +597,61 @@ func (r *parallelRangeReader) Close() error {
 	})
 	return nil
 }
+
+func parseStrictNonNegInt64(s string) (int64, bool) {
+	if s == "" {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || v < 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+func validateContentRange(hdr string, wantStart, wantEnd, totalSize int64) bool {
+	if wantStart < 0 || wantEnd < wantStart {
+		return false
+	}
+	s := strings.TrimSpace(hdr)
+	if len(s) < 6 || !strings.EqualFold(s[:6], "bytes ") {
+		return false
+	}
+	rest := strings.TrimSpace(s[6:])
+	slash := strings.IndexByte(rest, '/')
+	if slash <= 0 || slash >= len(rest)-1 {
+		return false
+	}
+	rangePart := strings.TrimSpace(rest[:slash])
+	totalPart := strings.TrimSpace(rest[slash+1:])
+	dash := strings.IndexByte(rangePart, '-')
+	if dash <= 0 || dash >= len(rangePart)-1 {
+		return false
+	}
+	gotStart, ok1 := parseStrictNonNegInt64(rangePart[:dash])
+	gotEnd, ok2 := parseStrictNonNegInt64(rangePart[dash+1:])
+	if !ok1 || !ok2 || gotStart != wantStart || gotEnd != wantEnd {
+		return false
+	}
+	if totalPart == "*" {
+		return true
+	}
+	gotTotal, ok3 := parseStrictNonNegInt64(totalPart)
+	if !ok3 || gotTotal <= gotEnd {
+		return false
+	}
+	if totalSize > 0 && gotTotal != totalSize {
+		return false
+	}
+	return true
+}
+
+var rangeRetryBackoff = backoffDelay
 
 func backoffDelay(attempt int, retryAfter string) time.Duration {
 	if s := strings.TrimSpace(retryAfter); s != "" {

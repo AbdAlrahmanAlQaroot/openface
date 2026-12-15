@@ -1578,6 +1578,9 @@ html[data-theme="light"] .icon-btn .icon-moon { display: block; }
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
 }
+.guide-env-grid-4 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
 .guide-env-card {
   display: flex;
   flex-direction: column;
@@ -1625,7 +1628,8 @@ html[data-theme="light"] .icon-btn .icon-moon { display: block; }
 
 @media (max-width: 960px) {
   .guide-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .guide-env-grid { grid-template-columns: 1fr; }
+  .guide-env-grid,
+  .guide-env-grid-4 { grid-template-columns: 1fr; }
 }
 @media (max-width: 640px) {
   .guides-shell { padding-top: 24px; padding-bottom: 48px; }
@@ -1934,7 +1938,7 @@ html[data-theme="light"] .icon-btn .icon-moon { display: block; }
 /* ==================== OPEN DISCOVERY PROTOCOLS & WITNESSES ==================== */
 .protocols-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
   margin-top: 14px;
 }
@@ -2019,9 +2023,244 @@ html[data-theme="light"] .icon-btn .icon-moon { display: block; }
   color: var(--text-secondary);
 }
 
-@media (max-width: 860px) {
+@media (max-width: 1040px) {
+  .protocols-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 680px) {
   .protocols-grid { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* ==================== HARDWARE VRAM FIT, VARIANT SWITCHER & README BADGE ==================== */
+.hw-vram-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px 10px;
+  flex-wrap: wrap;
+  padding: 9px 13px;
+  margin-bottom: 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: var(--shadow-sm);
+}
+.repo-vram-bar {
+  margin: 0 0 18px;
+}
+.hw-vram-lbl {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+.hw-vram-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.hw-vram-hint {
+  font-size: 0.74rem;
+  margin-inline-start: auto;
+  white-space: nowrap;
+}
+.chip-fit-ok {
+  color: var(--safe-text);
+  background: var(--safe-bg);
+  border-color: rgba(34, 197, 94, 0.3);
+  font-weight: 600;
+}
+.chip-fit-tight {
+  color: var(--warn-text);
+  background: var(--warn-bg);
+  border-color: rgba(245, 158, 11, 0.32);
+  font-weight: 600;
+}
+.chip-fit-large {
+  color: var(--text-muted);
+  background: var(--surface);
+  border-color: var(--border);
+  font-weight: 500;
+  opacity: 0.85;
+}
+.chip-fit-rec {
+  color: var(--safe-text);
+  background: var(--safe-bg);
+  border-color: var(--safe);
+  font-weight: 700;
+}
+button.chip-fit-rec {
+  cursor: pointer;
+}
+button.chip-fit-rec:hover {
+  filter: brightness(1.08);
+}
+.chip-mmproj {
+  color: var(--accent);
+  background: var(--accent-bg);
+  border-color: rgba(56, 189, 248, 0.35);
+  font-weight: 600;
+}
+.chip-update {
+  color: var(--accent);
+  background: var(--accent-bg);
+  border-color: rgba(56, 189, 248, 0.38);
+  font-weight: 600;
+}
+.alert-update {
+  background: var(--accent-bg);
+  border-color: rgba(56, 189, 248, 0.35);
+  color: var(--text);
+}
+.alert-update a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.file-row-rec {
+  background: var(--safe-bg);
+}
+.file-fit-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-inline-start: 6px;
+}
+
+.variant-switcher {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 0 0 18px;
+  padding: 10px 14px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.variant-pill-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.variant-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-family: var(--mono);
+  font-size: 0.74rem;
+  padding: 5px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+  text-decoration: none;
+  transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+.variant-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+  background: var(--surface-hover);
+}
+.variant-pill.active {
+  background: var(--text);
+  color: var(--bg);
+  border-color: var(--text);
+  font-weight: 600;
+}
+.variant-pill.active .verified-check {
+  color: var(--bg);
+}
+.variant-fmt {
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+.variant-meta {
+  opacity: 0.78;
+  font-size: 0.7rem;
+}
+
+.repo-runner-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 0.78rem;
+}
+.repo-runner-lbl {
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.repo-mmproj-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--accent-bg);
+  font-size: 0.78rem;
+}
+
+.readme-badge-box {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.readme-badge-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.readme-badge-head strong {
+  font-size: 0.85rem;
+}
+.readme-badge-preview {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.readme-badge-img {
+  display: block;
+  height: 20px;
+  width: auto;
+  border-radius: 3px;
+}
+.readme-badge-code {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 6px 9px;
+  min-width: 0;
+}
+.readme-badge-code code {
+  flex: 1 1 0;
+  min-width: 0;
+  font-size: 0.71rem;
+  color: var(--text-secondary);
+  overflow-x: auto;
+  white-space: nowrap;
+  scrollbar-width: none;
+}
+.readme-badge-code code::-webkit-scrollbar { display: none; }
 
 /* ==================== RTL SUPPORT (ARABIC) ==================== */
 html[dir="rtl"] .brand {
@@ -2097,11 +2336,17 @@ html[dir="rtl"] .repo-head h1 {
 html[dir="rtl"] .infra-row a,
 html[dir="rtl"] .infra-row code,
 html[dir="rtl"] .protocol-endpoint,
+html[dir="rtl"] .readme-badge-code,
 html[dir="rtl"] .preview-code,
 html[dir="rtl"] .preview-hash-box {
   direction: ltr;
   unicode-bidi: isolate;
   text-align: left;
+}
+html[dir="rtl"] .hw-vram-lbl,
+html[dir="rtl"] .variant-pill {
+  font-family: var(--sans);
+  letter-spacing: 0;
 }
 html[dir="rtl"] .rescue-row {
   text-align: right;

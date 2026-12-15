@@ -15,9 +15,14 @@ import (
 // BEP-52 defines a fixed 16 KiB Merkle leaf block size.
 const BlockSize = 16384
 
-// MaxPieceLength caps StreamHashFile piece lengths at 64 MiB to prevent OOM
-// and 32-bit int overflow on hostile inputs.
-const MaxPieceLength int64 = 64 << 20
+// MaxPieceLength caps StreamHashFile piece lengths at 256 MiB (Packing Standard v1.1 Section 4)
+// to prevent OOM and 32-bit int overflow on hostile inputs.
+const MaxPieceLength int64 = 256 << 20
+
+// maxStreamSubChunk caps per-buffer RAM in StreamHashFile to 16 MiB so large piece lengths
+// (32/64/128/256 MiB under Packing Standard v1.1) stay bounded at <= 32 MiB per worker
+// (at most 2 sub-chunk buffers in flight) while producing bit-identical digests.
+const maxStreamSubChunk = 16 << 20
 
 // zeroHash is 32 zero bytes (level-0 BEP-52 padding hash).
 var zeroHash [32]byte
@@ -273,14 +278,14 @@ func readPiece(r io.Reader, buf []byte, pieceLen int) ([]byte, int, bool, error)
 	return buf, total, false, nil
 }
 
-type pieceJob struct {
-	index int
-	data  []byte
-	buf   []byte
+type subChunkJob struct {
+	data []byte
+	buf  []byte
 }
 
 // StreamHashFile reads r completely once using a strictly bounded double-buffer pool
-// (at most 2 piece buffers in flight per file) and computes in parallel:
+// (at most 2 sub-chunk buffers of <= 16 MiB in flight per file, i.e. <= 32 MiB RAM even for
+// 256 MiB pieces) and computes in parallel:
 // - full-file SHA-256 (sha256-simd)
 // - BEP-52 SHA-256 Merkle pieces root + piece layer (parallel 16 KiB leaf hashing)
 // - BEP-3 hybrid v1 piece SHA-1 hashes (zero-padded to pieceLength if padFinalPiece is true).
@@ -290,6 +295,10 @@ func StreamHashFile(r io.Reader, pieceLength int64, padFinalPiece bool) (FileHas
 	}
 	pieceLen := int(pieceLength)
 	blocksPerPiece := pieceLen / BlockSize
+	subChunkSize := pieceLen
+	if subChunkSize > maxStreamSubChunk {
+		subChunkSize = maxStreamSubChunk
+	}
 
 	fileSHA := sha256simd.New()
 	merkleH := sha256simd.New()
@@ -303,13 +312,13 @@ func StreamHashFile(r io.Reader, pieceLength int64, padFinalPiece bool) (FileHas
 		leafWorkers = 1
 	}
 
-	// Strictly bounded pool of at most 2 piece buffers in flight:
-	// 1 buffer being read from r while 1 previous piece buffer is being hashed.
+	// Strictly bounded pool of at most 2 sub-chunk buffers in flight (<= 32 MiB total):
+	// 1 buffer being read from r while 1 previous sub-chunk buffer is being hashed.
 	freeBufs := make(chan []byte, 2)
 	freeBufs <- nil
 	freeBufs <- nil
 
-	pieceCh := make(chan pieceJob, 1)
+	chunkCh := make(chan subChunkJob, 1)
 
 	var pieceHashes [][32]byte
 	var v1Pieces []byte
@@ -319,58 +328,52 @@ func StreamHashFile(r io.Reader, pieceLength int64, padFinalPiece bool) (FileHas
 	consumerWg.Add(1)
 	go func() {
 		defer consumerWg.Done()
-		for job := range pieceCh {
-			data := job.data
-			numBlocks := (len(data) + BlockSize - 1) / BlockSize
+		curPieceIdx := 0
+		curPieceBytes := 0
 
-			var v1Sum [sha1.Size]byte
+		for job := range chunkCh {
+			data := job.data
+			baseBlock := curPieceBytes / BlockSize
+			subBlocks := (len(data) + BlockSize - 1) / BlockSize
+			isPieceStart := curPieceBytes == 0
+
 			var pwg sync.WaitGroup
 			pwg.Add(2)
 
-			// Concurrent full-file SHA-256 (pieces arrive strictly in order 0, 1, 2, ...).
+			// Concurrent full-file SHA-256 (sub-chunks arrive strictly in order).
 			go func() {
 				defer pwg.Done()
 				_, _ = fileSHA.Write(data)
 			}()
 
-			// Concurrent BEP-3 hybrid v1 piece SHA-1 (partial piece can only be final piece).
+			// Concurrent BEP-3 hybrid v1 piece SHA-1 streaming across sub-chunks of the current piece.
 			go func() {
 				defer pwg.Done()
-				v1H.Reset()
-				_, _ = v1H.Write(data)
-				if padFinalPiece && len(data) < pieceLen {
-					pad := pieceLen - len(data)
-					for pad > 0 {
-						n := pad
-						if n > len(zeroPadBlock) {
-							n = len(zeroPadBlock)
-						}
-						_, _ = v1H.Write(zeroPadBlock[:n])
-						pad -= n
-					}
+				if isPieceStart {
+					v1H.Reset()
 				}
-				v1H.Sum(v1Sum[:0])
+				_, _ = v1H.Write(data)
 			}()
 
-			// Parallel per-piece 16 KiB BEP-52 Merkle leaf hashing.
-			leaves := leavesBuf[:numBlocks]
-			if numBlocks < 4 || leafWorkers == 1 {
-				hashLeafRange(merkleH, data, leaves, 0, numBlocks)
+			// Parallel per-sub-chunk 16 KiB BEP-52 Merkle leaf hashing.
+			leaves := leavesBuf[baseBlock : baseBlock+subBlocks]
+			if subBlocks < 4 || leafWorkers == 1 {
+				hashLeafRange(merkleH, data, leaves, 0, subBlocks)
 			} else {
 				workers := leafWorkers
-				if workers > numBlocks {
-					workers = numBlocks
+				if workers > subBlocks {
+					workers = subBlocks
 				}
-				blocksPerWorker := (numBlocks + workers - 1) / workers
+				blocksPerWorker := (subBlocks + workers - 1) / workers
 				var lwg sync.WaitGroup
 				for w := 1; w < workers; w++ {
 					lo := w * blocksPerWorker
-					if lo >= numBlocks {
+					if lo >= subBlocks {
 						break
 					}
 					hi := lo + blocksPerWorker
-					if hi > numBlocks {
-						hi = numBlocks
+					if hi > subBlocks {
+						hi = subBlocks
 					}
 					lwg.Add(1)
 					go func(lo, hi int) {
@@ -379,49 +382,76 @@ func StreamHashFile(r io.Reader, pieceLength int64, padFinalPiece bool) (FileHas
 					}(lo, hi)
 				}
 				hi0 := blocksPerWorker
-				if hi0 > numBlocks {
-					hi0 = numBlocks
+				if hi0 > subBlocks {
+					hi0 = subBlocks
 				}
 				hashLeafRange(merkleH, data, leaves, 0, hi0)
 				lwg.Wait()
 			}
 
+			pwg.Wait()
+			curPieceBytes += len(data)
+
+			// Return buffer to the bounded 2-slot pool for reuse.
+			freeBufs <- job.buf
+
+			if curPieceBytes == pieceLen {
+				var v1Sum [sha1.Size]byte
+				v1H.Sum(v1Sum[:0])
+				v1Pieces = append(v1Pieces, v1Sum[:]...)
+				pieceHashes = append(pieceHashes, foldBalancedWith(merkleH, leavesBuf[:blocksPerPiece], zeroHash))
+				curPieceBytes = 0
+				curPieceIdx++
+			}
+		}
+
+		// Finalize any trailing partial piece (0 < curPieceBytes < pieceLen).
+		if curPieceBytes > 0 {
+			if padFinalPiece {
+				pad := pieceLen - curPieceBytes
+				for pad > 0 {
+					n := pad
+					if n > len(zeroPadBlock) {
+						n = len(zeroPadBlock)
+					}
+					_, _ = v1H.Write(zeroPadBlock[:n])
+					pad -= n
+				}
+			}
+			var v1Sum [sha1.Size]byte
+			v1H.Sum(v1Sum[:0])
+			v1Pieces = append(v1Pieces, v1Sum[:]...)
+
+			numBlocks := (curPieceBytes + BlockSize - 1) / BlockSize
 			var pieceHash [32]byte
-			if job.index > 0 && numBlocks < blocksPerPiece {
+			if curPieceIdx > 0 {
 				// Multi-piece file (> pieceLength): pad trailing partial piece to blocksPerPiece leaves.
 				clear(leavesBuf[numBlocks:blocksPerPiece])
 				pieceHash = foldBalancedWith(merkleH, leavesBuf[:blocksPerPiece], zeroHash)
 			} else {
-				// Either a full piece (numBlocks == blocksPerPiece) or single-piece file (job.index == 0).
-				pieceHash = foldBalancedWith(merkleH, leaves, zeroHash)
+				// Single-piece file (<= pieceLength): pad leaf layer only to next power of 2 of actual blocks.
+				pieceHash = foldBalancedWith(merkleH, leavesBuf[:numBlocks], zeroHash)
 			}
-
-			pwg.Wait()
 			pieceHashes = append(pieceHashes, pieceHash)
-			v1Pieces = append(v1Pieces, v1Sum[:]...)
-
-			// Return buffer to the bounded 2-slot pool for reuse.
-			freeBufs <- job.buf
 		}
 	}()
 
 	var total int64
 	var readErr error
-	for pieceIdx := 0; ; pieceIdx++ {
+	for {
 		buf := <-freeBufs
 		var n int
 		var eof bool
-		buf, n, eof, readErr = readPiece(r, buf, pieceLen)
+		buf, n, eof, readErr = readPiece(r, buf, subChunkSize)
 		if readErr != nil {
 			freeBufs <- buf
 			break
 		}
 		if n > 0 {
 			total += int64(n)
-			pieceCh <- pieceJob{
-				index: pieceIdx,
-				data:  buf[:n],
-				buf:   buf,
+			chunkCh <- subChunkJob{
+				data: buf[:n],
+				buf:  buf,
 			}
 		} else {
 			freeBufs <- buf
@@ -431,7 +461,7 @@ func StreamHashFile(r io.Reader, pieceLength int64, padFinalPiece bool) (FileHas
 		}
 	}
 
-	close(pieceCh)
+	close(chunkCh)
 	consumerWg.Wait()
 
 	if readErr != nil {

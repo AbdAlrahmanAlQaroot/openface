@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -46,15 +47,24 @@ const (
 )
 
 type seedConfig struct {
-	Enabled            bool   `json:"enabled"`
-	Prompted           bool   `json:"prompted"`
-	CatalogAPI         string `json:"api"`
-	PeerID             string `json:"peer_id"`
-	Region             string `json:"region"`
-	ListenPort         int    `json:"listen_port"`
-	MaxUploadBytesPerS int64  `json:"max_upload_bps"`
-	LatencyPad         string `json:"latency_pad,omitempty"`
-	Autostart          bool   `json:"autostart,omitempty"`
+	Enabled              bool     `json:"enabled"`
+	Prompted             bool     `json:"prompted"`
+	CatalogAPI           string   `json:"api"`
+	PeerID               string   `json:"peer_id"`
+	Region               string   `json:"region"`
+	ListenPort           int      `json:"listen_port"`
+	MaxUploadBytesPerS   int64    `json:"max_upload_bps"`
+	MaxDownloadBytesPerS int64    `json:"max_download_bps,omitempty"`
+	BandwidthSchedule    string   `json:"bandwidth_schedule,omitempty"`
+	PinnedRepos          []string `json:"pinned_repos,omitempty"`
+	ModelsOnly           bool     `json:"models_only,omitempty"`
+	OnlyOrgs             []string `json:"only_orgs,omitempty"`
+	ExcludePatterns      []string `json:"exclude_patterns,omitempty"`
+	MinFreeDiskBytes      int64    `json:"min_free_disk_bytes,omitempty"`
+	MinFreeDiskConfigured bool     `json:"min_free_disk_configured,omitempty"`
+	DisableUPnP           bool     `json:"disable_upnp,omitempty"`
+	LatencyPad           string   `json:"latency_pad,omitempty"`
+	Autostart            bool     `json:"autostart,omitempty"`
 }
 
 type seedRegistryEntry struct {
@@ -306,12 +316,20 @@ Usage:
 
 Flags for "openface seed on":
   --max-upload <rate>     Optional upload cap per second (e.g. 5MB, 20MB, 0=unlimited)
+  --max-download <rate>   Optional download cap per second (e.g. 10MB, 0=unlimited)
+  --schedule <spec>       Quiet Hours bandwidth schedule (e.g. "23:00-07:00=unlimited,07:00-23:00=5MB")
+  --pin <repo>            Pin repository ID (repeatable/comma-separated; protected from eviction)
+  --models-only           Only adopt models (skip datasets unless pinned)
+  --only-org <org>        Restrict adoption to specific org(s) (repeatable/comma-separated)
+  --exclude <pattern>     Exclude repos matching glob/prefix pattern (repeatable/comma-separated)
+  --min-free-disk <size>  Disk-free safety floor (e.g. 10GB, 50GB, 0=disable)
+  --upnp                  Enable automatic UPnP port forwarding (default: true; use --upnp=false to disable)
   --latency-pad <range>   Optional P2P/DHT RTT padding (e.g. 50ms-200ms, 0=off; pair with VPN)
   --port <port>           BitTorrent TCP/UDP listen port (default: 6883, 0=ephemeral)
-  --api <url>           OpenFace catalog API URL (default: https://openface.co)
-  --region <label>      Optional region tag for heartbeats (default: global)
-  --autostart           Install user login autostart (macOS launchd / Linux systemd / Windows Startup)
-  --home <dir>          State directory (default: ~/.openface/seed)
+  --api <url>             OpenFace catalog API URL (default: https://openface.co)
+  --region <label>        Optional region tag for heartbeats (default: global)
+  --autostart             Install user login autostart (macOS launchd / Linux systemd / Windows Startup)
+  --home <dir>            State directory (default: ~/.openface/seed)
 
 Flags for "openface seed off":
   --keep-autostart      Stop the daemon cleanly without removing login autostart configuration
@@ -328,6 +346,33 @@ func parseUploadCap(raw string) (int64, error) {
 	return seeder.ParseByteSize(s)
 }
 
+func expandCSVFlags(vals []string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, raw := range vals {
+		for _, part := range strings.Split(raw, ",") {
+			s := strings.TrimSpace(part)
+			if s == "" || strings.EqualFold(s, "none") {
+				continue
+			}
+			key := strings.ToLower(s)
+			if !seen[key] {
+				seen[key] = true
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+func parseMinFreeDisk(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "0" || strings.EqualFold(s, "off") || strings.EqualFold(s, "none") {
+		return 0, nil
+	}
+	return seeder.ParseByteSize(s)
+}
+
 func cmdSeedOn(args []string) error {
 	fs := flag.NewFlagSet("seed on", flag.ExitOnError)
 	home := fs.String("home", defaultSeedHome(), "State directory for background seeder")
@@ -337,17 +382,33 @@ func cmdSeedOn(args []string) error {
 	fs.IntVar(&port, "port", -1, "BitTorrent TCP/UDP listen port (0 = ephemeral)")
 	fs.IntVar(&port, "listen-port", -1, "Alias for --port")
 	maxUp := fs.String("max-upload", "", "Max upload rate per second (e.g. 5MB, 20MB, 0=unlimited)")
+	maxDown := fs.String("max-download", "", "Max download rate per second (e.g. 10MB, 0=unlimited)")
+	schedule := fs.String("schedule", "", "Quiet Hours bandwidth schedule (e.g. 23:00-07:00=unlimited,07:00-23:00=5MB; 'off' clears)")
+	var pinRepos multiStringFlag
+	fs.Var(&pinRepos, "pin", "Pin repo ID(s) to prioritize & protect from eviction (repeatable/comma-separated)")
+	modelsOnly := fs.Bool("models-only", false, "Only adopt models (skip datasets unless pinned)")
+	var onlyOrgs multiStringFlag
+	fs.Var(&onlyOrgs, "only-org", "Restrict adoption to specific org(s) (repeatable/comma-separated)")
+	var excludePats multiStringFlag
+	fs.Var(&excludePats, "exclude", "Exclude repos matching glob/prefix pattern (repeatable/comma-separated)")
+	minFreeDisk := fs.String("min-free-disk", "", "Disk-free safety floor (e.g. 10GB, 50GB, 0=disable)")
+	upnp := fs.Bool("upnp", true, "Enable automatic UPnP port forwarding (--upnp=false disables)")
 	latencyPad := fs.String("latency-pad", "", "Optional P2P/DHT outbound RTT padding (e.g. 50ms-200ms, 0=off)")
 	autostart := fs.Bool("autostart", false, "Install user login autostart (macOS launchd / Linux systemd)")
 	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
 
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+	})
+
 	cfg := loadSeedConfig(*home)
-	prevPort := cfg.ListenPort
-	prevUp := cfg.MaxUploadBytesPerS
-	prevAPI := cfg.CatalogAPI
-	prevPad := cfg.LatencyPad
+	prevCfg := cfg
+	prevCfg.PinnedRepos = append([]string(nil), cfg.PinnedRepos...)
+	prevCfg.OnlyOrgs = append([]string(nil), cfg.OnlyOrgs...)
+	prevCfg.ExcludePatterns = append([]string(nil), cfg.ExcludePatterns...)
 	cfg.Enabled = true
 	cfg.Prompted = true
 	if strings.TrimSpace(*api) != "" {
@@ -369,6 +430,49 @@ func cmdSeedOn(args []string) error {
 		}
 		cfg.MaxUploadBytesPerS = bps
 	}
+	if strings.TrimSpace(*maxDown) != "" {
+		bps, err := parseUploadCap(*maxDown)
+		if err != nil {
+			return fmt.Errorf("invalid --max-download %q: %w", *maxDown, err)
+		}
+		cfg.MaxDownloadBytesPerS = bps
+	}
+	if visited["schedule"] {
+		s := strings.TrimSpace(*schedule)
+		if s == "" || strings.EqualFold(s, "off") || strings.EqualFold(s, "none") {
+			cfg.BandwidthSchedule = ""
+		} else {
+			if _, err := seeder.ParseBandwidthSchedule(s); err != nil {
+				return fmt.Errorf("invalid --schedule %q: %w", s, err)
+			}
+			cfg.BandwidthSchedule = s
+		}
+	}
+	if visited["pin"] {
+		cfg.PinnedRepos = expandCSVFlags(pinRepos)
+	}
+	if visited["models-only"] {
+		cfg.ModelsOnly = *modelsOnly
+	}
+	if visited["only-org"] {
+		cfg.OnlyOrgs = expandCSVFlags(onlyOrgs)
+	}
+	if visited["exclude"] {
+		cfg.ExcludePatterns = expandCSVFlags(excludePats)
+	}
+	if visited["min-free-disk"] {
+		sz, err := parseMinFreeDisk(*minFreeDisk)
+		if err != nil {
+			return fmt.Errorf("invalid --min-free-disk %q: %w", *minFreeDisk, err)
+		}
+		cfg.MinFreeDiskBytes = sz
+	}
+	if visited["min-free-disk"] || cfg.MinFreeDiskBytes > 0 {
+		cfg.MinFreeDiskConfigured = true
+	}
+	if visited["upnp"] {
+		cfg.DisableUPnP = !*upnp
+	}
 	if strings.TrimSpace(*latencyPad) != "" {
 		lo, hi, err := p2p.ParseLatencyPad(*latencyPad)
 		if err != nil {
@@ -380,12 +484,7 @@ func cmdSeedOn(args []string) error {
 			cfg.LatencyPad = strings.TrimSpace(*latencyPad)
 		}
 	}
-	autostartExplicit := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "autostart" {
-			autostartExplicit = true
-		}
-	})
+	autostartExplicit := visited["autostart"]
 	if autostartExplicit {
 		cfg.Autostart = *autostart
 	}
@@ -396,7 +495,7 @@ func cmdSeedOn(args []string) error {
 		removeAutostartService()
 	}
 
-	settingsChanged := cfg.ListenPort != prevPort || cfg.MaxUploadBytesPerS != prevUp || cfg.CatalogAPI != prevAPI || cfg.LatencyPad != prevPad
+	settingsChanged := seedSettingsChanged(prevCfg, cfg)
 	var pid int
 	var err error
 	if cfg.Autostart {
@@ -408,12 +507,12 @@ func cmdSeedOn(args []string) error {
 		}
 		if svcPath, aErr := installAutostartService(*home); aErr != nil {
 			fmt.Fprintf(os.Stderr, "[openface] warning: could not configure login autostart: %v\n", aErr)
-			pid, err = ensureSeedDaemonRunning(*home, "", settingsChanged)
+			pid, err = ensureSeedDaemonRunningFn(*home, "", settingsChanged)
 		} else {
 			fmt.Printf("[openface] login autostart installed (%s)\n", svcPath)
 			if runtime.GOOS == "windows" {
 				// Windows Startup folder launchers run on next login; start the background daemon now.
-				pid, err = ensureSeedDaemonRunning(*home, "", settingsChanged)
+				pid, err = ensureSeedDaemonRunningFn(*home, "", settingsChanged)
 			} else {
 				deadline := time.Now().Add(3 * time.Second)
 				for time.Now().Before(deadline) {
@@ -424,12 +523,12 @@ func cmdSeedOn(args []string) error {
 					time.Sleep(100 * time.Millisecond)
 				}
 				if pid == 0 {
-					pid, err = ensureSeedDaemonRunning(*home, "", false)
+					pid, err = ensureSeedDaemonRunningFn(*home, "", false)
 				}
 			}
 		}
 	} else {
-		pid, err = ensureSeedDaemonRunning(*home, "", settingsChanged)
+		pid, err = ensureSeedDaemonRunningFn(*home, "", settingsChanged)
 	}
 	if err != nil {
 		return err
@@ -580,6 +679,34 @@ func cmdSeedStatus(args []string) error {
 	fmt.Printf("  Catalog API       : %s\n", cfg.CatalogAPI)
 	fmt.Printf("  Listen port       : %d\n", cfg.ListenPort)
 	fmt.Printf("  Max upload rate   : %s\n", capLabel)
+	downCapLabel := "unlimited"
+	if cfg.MaxDownloadBytesPerS > 0 {
+		downCapLabel = formatSeedBytes(cfg.MaxDownloadBytesPerS) + "/s"
+	}
+	fmt.Printf("  Max download rate : %s\n", downCapLabel)
+	if cfg.BandwidthSchedule != "" {
+		fmt.Printf("  Bandwidth schedule: %s\n", cfg.BandwidthSchedule)
+	}
+	if len(cfg.PinnedRepos) > 0 {
+		fmt.Printf("  Pinned repos      : %s\n", strings.Join(cfg.PinnedRepos, ", "))
+	}
+	if cfg.ModelsOnly {
+		fmt.Printf("  Models only       : yes\n")
+	}
+	if len(cfg.OnlyOrgs) > 0 {
+		fmt.Printf("  Only orgs         : %s\n", strings.Join(cfg.OnlyOrgs, ", "))
+	}
+	if len(cfg.ExcludePatterns) > 0 {
+		fmt.Printf("  Exclude patterns  : %s\n", strings.Join(cfg.ExcludePatterns, ", "))
+	}
+	if cfg.MinFreeDiskBytes > 0 {
+		fmt.Printf("  Min free disk     : %s\n", formatSeedBytes(cfg.MinFreeDiskBytes))
+	}
+	upnpLabel := "enabled"
+	if cfg.DisableUPnP {
+		upnpLabel = "disabled"
+	}
+	fmt.Printf("  UPnP forwarding   : %s\n", upnpLabel)
 	padLabel := "off"
 	if cfg.LatencyPad != "" {
 		padLabel = cfg.LatencyPad
@@ -707,6 +834,9 @@ func printTailLines(path string, maxLines int, out io.Writer) {
 	}
 }
 
+// ensureSeedDaemonRunningFn is a testable hook defaulting to ensureSeedDaemonRunning.
+var ensureSeedDaemonRunningFn = ensureSeedDaemonRunning
+
 func ensureSeedDaemonRunning(home, exeOverride string, restartIfRunning bool) (int, error) {
 	if pid, running := isSeedDaemonRunning(home); running {
 		if !restartIfRunning {
@@ -792,7 +922,9 @@ func stageCrossSeedRegistryEntry(dataDir, tName string, it seedRegistryEntry, tB
 	if err != nil {
 		return "", stats, err
 	}
-	_ = crossseed.StagePadFilesFromTorrent(linkRoot, tBytes)
+	if err := crossseed.StagePadFilesFromTorrent(linkRoot, tBytes); err != nil {
+		return "", stats, fmt.Errorf("stage BEP-47 pad files: %w", err)
+	}
 	return linkRoot, stats, nil
 }
 
@@ -1056,6 +1188,26 @@ func startStopSentinelWatcher(ctx context.Context, home string, cancel context.C
 	}()
 }
 
+type rateLimitSetter interface {
+	SetRateLimits(maxUpBytesPerSec, maxDownBytesPerSec int64)
+}
+
+func applySeedBandwidthSchedule(eng rateLimitSetter, cfg seedConfig, sched *seeder.BandwidthSchedule, now time.Time) (upBps, downBps int64, activeRule string) {
+	upBps = cfg.MaxUploadBytesPerS
+	downBps = cfg.MaxDownloadBytesPerS
+	if sched != nil {
+		if u, d, rule, matched := sched.EvaluateWithDefaults(now, cfg.MaxUploadBytesPerS, cfg.MaxDownloadBytesPerS); matched {
+			upBps = u
+			downBps = d
+			activeRule = rule
+		}
+	}
+	if eng != nil {
+		eng.SetRateLimits(upBps, downBps)
+	}
+	return upBps, downBps, activeRule
+}
+
 func cmdSeedRun(args []string) error {
 	fs := flag.NewFlagSet("seed run", flag.ExitOnError)
 	home := fs.String("home", defaultSeedHome(), "State directory for background seeder")
@@ -1096,31 +1248,50 @@ func cmdSeedRun(args []string) error {
 	}
 
 	padMin, padMax, _ := p2p.ParseLatencyPad(cfg.LatencyPad)
+	var bwSched *seeder.BandwidthSchedule
+	if strings.TrimSpace(cfg.BandwidthSchedule) != "" {
+		parsedSched, sErr := seeder.ParseBandwidthSchedule(cfg.BandwidthSchedule)
+		if sErr != nil {
+			log.Printf("[openface-seed] ignoring invalid bandwidth_schedule %q: %v", cfg.BandwidthSchedule, sErr)
+		} else {
+			bwSched = parsedSched
+		}
+	}
+	initUp, initDown, initRule := applySeedBandwidthSchedule(nil, cfg, bwSched, time.Now())
+
 	listenPort := cfg.ListenPort
 	eng, err := p2p.NewEngine(p2p.Config{
-		DataDir:              seedDataDir(*home),
-		ListenPort:           listenPort,
-		Seed:                 true,
-		MaxUploadBytesPerSec: cfg.MaxUploadBytesPerS,
-		LatencyPadMin:        padMin,
-		LatencyPadMax:        padMax,
+		DataDir:                seedDataDir(*home),
+		ListenPort:             listenPort,
+		Seed:                   true,
+		DisableUPnP:            cfg.DisableUPnP,
+		MaxUploadBytesPerSec:   initUp,
+		MaxDownloadBytesPerSec: initDown,
+		LatencyPadMin:          padMin,
+		LatencyPadMax:          padMax,
 	})
 	if err != nil && listenPort != 0 {
 		log.Printf("[openface-seed] port %d unavailable (%v); falling back to ephemeral port", listenPort, err)
 		listenPort = 0
 		eng, err = p2p.NewEngine(p2p.Config{
-			DataDir:              seedDataDir(*home),
-			ListenPort:           0,
-			Seed:                 true,
-			MaxUploadBytesPerSec: cfg.MaxUploadBytesPerS,
-			LatencyPadMin:        padMin,
-			LatencyPadMax:        padMax,
+			DataDir:                seedDataDir(*home),
+			ListenPort:             0,
+			Seed:                   true,
+			DisableUPnP:            cfg.DisableUPnP,
+			MaxUploadBytesPerSec:   initUp,
+			MaxDownloadBytesPerSec: initDown,
+			LatencyPadMin:          padMin,
+			LatencyPadMax:          padMax,
 		})
 	}
 	if err != nil {
 		return fmt.Errorf("start p2p seed engine: %w", err)
 	}
 	defer eng.Close()
+	if initRule != "" {
+		log.Printf("[openface-seed] bandwidth schedule active (%s): up=%d B/s down=%d B/s", initRule, initUp, initDown)
+	}
+	lastAppliedUp, lastAppliedDown, lastAppliedRule := initUp, initDown, initRule
 
 	// Write daemon.pid only AFTER P2P socket initialization succeeds so parent readiness check is exact.
 	if err := writeDaemonPID(*home, os.Getpid()); err != nil {
@@ -1159,7 +1330,9 @@ func cmdSeedRun(args []string) error {
 	}()
 
 	syncRegistry := func() {
+		curCfg := loadSeedConfig(*home)
 		wanted := make(map[string]seedRegistryEntry)
+		var orderedWanted []seedRegistryEntry
 		_ = withSeedRegistryLock(*home, func() error {
 			reg := loadSeedRegistry(*home)
 			pruned := false
@@ -1189,16 +1362,23 @@ func cmdSeedRun(args []string) error {
 					continue
 				}
 				it.InfoHashV2 = ih
-				wanted[ih] = it
 				kept = append(kept, it)
 			}
 			if pruned {
 				_ = saveSeedRegistry(*home, kept)
 			}
+			allowed, skipped := filterSeedRegistryEntriesByPolicy(curCfg, kept, *home, seedAvailableDiskBytesFn)
+			for _, sk := range skipped {
+				log.Printf("[openface-seed] policy skipped %s: %s", sk.Entry.RepoID, sk.Reason)
+			}
+			orderedWanted = allowed
+			for _, it := range allowed {
+				wanted[it.InfoHashV2] = it
+			}
 			return nil
 		})
 
-		// Drop removed or deleted entries.
+		// Drop removed, deleted, or policy-excluded entries.
 		for ih, prev := range active {
 			if _, ok := wanted[ih]; !ok {
 				eng.DropArchive(prev.InfoHashV2, prev.InfoHashV1, prev.TorrentName)
@@ -1211,8 +1391,9 @@ func cmdSeedRun(args []string) error {
 			}
 		}
 
-		// Load newly registered or modified entries cleanly via zero-copy symlinks.
-		for ih, it := range wanted {
+		// Load newly registered or modified entries cleanly via zero-copy symlinks (pinned repos first).
+		for _, it := range orderedWanted {
+			ih := it.InfoHashV2
 			if prev, ok := active[ih]; ok {
 				if seedRegistryEntrySameTarget(prev, it) {
 					continue
@@ -1352,6 +1533,8 @@ func cmdSeedRun(args []string) error {
 	defer reloadTicker.Stop()
 	hbTicker := time.NewTicker(90 * time.Second)
 	defer hbTicker.Stop()
+	schedTicker := time.NewTicker(30 * time.Second)
+	defer schedTicker.Stop()
 
 	for {
 		select {
@@ -1362,6 +1545,14 @@ func cmdSeedRun(args []string) error {
 			syncRegistry()
 			sampleStats()
 			sendHeartbeat(false)
+		case <-schedTicker.C:
+			if bwSched != nil {
+				u, d, rule := applySeedBandwidthSchedule(eng, cfg, bwSched, time.Now())
+				if u != lastAppliedUp || d != lastAppliedDown || rule != lastAppliedRule {
+					lastAppliedUp, lastAppliedDown, lastAppliedRule = u, d, rule
+					log.Printf("[openface-seed] schedule transition (rule=%q): up=%d B/s down=%d B/s", rule, u, d)
+				}
+			}
 		case <-hbTicker.C:
 			sendHeartbeat(true)
 		}
@@ -1391,15 +1582,26 @@ func maybeRegisterPulledArchiveInHome(ctx context.Context, home, apiBase string,
 	cfg := loadSeedConfig(home)
 
 	shouldSeed := forceSeed || cfg.Enabled
-	if forceSeed && !cfg.Enabled {
-		cfg.Enabled = true
-		cfg.Prompted = true
-		cfg.CatalogAPI = strings.TrimRight(apiBase, "/")
-		_ = saveSeedConfig(home, cfg)
-	}
-
-	if !shouldSeed && !cfg.Prompted {
+	if shouldSeed {
+		// Enforce user seed policies BEFORE mutating cfg.Enabled = true or writing config.json.
+		if allowed, reason := seedPolicyAllowsEntry(cfg, entry.Manifest.RepoType, entry.Manifest.RepoID, home, seedAvailableDiskBytesFn); !allowed {
+			fmt.Fprintf(warnOut, "[openface] background seed handoff skipped for %s: %s\n", entry.Manifest.RepoID, reason)
+			printHFCacheSeedHint()
+			return
+		}
+		if forceSeed && !cfg.Enabled {
+			cfg.Enabled = true
+			cfg.Prompted = true
+			cfg.CatalogAPI = strings.TrimRight(apiBase, "/")
+			_ = saveSeedConfig(home, cfg)
+		}
+	} else if !cfg.Prompted {
 		if isInteractiveTerminal() {
+			if allowed, reason := seedPolicyAllowsEntry(cfg, entry.Manifest.RepoType, entry.Manifest.RepoID, home, seedAvailableDiskBytesFn); !allowed {
+				fmt.Fprintf(warnOut, "[openface] background seed handoff skipped for %s: %s\n", entry.Manifest.RepoID, reason)
+				printHFCacheSeedHint()
+				return
+			}
 			fmt.Printf("\nKeep seeding pulled models in the background (0 extra disk, polite 5 MB/s upload cap; stop anytime: `openface seed off`)? [y/N]: ")
 			reader := bufio.NewReader(os.Stdin)
 			line, _ := reader.ReadString('\n')
@@ -1479,6 +1681,10 @@ func registerPulledRepoForSeeding(ctx context.Context, home, apiBase string, ent
 	ih := strings.ToLower(strings.TrimSpace(entry.Manifest.InfoHashV2))
 	if !isValidHex64(ih) {
 		return fmt.Errorf("invalid infohash_v2")
+	}
+	cfg := loadSeedConfig(home)
+	if allowed, reason := seedPolicyAllowsEntry(cfg, entry.Manifest.RepoType, entry.Manifest.RepoID, home, seedAvailableDiskBytesFn); !allowed {
+		return fmt.Errorf("seed policy rejected %s: %s", entry.Manifest.RepoID, reason)
 	}
 	absDir, err := filepath.Abs(downloadDir)
 	if err != nil {
@@ -1591,6 +1797,10 @@ func registerPartialPulledRepoForSeeding(ctx context.Context, home, apiBase stri
 	if !isValidHex64(ih) {
 		return fmt.Errorf("invalid infohash_v2")
 	}
+	cfg := loadSeedConfig(home)
+	if allowed, reason := seedPolicyAllowsEntry(cfg, entry.Manifest.RepoType, entry.Manifest.RepoID, home, seedAvailableDiskBytesFn); !allowed {
+		return fmt.Errorf("seed policy rejected %s: %s", entry.Manifest.RepoID, reason)
+	}
 	absDir, err := filepath.Abs(downloadDir)
 	if err != nil {
 		return err
@@ -1671,7 +1881,9 @@ func registerPartialPulledRepoForSeeding(ctx context.Context, home, apiBase stri
 	if err != nil {
 		return err
 	}
-	_ = crossseed.StagePadFiles(linkRoot, entry.Manifest, mfiles)
+	if err := crossseed.StagePadFiles(linkRoot, entry.Manifest, mfiles); err != nil {
+		return fmt.Errorf("stage BEP-47 pad files: %w", err)
+	}
 	rec := seedRegistryEntry{
 		RepoID:        entry.Manifest.RepoID,
 		RepoType:      entry.Manifest.RepoType,
@@ -1756,8 +1968,12 @@ func prepareSeedLinkTree(dataDir, torrentName, sourceDir string, manifestFiles [
 					return mkErr
 				}
 				_ = os.Remove(dst)
-				if wErr := os.WriteFile(dst, nil, 0o644); wErr != nil {
+				f, wErr := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+				if wErr != nil {
 					return fmt.Errorf("materialize empty file %s: %w", dst, wErr)
+				}
+				if cErr := f.Close(); cErr != nil {
+					return fmt.Errorf("materialize empty file %s: %w", dst, cErr)
 				}
 				return nil
 			}
@@ -2050,6 +2266,193 @@ func waitProcessExit(pid int, wait time.Duration) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// seedAvailableDiskBytesFn is a testable hook defaulting to seeder.AvailableDiskBytes.
+var seedAvailableDiskBytesFn = seeder.AvailableDiskBytes
+
+func seedSettingsChanged(prev, cur seedConfig) bool {
+	return cur.ListenPort != prev.ListenPort ||
+		cur.MaxUploadBytesPerS != prev.MaxUploadBytesPerS ||
+		cur.MaxDownloadBytesPerS != prev.MaxDownloadBytesPerS ||
+		cur.BandwidthSchedule != prev.BandwidthSchedule ||
+		cur.DisableUPnP != prev.DisableUPnP ||
+		cur.CatalogAPI != prev.CatalogAPI ||
+		cur.LatencyPad != prev.LatencyPad ||
+		cur.ModelsOnly != prev.ModelsOnly ||
+		cur.MinFreeDiskBytes != prev.MinFreeDiskBytes ||
+		!slices.Equal(cur.PinnedRepos, prev.PinnedRepos) ||
+		!slices.Equal(cur.OnlyOrgs, prev.OnlyOrgs) ||
+		!slices.Equal(cur.ExcludePatterns, prev.ExcludePatterns)
+}
+
+func normalizeSeedRepoType(rt string) string {
+	switch strings.ToLower(strings.TrimSpace(rt)) {
+	case "dataset", "datasets":
+		return "dataset"
+	default:
+		return "model"
+	}
+}
+
+func normalizeSeedPinToken(raw string) string {
+	s := strings.ToLower(strings.Trim(strings.TrimSpace(raw), "/"))
+	switch {
+	case strings.HasPrefix(s, "models/"):
+		s = "model/" + strings.TrimPrefix(s, "models/")
+	case strings.HasPrefix(s, "datasets/"):
+		s = "dataset/" + strings.TrimPrefix(s, "datasets/")
+	}
+	return s
+}
+
+func isPinnedSeedRepo(pinned []string, repoType, repoID string) bool {
+	if len(pinned) == 0 {
+		return false
+	}
+	rid := strings.ToLower(strings.Trim(strings.TrimSpace(repoID), "/"))
+	if rid == "" {
+		return false
+	}
+	typed := normalizeSeedRepoType(repoType) + "/" + rid
+	for _, raw := range pinned {
+		tok := normalizeSeedPinToken(raw)
+		if tok != "" && (tok == rid || tok == typed) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesSeedExcludePattern(repoType, repoID string, patterns []string) (string, bool) {
+	if len(patterns) == 0 {
+		return "", false
+	}
+	rid := strings.ToLower(strings.Trim(strings.TrimSpace(repoID), "/"))
+	if rid == "" {
+		return "", false
+	}
+	typed := normalizeSeedRepoType(repoType) + "/" + rid
+	for _, raw := range patterns {
+		pat := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(raw), "/"))
+		if pat == "" {
+			continue
+		}
+		if rid == pat || typed == pat {
+			return pat, true
+		}
+		if strings.HasSuffix(pat, "/") {
+			if strings.HasPrefix(rid, pat) || strings.HasPrefix(typed, pat) {
+				return pat, true
+			}
+		}
+		if !strings.Contains(pat, "/") && !strings.ContainsAny(pat, "*?[") {
+			if strings.HasPrefix(rid, pat+"/") {
+				return pat, true
+			}
+		}
+		if ok, _ := path.Match(pat, rid); ok {
+			return pat, true
+		}
+		if ok, _ := path.Match(pat, typed); ok {
+			return pat, true
+		}
+	}
+	return "", false
+}
+
+func seedPolicyMatchesRepo(cfg seedConfig, repoType, repoID string) (bool, string) {
+	if isPinnedSeedRepo(cfg.PinnedRepos, repoType, repoID) {
+		return true, ""
+	}
+	rt := normalizeSeedRepoType(repoType)
+	if cfg.ModelsOnly && rt != "model" {
+		return false, fmt.Sprintf("excluded by --models-only policy (type=%s)", rt)
+	}
+	if len(cfg.OnlyOrgs) > 0 {
+		rid := strings.ToLower(strings.Trim(strings.TrimSpace(repoID), "/"))
+		org := rid
+		if idx := strings.IndexByte(rid, '/'); idx >= 0 {
+			org = rid[:idx]
+		}
+		matchedOrg := false
+		for _, raw := range cfg.OnlyOrgs {
+			o := strings.ToLower(strings.Trim(strings.TrimSpace(raw), "/"))
+			if o != "" && o == org {
+				matchedOrg = true
+				break
+			}
+		}
+		if !matchedOrg {
+			return false, fmt.Sprintf("excluded by --only-org policy (org=%s)", org)
+		}
+	}
+	if pat, excluded := matchesSeedExcludePattern(repoType, repoID, cfg.ExcludePatterns); excluded {
+		return false, fmt.Sprintf("excluded by --exclude policy (%s)", pat)
+	}
+	return true, ""
+}
+
+func seedPolicyCheckMinFreeDisk(cfg seedConfig, home string, diskAvailFn func(string) (int64, error)) (bool, int64, string) {
+	if cfg.MinFreeDiskBytes <= 0 {
+		return true, 0, ""
+	}
+	if diskAvailFn == nil {
+		diskAvailFn = seeder.AvailableDiskBytes
+	}
+	probe := nearestExistingPath(home)
+	freeBytes, err := diskAvailFn(probe)
+	if err != nil {
+		return true, 0, ""
+	}
+	if freeBytes < cfg.MinFreeDiskBytes {
+		return false, freeBytes, fmt.Sprintf("free disk space %s is below --min-free-disk floor %s", formatSeedBytes(freeBytes), formatSeedBytes(cfg.MinFreeDiskBytes))
+	}
+	return true, freeBytes, ""
+}
+
+func seedPolicyAllowsEntry(cfg seedConfig, repoType, repoID, home string, diskAvailFn func(string) (int64, error)) (bool, string) {
+	if ok, reason := seedPolicyMatchesRepo(cfg, repoType, repoID); !ok {
+		return false, reason
+	}
+	if !isPinnedSeedRepo(cfg.PinnedRepos, repoType, repoID) {
+		if ok, _, reason := seedPolicyCheckMinFreeDisk(cfg, home, diskAvailFn); !ok {
+			return false, reason
+		}
+	}
+	return true, ""
+}
+
+type skippedSeedPolicyEntry struct {
+	Entry  seedRegistryEntry
+	Reason string
+}
+
+// filterSeedRegistryEntriesByPolicy applies ModelsOnly, OnlyOrgs, ExcludePatterns,
+// PinnedRepos (always allowed + prioritized first), and MinFreeDiskBytes (blocks non-pinned
+// entries when available disk falls below floor).
+func filterSeedRegistryEntriesByPolicy(cfg seedConfig, entries []seedRegistryEntry, home string, diskAvailFn func(string) (int64, error)) (allowed []seedRegistryEntry, skipped []skippedSeedPolicyEntry) {
+	diskOK, _, diskReason := seedPolicyCheckMinFreeDisk(cfg, home, diskAvailFn)
+	var pinnedEntries []seedRegistryEntry
+	var regularEntries []seedRegistryEntry
+	for _, it := range entries {
+		pinned := isPinnedSeedRepo(cfg.PinnedRepos, it.RepoType, it.RepoID)
+		if pinned {
+			pinnedEntries = append(pinnedEntries, it)
+			continue
+		}
+		if ok, reason := seedPolicyMatchesRepo(cfg, it.RepoType, it.RepoID); !ok {
+			skipped = append(skipped, skippedSeedPolicyEntry{Entry: it, Reason: reason})
+			continue
+		}
+		if !diskOK {
+			skipped = append(skipped, skippedSeedPolicyEntry{Entry: it, Reason: diskReason})
+			continue
+		}
+		regularEntries = append(regularEntries, it)
+	}
+	allowed = append(pinnedEntries, regularEntries...)
+	return allowed, skipped
 }
 
 func removeAutostartService() {

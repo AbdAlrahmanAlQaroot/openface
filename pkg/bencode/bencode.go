@@ -96,6 +96,50 @@ const (
 	maxBencodeString = 32 * 1024 * 1024 // 32 MiB cap against OOM attacks
 )
 
+// isCanonicalBencodeInt validates strict BEP-3 canonical integer syntax:
+// "0" or optional "-" followed by [1-9][0-9]* (rejecting empty, -0, -01, 00, 01, +0, +1, non-digits).
+func isCanonicalBencodeInt(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	if len(raw) == 1 {
+		return raw[0] >= '0' && raw[0] <= '9'
+	}
+	i := 0
+	if raw[0] == '-' {
+		i = 1
+	}
+	if raw[i] < '1' || raw[i] > '9' {
+		return false
+	}
+	for i++; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// isCanonicalBencodeLen validates strict BEP-3 canonical byte-string length syntax:
+// "0" or [1-9][0-9]* (rejecting empty, 00, 04, +4, -0, non-digits).
+func isCanonicalBencodeLen(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	if len(raw) == 1 {
+		return raw[0] >= '0' && raw[0] <= '9'
+	}
+	if raw[0] < '1' || raw[0] > '9' {
+		return false
+	}
+	for i := 1; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // Unmarshal parses a single Bencode value from data, rejecting trailing bytes.
 // Byte strings are decoded as []byte, integers as int64, lists as []any, dicts as map[string]any.
 func Unmarshal(data []byte) (any, error) {
@@ -125,7 +169,7 @@ func decodeValue(r *bufio.Reader, depth int, maxBytes int) (any, error) {
 			return nil, fmt.Errorf("bencode: unterminated integer: %w", err)
 		}
 		raw := line[:len(line)-1]
-		if len(raw) == 0 || (len(raw) > 1 && raw[0] == '0') || raw == "-0" {
+		if !isCanonicalBencodeInt([]byte(raw)) {
 			return nil, fmt.Errorf("bencode: invalid integer %q", raw)
 		}
 		return strconv.ParseInt(raw, 10, 64)
@@ -190,7 +234,11 @@ func decodeValue(r *bufio.Reader, depth int, maxBytes int) (any, error) {
 		if err != nil {
 			return nil, fmt.Errorf("bencode: invalid string length: %w", err)
 		}
-		n, err := strconv.Atoi(lenStr[:len(lenStr)-1])
+		rawLen := lenStr[:len(lenStr)-1]
+		if !isCanonicalBencodeLen([]byte(rawLen)) {
+			return nil, fmt.Errorf("bencode: non-canonical string length %q", rawLen)
+		}
+		n, err := strconv.Atoi(rawLen)
 		if err != nil || n < 0 || n > maxBytes || n > maxBencodeString {
 			return nil, fmt.Errorf("bencode: out-of-bounds string length %q", lenStr)
 		}
@@ -234,7 +282,7 @@ func ExtractInfoRaw(torrentData []byte) ([]byte, error) {
 		prevKey = ks
 		hasPrev = true
 		valStart := nextPos
-		valEnd, err := skipValueSpan(torrentData, valStart, 0)
+		valEnd, err := skipValueSpan(torrentData, valStart, 1)
 		if err != nil {
 			return nil, err
 		}
@@ -261,11 +309,18 @@ func ExtractInfoRaw(torrentData []byte) ([]byte, error) {
 }
 
 func readByteStringSpan(data []byte, pos int) ([]byte, int, error) {
+	if pos >= len(data) {
+		return nil, pos, errors.New("bencode: unexpected EOF")
+	}
 	colon := bytes.IndexByte(data[pos:], ':')
 	if colon < 1 || colon > 12 {
 		return nil, pos, errors.New("bencode: malformed string key")
 	}
-	n, err := strconv.Atoi(string(data[pos : pos+colon]))
+	rawLen := data[pos : pos+colon]
+	if !isCanonicalBencodeLen(rawLen) {
+		return nil, pos, fmt.Errorf("bencode: non-canonical string length %q", string(rawLen))
+	}
+	n, err := strconv.Atoi(string(rawLen))
 	if err != nil || n < 0 {
 		return nil, pos, errors.New("bencode: invalid string length")
 	}
@@ -290,6 +345,16 @@ func skipValueSpan(data []byte, pos int, depth int) (int, error) {
 		if end < 0 {
 			return pos, errors.New("bencode: unterminated integer")
 		}
+		raw := data[pos+1 : pos+1+end]
+		if !isCanonicalBencodeInt(raw) {
+			return pos, fmt.Errorf("bencode: invalid integer %q", string(raw))
+		}
+		if len(raw) > 20 {
+			return pos, fmt.Errorf("bencode: integer out of int64 range %q", string(raw))
+		}
+		if _, err := strconv.ParseInt(string(raw), 10, 64); err != nil {
+			return pos, fmt.Errorf("bencode: integer out of int64 range %q: %w", string(raw), err)
+		}
 		return pos + 1 + end + 1, nil
 	case 'l':
 		p := pos + 1
@@ -306,12 +371,21 @@ func skipValueSpan(data []byte, pos int, depth int) (int, error) {
 		return p + 1, nil
 	case 'd':
 		p := pos + 1
+		var prevKey string
+		hasPrev := false
 		for p < len(data) && data[p] != 'e' {
+			var key []byte
 			var err error
-			_, p, err = readByteStringSpan(data, p)
+			key, p, err = readByteStringSpan(data, p)
 			if err != nil {
 				return p, err
 			}
+			ks := string(key)
+			if hasPrev && ks <= prevKey {
+				return p, fmt.Errorf("bencode: non-canonical or duplicate dictionary key %q", ks)
+			}
+			prevKey = ks
+			hasPrev = true
 			p, err = skipValueSpan(data, p, depth+1)
 			if err != nil {
 				return p, err

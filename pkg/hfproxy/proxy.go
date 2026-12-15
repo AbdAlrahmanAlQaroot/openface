@@ -371,8 +371,12 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 		if matchedFile != nil && matchedFile.SHA256 != "" {
 			webSeeds = entry.Manifest.WebSeeds
 		}
+		hasTorProxy := hasSocks5hProxyEnv()
 		for _, ws := range webSeeds {
 			if strings.HasPrefix(ws, "https://") || strings.HasPrefix(ws, "http://") {
+				if isOnionWebSeedURL(ws) && !hasTorProxy {
+					continue
+				}
 				base := strings.TrimRight(ws, "/")
 				if strings.Contains(base, "/ws/") {
 					candidates = append(candidates, base+"/"+url.PathEscape(canonRoot)+"/"+escapedFilePath)
@@ -767,6 +771,48 @@ func (s *Server) lookupEntry(ctx context.Context, repoType, repoID string) (*cat
 		}
 	}
 	return &e, true
+}
+
+func isOnionWebSeedURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(strings.Trim(u.Hostname(), "[]"))), ".")
+	return h == "onion" || strings.HasSuffix(h, ".onion")
+}
+
+func hasSocks5hProxyEnv() bool {
+	noProxy := strings.TrimSpace(os.Getenv("NO_PROXY"))
+	if noProxy == "" {
+		noProxy = strings.TrimSpace(os.Getenv("no_proxy"))
+	}
+	for _, entry := range strings.Split(noProxy, ",") {
+		if strings.TrimSpace(entry) == "*" {
+			return false
+		}
+	}
+	firstNonEmpty := func(a, b string) string {
+		if v := strings.TrimSpace(os.Getenv(a)); v != "" {
+			return v
+		}
+		return strings.TrimSpace(os.Getenv(b))
+	}
+	for _, raw := range []string{
+		firstNonEmpty("ALL_PROXY", "all_proxy"),
+		firstNonEmpty("HTTP_PROXY", "http_proxy"),
+		firstNonEmpty("HTTPS_PROXY", "https_proxy"),
+	} {
+		if raw == "" {
+			continue
+		}
+		u, err := url.Parse(raw)
+		if err != nil || !strings.EqualFold(u.Scheme, "socks5h") || u.Host == "" || strings.HasSuffix(u.Host, ":") {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func isHFTargetHost(rawURL string) bool {

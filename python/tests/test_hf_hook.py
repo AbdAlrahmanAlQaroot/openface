@@ -157,6 +157,7 @@ class TestHFHook(unittest.TestCase):
                 self.assertIn("--catalog-only", cmd)
                 self.assertIn("--hf-cache", cmd)
                 self.assertIn("--no-clobber-ref", cmd)
+                self.assertIn("--no-mmproj", cmd)
                 self.assertIn("--file=sub/model.safetensors", cmd)
                 self.assertIn(f"--out={tmp}", cmd)
                 self.assertIn("--repo=Qwen/Qwen3-0.6B-FP8", cmd)
@@ -674,6 +675,7 @@ class TestHFHook(unittest.TestCase):
                     self.assertIn("--catalog-only", cmd)
                     self.assertIn("--hf-cache", cmd)
                     self.assertIn("--no-clobber-ref", cmd)
+                    self.assertIn("--no-mmproj", cmd)
                     self.assertFalse(any(tok.startswith("--file") for tok in cmd))
                     self.assertIn(f"--revision={commit_sha}", cmd)
                     self.assertIn(f"--out={tmp}", cmd)
@@ -1247,12 +1249,165 @@ class TestHFHook(unittest.TestCase):
                 )
                 self.assertIn("--type=dataset", cmd)
                 self.assertIn("--repo=org/repo", cmd)
+                self.assertIn("--no-mmproj", cmd)
                 self.assertIn(f"--revision={sha}", cmd)
                 self.assertIn("--file=data/train.parquet", cmd)
                 self.assertIn("--include-case-sensitive", cmd)
                 self.assertIn("--include=*.parquet", cmd)
                 self.assertIn(f"--out={tmp}", cmd)
                 self.assertIn("--catalog=https://mirror.openface.co", cmd)
+            finally:
+                hf_hook.uninstall(fake_mod)
+
+    def test_vlm_file_and_include_pulls_pass_no_mmproj(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = pathlib.Path(tmp) / "openface"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.environ["OPENFACE_BIN"] = str(fake_bin)
+
+            cmd_file = hf_hook._build_pull_cmd(
+                str(fake_bin),
+                "Qwen/Qwen2.5-VL-7B-GGUF",
+                "model",
+                tmp,
+                rel_filename="qwen2.5-vl-7b-Q4_K_M.gguf",
+            )
+            self.assertIn("--no-mmproj", cmd_file)
+            self.assertIn("--file=qwen2.5-vl-7b-Q4_K_M.gguf", cmd_file)
+
+            cmd_include = hf_hook._build_pull_cmd(
+                str(fake_bin),
+                "Qwen/Qwen2.5-VL-7B-GGUF",
+                "model",
+                tmp,
+                include_patterns=["*Q4_K_M.gguf"],
+            )
+            self.assertIn("--no-mmproj", cmd_include)
+            self.assertIn("--include=*Q4_K_M.gguf", cmd_include)
+
+            fake_mod = FakeHFModule(
+                hf_hub_download=lambda *a, **kw: "/hf/file",
+                snapshot_download=lambda *a, **kw: "/hf/snapshot",
+                try_to_load_from_cache=lambda **kw: None,
+            )
+            self.assertTrue(hf_hook.install(fake_mod))
+            try:
+                seen_cmds: list[list[str]] = []
+
+                def fake_run(cmd, **kwargs):
+                    seen_cmds.append(cmd)
+                    return types.SimpleNamespace(returncode=1)
+
+                with mock.patch("subprocess.run", side_effect=fake_run):
+                    fake_mod.hf_hub_download("Qwen/Qwen2.5-VL-7B-GGUF", "qwen2.5-vl-7b-Q4_K_M.gguf")
+                    fake_mod.snapshot_download("Qwen/Qwen2.5-VL-7B-GGUF", allow_patterns=["*Q4_K_M.gguf"])
+
+                self.assertEqual(len(seen_cmds), 2)
+                self.assertIn("--file=qwen2.5-vl-7b-Q4_K_M.gguf", seen_cmds[0])
+                self.assertIn("--no-mmproj", seen_cmds[0])
+                self.assertIn("--include=*Q4_K_M.gguf", seen_cmds[1])
+                self.assertIn("--no-mmproj", seen_cmds[1])
+            finally:
+                hf_hook.uninstall(fake_mod)
+
+    def test_repo_id_validation_supports_1_and_2_segments_and_bypasses_malformed_ids(self) -> None:
+        for valid in ("gpt2", "bert-base-uncased", "squad", "wikitext", "Qwen/Qwen3-8B", "HuggingFaceFW/fineweb-2"):
+            self.assertTrue(hf_hook._is_valid_openface_repo_id(valid), f"expected valid repo_id: {valid!r}")
+        for invalid in (
+            "",
+            "   ",
+            " gpt2",
+            "gpt2 ",
+            ".",
+            "..",
+            "../evil",
+            "org/..",
+            "org/.",
+            "org/a..b",
+            "a/b/c",
+            "/gpt2",
+            "gpt2/",
+            "org//repo",
+            "org/repo:bad",
+            "org/repo;x",
+            "-evil/repo",
+            None,
+        ):
+            self.assertFalse(hf_hook._is_valid_openface_repo_id(invalid), f"expected invalid repo_id: {invalid!r}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = pathlib.Path(tmp) / "openface"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.environ["OPENFACE_BIN"] = str(fake_bin)
+            os.environ["OPENFACE_DEBUG"] = "1"
+
+            commit_sha = "b" * 40
+            gpt2_snap = pathlib.Path(tmp) / "models--gpt2" / "snapshots" / commit_sha
+            gpt2_snap.mkdir(parents=True, exist_ok=True)
+            squad_snap = pathlib.Path(tmp) / "datasets--squad" / "snapshots" / commit_sha
+            squad_snap.mkdir(parents=True, exist_ok=True)
+            qwen_snap = pathlib.Path(tmp) / "models--Qwen--Qwen3-8B" / "snapshots" / commit_sha
+            qwen_snap.mkdir(parents=True, exist_ok=True)
+            gpt2_cfg = gpt2_snap / "config.json"
+
+            cache_ready = {"ready": False}
+            fake_mod = FakeHFModule(
+                hf_hub_download=lambda repo_id, filename, **kw: f"/hf/{repo_id}/{filename}",
+                snapshot_download=lambda repo_id, **kw: (
+                    str(squad_snap if kw.get("repo_type") == "dataset" else (gpt2_snap if repo_id == "gpt2" else qwen_snap))
+                    if kw.get("local_files_only")
+                    else f"/hf/snap/{repo_id}"
+                ),
+                try_to_load_from_cache=lambda **kw: str(gpt2_cfg) if cache_ready["ready"] else None,
+                constants=types.SimpleNamespace(HF_HUB_CACHE=tmp),
+            )
+            self.assertTrue(hf_hook.install(fake_mod))
+            try:
+                # 1. Malformed repo IDs immediately bypass to orig_fn with reason=invalid_repo_id and 0 subprocesses.
+                for bad_id in ("a/b/c", "../evil", "org/repo:bad", "org/repo;x"):
+                    buf = io.StringIO()
+                    with mock.patch("subprocess.run") as run_mock, mock.patch.object(sys, "stderr", buf):
+                        self.assertEqual(fake_mod.hf_hub_download(bad_id, "config.json"), f"/hf/{bad_id}/config.json")
+                        self.assertEqual(fake_mod.snapshot_download(bad_id), f"/hf/snap/{bad_id}")
+                        run_mock.assert_not_called()
+                    logs = buf.getvalue()
+                    self.assertIn(f"bypass {bad_id}/config.json: reason=invalid_repo_id", logs)
+                    self.assertIn(f"bypass snapshot_download {bad_id}: reason=invalid_repo_id", logs)
+                    with self.assertRaises(ValueError):
+                        hf_hook._build_pull_cmd(str(fake_bin), bad_id, "model", tmp)
+
+                # 2. Valid 1-segment (gpt2, squad) and 2-segment (Qwen/Qwen3-8B) repos work cleanly!
+                self.assertEqual(hf_hook._repo_cache_dir(tmp, "model", "gpt2"), os.path.join(tmp, "models--gpt2"))
+                self.assertEqual(hf_hook._repo_cache_dir(tmp, "dataset", "squad"), os.path.join(tmp, "datasets--squad"))
+                self.assertEqual(hf_hook._repo_cache_dir(tmp, "model", "Qwen/Qwen3-8B"), os.path.join(tmp, "models--Qwen--Qwen3-8B"))
+
+                seen_cmds: list[list[str]] = []
+
+                def fake_run(cmd, **kwargs):
+                    seen_cmds.append(cmd)
+                    gpt2_cfg.write_text("{}", encoding="utf-8")
+                    cache_ready["ready"] = True
+                    return types.SimpleNamespace(
+                        returncode=0,
+                        stdout=f"[openface] hf-cache-revision: {commit_sha}\n",
+                    )
+
+                with mock.patch("subprocess.run", side_effect=fake_run):
+                    res_file = fake_mod.hf_hub_download("gpt2", "config.json")
+                    res_snap_1 = fake_mod.snapshot_download("gpt2")
+                    res_snap_ds = fake_mod.snapshot_download("squad", repo_type="dataset")
+                    res_snap_2 = fake_mod.snapshot_download("Qwen/Qwen3-8B")
+
+                self.assertEqual(res_file, str(gpt2_cfg))
+                self.assertEqual(res_snap_1, str(gpt2_snap))
+                self.assertEqual(res_snap_ds, str(squad_snap))
+                self.assertEqual(res_snap_2, str(qwen_snap))
+                self.assertEqual(len(seen_cmds), 4)
+                self.assertIn("--repo=gpt2", seen_cmds[0])
+                self.assertIn("--repo=gpt2", seen_cmds[1])
+                self.assertIn("--repo=squad", seen_cmds[2])
+                self.assertIn("--type=dataset", seen_cmds[2])
+                self.assertIn("--repo=Qwen/Qwen3-8B", seen_cmds[3])
             finally:
                 hf_hook.uninstall(fake_mod)
 

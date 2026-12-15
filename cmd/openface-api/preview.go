@@ -12,6 +12,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path"
 	"sort"
@@ -298,6 +299,10 @@ type previewService struct {
 }
 
 func newPreviewService(store *catalog.Store, cfg apiConfig) *previewService {
+	if cfg.onionMode || isOnionURLOrHost(cfg.publicURL) || isOnionURLOrHost(cfg.apDomain) {
+		cfg.onionMode = true
+		cfg.previewOfflineOnly = true
+	}
 	client := cfg.previewHTTPClient
 	if client == nil {
 		client = &http.Client{
@@ -383,7 +388,9 @@ func (p *previewService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Tor .onion privacy guard & --preview-offline-only mode: checked BEFORE cache lookup
 	// to prevent both outbound clearnet correlation AND dual-homed cache-existence oracles.
-	if p.cfg.previewOfflineOnly || isOnionRequest(r) {
+	// Also checks p.cfg.onionMode / configured .onion origins directly so a spoofed clearnet
+	// Host header (e.g. Host: openface.co) can NEVER trigger outbound fetches on an onion node.
+	if p.cfg.previewOfflineOnly || p.cfg.onionMode || isOnionURLOrHost(p.cfg.publicURL) || isOnionURLOrHost(p.cfg.apDomain) || isOnionRequest(r) {
 		writeError(w, http.StatusServiceUnavailable, previewOnionErrMsg)
 		return
 	}
@@ -497,13 +504,13 @@ func (p *previewService) buildCandidateURLs(entry *catalog.Entry, repoType, repo
 	if hfBase == "" {
 		hfBase = "https://huggingface.co"
 	}
-	org, repo, _ := strings.Cut(repoID, "/")
+	escapedRepo := escapeRepoPath(repoID)
 	if repoType == "dataset" {
-		addURL(fmt.Sprintf("%s/datasets/%s/%s/resolve/%s/%s",
-			hfBase, url.PathEscape(org), url.PathEscape(repo), url.PathEscape(rev), escapedPath))
+		addURL(fmt.Sprintf("%s/datasets/%s/resolve/%s/%s",
+			hfBase, escapedRepo, url.PathEscape(rev), escapedPath))
 	} else {
-		addURL(fmt.Sprintf("%s/%s/%s/resolve/%s/%s",
-			hfBase, url.PathEscape(org), url.PathEscape(repo), url.PathEscape(rev), escapedPath))
+		addURL(fmt.Sprintf("%s/%s/resolve/%s/%s",
+			hfBase, escapedRepo, url.PathEscape(rev), escapedPath))
 	}
 	return out
 }
@@ -610,10 +617,15 @@ func validatePreviewRepoID(raw string) (string, bool) {
 		}
 	}
 	parts := strings.Split(raw, "/")
-	if len(parts) != 2 || !isSafeSegment(parts[0]) || !isSafeSegment(parts[1]) {
+	if len(parts) != 1 && len(parts) != 2 {
 		return "", false
 	}
-	return parts[0] + "/" + parts[1], true
+	for _, seg := range parts {
+		if !isStrictRepoSegment(seg) {
+			return "", false
+		}
+	}
+	return strings.Join(parts, "/"), true
 }
 
 func isSafePreviewPath(p string) bool {
@@ -703,45 +715,32 @@ func normalizeHostnameOnly(host string) string {
 }
 
 func isSafePublicHost(host string) bool {
-	if host == "" || strings.Contains(host, "%") ||
+	host = strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		inner := strings.TrimRight(strings.TrimSpace(host[1:len(host)-1]), ".")
+		if !strings.Contains(inner, ":") {
+			return false
+		}
+		host = inner
+	}
+	if host == "" || strings.HasPrefix(host, ".") || strings.Contains(host, "..") || strings.Contains(host, "%") ||
+		host == "onion" || strings.HasSuffix(host, ".onion") ||
 		host == "localhost" || strings.HasSuffix(host, ".localhost") ||
 		host == "local" || strings.HasSuffix(host, ".local") ||
 		host == "internal" || strings.HasSuffix(host, ".internal") ||
 		host == "home.arpa" || strings.HasSuffix(host, ".home.arpa") {
 		return false
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		return !fastfetch.IsBlockedIP(ip, false)
-	}
-	if isNonCanonicalIPv4Host(host) {
-		return false
-	}
-	return true
-}
-
-func isNonCanonicalIPv4Host(host string) bool {
-	parts := strings.Split(host, ".")
-	if len(parts) == 0 || len(parts) > 4 {
-		return false
-	}
-	for _, p := range parts {
-		if p == "" {
+	if strings.Contains(host, ":") {
+		if _, err := netip.ParseAddr(host); err != nil {
 			return false
 		}
-		if len(p) > 2 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X') {
-			for i := 2; i < len(p); i++ {
-				c := p[i]
-				if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
-					return false
-				}
-			}
-			continue
-		}
-		for i := 0; i < len(p); i++ {
-			if p[i] < '0' || p[i] > '9' {
-				return false
-			}
-		}
+	}
+	if fastfetch.IsNonCanonicalIPv4Literal(host) {
+		return false
+	}
+	if ip := fastfetch.ParseHostIP(host); ip != nil {
+		return !fastfetch.IsBlockedIP(ip, false)
 	}
 	return true
 }

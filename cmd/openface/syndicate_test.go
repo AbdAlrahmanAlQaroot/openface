@@ -549,13 +549,15 @@ func TestSyndicateNostrSkipsRelayAfterThreeConsecutiveErrors(t *testing.T) {
 	}))
 	defer catalogSrv.Close()
 
-	makeRelay := func(handler func(attempt int32, evID string) (bool, string)) (*httptest.Server, *atomic.Int32) {
+	makeRelay := func(handler func(attempt int32, evID string) (bool, string)) (*httptest.Server, *atomic.Int32, *atomic.Int32) {
 		var attempts atomic.Int32
+		var dials atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			conn, err := websocket.Accept(w, r, nil)
 			if err != nil {
 				return
 			}
+			dials.Add(1)
 			defer conn.CloseNow()
 			for {
 				_, raw, err := conn.Read(r.Context())
@@ -580,18 +582,18 @@ func TestSyndicateNostrSkipsRelayAfterThreeConsecutiveErrors(t *testing.T) {
 				}
 			}
 		}))
-		return srv, &attempts
+		return srv, &attempts, &dials
 	}
 
-	badSrv, badAttempts := makeRelay(func(_ int32, _ string) (bool, string) {
+	badSrv, badAttempts, badDials := makeRelay(func(_ int32, _ string) (bool, string) {
 		return false, "error: internal relay failure"
 	})
 	defer badSrv.Close()
-	goodSrv, goodAttempts := makeRelay(func(_ int32, _ string) (bool, string) {
+	goodSrv, goodAttempts, goodDials := makeRelay(func(_ int32, _ string) (bool, string) {
 		return true, ""
 	})
 	defer goodSrv.Close()
-	flakySrv, flakyAttempts := makeRelay(func(n int32, _ string) (bool, string) {
+	flakySrv, flakyAttempts, flakyDials := makeRelay(func(n int32, _ string) (bool, string) {
 		// Fail attempts 1 & 2, accept attempt 3 (must reset consecutive error count!), then fail 4 & 5.
 		if n == 3 {
 			return true, ""
@@ -606,7 +608,8 @@ func TestSyndicateNostrSkipsRelayAfterThreeConsecutiveErrors(t *testing.T) {
 
 	tmpDir := t.TempDir()
 
-	// 1. Permanently failing relay is skipped after 3 consecutive errors while healthy relay receives all 5 events.
+	// 1. Permanently failing relay is skipped after 3 consecutive errors while healthy relay receives all 5 events
+	//    over a single persistent WebSocket connection per relay.
 	res, err := runSyndicateNostr(context.Background(), syndicateNostrOptions{
 		APIURL:              catalogSrv.URL,
 		SignKeyInput:        nostrPriv,
@@ -626,11 +629,14 @@ func TestSyndicateNostrSkipsRelayAfterThreeConsecutiveErrors(t *testing.T) {
 	if goodAttempts.Load() != 5 {
 		t.Fatalf("expected healthy relay to receive all 5 events, got %d", goodAttempts.Load())
 	}
+	if badDials.Load() != 1 || goodDials.Load() != 1 {
+		t.Fatalf("expected 1 persistent WebSocket dial per relay across batch, got bad=%d good=%d", badDials.Load(), goodDials.Load())
+	}
 	if res.Signed != 5 || res.PublishedRelay != 5 || res.Failed != 3 || res.Skipped != 2 {
 		t.Fatalf("unexpected syndicate summary after relay skip: %+v", res)
 	}
 
-	// 2. Acceptance on event 3 resets consecutive error counter so events 4 & 5 are still attempted.
+	// 2. Acceptance on event 3 resets consecutive error counter so events 4 & 5 are still attempted on 1 socket.
 	resFlaky, err := runSyndicateNostr(context.Background(), syndicateNostrOptions{
 		APIURL:              catalogSrv.URL,
 		SignKeyInput:        nostrPriv,
@@ -646,6 +652,9 @@ func TestSyndicateNostrSkipsRelayAfterThreeConsecutiveErrors(t *testing.T) {
 	}
 	if flakyAttempts.Load() != 5 {
 		t.Fatalf("expected consecutive error counter reset on acceptance (5 attempts), got %d", flakyAttempts.Load())
+	}
+	if flakyDials.Load() != 1 {
+		t.Fatalf("expected 1 persistent WebSocket dial for flaky relay batch, got %d", flakyDials.Load())
 	}
 	if resFlaky.PublishedRelay != 1 || resFlaky.Failed != 4 || resFlaky.Skipped != 0 {
 		t.Fatalf("unexpected flaky relay summary: %+v", resFlaky)

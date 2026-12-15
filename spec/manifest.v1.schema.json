@@ -23,6 +23,11 @@
       "type": "string",
       "const": "openface.manifest.v1"
     },
+    "packing_version": {
+      "type": "string",
+      "enum": ["1.0", "1.1"],
+      "description": "Optional canonical packing standard version (omitted or 1.0 = OpenFace v1 legacy; 1.1 = Packing Standard v1.1)"
+    },
     "repo_id": {
       "type": "string",
       "description": "Upstream repository identifier, e.g. Qwen/Qwen2.5-7B-Instruct"

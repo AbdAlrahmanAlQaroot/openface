@@ -28,14 +28,14 @@
   <meta name="twitter:image" content="https://openface.co/og-card.png?v=3" />
   <meta name="twitter:image:alt" content="OpenFace — The permanent archive for open-source AI." />
   <script src="/theme-init.js?v=41"></script>
-  <link rel="stylesheet" href="/styles.css?v=51" />
+  <link rel="stylesheet" href="/styles.css?v=52" />
 </head>
 <body>
   <!-- Clean Top Navigation -->
   <header class="topbar">
     <div class="shell topbar-inner">
       <div class="topbar-left">
-        <a href="#home" class="brand" data-nav="home">
+        <a href="/#home" class="brand" data-nav="home">
           <img src="/logo.png" data-i18n-alt="nav.logo" alt="OpenFace logo" width="24" height="24" class="brand-logo" />
           <span>openface<span class="brand-dot">.co</span></span>
         </a>
@@ -325,6 +325,20 @@
             </div>
           </div>
 
+          <div class="hw-vram-bar" id="explore-vram-bar" role="group" data-i18n-aria-label="hw.vramAria" aria-label="My Hardware VRAM">
+            <span class="hw-vram-lbl" data-i18n="hw.myHardware">My Hardware / VRAM</span>
+            <div class="hw-vram-pills">
+              <button type="button" class="fpill active" data-vram="0" data-i18n="hw.any">Any</button>
+              <button type="button" class="fpill" data-vram="8">8 GB</button>
+              <button type="button" class="fpill" data-vram="16">16 GB</button>
+              <button type="button" class="fpill" data-vram="24">24 GB</button>
+              <button type="button" class="fpill" data-vram="32">32 GB</button>
+              <button type="button" class="fpill" data-vram="64">64 GB</button>
+              <button type="button" class="fpill" data-vram="128">128 GB</button>
+            </div>
+            <span class="hw-vram-hint muted" data-i18n="hw.kvHint">Weights + ~18% KV cache</span>
+          </div>
+
           <div class="results-bar">
             <span class="results-summary" id="results-summary" data-i18n="results.loading">Loading catalog…</span>
             <div class="active-chips" id="active-filter-pills"></div>
@@ -568,9 +582,9 @@
         <span class="muted" data-i18n="footer.license">· MIT Licensed · Zero central model binaries</span>
       </div>
       <div class="footer-links">
-        <a href="#guides" data-nav="guides" data-i18n="nav.guides">Guides</a>
+        <a href="/#guides" data-nav="guides" data-i18n="nav.guides">Guides</a>
         <a href="https://github.com/openface-ai/openface" target="_blank" rel="noopener">GitHub</a>
-        <a href="#node" data-nav="node" data-scroll="support" data-i18n="footer.donate">Donate / Sponsor</a>
+        <a href="/#node" data-nav="node" data-scroll="support" data-i18n="footer.donate">Donate / Sponsor</a>
         <a href="/terms.html" data-i18n="footer.terms">Terms</a>
         <a href="/privacy.html" data-i18n="footer.privacy">Privacy</a>
         <a href="/takedown.html" data-i18n="footer.takedown">Takedown</a>
@@ -609,8 +623,8 @@
   </div>
 
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
-  <script src="/i18n.js?v=51"></script>
-  <script src="/guides.js?v=51"></script>
-  <script src="/app.js?v=51"></script>
+  <script src="/i18n.js?v=52"></script>
+  <script src="/guides.js?v=52"></script>
+  <script src="/app.js?v=52"></script>
 </body>
 </html>

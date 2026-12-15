@@ -1,0 +1,151 @@
+name: Sync OpenFace Git Catalog Mirror
+
+on:
+  schedule:
+    # Run daily at 03:17 UTC (jittered off-hour to avoid load spikes)
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      api_url:
+        description: "OpenFace catalog API URL"
+        required: false
+        default: "https://openface.co"
+      dry_run:
+        description: "Export and verify SHA256SUMS without pushing to remote mirror"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: catalog-mirror-sync
+  cancel-in-progress: false
+
+jobs:
+  export-and-mirror:
+    name: Export & Push Signed Git Catalog Mirror
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout openface source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Go toolchain
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build static openface CLI
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ./bin/openface ./cmd/openface
+          ./bin/openface version
+
+      - name: Export deterministic Ed25519-verified Git catalog mirror
+        env:
+          INPUT_API_URL: ${{ inputs.api_url }}
+        run: |
+          set -euo pipefail
+          API_URL="${INPUT_API_URL:-https://openface.co}"
+          case "${API_URL}" in
+            https://*) ;;
+            *)
+              echo "::error::api_url must use https:// (got ${API_URL})"
+              exit 1
+              ;;
+          esac
+          rm -rf ./mirror-export
+          ./bin/openface syndicate git-mirror \
+            --api "${API_URL}" \
+            --out ./mirror-export
+
+      - name: Verify exported SHA256SUMS.txt offline
+        run: |
+          set -euo pipefail
+          test -s ./mirror-export/catalog.jsonl
+          test -s ./mirror-export/README.md
+          test -s ./mirror-export/SHA256SUMS.txt
+          (cd ./mirror-export && sha256sum -c --strict SHA256SUMS.txt >/dev/null)
+          ENTRIES="$(wc -l < ./mirror-export/catalog.jsonl)"
+          echo "Verified ${ENTRIES} Ed25519-signed catalog entries and SHA256SUMS.txt."
+
+      - name: Push catalog mirror to GitHub mirror repository
+        if: ${{ inputs.dry_run != true }}
+        env:
+          CATALOG_MIRROR_TOKEN: ${{ secrets.CATALOG_MIRROR_TOKEN }}
+          CATALOG_MIRROR_REPO: ${{ vars.CATALOG_MIRROR_REPO }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CATALOG_MIRROR_TOKEN:-}" ]; then
+            echo "::notice::CATALOG_MIRROR_TOKEN secret is not set; skipping GitHub catalog mirror push."
+            exit 0
+          fi
+          TARGET_REPO="${CATALOG_MIRROR_REPO:-openface-ai/openface-catalog-mirror}"
+          if ! [[ "${TARGET_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid CATALOG_MIRROR_REPO format: ${TARGET_REPO}"
+            exit 1
+          fi
+          CLEAN_TOKEN="$(printf '%s' "${CATALOG_MIRROR_TOKEN}" | tr -d '\r\n')"
+          B64_AUTH="$(printf 'x-access-token:%s' "${CLEAN_TOKEN}" | base64 -w0)"
+          echo "::add-mask::${B64_AUTH}"
+          AUTH_HEADER="AUTHORIZATION: basic ${B64_AUTH}"
+
+          rm -rf ./mirror-repo
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" clone --depth 1 "https://github.com/${TARGET_REPO}.git" ./mirror-repo
+          rm -rf ./mirror-repo/manifests ./mirror-repo/catalog.jsonl ./mirror-repo/README.md ./mirror-repo/SHA256SUMS.txt
+          cp -R ./mirror-export/. ./mirror-repo/
+
+          cd ./mirror-repo
+          git config user.name "openface-catalog-bot"
+          git config user.email "catalog-bot@openface.co"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "::notice::Catalog mirror is already up to date."
+            exit 0
+          fi
+          STAMP="$(date -u +%Y-%m-%d)"
+          ENTRIES="$(wc -l < catalog.jsonl)"
+          git commit -m "chore(catalog): sync ${ENTRIES} verified archives (${STAMP})"
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" push origin HEAD:main
+
+      - name: Push catalog mirror to optional Codeberg mirror
+        if: ${{ inputs.dry_run != true }}
+        env:
+          CODEBERG_MIRROR_TOKEN: ${{ secrets.CODEBERG_MIRROR_TOKEN }}
+          CODEBERG_MIRROR_REPO: ${{ vars.CODEBERG_MIRROR_REPO }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CODEBERG_MIRROR_TOKEN:-}" ] || [ -z "${CODEBERG_MIRROR_REPO:-}" ]; then
+            echo "::notice::Codeberg mirror secret/var not configured; skipping optional Codeberg push."
+            exit 0
+          fi
+          if ! [[ "${CODEBERG_MIRROR_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid CODEBERG_MIRROR_REPO format: ${CODEBERG_MIRROR_REPO}"
+            exit 1
+          fi
+          CLEAN_TOKEN="$(printf '%s' "${CODEBERG_MIRROR_TOKEN}" | tr -d '\r\n')"
+          B64_AUTH="$(printf 'oauth2:%s' "${CLEAN_TOKEN}" | base64 -w0)"
+          echo "::add-mask::${B64_AUTH}"
+          AUTH_HEADER="AUTHORIZATION: basic ${B64_AUTH}"
+
+          rm -rf ./codeberg-repo
+          git -c "http.https://codeberg.org/.extraheader=${AUTH_HEADER}" clone --depth 1 "https://codeberg.org/${CODEBERG_MIRROR_REPO}.git" ./codeberg-repo
+          rm -rf ./codeberg-repo/manifests ./codeberg-repo/catalog.jsonl ./codeberg-repo/README.md ./codeberg-repo/SHA256SUMS.txt
+          cp -R ./mirror-export/. ./codeberg-repo/
+
+          cd ./codeberg-repo
+          git config user.name "openface-catalog-bot"
+          git config user.email "catalog-bot@openface.co"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "::notice::Codeberg catalog mirror is already up to date."
+            exit 0
+          fi
+          STAMP="$(date -u +%Y-%m-%d)"
+          ENTRIES="$(wc -l < catalog.jsonl)"
+          git commit -m "chore(catalog): sync ${ENTRIES} verified archives (${STAMP})"
+          git -c "http.https://codeberg.org/.extraheader=${AUTH_HEADER}" push origin HEAD:main

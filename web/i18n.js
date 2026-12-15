@@ -1,6 +1,6 @@
 // Lightweight zero-dependency, CSP-safe i18n engine for OpenFace Web UI & Guides.
 // Add a locale here and a matching /i18n/<code>.json file.
-const I18N_VERSION = "51";
+const I18N_VERSION = "52";
 const locales = [
   { code: "en", label: "English", dir: "ltr" },
   { code: "zh-CN", label: "简体中文", dir: "ltr" },

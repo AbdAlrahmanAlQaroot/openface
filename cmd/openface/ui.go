@@ -17,8 +17,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/openface-ai/openface/pkg/hwfit"
 	"github.com/openface-ai/openface/pkg/localui"
 	"github.com/openface-ai/openface/pkg/manifest"
+	"github.com/openface-ai/openface/pkg/p2p"
 )
 
 type uiDayPoint struct {
@@ -35,16 +37,18 @@ type uiMilestone struct {
 }
 
 type uiArchiveItem struct {
-	RepoID     string `json:"repo_id"`
-	RepoType   string `json:"repo_type,omitempty"`
-	Subset     string `json:"subset,omitempty"`
-	InfoHashV2 string `json:"infohash_v2"`
-	SizeBytes  int64  `json:"size_bytes"`
-	Source     string `json:"source"`
-	Path       string `json:"path,omitempty"`
-	Tier       *int   `json:"tier,omitempty"`
-	Rescued    bool   `json:"rescued,omitempty"`
-	Endangered bool   `json:"endangered,omitempty"`
+	RepoID            string `json:"repo_id"`
+	RepoType          string `json:"repo_type,omitempty"`
+	Subset            string `json:"subset,omitempty"`
+	InfoHashV2        string `json:"infohash_v2"`
+	SizeBytes         int64  `json:"size_bytes"`
+	Source            string `json:"source"`
+	Path              string `json:"path,omitempty"`
+	Tier              *int   `json:"tier,omitempty"`
+	Rescued           bool   `json:"rescued,omitempty"`
+	Endangered        bool   `json:"endangered,omitempty"`
+	UpstreamAhead     bool   `json:"upstream_ahead,omitempty"`
+	UpstreamCommitSHA string `json:"upstream_commit_sha,omitempty"`
 }
 
 type uiLocalStatus struct {
@@ -52,6 +56,13 @@ type uiLocalStatus struct {
 	DaemonPID             int             `json:"daemon_pid,omitempty"`
 	Autostart             bool            `json:"autostart"`
 	UploadCapBytes        int64           `json:"upload_cap_bytes"`
+	DownloadCapBytes      int64           `json:"download_cap_bytes,omitempty"`
+	BandwidthSchedule     string          `json:"bandwidth_schedule,omitempty"`
+	PinnedRepos           []string        `json:"pinned_repos,omitempty"`
+	MinFreeDiskBytes      int64           `json:"min_free_disk_bytes,omitempty"`
+	DiskFreeBytes         int64           `json:"disk_free_bytes,omitempty"`
+	SystemMemoryGB        int             `json:"system_memory_gb,omitempty"`
+	NATStatus             *p2p.NATStatus  `json:"nat_status,omitempty"`
 	SeededArchiveCount    int             `json:"seeded_archive_count"`
 	TotalSeededBytes      int64           `json:"total_seeded_bytes"`
 	Tier0Count            int             `json:"tier0_count"`
@@ -153,17 +164,24 @@ func buildLocalUIStatus(seedHome, seederDir string, now time.Time) uiLocalStatus
 			p = seederDir
 		}
 		archives = append(archives, uiArchiveItem{
-			RepoID:     a.RepoID,
-			RepoType:   a.RepoType,
-			Subset:     a.Subset,
-			InfoHashV2: a.InfoHashV2,
-			SizeBytes:  a.SizeBytes,
-			Source:     a.Source,
-			Path:       p,
-			Tier:       a.Tier,
-			Rescued:    a.Rescued,
-			Endangered: a.Endangered,
+			RepoID:            a.RepoID,
+			RepoType:          a.RepoType,
+			Subset:            a.Subset,
+			InfoHashV2:        a.InfoHashV2,
+			SizeBytes:         a.SizeBytes,
+			Source:            a.Source,
+			Path:              p,
+			Tier:              a.Tier,
+			Rescued:           a.Rescued,
+			Endangered:        a.Endangered,
+			UpstreamAhead:     a.UpstreamAhead,
+			UpstreamCommitSHA: a.UpstreamCommitSHA,
 		})
+	}
+
+	sysMemGB := report.SystemMemoryGB
+	if sysMemGB <= 0 {
+		sysMemGB = hwfit.DetectSystemMemoryGB()
 	}
 
 	return uiLocalStatus{
@@ -171,6 +189,13 @@ func buildLocalUIStatus(seedHome, seederDir string, now time.Time) uiLocalStatus
 		DaemonPID:             report.SeedDaemonPID,
 		Autostart:             seedCfg.Autostart,
 		UploadCapBytes:        seedCfg.MaxUploadBytesPerS,
+		DownloadCapBytes:      seedCfg.MaxDownloadBytesPerS,
+		BandwidthSchedule:     seedCfg.BandwidthSchedule,
+		PinnedRepos:           append([]string(nil), seedCfg.PinnedRepos...),
+		MinFreeDiskBytes:      seedCfg.MinFreeDiskBytes,
+		DiskFreeBytes:         report.DiskFreeBytes,
+		SystemMemoryGB:        sysMemGB,
+		NATStatus:             report.NATStatus,
 		SeededArchiveCount:    report.ArchivesSeeded,
 		TotalSeededBytes:      report.TotalSeededBytes,
 		Tier0Count:            report.Tier0Count,
@@ -220,6 +245,7 @@ func cmdUI(args []string) error {
 		CatalogAPI:       *apiURL,
 		Version:          version,
 		SeedHome:         *seedHome,
+		SeederDataDir:    resolvedSeederDir,
 		TrustedWitnesses: *trustedWitnesses,
 		AllowUnverified:  *allowUnverified,
 		ExecutablePath:   exePath,

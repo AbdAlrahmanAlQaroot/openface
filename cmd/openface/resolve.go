@@ -24,33 +24,56 @@ import (
 	"github.com/openface-ai/openface/pkg/torrentpack"
 )
 
+func normalizeResolveOptionalDNSFlag(args []string) []string {
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			out = append(out, args[i:]...)
+			break
+		}
+		if a == "--dns" || a == "-dns" {
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") || strings.Contains(args[i+1], "/") {
+				out = append(out, "--dns=openface.co")
+				continue
+			}
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
 func cmdResolve(args []string) error {
+	args = normalizeResolveOptionalDNSFlag(args)
 	fs := flag.NewFlagSet("resolve", flag.ExitOnError)
 	repoType := fs.String("type", "model", "model or dataset")
 	subset := fs.String("subset", "", "Optional v0.2 archive subset label (e.g. eng_Latn)")
 	var apiURL string
-	fs.StringVar(&apiURL, "api", "https://openface.co", "OpenFace catalog API URL (skipped when --dht or --nostr is set)")
+	fs.StringVar(&apiURL, "api", "https://openface.co", "OpenFace catalog API URL (skipped when --dht, --nostr, --dns, or --ipns is set)")
 	fs.StringVar(&apiURL, "catalog", "https://openface.co", "Alias for --api")
 	dhtOnly := fs.Bool("dht", false, "Resolve strictly via serverless Mainline BitTorrent DHT (BEP-44 Ed25519 mutable items, zero HTTP/DNS)")
 	nostrOnly := fs.Bool("nostr", false, "Resolve via Nostr NIP-35 (kind:2003) relays with dual BIP-340 + Ed25519 witness verification (zero HTTP gateways)")
+	dnsDomain := fs.String("dns", "", "Resolve _openface.<domain> DNSSEC TXT bootstrap record and verify pinned witness fingerprints (default domain: openface.co)")
+	dohURL := fs.String("doh", "", "Optional HTTPS DoH JSON URL for --dns (e.g. https://cloudflare-dns.com/dns-query)")
+	requireDNSSEC := fs.Bool("require-dnssec", false, "Require DNSSEC AD=true when using --dns with --doh")
+	ipnsName := fs.String("ipns", "", "Fetch & Ed25519-verify catalog snapshot from an IPFS/IPNS name, CID, or DNSLink domain")
+	ipfsGateway := fs.String("ipfs-gateway", "https://ipfs.io", "HTTPS IPFS/IPNS gateway base URL for --ipns")
 	nostrRelays := fs.String("nostr-relays", os.Getenv("OPENFACE_NOSTR_RELAYS"), "Comma-separated wss:// Nostr relay URLs for --nostr or automatic fallback")
 	nostrPubKey := fs.String("nostr-pubkey", os.Getenv("OPENFACE_NOSTR_PUBKEY"), "Trusted 64-char hex or npub1... Nostr public key (required for Nostr resolution; fail-closed)")
 	allowNostrWebSeeds := fs.Bool("allow-nostr-webseeds", false, "Allow un-witnessed third-party WebSeed URLs advertised in Nostr tags (disabled by default)")
-	allowInsecureRelay := fs.Bool("allow-insecure-relay", false, "Allow ws:// or loopback Nostr relays (local dev/testing only)")
-	timeout := fs.Duration("timeout", 20*time.Second, "Timeout for DHT/Nostr/HTTP resolution")
+	allowInsecureRelay := fs.Bool("allow-insecure-relay", false, "Allow ws:// or loopback relays/gateways (local dev/testing only)")
+	timeout := fs.Duration("timeout", 20*time.Second, "Timeout for DHT/Nostr/DNS/IPNS/HTTP resolution")
 	asJSON := fs.Bool("json", false, "Output resolved pointer as JSON")
 	trustedWitnesses := fs.String("trusted-witnesses", os.Getenv("OPENFACE_TRUSTED_WITNESSES"), "Optional comma-separated Ed25519 witness public keys (hex)")
 	allowUnverified := fs.Bool("allow-unverified", false, "Allow resolving catalog manifests without a trusted Ed25519 witness signature (unsafe)")
 	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
-	if fs.NArg() == 0 {
-		return fmt.Errorf("usage: openface resolve <org/repo> [--type model|dataset] [--subset ...] [--dht] [--nostr] [--json]")
+	validType, typeErr := validateRepoType(*repoType)
+	if typeErr != nil {
+		return typeErr
 	}
-	repoID := strings.TrimSpace(fs.Arg(0))
-	if err := validateRepoID(repoID); err != nil {
-		return err
-	}
+	*repoType = validType
 	if strings.TrimSpace(*trustedWitnesses) != "" {
 		if _, err := manifest.ParseTrustedWitnessKeysStrict(*trustedWitnesses); err != nil {
 			return fmt.Errorf("invalid --trusted-witnesses: %w", err)
@@ -61,6 +84,46 @@ func cmdResolve(args []string) error {
 	defer stop()
 	rctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
+
+	trustedKeys, _ := manifest.ResolveTrustedWitnessKeys(apiURL, *trustedWitnesses)
+	if len(trustedKeys) == 0 {
+		trustedKeys = manifest.DefaultTrustedWitnessSet()
+	}
+
+	// DNS TXT bootstrap resolution (`openface resolve --dns [domain]`)
+	if strings.TrimSpace(*dnsDomain) != "" {
+		_, err := resolveDNSBootstrap(rctx, strings.TrimSpace(*dnsDomain), trustedKeys, syndicate.DNSLookupOptions{
+			DoHURL:             strings.TrimSpace(*dohURL),
+			RequireDNSSEC:      *requireDNSSEC,
+			AllowInsecureLocal: *allowInsecureRelay,
+			Timeout:            *timeout,
+		}, *asJSON, os.Stdout)
+		return err
+	}
+
+	// IPFS / IPNS verified catalog resolution (`openface resolve --ipns <name-or-cid> [--ipfs-gateway <url>] [org/repo]`)
+	if strings.TrimSpace(*ipnsName) != "" {
+		repoID := ""
+		if fs.NArg() > 0 {
+			repoID = strings.TrimSpace(fs.Arg(0))
+			if err := validateRepoID(repoID); err != nil {
+				return err
+			}
+		}
+		_, err := resolveIPNSCatalog(rctx, strings.TrimSpace(*ipfsGateway), strings.TrimSpace(*ipnsName), *repoType, repoID, *subset, trustedKeys, syndicate.IPNSOptions{
+			AllowInsecureLocal: *allowInsecureRelay,
+			Timeout:            *timeout,
+		}, *asJSON, os.Stdout)
+		return err
+	}
+
+	if fs.NArg() == 0 {
+		return fmt.Errorf("usage: openface resolve <org/repo> [--type model|dataset] [--subset ...] [--dht] [--nostr] [--json]  OR  openface resolve --dns [domain]  OR  openface resolve --ipns <name-or-cid> [--ipfs-gateway <url>] [org/repo]")
+	}
+	repoID := strings.TrimSpace(fs.Arg(0))
+	if err := validateRepoID(repoID); err != nil {
+		return err
+	}
 
 	// Try HTTP catalog + mirror failover first unless --dht or --nostr is explicitly requested.
 	if !*dhtOnly && !*nostrOnly {
@@ -111,11 +174,6 @@ func cmdResolve(args []string) error {
 		if !*asJSON {
 			fmt.Fprintf(os.Stderr, "[openface] HTTP gateways unreachable or repo not found; falling back to serverless BEP-44 Mainline DHT...\n")
 		}
-	}
-
-	trustedKeys, _ := manifest.ResolveTrustedWitnessKeys(apiURL, *trustedWitnesses)
-	if len(trustedKeys) == 0 {
-		trustedKeys = manifest.DefaultTrustedWitnessSet()
 	}
 
 	// Explicit --nostr (without --dht) queries Nostr NIP-35 relays directly (fail-closed on pubkey + Ed25519 witness).
@@ -247,6 +305,161 @@ func resolveViaDHT(ctx context.Context, repoType, repoID, subset string, trusted
 	}
 	defer srv.Close()
 	return dhtkeep.ResolveRepo(ctx, srv, repoType, repoID, subset, trustedKeys)
+}
+
+func resolveDNSBootstrap(
+	ctx context.Context,
+	domain string,
+	trustedKeys map[string]bool,
+	opts syndicate.DNSLookupOptions,
+	asJSON bool,
+	out io.Writer,
+) (*syndicate.DNSBootstrapRecord, error) {
+	if out == nil {
+		out = os.Stdout
+	}
+	rec, err := syndicate.LookupDNSBootstrap(ctx, domain, opts)
+	if err != nil {
+		return nil, err
+	}
+	pinnedKeys, unpinnedKeys, classErr := syndicate.ClassifyBootstrapWitnesses(rec, trustedKeys)
+	if classErr != nil {
+		return nil, fmt.Errorf("SECURITY: DNS bootstrap witness verification failed for %s: %w", domain, classErr)
+	}
+	verifyErr := syndicate.VerifyBootstrapAgainstPinnedWitnesses(rec, trustedKeys)
+	allPinned := verifyErr == nil && len(pinnedKeys) > 0 && len(unpinnedKeys) == 0
+
+	if asJSON {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		payload := map[string]any{
+			"source":                      "dns-txt",
+			"domain":                      domain,
+			"pinned_verified":             allPinned,
+			"has_unpinned_witnesses":      len(unpinnedKeys) > 0,
+			"version":                     rec.Version,
+			"witness_fingerprints":        rec.WitnessFingerprints,
+			"pinned_witness_fingerprints": pinnedKeys,
+			"mirrors":                     rec.Mirrors,
+			"catalog_infohash_v2":         rec.CatalogInfoHashV2,
+			"catalog_dht_pubkey":          rec.CatalogDHTPubKey,
+			"updated_at":                  rec.UpdatedAt,
+		}
+		if len(unpinnedKeys) > 0 {
+			payload["unpinned_witness_fingerprints"] = unpinnedKeys
+		}
+		if verifyErr != nil {
+			payload["error"] = verifyErr.Error()
+			_ = enc.Encode(payload)
+			return nil, fmt.Errorf("SECURITY: DNS bootstrap witness verification failed for %s (pinned=%d unpinned=%d): %w",
+				domain, len(pinnedKeys), len(unpinnedKeys), verifyErr)
+		}
+		return rec, enc.Encode(payload)
+	}
+	cleanDomain := strings.TrimPrefix(strings.TrimSpace(domain), "_openface.")
+	if verifyErr != nil {
+		fmt.Fprintf(out, "[FAIL] [DNS TXT] _openface.%s (v=%s, %d pinned, %d unpinned witness key(s))\n",
+			cleanDomain, rec.Version, len(pinnedKeys), len(unpinnedKeys))
+		if len(pinnedKeys) > 0 {
+			fmt.Fprintf(out, "  Pinned     : %s\n", strings.Join(pinnedKeys, ", "))
+		}
+		if len(unpinnedKeys) > 0 {
+			fmt.Fprintf(out, "  Unpinned   : %s (not in local trusted witness set)\n", strings.Join(unpinnedKeys, ", "))
+		}
+		return nil, fmt.Errorf("SECURITY: DNS bootstrap witness verification failed for %s (pinned=%d unpinned=%d): %w",
+			domain, len(pinnedKeys), len(unpinnedKeys), verifyErr)
+	}
+	fmt.Fprintf(out, "[DNS TXT] _openface.%s (v=%s, pinned Ed25519 witness verified)\n", cleanDomain, rec.Version)
+	fmt.Fprintf(out, "  Witnesses  : %s\n", strings.Join(pinnedKeys, ", "))
+	if len(rec.Mirrors) > 0 {
+		fmt.Fprintf(out, "  Mirrors    : %s\n", strings.Join(rec.Mirrors, ", "))
+	}
+	if rec.CatalogInfoHashV2 != "" {
+		fmt.Fprintf(out, "  Catalog V2 : %s\n", rec.CatalogInfoHashV2)
+	}
+	if rec.CatalogDHTPubKey != "" {
+		fmt.Fprintf(out, "  DHT PubKey : %s\n", rec.CatalogDHTPubKey)
+	}
+	if rec.UpdatedAt > 0 {
+		fmt.Fprintf(out, "  Updated    : %s\n", time.Unix(rec.UpdatedAt, 0).UTC().Format(time.RFC3339))
+	}
+	return rec, nil
+}
+
+func resolveIPNSCatalog(
+	ctx context.Context,
+	gatewayURL, ipnsName, repoType, repoID, subset string,
+	trustedKeys map[string]bool,
+	opts syndicate.IPNSOptions,
+	asJSON bool,
+	out io.Writer,
+) ([]catalog.Entry, error) {
+	if out == nil {
+		out = os.Stdout
+	}
+	entries, rejected, err := syndicate.FetchCatalogFromIPNS(ctx, gatewayURL, ipnsName, trustedKeys, opts)
+	if err != nil {
+		return nil, err
+	}
+
+	if strings.TrimSpace(repoID) != "" {
+		var matched *catalog.Entry
+		for i := range entries {
+			e := entries[i]
+			if strings.EqualFold(e.Manifest.RepoID, repoID) &&
+				(e.Manifest.RepoType == "" || strings.EqualFold(e.Manifest.RepoType, repoType)) &&
+				strings.EqualFold(strings.TrimSpace(e.Manifest.Subset), strings.TrimSpace(subset)) {
+				cp := e
+				matched = &cp
+				break
+			}
+		}
+		if matched == nil {
+			return entries, fmt.Errorf("ipns: %s/%s not found in verified catalog (%d entries verified)", repoType, repoID, len(entries))
+		}
+		if asJSON {
+			enc := json.NewEncoder(out)
+			enc.SetIndent("", "  ")
+			return entries, enc.Encode(map[string]any{
+				"source":           "ipns",
+				"gateway":          gatewayURL,
+				"ipns_name":        ipnsName,
+				"verified_entries": len(entries),
+				"rejected_entries": rejected,
+				"repo_type":        matched.Manifest.RepoType,
+				"repo_id":          matched.Manifest.RepoID,
+				"subset":           matched.Manifest.Subset,
+				"revision":         matched.Manifest.Revision,
+				"infohash_v2":      matched.Manifest.InfoHashV2,
+				"infohash_v1":      matched.Manifest.InfoHashV1,
+				"size_bytes":       matched.Manifest.TotalSizeBytes,
+				"magnet_uri":       matched.Manifest.MagnetURI,
+			})
+		}
+		fmt.Fprintf(out, "[IPNS] %s/%s @ %s (Ed25519 verified via %s)\n", matched.Manifest.RepoType, matched.Manifest.RepoID, matched.Manifest.Revision, ipnsName)
+		fmt.Fprintf(out, "  InfoHash v2: %s\n", matched.Manifest.InfoHashV2)
+		if matched.Manifest.InfoHashV1 != "" {
+			fmt.Fprintf(out, "  InfoHash v1: %s\n", matched.Manifest.InfoHashV1)
+		}
+		fmt.Fprintf(out, "  Size:        %s\n", formatSeedBytes(matched.Manifest.TotalSizeBytes))
+		fmt.Fprintf(out, "  Magnet:      %s\n", matched.Manifest.MagnetURI)
+		return entries, nil
+	}
+
+	if asJSON {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		return entries, enc.Encode(map[string]any{
+			"source":           "ipns",
+			"gateway":          gatewayURL,
+			"ipns_name":        ipnsName,
+			"verified_entries": len(entries),
+			"rejected_entries": rejected,
+		})
+	}
+	fmt.Fprintf(out, "[IPNS] Verified catalog snapshot from %s (%s)\n", ipnsName, gatewayURL)
+	fmt.Fprintf(out, "  Entries    : %d Ed25519-v2 verified (%d rejected)\n", len(entries), rejected)
+	return entries, nil
 }
 
 // cmdDHTBackfill signs pre-signed BEP-44 DHT envelopes locally using an offline witness key

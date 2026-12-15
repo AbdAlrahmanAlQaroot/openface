@@ -1,4 +1,4 @@
-# OpenFace CLI Cookbook (`v0.4.3`)
+# OpenFace CLI Cookbook (`v0.4.4`)
 
 Copy-paste recipes for every OpenFace CLI command and workflow. Run `openface <command> -h` anytime for complete flag help.
 
@@ -11,15 +11,29 @@ Copy-paste recipes for every OpenFace CLI command and workflow. Run `openface <c
 openface pull Qwen/Qwen4-35B-A3B --p2p --hf-cache
 ```
 
+### Hardware-Fit Quant Selection (`--vram` / `--quant`) & VLM `mmproj` Pairing
+```bash
+# Auto-pick the highest-quality GGUF quant that fits in 24 GB VRAM (auto-includes VLM mmproj unless --no-mmproj)
+openface pull bartowski/Qwen3-32B-GGUF --vram 24
+
+# Pick an exact quantization label cleanly without glob syntax
+openface pull bartowski/Qwen3-32B-GGUF --quant Q4_K_M --out ./qwen3-q4
+```
+
 ### Single GGUF Quant (Skip 90%+ Unused Quants)
 ```bash
 openface pull unsloth/Qwen4-35B-A3B-GGUF --p2p --include "*Q4_K_M*.gguf" --out ./qwen4-q4
 ```
 
-### Auto-Import a GGUF Quant Directly Into Ollama
+### Auto-Import Directly Into Ollama, LM Studio, or ComfyUI
 ```bash
+# Ollama
 openface pull unsloth/Qwen4-35B-A3B-GGUF --p2p --include "*Q4_K_M*.gguf" --ollama --ollama-name qwen4-openface
 ollama run qwen4-openface
+
+# LM Studio & ComfyUI
+openface pull bartowski/Qwen3-32B-GGUF --quant Q4_K_M --lmstudio
+openface pull black-forest-labs/FLUX.1-schnell --comfyui
 ```
 
 ### Pull Any Raw BitTorrent Magnet URI or Bare InfoHash (Zero Catalog Lookup)
@@ -32,6 +46,7 @@ openface pull 0123456789abcdef0123456789abcdef01234567
 ```bash
 openface pull Qwen/Qwen3-0.6B-FP8 --dht --p2p
 openface resolve Qwen/Qwen3-0.6B-FP8 --dht
+openface sync --dht
 ```
 
 ### Cross-Check Against Live Upstream Hugging Face Commit Before Downloading
@@ -46,7 +61,32 @@ openface pull Qwen/Qwen3-0.6B-FP8 --p2p --hf-cache --seed
 
 ---
 
-## 2. Python Zero-Config Hook & Local `HF_ENDPOINT` Proxy
+## 2. Verified Local Inference & Local Model Management (`run`, `list`, `rm`)
+
+### 1-Command Verified Local Inference (`openface run`)
+Pulls (if needed), verifies Ed25519 + SHA-256, pairs VLM `mmproj` projectors automatically, refuses custom `.py` / Pickle weights unless `--allow-unsafe-code` is passed, and binds strictly to loopback (`127.0.0.1` / `[::1]`):
+```bash
+# Auto-pick best quant for 24 GB VRAM and launch the best installed runner (llama-server, mlx_lm, ollama, or vllm)
+openface run bartowski/Qwen3-32B-GGUF --vram 24
+
+# Preview quant selection and launch command without downloading or spawning
+openface run bartowski/Qwen3-32B-GGUF --quant Q4_K_M --runner llama-server --dry-run
+```
+
+### Inspect & Safely Remove Local Models (`openface list`, `openface rm`)
+```bash
+# List models across OpenFace, Hugging Face cache, Ollama, and LM Studio (shows SEEDING locks)
+openface list
+openface list --source hf-cache --json
+
+# Safe removal (refuses deleting actively seeded models unless --force is passed)
+openface rm bartowski/Qwen3-32B-GGUF --dry-run
+openface rm bartowski/Qwen3-32B-GGUF
+```
+
+---
+
+## 3. Python Zero-Config Hook & Local `HF_ENDPOINT` Proxy
 
 ### Zero-Config Python Hook (`transformers`, `diffusers`, `vllm`, `hf download`)
 ```bash
@@ -70,7 +110,7 @@ export HF_ENDPOINT=http://127.0.0.1:8081
 
 ---
 
-## 3. Zero-Extra-Disk Cross-Seeding & Direct BT Client RPC (`openface cross-seed`)
+## 4. Zero-Extra-Disk Cross-Seeding, Seeder Controls & Diagnostics
 
 ### Auto-Scan Local AI Caches & Seed in Background
 Scans Hugging Face cache, LM Studio, Ollama, ComfyUI, ModelScope, and PirateFace by SHA-256:
@@ -78,9 +118,24 @@ Scans Hugging Face cache, LM Studio, Ollama, ComfyUI, ModelScope, and PirateFace
 # Dry-run scan first
 openface cross-seed --auto
 
-# Register matches and start background seeding on login with a polite 5 MB/s upload cap
+# Register matches and start background seeding on login with fine-grained controls
 openface cross-seed --auto --daemon
-openface seed on --autostart --max-upload 5MB
+openface seed on --autostart \
+  --max-upload 10MB \
+  --max-download 25MB \
+  --schedule "23:00-07:00=unlimited,07:00-23:00=5MB" \
+  --pin "Qwen/Qwen3-32B" \
+  --models-only \
+  --only-org "Qwen,meta-llama" \
+  --min-free-disk 20GB \
+  --upnp=true
+```
+
+### Diagnose Host Readiness (`openface doctor`)
+Checks gateway/mirror reachability, pinned Ed25519 witness keys, Hugging Face cache and seed-home free disk space, background seed daemon state, UPnP/NAT port `6883` reachability, optional `ollama` CLI availability, and symlink/hardlink filesystem support:
+```bash
+openface doctor
+openface doctor --offline --json
 ```
 
 ### Scan Custom NAS / External Drives
@@ -102,7 +157,7 @@ OPENFACE_TRANSMISSION_PASS="your-tr-password" \
 
 ---
 
-## 4. Local Cache Deduplication & Batch Provenance (`dedupe`, `find`, `verify`)
+## 5. Local Cache Deduplication & Batch Provenance (`dedupe`, `find`, `verify`)
 
 ### Reclaim Duplicate Weight Blobs Across Your HF Cache (`openface dedupe`)
 ```bash
@@ -122,17 +177,22 @@ openface find ./model-00001-of-00004.safetensors
 openface find ./my-downloaded-models/ --json
 ```
 
-### Offline Cryptographic Verification (`openface verify`)
+### Zero-Config & Offline Cryptographic Verification (`openface verify`)
 ```bash
+# Zero-config verification of any local weight file or model directory against the verified catalog
+openface verify ./Qwen3-32B-Q4_K_M.gguf
+openface verify ./Qwen--Qwen3-0.6B-FP8
+
+# Explicit offline verification against a local manifest/torrent
 openface verify --manifest ./openface.manifest.v1.json --dir ./Qwen--Qwen3-0.6B-FP8
 ```
 
 ---
 
-## 5. Indexing, Multi-Witness Co-Signing & Status
+## 6. Indexing, Multi-Witness Co-Signing, Syndication & Status
 
 ### Parallel Zero-Disk Streaming Indexer with Resumable Checkpoints (`openface index-hf`)
-Stream-hashes multi-hundred-GB models straight from Hugging Face in RAM without storing weights on disk, saving file-boundary checkpoints so interrupted runs resume cleanly:
+Stream-hashes multi-hundred-GB models straight from Hugging Face in RAM without storing weights on disk, saving file-boundary checkpoints so interrupted runs resume cleanly (uses Packing Standard v1.1 by default; pass `--packing-version 1.0` for legacy v1.0 swarms):
 ```bash
 openface index-hf \
   --repo Qwen/Qwen4-35B-A3B \
@@ -151,6 +211,20 @@ openface co-sign Qwen/Qwen3-0.6B-FP8 --from-hf --sign-key ./witness.key --witnes
 openface co-sign Qwen/Qwen3-0.6B-FP8 --dir ./Qwen--Qwen3-0.6B-FP8 --sign-key ./witness.key --witness-id my-lab
 ```
 
+### Multi-Protocol Discovery & Syndication (`openface sync --dht`, `openface syndicate`)
+```bash
+# Sync the full signed catalog.jsonl.gz torrent strictly over Mainline BitTorrent DHT
+openface sync --dht
+
+# Broadcast & export verified catalog mirrors across open protocols (zero private keys on servers)
+openface syndicate nostr --api https://openface.co --sign-key ~/.openface/nostr.key --relays wss://relay.damus.io
+openface syndicate catalog-torrent --api https://openface.co --sign-key ~/.openface/witness.key --out ./catalog-torrent
+openface syndicate git-mirror --api https://openface.co --out ./openface-catalog-mirror
+openface syndicate dns-txt --api https://openface.co --domain openface.co
+openface syndicate ipns-bundle --api https://openface.co --out ./ipns-bundle
+openface syndicate bluesky --api https://openface.co --handle openface.co --app-password-env OPENFACE_BLUESKY_APP_PASSWORD
+```
+
 ### Inspect Local Seeding Impact & Milestones (`openface status`)
 ```bash
 openface status
@@ -167,9 +241,9 @@ openface update
 
 ---
 
-## 6. Operator Hardening (`openface-api`)
+## 7. Operator Hardening (`openface-api`)
 
 See [`docs/node-setup.md`](node-setup.md) and [`SECURITY.md`](../SECURITY.md) for full mirror/seeder deployment steps. Key `v0.4.1`+ operator flags & env vars:
 - `OPENFACE_ADMIN_TOKEN`: Distinct bearer token required for admin `PATCH` / `DELETE` endpoints (kept disabled/fail-closed when unset; never reuse `OPENFACE_PUBLISH_TOKEN`).
 - `--trusted-proxy-cidrs` / `OPENFACE_TRUSTED_PROXY_CIDRS`: Comma-separated CIDRs trusted for `X-Forwarded-For` / `X-Real-IP` client IP extraction (defaults to loopback-only `127.0.0.0/8,::1/128`; empty list fails closed). In Docker Compose, `caddy` is isolated on a dedicated `proxy_net` (`172.30.250.0/29`) and pinned to `172.30.250.2/32` (`OPENFACE_TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128,172.30.250.2/32`) so sibling containers on `default` cannot spoof forwarded headers.
-- `--trusted-witnesses` / `OPENFACE_TRUSTED_WITNESSES`: Required when running `--upstream-mirror` (fail-closed unless explicitly overridden with `--allow-unverified`).
+- `--trusted-witnesses` / `OPENFACE_TRUSTED_WITNESSES`: Comma-separated Ed25519 witness public keys overriding OpenFace's built-in default pinned witness keys. When running `--upstream-mirror`, built-in witness pinning is enforced fail-closed across all upstream mirror URLs by default (override with `--trusted-witnesses`, or disable only for local development with `--insecure-dev-mode` / `OPENFACE_INSECURE_DEV_MODE=true`).

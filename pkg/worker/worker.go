@@ -9,16 +9,21 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/dhtkeep"
+	"github.com/openface-ai/openface/pkg/fastfetch"
 	"github.com/openface-ai/openface/pkg/hfclient"
+	"github.com/openface-ai/openface/pkg/torrentpack"
 )
 
 const (
@@ -39,6 +44,7 @@ type Config struct {
 	PollInterval   time.Duration
 	MaxRepoBytes   int64         // Safety cap per queued repo (0 defaults to DefaultMaxWorkerRepoBytes; <0 = unlimited)
 	MaxJobDuration time.Duration // Per-job deadline (0 defaults to DefaultMaxJobDuration)
+	PackingVersion string        // Canonical packing standard profile ("1.1" default; "1.0" legacy override)
 	HashingThreads int           // Concurrent multi-file streaming/hashing workers (<=1 sequential)
 	CheckpointDir  string        // Optional directory for resumable per-file hash checkpoints
 }
@@ -57,6 +63,79 @@ var defaultPublishBackoffs = []time.Duration{
 	8 * time.Second,
 	16 * time.Second,
 	30 * time.Second,
+}
+
+var errWorkerRedirectBlocked = errors.New("worker: HTTP redirects are disabled to prevent Authorization token leakage")
+
+func validateJobID(jobID string) (string, error) {
+	if strings.ContainsAny(jobID, "\r\n\x00") {
+		return "", fmt.Errorf("worker: invalid job ID %q", jobID)
+	}
+	id := strings.TrimSpace(jobID)
+	if id == "" || id == "." || strings.Contains(id, "..") || strings.ContainsAny(id, "/\\?#\x00\r\n") {
+		return "", fmt.Errorf("worker: invalid job ID %q", jobID)
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] < 0x20 || id[i] == 0x7f {
+			return "", fmt.Errorf("worker: invalid job ID %q", jobID)
+		}
+	}
+	return id, nil
+}
+
+func validateWorkerRepoType(repoType string) (string, error) {
+	switch repoType {
+	case "", "model":
+		return "model", nil
+	case "dataset":
+		return "dataset", nil
+	default:
+		return "", fmt.Errorf("worker: invalid job repo_type %q", repoType)
+	}
+}
+
+func isValidWorkerRepoSegment(seg string) bool {
+	if seg == "" || seg == "." || seg == ".." || strings.Contains(seg, "..") {
+		return false
+	}
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func validateWorkerRepoID(repoID string) (string, error) {
+	if repoID == "" || strings.HasPrefix(repoID, "/") || strings.HasSuffix(repoID, "/") {
+		return "", fmt.Errorf("worker: invalid job repo_id %q", repoID)
+	}
+	parts := strings.Split(repoID, "/")
+	if len(parts) != 1 && len(parts) != 2 {
+		return "", fmt.Errorf("worker: invalid job repo_id %q", repoID)
+	}
+	for _, seg := range parts {
+		if !isValidWorkerRepoSegment(seg) {
+			return "", fmt.Errorf("worker: invalid job repo_id %q", repoID)
+		}
+	}
+	return repoID, nil
+}
+
+func validateWorkerRevision(revision string) (string, error) {
+	if revision == "" {
+		return "", nil
+	}
+	if revision == "." || strings.Contains(revision, "..") || strings.ContainsAny(revision, "/\\?#\x00") {
+		return "", fmt.Errorf("worker: invalid job revision %q", revision)
+	}
+	for _, r := range revision {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) || unicode.IsControl(r) {
+			return "", fmt.Errorf("worker: invalid job revision %q", revision)
+		}
+	}
+	return revision, nil
 }
 
 // New creates a new distributed indexer worker.
@@ -88,9 +167,23 @@ func New(cfg Config) *Worker {
 	if cfg.MaxJobDuration <= 0 {
 		cfg.MaxJobDuration = DefaultMaxJobDuration
 	}
+	if strings.TrimSpace(cfg.PackingVersion) == "" {
+		cfg.PackingVersion = torrentpack.DefaultPackProfile
+	} else if norm, err := torrentpack.NormalizePackProfile(cfg.PackingVersion); err == nil {
+		cfg.PackingVersion = norm
+	}
 	return &Worker{
-		cfg:             cfg,
-		httpClient:      &http.Client{Timeout: 60 * time.Second},
+		cfg: cfg,
+		httpClient: &http.Client{
+			Timeout: 60 * time.Second,
+			CheckRedirect: func(req *http.Request, _ []*http.Request) error {
+				target := ""
+				if req != nil && req.URL != nil {
+					target = fastfetch.RedactURLForLog(req.URL.String())
+				}
+				return fmt.Errorf("%w (target %s)", errWorkerRedirectBlocked, target)
+			},
+		},
 		hf:              hfclient.NewClient(cfg.HFToken),
 		publishBackoffs: append([]time.Duration(nil), defaultPublishBackoffs...),
 	}
@@ -98,19 +191,27 @@ func New(cfg Config) *Worker {
 
 // Run loops continuously claiming and indexing jobs until ctx is canceled.
 func (w *Worker) Run(ctx context.Context) error {
-	log.Printf("[openface-worker] online id=%s api=%s witness=%v", w.cfg.WorkerID, w.cfg.CatalogAPI, len(w.cfg.SignKey) == ed25519.PrivateKeySize)
+	log.Printf("[openface-worker] online id=%q api=%s witness=%v", w.cfg.WorkerID, fastfetch.RedactURLForLog(w.cfg.CatalogAPI), len(w.cfg.SignKey) == ed25519.PrivateKeySize)
 	for {
+		if ctx.Err() != nil {
+			return nil
+		}
 		processed, err := w.RunOnce(ctx)
 		if err != nil {
-			log.Printf("[openface-worker] cycle error: %v", err)
+			log.Printf("[openface-worker] cycle error: %v", fastfetch.RedactURLError(err))
+		}
+		if ctx.Err() != nil {
+			return nil
 		}
 		if processed {
 			continue // Immediately check if another job is waiting
 		}
+		timer := time.NewTimer(w.cfg.PollInterval)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return nil
-		case <-time.After(w.cfg.PollInterval):
+		case <-timer.C:
 		}
 	}
 }
@@ -118,6 +219,15 @@ func (w *Worker) Run(ctx context.Context) error {
 // RunOnce claims a single queued archival job, indexes it in RAM, signs it, and publishes it.
 // Returns true if a job was claimed and processed.
 func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
+	packingVersion := torrentpack.DefaultPackProfile
+	if strings.TrimSpace(w.cfg.PackingVersion) != "" {
+		norm, err := torrentpack.NormalizePackProfile(w.cfg.PackingVersion)
+		if err != nil {
+			return false, fmt.Errorf("worker: invalid packing_version %q: %w", w.cfg.PackingVersion, err)
+		}
+		packingVersion = norm
+	}
+
 	job, err := w.claimJob(ctx)
 	if err != nil {
 		return false, err
@@ -126,7 +236,7 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 
-	log.Printf("[openface-worker] claimed job #%s: %s (%s@%s)", job.ID, job.RepoID, job.RepoType, job.Revision)
+	log.Printf("[openface-worker] claimed job #%q: %q (%q@%q)", job.ID, job.RepoID, job.RepoType, job.Revision)
 	maxBytes := w.cfg.MaxRepoBytes
 	if maxBytes < 0 {
 		maxBytes = 0
@@ -142,33 +252,37 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 		MaxTotalSize:   maxBytes,
 		MaxFiles:       DefaultMaxWorkerFiles,
 		WebSeedGateway: w.cfg.WebSeedGateway,
+		PackingVersion: packingVersion,
 		HashingThreads: w.cfg.HashingThreads,
 		CheckpointDir:  w.cfg.CheckpointDir,
 		OnFileStart: func(path string, size int64, idx, total int) {
-			log.Printf("[openface-worker] job #%s [%d/%d] streaming %s (%d bytes)", job.ID, idx, total, path, size)
+			log.Printf("[openface-worker] job #%q [%d/%d] streaming %q (%d bytes)", job.ID, idx, total, path, size)
 		},
 	})
 	if indexErr != nil {
-		_ = w.reportJobStatusDetached(job.ID, "failed", indexErr.Error())
-		return true, fmt.Errorf("index %s failed: %w", job.RepoID, indexErr)
+		safeErr := fastfetch.RedactURLError(indexErr)
+		_ = w.reportJobStatusDetached(job.ID, "failed", safeErr.Error())
+		return true, fmt.Errorf("index %s failed: %w", job.RepoID, safeErr)
 	}
 
 	if len(w.cfg.SignKey) == ed25519.PrivateKeySize {
 		if err := res.Manifest.Sign(w.cfg.WitnessID, w.cfg.SignKey); err != nil {
-			_ = w.reportJobStatusDetached(job.ID, "failed", err.Error())
-			return true, err
+			safeErr := fastfetch.RedactURLError(err)
+			_ = w.reportJobStatusDetached(job.ID, "failed", safeErr.Error())
+			return true, safeErr
 		}
 	}
 
 	if err := w.publishArchive(ctx, res); err != nil {
-		_ = w.reportJobStatusDetached(job.ID, "failed", err.Error())
-		return true, err
+		safeErr := fastfetch.RedactURLError(err)
+		_ = w.reportJobStatusDetached(job.ID, "failed", safeErr.Error())
+		return true, safeErr
 	}
 
 	if err := w.reportJobStatusDetached(job.ID, "completed", ""); err != nil {
-		return true, err
+		return true, fastfetch.RedactURLError(err)
 	}
-	log.Printf("[openface-worker] completed job #%s -> %s infohash_v2=%s", job.ID, res.Manifest.RepoID, res.Pack.InfoHashV2[:16]+"...")
+	log.Printf("[openface-worker] completed job #%q -> %q infohash_v2=%s", job.ID, res.Manifest.RepoID, res.Pack.InfoHashV2[:16]+"...")
 	return true, nil
 }
 
@@ -176,7 +290,7 @@ func (w *Worker) claimJob(ctx context.Context) (*catalog.ArchiveJob, error) {
 	body, _ := json.Marshal(map[string]string{"worker_id": w.cfg.WorkerID})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.cfg.CatalogAPI+"/api/v1/archive/jobs/claim", bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return nil, fastfetch.RedactURLError(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if w.cfg.PublishToken != "" {
@@ -184,7 +298,7 @@ func (w *Worker) claimJob(ctx context.Context) (*catalog.ArchiveJob, error) {
 	}
 	resp, err := w.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, fastfetch.RedactURLError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNoContent {
@@ -195,9 +309,29 @@ func (w *Worker) claimJob(ctx context.Context) (*catalog.ArchiveJob, error) {
 		return nil, fmt.Errorf("claim HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	var job catalog.ArchiveJob
-	if err := json.NewDecoder(resp.Body).Decode(&job); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&job); err != nil {
 		return nil, err
 	}
+	cleanID, err := validateJobID(job.ID)
+	if err != nil {
+		return nil, err
+	}
+	cleanType, err := validateWorkerRepoType(job.RepoType)
+	if err != nil {
+		return nil, err
+	}
+	cleanRepoID, err := validateWorkerRepoID(job.RepoID)
+	if err != nil {
+		return nil, err
+	}
+	cleanRev, err := validateWorkerRevision(job.Revision)
+	if err != nil {
+		return nil, err
+	}
+	job.ID = cleanID
+	job.RepoType = cleanType
+	job.RepoID = cleanRepoID
+	job.Revision = cleanRev
 	return &job, nil
 }
 
@@ -227,7 +361,7 @@ func (w *Worker) publishArchive(ctx context.Context, res *hfclient.IndexResult) 
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 		if err != nil {
-			return err
+			return fastfetch.RedactURLError(err)
 		}
 		req.Header.Set("Content-Type", "application/json")
 		if w.cfg.PublishToken != "" {
@@ -235,6 +369,10 @@ func (w *Worker) publishArchive(ctx context.Context, res *hfclient.IndexResult) 
 		}
 		resp, err := w.httpClient.Do(req)
 		if err != nil {
+			err = fastfetch.RedactURLError(err)
+			if errors.Is(err, errWorkerRedirectBlocked) {
+				return err
+			}
 			lastErr = err
 		} else {
 			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
@@ -273,15 +411,19 @@ func (w *Worker) reportJobStatusDetached(jobID, status, errMsg string) error {
 }
 
 func (w *Worker) reportJobStatus(ctx context.Context, jobID, status, errMsg string) error {
+	cleanID, err := validateJobID(jobID)
+	if err != nil {
+		return err
+	}
 	body, _ := json.Marshal(map[string]string{
 		"worker_id": w.cfg.WorkerID,
 		"status":    status,
 		"error":     errMsg,
 	})
-	u := fmt.Sprintf("%s/api/v1/archive/jobs/%s/complete", w.cfg.CatalogAPI, jobID)
+	u := fmt.Sprintf("%s/api/v1/archive/jobs/%s/complete", w.cfg.CatalogAPI, url.PathEscape(cleanID))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return fastfetch.RedactURLError(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if w.cfg.PublishToken != "" {
@@ -289,7 +431,7 @@ func (w *Worker) reportJobStatus(ctx context.Context, jobID, status, errMsg stri
 	}
 	resp, err := w.httpClient.Do(req)
 	if err != nil {
-		return err
+		return fastfetch.RedactURLError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {

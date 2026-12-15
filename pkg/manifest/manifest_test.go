@@ -69,3 +69,52 @@ func TestPickleSecurityAudit(t *testing.T) {
 		t.Fatalf("expected caution_pickle with 2 files, got %+v", audit)
 	}
 }
+
+func TestPackingVersionAdditiveCanonicalDigest(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	base := Manifest{
+		SchemaVersion:  SchemaVersion,
+		RepoID:         "org/model",
+		RepoType:       "model",
+		Revision:       "abcdef1234567890abcdef1234567890abcdef12",
+		TotalSizeBytes: 123,
+		PieceLength:    262144,
+		InfoHashV1:     "0123456789abcdef0123456789abcdef01234567",
+		InfoHashV2:     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		MagnetURI:      "magnet:?xt=urn:btmh:12200123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		Files:          []FileEntry{{Path: "model.safetensors", SizeBytes: 123, SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+		Security:       SecurityAudit{Status: "safe"},
+		CreatedAt:      now,
+	}
+
+	// Legacy manifest omits packing_version from JSON so existing Ed25519 signatures stay valid.
+	dLegacy, err := base.CanonicalDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	v11 := base
+	v11.PackingVersion = "1.1"
+	dV11, err := v11.CanonicalDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dLegacy == dV11 {
+		t.Fatal("expected packing_version='1.1' to bind into CanonicalDigest")
+	}
+
+	// Sign v1.1 manifest and confirm tampering with packing_version invalidates attestation.
+	_, priv, err := GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v11.Sign("w1", priv); err != nil {
+		t.Fatal(err)
+	}
+	if v11.VerifiedWitnessCount() != 1 {
+		t.Fatal("expected v1.1 signature to verify")
+	}
+	v11.PackingVersion = ""
+	if v11.VerifiedWitnessCount() != 0 {
+		t.Fatal("expected stripping packing_version to invalidate signature")
+	}
+}

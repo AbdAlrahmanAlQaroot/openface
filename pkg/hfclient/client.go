@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/openface-ai/openface/pkg/fastfetch"
 	"github.com/openface-ai/openface/pkg/manifest"
@@ -25,7 +27,8 @@ import (
 var ErrAuthDenied = errors.New("hfclient: authentication or repository access denied")
 
 func formatAuthDeniedError(statusCode int, target, detail string) error {
-	msg := fmt.Sprintf("HTTP %d for %s — gated or private Hugging Face repository; set HF_TOKEN with approved access", statusCode, target)
+	safeTarget := fastfetch.RedactURLForLog(target)
+	msg := fmt.Sprintf("HTTP %d for %s — gated or private Hugging Face repository; set HF_TOKEN with approved access", statusCode, safeTarget)
 	if d := strings.TrimSpace(detail); d != "" {
 		msg += ": " + d
 	}
@@ -35,16 +38,111 @@ func formatAuthDeniedError(statusCode int, target, detail string) error {
 const (
 	DefaultHFBaseURL          = "https://huggingface.co"
 	maxAggregateRangeRequests = 24
+	maxRepoMetaBytes          = 8 << 20         // 8 MiB cap on /api/<type>/<repo> metadata JSON
+	maxTreePageBytes          = 64 << 20        // 64 MiB cap per /tree/<rev> JSON page
+	maxSaneFileBytes          = int64(10) << 40 // 10 TiB single-file safety bound
 )
+
+func validateRepoType(repoType string) (string, error) {
+	switch repoType {
+	case "", "model":
+		return "model", nil
+	case "dataset":
+		return "dataset", nil
+	default:
+		return "", fmt.Errorf("hfclient: invalid repo_type %q (expected \"model\" or \"dataset\")", repoType)
+	}
+}
+
+func isValidRepoSegment(seg string) bool {
+	if seg == "" || seg == "." || seg == ".." || strings.Contains(seg, "..") {
+		return false
+	}
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func validateRepoID(repoID string) (string, error) {
+	if strings.ContainsAny(repoID, "\r\n\x00") {
+		return "", fmt.Errorf("hfclient: invalid repo_id %q", repoID)
+	}
+	raw := strings.TrimSpace(repoID)
+	if raw == "" || strings.HasPrefix(raw, "/") || strings.HasSuffix(raw, "/") {
+		return "", fmt.Errorf("hfclient: invalid repo_id %q", repoID)
+	}
+	parts := strings.Split(raw, "/")
+	if len(parts) != 1 && len(parts) != 2 {
+		return "", fmt.Errorf("hfclient: invalid repo_id %q (expected repo or org/name)", repoID)
+	}
+	for _, seg := range parts {
+		if !isValidRepoSegment(seg) {
+			return "", fmt.Errorf("hfclient: invalid repo_id %q", repoID)
+		}
+	}
+	return raw, nil
+}
+
+func validateRevision(revision string) (string, error) {
+	rev := strings.TrimSpace(revision)
+	if rev == "" || rev == "." || strings.Contains(rev, "..") || strings.ContainsAny(rev, "/\\\r\n?#\x00 ") {
+		return "", fmt.Errorf("hfclient: invalid revision %q", revision)
+	}
+	for _, r := range rev {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) || unicode.IsControl(r) {
+			return "", fmt.Errorf("hfclient: invalid revision %q", revision)
+		}
+	}
+	return rev, nil
+}
+
+func validateRelPath(relPath string) (string, error) {
+	if relPath == "" || strings.TrimSpace(relPath) != relPath {
+		return "", fmt.Errorf("hfclient: invalid relative file path %q", relPath)
+	}
+	if strings.HasPrefix(relPath, "/") || strings.HasSuffix(relPath, "/") {
+		return "", fmt.Errorf("hfclient: invalid relative file path %q", relPath)
+	}
+	for i := 0; i < len(relPath); i++ {
+		c := relPath[i]
+		if c < 0x20 || c == 0x7f {
+			return "", fmt.Errorf("hfclient: invalid control character in relative file path %q", relPath)
+		}
+	}
+	if strings.ContainsAny(relPath, "\\?#\x00") {
+		return "", fmt.Errorf("hfclient: invalid relative file path %q", relPath)
+	}
+	for _, seg := range strings.Split(relPath, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fmt.Errorf("hfclient: unsafe path segment in %q", relPath)
+		}
+	}
+	return relPath, nil
+}
 
 // Client talks to the Hugging Face Hub REST API and CDN streams.
 type Client struct {
-	BaseURL    string
-	Token      string
-	HTTPClient *http.Client
+	BaseURL         string
+	Token           string
+	HTTPClient      *http.Client
+	ReadIdleTimeout time.Duration // Optional per-read body stall timeout (0 defaults to fastfetch.DefaultReadIdleTimeout; <0 disables)
 
 	defaultHTTPOnce   sync.Once
 	defaultHTTPClient *http.Client
+}
+
+func (c *Client) readIdleTimeout() time.Duration {
+	if c.ReadIdleTimeout < 0 {
+		return 0
+	}
+	if c.ReadIdleTimeout == 0 {
+		return fastfetch.DefaultReadIdleTimeout
+	}
+	return c.ReadIdleTimeout
 }
 
 func isLoopbackBaseURL(raw string) (string, bool) {
@@ -73,9 +171,16 @@ func hfCheckRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) > 0 && strings.EqualFold(via[0].URL.Scheme, "https") && scheme != "https" {
 		return fmt.Errorf("hfclient: blocked HTTPS-to-HTTP redirect downgrade to %s", req.URL.Host)
 	}
-	origLocal := len(via) > 0 && isLocalOrPrivateHost(via[0].URL.Hostname())
-	if !origLocal && isLocalOrPrivateHost(req.URL.Hostname()) {
-		return fmt.Errorf("hfclient: blocked redirect to local/private host %q", req.URL.Hostname())
+	rawHost := req.URL.Hostname()
+	if ip := fastfetch.ParseHostIP(rawHost); ip != nil && fastfetch.IsBlockedIP(ip, true) {
+		return fmt.Errorf("hfclient: blocked redirect to reserved/metadata IP %s", ip)
+	}
+	if fastfetch.IsNonCanonicalIPv4Literal(rawHost) {
+		return fmt.Errorf("hfclient: blocked redirect to non-canonical IPv4 literal %q", rawHost)
+	}
+	origLocal := len(via) > 0 && !fastfetch.IsNonCanonicalIPv4Literal(via[0].URL.Hostname()) && isLocalOrPrivateHost(via[0].URL.Hostname())
+	if !origLocal && isLocalOrPrivateHost(rawHost) {
+		return fmt.Errorf("hfclient: blocked redirect to local/private host %q", rawHost)
 	}
 	// Strip Authorization on cross-host redirects or cleartext HTTP.
 	if len(via) > 0 && (!strings.EqualFold(req.URL.Host, via[0].URL.Host) || scheme != "https") {
@@ -172,11 +277,19 @@ type TreeEntry struct {
 
 // FetchRepoMeta retrieves metadata (commit SHA, tags, license) for a HF model or dataset.
 func (c *Client) FetchRepoMeta(ctx context.Context, repoType, repoID string) (*RepoMeta, error) {
+	cleanType, err := validateRepoType(repoType)
+	if err != nil {
+		return nil, err
+	}
+	cleanRepo, err := validateRepoID(repoID)
+	if err != nil {
+		return nil, err
+	}
 	prefix := "models"
-	if repoType == "dataset" {
+	if cleanType == "dataset" {
 		prefix = "datasets"
 	}
-	u := fmt.Sprintf("%s/api/%s/%s", strings.TrimRight(c.BaseURL, "/"), prefix, repoID)
+	u := fmt.Sprintf("%s/api/%s/%s", strings.TrimRight(c.BaseURL, "/"), prefix, cleanRepo)
 	resp, err := c.doWithRetry(ctx, u)
 	if err != nil {
 		return nil, err
@@ -184,13 +297,21 @@ func (c *Client) FetchRepoMeta(ctx context.Context, repoType, repoID string) (*R
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		safeU := fastfetch.RedactURLForLog(u)
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-			return nil, formatAuthDeniedError(resp.StatusCode, u, string(body))
+			return nil, formatAuthDeniedError(resp.StatusCode, safeU, string(body))
 		}
-		return nil, fmt.Errorf("hf api %s returned %d: %s", u, resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, fmt.Errorf("hf api %s returned %d: %s", safeU, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxRepoMetaBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > maxRepoMetaBytes {
+		return nil, fmt.Errorf("hfclient: repo metadata response for %s exceeds %d byte cap", cleanRepo, maxRepoMetaBytes)
 	}
 	var meta RepoMeta
-	if err := json.NewDecoder(resp.Body).Decode(&meta); err != nil {
+	if err := json.Unmarshal(raw, &meta); err != nil {
 		return nil, err
 	}
 	return &meta, nil
@@ -205,19 +326,42 @@ func (c *Client) FetchRepoTree(ctx context.Context, repoType, repoID, revision s
 // automatically following RFC 5988 Link rel="next" pagination so multi-TB datasets with tens of
 // thousands of shards are never truncated.
 func (c *Client) FetchRepoTreePrefix(ctx context.Context, repoType, repoID, revision, pathPrefix string) ([]TreeEntry, error) {
+	cleanType, err := validateRepoType(repoType)
+	if err != nil {
+		return nil, err
+	}
+	cleanRepo, err := validateRepoID(repoID)
+	if err != nil {
+		return nil, err
+	}
 	prefix := "models"
-	if repoType == "dataset" {
+	if cleanType == "dataset" {
 		prefix = "datasets"
 	}
-	if revision == "" {
+	if strings.TrimSpace(revision) == "" {
 		revision = "main"
 	}
-	cleanSub := strings.Trim(strings.TrimSpace(pathPrefix), "/")
+	rev, err := validateRevision(revision)
+	if err != nil {
+		return nil, err
+	}
+	trimmedPrefix := strings.TrimSpace(pathPrefix)
+	if strings.HasPrefix(trimmedPrefix, "/") {
+		return nil, fmt.Errorf("hfclient: invalid path prefix %q", pathPrefix)
+	}
+	cleanSub := strings.TrimSuffix(trimmedPrefix, "/")
+	if cleanSub != "" {
+		var perr error
+		cleanSub, perr = validateRelPath(cleanSub)
+		if perr != nil {
+			return nil, perr
+		}
+	}
 	u := fmt.Sprintf("%s/api/%s/%s/tree/%s?recursive=true",
-		strings.TrimRight(c.BaseURL, "/"), prefix, repoID, url.PathEscape(revision))
+		strings.TrimRight(c.BaseURL, "/"), prefix, cleanRepo, url.PathEscape(rev))
 	if cleanSub != "" {
 		u = fmt.Sprintf("%s/api/%s/%s/tree/%s/%s?recursive=true",
-			strings.TrimRight(c.BaseURL, "/"), prefix, repoID, url.PathEscape(revision), escapePathSegments(cleanSub))
+			strings.TrimRight(c.BaseURL, "/"), prefix, cleanRepo, url.PathEscape(rev), escapePathSegments(cleanSub))
 	}
 
 	var files []TreeEntry
@@ -230,20 +374,35 @@ func (c *Client) FetchRepoTreePrefix(ctx context.Context, repoType, repoID, revi
 		if resp.StatusCode != http.StatusOK {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 			resp.Body.Close()
+			safeU := fastfetch.RedactURLForLog(u)
 			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-				return nil, formatAuthDeniedError(resp.StatusCode, u, string(body))
+				return nil, formatAuthDeniedError(resp.StatusCode, safeU, string(body))
 			}
-			return nil, fmt.Errorf("hf tree %s returned %d: %s", u, resp.StatusCode, strings.TrimSpace(string(body)))
+			return nil, fmt.Errorf("hf tree %s returned %d: %s", safeU, resp.StatusCode, strings.TrimSpace(string(body)))
 		}
-		var pageEntries []TreeEntry
-		decErr := json.NewDecoder(resp.Body).Decode(&pageEntries)
+		rawPage, readErr := io.ReadAll(io.LimitReader(resp.Body, maxTreePageBytes+1))
 		nextURL := nextLinkURL(resp.Header.Get("Link"), c.BaseURL)
 		resp.Body.Close()
-		if decErr != nil {
-			return nil, decErr
+		if readErr != nil {
+			return nil, readErr
+		}
+		if int64(len(rawPage)) > maxTreePageBytes {
+			return nil, fmt.Errorf("hfclient: tree page %d for %s exceeds %d byte cap", page+1, cleanRepo, maxTreePageBytes)
+		}
+		var pageEntries []TreeEntry
+		if err := json.Unmarshal(rawPage, &pageEntries); err != nil {
+			return nil, err
 		}
 		for _, entry := range pageEntries {
-			if entry.Type == "file" && !seen[entry.Path] {
+			if entry.Type != "file" {
+				continue
+			}
+			cleanPath, perr := validateRelPath(entry.Path)
+			if perr != nil {
+				return nil, fmt.Errorf("hfclient: invalid tree entry path from upstream: %w", perr)
+			}
+			entry.Path = cleanPath
+			if !seen[entry.Path] {
 				seen[entry.Path] = true
 				files = append(files, entry)
 			}
@@ -318,6 +477,7 @@ type IndexOptions struct {
 	MaxFiles            int      // optional safety cap on file count (0 = unlimited)
 	WebSeedGateway      string   // e.g. "https://openface.co" for BEP-19 multi-file 302 WebSeed redirect
 	ExtraSeeds          []string
+	PackingVersion      string   // Packing standard profile ("1.1" default when empty; "1.0" for legacy v1 swarms)
 	HashingThreads      int      // optional concurrent multi-file streaming/hashing workers (<=1 sequential, capped at 16)
 	CheckpointDir       string   // optional directory for resumable per-file hash checkpoints across disconnects
 	OnPartitionStart    func(partIdx, partTotal int, subsetName string, fileCount int, totalBytes int64)
@@ -336,28 +496,31 @@ type IndexResult struct {
 // using parallel ordered range prefetching automatically for files >= 8 MiB.
 func (c *Client) OpenFileStream(ctx context.Context, repoType, repoID, revision, relPath string, size int64, onProgress func(done, total int64, bps float64)) (io.ReadCloser, error) {
 	httpCl := c.httpClient()
-	cleanRepo := strings.Trim(strings.TrimSpace(repoID), "/")
-	repoParts := strings.Split(cleanRepo, "/")
-	if len(repoParts) != 2 || repoParts[0] == "" || repoParts[1] == "" ||
-		strings.Contains(cleanRepo, "..") || strings.ContainsAny(cleanRepo, "\\\r\n?#\x00 ") {
-		return nil, fmt.Errorf("hfclient: invalid repo_id %q", repoID)
+	cleanType, err := validateRepoType(repoType)
+	if err != nil {
+		return nil, err
 	}
-	rev := strings.TrimSpace(revision)
-	if rev == "" || strings.Contains(rev, "..") || strings.ContainsAny(rev, "/\\\r\n?#\x00 ") {
-		return nil, fmt.Errorf("hfclient: invalid revision %q", revision)
+	cleanRepo, err := validateRepoID(repoID)
+	if err != nil {
+		return nil, err
 	}
-	cleanPath := strings.TrimPrefix(strings.TrimSpace(relPath), "/")
-	if cleanPath == "" || strings.ContainsAny(cleanPath, "\\\r\n?#\x00") {
-		return nil, fmt.Errorf("hfclient: invalid relative file path %q", relPath)
+	rev, err := validateRevision(revision)
+	if err != nil {
+		return nil, err
 	}
-	for _, seg := range strings.Split(cleanPath, "/") {
-		if seg == "" || seg == "." || seg == ".." {
-			return nil, fmt.Errorf("hfclient: unsafe path segment in %q", relPath)
-		}
+	cleanPath, err := validateRelPath(relPath)
+	if err != nil {
+		return nil, err
 	}
-	fileURL := c.ResolveFileURL(repoType, cleanRepo, rev, cleanPath)
+	if size < 0 {
+		return nil, fmt.Errorf("hfclient: invalid negative file size %d for %q", size, cleanPath)
+	}
+	if size > maxSaneFileBytes {
+		return nil, fmt.Errorf("hfclient: file size %d for %q exceeds max single-file safety bound %d", size, cleanPath, maxSaneFileBytes)
+	}
+	fileURL := c.ResolveFileURL(cleanType, cleanRepo, rev, cleanPath)
 	if size >= prefetchThreshold {
-		return newParallelRangeReader(ctx, httpCl, fileURL, c.Token, size, prefetchWorkers, prefetchChunkSize, onProgress), nil
+		return newParallelRangeReaderWithTimeout(ctx, httpCl, fileURL, c.Token, size, prefetchWorkers, prefetchChunkSize, nil, c.readIdleTimeout(), onProgress), nil
 	}
 	resp, err := c.doWithRetry(ctx, fileURL)
 	if err != nil {
@@ -366,10 +529,11 @@ func (c *Client) OpenFileStream(ctx context.Context, repoType, repoID, revision,
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		resp.Body.Close()
+		safeURL := fastfetch.RedactURLForLog(fileURL)
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-			return nil, formatAuthDeniedError(resp.StatusCode, fileURL, string(body))
+			return nil, formatAuthDeniedError(resp.StatusCode, safeURL, string(body))
 		}
-		return nil, fmt.Errorf("GET %s returned HTTP %d", fileURL, resp.StatusCode)
+		return nil, fmt.Errorf("GET %s returned HTTP %d", safeURL, resp.StatusCode)
 	}
 	return resp.Body, nil
 }
@@ -443,13 +607,20 @@ func PartitionTreeEntries(entries []TreeEntry, maxArchiveSize int64) [][]TreeEnt
 	var curBytes int64
 	for _, e := range sorted {
 		sz := EntrySize(e)
-		if len(cur) > 0 && curBytes+sz > maxArchiveSize {
+		if sz < 0 {
+			sz = 0
+		}
+		if len(cur) > 0 && (sz > maxArchiveSize || curBytes > maxArchiveSize-sz) {
 			parts = append(parts, cur)
 			cur = nil
 			curBytes = 0
 		}
 		cur = append(cur, e)
-		curBytes += sz
+		if sz <= math.MaxInt64-curBytes {
+			curBytes += sz
+		} else {
+			curBytes = math.MaxInt64
+		}
 	}
 	if len(cur) > 0 {
 		parts = append(parts, cur)
@@ -504,9 +675,32 @@ func (c *Client) StreamIndexRepo(ctx context.Context, opts IndexOptions) (*Index
 // StreamIndexPartitions streams a Hugging Face repository—or a filtered/chunked subset of a multi-TB
 // dataset—directly through RAM into one or more canonical Hybrid BitTorrent v1+v2 archives.
 func (c *Client) StreamIndexPartitions(ctx context.Context, opts IndexOptions) ([]*IndexResult, error) {
-	repoType := opts.RepoType
-	if repoType == "" {
-		repoType = "model"
+	cleanRepo, err := validateRepoID(opts.RepoID)
+	if err != nil {
+		return nil, err
+	}
+	opts.RepoID = cleanRepo
+
+	packingProfile := torrentpack.DefaultPackProfile
+	if strings.TrimSpace(opts.PackingVersion) != "" {
+		var pErr error
+		packingProfile, pErr = torrentpack.NormalizePackProfile(opts.PackingVersion)
+		if pErr != nil {
+			return nil, pErr
+		}
+	}
+
+	if strings.TrimSpace(opts.Revision) != "" {
+		normRev, rErr := validateRevision(opts.Revision)
+		if rErr != nil {
+			return nil, rErr
+		}
+		opts.Revision = normRev
+	}
+
+	repoType, err := validateRepoType(opts.RepoType)
+	if err != nil {
+		return nil, err
 	}
 	meta, err := c.FetchRepoMeta(ctx, repoType, opts.RepoID)
 	if err != nil {
@@ -520,12 +714,29 @@ func (c *Client) StreamIndexPartitions(ctx context.Context, opts IndexOptions) (
 			rev = "main"
 		}
 	}
+	rev, err = validateRevision(rev)
+	if err != nil {
+		return nil, err
+	}
 
 	prefixes := NormalizePrefixes(opts.IncludePrefixes)
 	entries, err := c.fetchFilteredTree(ctx, repoType, opts.RepoID, rev, prefixes)
 	if err != nil {
 		return nil, err
 	}
+	filtered := make([]TreeEntry, 0, len(entries))
+	for _, e := range entries {
+		cleanPath, perr := validateRelPath(e.Path)
+		if perr != nil {
+			return nil, perr
+		}
+		e.Path = cleanPath
+		if torrentpack.ShouldExcludePathForProfile(packingProfile, cleanPath) {
+			continue
+		}
+		filtered = append(filtered, e)
+	}
+	entries = filtered
 	if len(entries) == 0 {
 		if len(prefixes) > 0 {
 			return nil, fmt.Errorf("hfclient: repository %s@%s has no files matching prefixes %v", opts.RepoID, rev, prefixes)
@@ -538,7 +749,19 @@ func (c *Client) StreamIndexPartitions(ctx context.Context, opts IndexOptions) (
 	}
 	var totalSize int64
 	for _, e := range entries {
-		totalSize += EntrySize(e)
+		sz := EntrySize(e)
+		if (e.LFS != nil && e.LFS.Size < 0) || sz < 0 {
+			return nil, fmt.Errorf("hfclient: tree entry %q has negative size %d", e.Path, sz)
+		}
+		if sz > math.MaxInt64-totalSize {
+			return nil, fmt.Errorf("hfclient: repo total size overflows int64 at %q", e.Path)
+		}
+		totalSize += sz
+	}
+	for _, e := range entries {
+		if sz := EntrySize(e); sz > maxSaneFileBytes {
+			return nil, fmt.Errorf("hfclient: tree entry %q size %d exceeds max single-file safety bound %d", e.Path, sz, maxSaneFileBytes)
+		}
 	}
 	if opts.MaxTotalSize > 0 && totalSize > opts.MaxTotalSize {
 		return nil, fmt.Errorf("hfclient: repo size %d exceeds max limit %d bytes", totalSize, opts.MaxTotalSize)
@@ -565,7 +788,7 @@ func (c *Client) StreamIndexPartitions(ctx context.Context, opts IndexOptions) (
 			opts.OnPartitionStart(partIdx, partTotal, subsetName, len(partEntries), partBytes)
 		}
 
-		res, err := c.streamIndexEntries(ctx, meta, repoType, rev, partEntries, prefixes, subsetName, partIdx, partTotal, opts)
+		res, err := c.streamIndexEntries(ctx, meta, repoType, rev, partEntries, prefixes, subsetName, partIdx, partTotal, packingProfile, opts)
 		if err != nil {
 			return results, err
 		}
@@ -636,6 +859,7 @@ func (c *Client) streamIndexEntries(
 	prefixes []string,
 	subsetName string,
 	partIdx, partTotal int,
+	packingProfile string,
 	opts IndexOptions,
 ) (*IndexResult, error) {
 	expectedLFS := make(map[string]string, len(entries))
@@ -687,8 +911,8 @@ func (c *Client) streamIndexEntries(
 		}
 		var cacheID string
 		if checkpointCache != nil {
-			cacheID = fmt.Sprintf("hf-stream-v2\x00%s\x00%s\x00%s\x00%s\x00%s\x00%d\x00%s\x00%s",
-				c.BaseURL, repoType, opts.RepoID, rev, entry.Path, sz, entry.OID, lfsOID)
+			cacheID = fmt.Sprintf("hf-stream-v2\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%d\x00%s\x00%s",
+				packingProfile, c.BaseURL, repoType, opts.RepoID, rev, entry.Path, sz, entry.OID, lfsOID)
 		}
 		specs = append(specs, torrentpack.FileSpec{
 			RelPath:        entry.Path,
@@ -701,10 +925,13 @@ func (c *Client) streamIndexEntries(
 					opts.OnFileStart(entry.Path, sz, idx, len(entries))
 					cbMu.Unlock()
 				}
+				if sz > maxSaneFileBytes {
+					return nil, fmt.Errorf("hfclient: file %q size %d exceeds max single-file safety bound %d", entry.Path, sz, maxSaneFileBytes)
+				}
 				// For large shards (>= 8 MiB), use parallel ordered RAM range prefetching
 				// against the resolved CDN URL (zero disk, 1 origin redirect per file).
 				if sz >= prefetchThreshold {
-					return newParallelRangeReaderBounded(packCtx, httpCl, fileURL, c.Token, sz, perFilePrefetch, prefetchChunkSize, rangeSem, func(done, total int64, bps float64) {
+					return newParallelRangeReaderWithTimeout(packCtx, httpCl, fileURL, c.Token, sz, perFilePrefetch, prefetchChunkSize, rangeSem, c.readIdleTimeout(), func(done, total int64, bps float64) {
 						if opts.OnFileProgress != nil {
 							cbMu.Lock()
 							opts.OnFileProgress(entry.Path, done, total, bps)
@@ -719,10 +946,11 @@ func (c *Client) streamIndexEntries(
 				if resp.StatusCode != http.StatusOK {
 					body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 					resp.Body.Close()
+					safeURL := fastfetch.RedactURLForLog(fileURL)
 					if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-						return nil, formatAuthDeniedError(resp.StatusCode, fileURL, string(body))
+						return nil, formatAuthDeniedError(resp.StatusCode, safeURL, string(body))
 					}
-					return nil, fmt.Errorf("GET %s returned HTTP %d", fileURL, resp.StatusCode)
+					return nil, fmt.Errorf("GET %s returned HTTP %d", safeURL, resp.StatusCode)
 				}
 				return resp.Body, nil
 			},
@@ -747,6 +975,7 @@ func (c *Client) streamIndexEntries(
 
 	packRes, err := torrentpack.PackStream(specs, torrentpack.PackOptions{
 		Name:        torrentpack.CanonicalSubsetName(opts.RepoID, subsetName, rev),
+		Profile:     packingProfile,
 		WebSeeds:    webSeeds,
 		Comment:     comment,
 		HashCache:   checkpointCache,
@@ -760,7 +989,7 @@ func (c *Client) streamIndexEntries(
 	// Verify both exact file size (every file) and LFS/Xet SHA-256 digests reported by Hugging Face.
 	manifestFiles := make([]manifest.FileEntry, 0, len(packRes.Files))
 	for _, f := range packRes.Files {
-		if wantSz, ok := expectedSize[f.Path]; ok && wantSz > 0 && f.SizeBytes != wantSz {
+		if wantSz, ok := expectedSize[f.Path]; ok && wantSz >= 0 && f.SizeBytes != wantSz {
 			return nil, fmt.Errorf("hfclient: size mismatch for %s: streamed=%d upstream=%d (aborted to prevent corrupted archive)", f.Path, f.SizeBytes, wantSz)
 		}
 		if wantSHA, ok := expectedLFS[f.Path]; ok && wantSHA != "" && f.SHA256Hex != wantSHA {
@@ -781,8 +1010,14 @@ func (c *Client) streamIndexEntries(
 		upstreamURL = fmt.Sprintf("%s/datasets/%s", strings.TrimRight(c.BaseURL, "/"), opts.RepoID)
 	}
 
+	manifestPackingVer := ""
+	if packingProfile != torrentpack.PackProfileV1 {
+		manifestPackingVer = packingProfile
+	}
+
 	m := &manifest.Manifest{
 		SchemaVersion:   manifest.SchemaVersion,
+		PackingVersion:  manifestPackingVer,
 		RepoID:          opts.RepoID,
 		RepoType:        repoType,
 		Revision:        rev,
@@ -822,23 +1057,29 @@ func (c *Client) attachHeaders(req *http.Request) {
 	}
 }
 
-// doWithRetry performs an HTTP GET with automatic Retry-After / exponential backoff on 429 and 5xx responses.
+// doWithRetry performs an HTTP GET with automatic Retry-After / exponential backoff on 429 and 5xx responses,
+// wrapping the returned response body with a keep-alive-safe idle-read stall watchdog.
 func (c *Client) doWithRetry(ctx context.Context, rawURL string) (*http.Response, error) {
 	httpCl := c.httpClient()
+	idleTimeout := c.readIdleTimeout()
+	safeURL := fastfetch.RedactURLForLog(rawURL)
 	var lastErr error
 	for attempt := 0; attempt < 6; attempt++ {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		reqCtx, reqCancel := context.WithCancel(ctx)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
 		if err != nil {
-			return nil, err
+			reqCancel()
+			return nil, fastfetch.RedactURLError(err)
 		}
 		c.attachHeaders(req)
 		resp, err := httpCl.Do(req)
 		if err != nil {
-			lastErr = err
-			if sErr := sleepWithContext(ctx, backoffDelay(attempt, "")); sErr != nil {
+			reqCancel()
+			lastErr = fastfetch.RedactURLError(err)
+			if sErr := sleepWithContext(ctx, rangeRetryBackoff(attempt, "")); sErr != nil {
 				return nil, sErr
 			}
 			continue
@@ -847,12 +1088,14 @@ func (c *Client) doWithRetry(ctx context.Context, rawURL string) (*http.Response
 			ra := resp.Header.Get("Retry-After")
 			status := resp.StatusCode
 			resp.Body.Close()
-			lastErr = fmt.Errorf("GET %s returned HTTP %d", rawURL, status)
-			if sErr := sleepWithContext(ctx, backoffDelay(attempt, ra)); sErr != nil {
+			reqCancel()
+			lastErr = fmt.Errorf("GET %s returned HTTP %d", safeURL, status)
+			if sErr := sleepWithContext(ctx, rangeRetryBackoff(attempt, ra)); sErr != nil {
 				return nil, sErr
 			}
 			continue
 		}
+		resp.Body = fastfetch.NewIdleWatchdogReadCloser(resp.Body, reqCancel, idleTimeout)
 		return resp, nil
 	}
 	return nil, lastErr

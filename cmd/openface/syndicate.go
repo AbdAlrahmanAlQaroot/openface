@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -22,6 +23,7 @@ import (
 	"github.com/openface-ai/openface/pkg/dhtkeep"
 	"github.com/openface-ai/openface/pkg/fastfetch"
 	"github.com/openface-ai/openface/pkg/manifest"
+	"github.com/openface-ai/openface/pkg/mirror"
 	"github.com/openface-ai/openface/pkg/snapshotcache"
 	"github.com/openface-ai/openface/pkg/syndicate"
 	"github.com/openface-ai/openface/pkg/torrentpack"
@@ -35,11 +37,21 @@ func cmdSyndicate(args []string) error {
 	switch strings.ToLower(strings.TrimSpace(args[0])) {
 	case "nostr":
 		return cmdSyndicateNostr(args[1:])
+	case "catalog-torrent":
+		return cmdSyndicateCatalogTorrent(args[1:])
+	case "git-mirror":
+		return cmdSyndicateGitMirror(args[1:])
+	case "dns-txt":
+		return cmdSyndicateDNSTXT(args[1:])
+	case "ipns-bundle":
+		return cmdSyndicateIPNSBundle(args[1:])
+	case "bluesky":
+		return cmdSyndicateBluesky(args[1:])
 	case "-h", "--help", "help":
 		printSyndicateUsage()
 		return nil
 	default:
-		return fmt.Errorf("unknown syndicate protocol %q (expected: nostr)", args[0])
+		return fmt.Errorf("unknown syndicate subcommand %q (expected: nostr, catalog-torrent, git-mirror, dns-txt, ipns-bundle, bluesky)", args[0])
 	}
 }
 
@@ -47,20 +59,22 @@ func printSyndicateUsage() {
 	fmt.Print(`openface syndicate — Protocol-agnostic archive syndication (zero private keys on servers)
 
 Usage:
-  openface syndicate nostr [flags]
+  openface syndicate nostr [flags]            Sign & broadcast NIP-35 (kind:2003) archive events
+  openface syndicate catalog-torrent [flags]  Pack catalog.jsonl.gz into Hybrid BEP-52 .torrent + BEP-44 DHT pointer
+  openface syndicate git-mirror [flags]       Export deterministic GitHub/Codeberg/Radicle catalog mirror
+  openface syndicate dns-txt [flags]          Generate RFC 1035 _openface.<domain> DNSSEC TXT bootstrap records
+  openface syndicate ipns-bundle [flags]      Export ipfs add -r / IPNS catalog bundle + SHA256SUMS.txt
+  openface syndicate bluesky [flags]          Publish Tier-0 / RESCUED announcements to Bluesky (ATProto)
 
 Examples:
-  # Sign NIP-35 (kind:2003) events locally and push to openface-api + public wss:// relays
-  openface syndicate nostr \
-    --api https://openface.co \
-    --sign-key ~/.openface/nostr.key \
-    --publish-api https://openface.co \
-    --relays wss://relay.damus.io,wss://nos.lol
+  openface syndicate nostr --api https://openface.co --sign-key ~/.openface/nostr.key --relays wss://relay.damus.io
+  openface syndicate catalog-torrent --api https://openface.co --sign-key ~/.openface/witness.key --out ./catalog-torrent
+  openface syndicate git-mirror --api https://openface.co --out ./openface-catalog-mirror
+  openface syndicate dns-txt --api https://openface.co --domain openface.co
+  openface syndicate ipns-bundle --api https://openface.co --out ./ipns-bundle
+  openface syndicate bluesky --api https://openface.co --handle openface.co --app-password-env OPENFACE_BLUESKY_APP_PASSWORD
 
-  # Dry-run Tier-0 official archives without publishing
-  openface syndicate nostr --sign-key ~/.openface/nostr.key --tier 0 --official --dry-run
-
-Run "openface syndicate nostr -h" for all flags.
+Run "openface syndicate <subcommand> -h" for all flags.
 `)
 }
 
@@ -319,11 +333,25 @@ func runSyndicateNostr(ctx context.Context, opts syndicateNostrOptions) (*syndic
 		}
 	}
 
-	// 2. Optional direct push to configured wss:// Nostr relays.
+	// 2. Optional direct push to configured wss:// Nostr relays using 1 persistent WebSocket per relay.
 	if len(relays) > 0 {
 		relayOpts := syndicate.RelayClientOptions{
 			AllowInsecureRelay: opts.AllowInsecureRelay,
 		}
+		publishers := make(map[string]*syndicate.RelayPublisher, len(relays))
+		defer func() {
+			for _, pub := range publishers {
+				_ = pub.Close()
+			}
+		}()
+		for _, relay := range relays {
+			pub, perr := syndicate.NewRelayPublisher(relay, relayOpts)
+			if perr != nil {
+				return summary, fmt.Errorf("init relay publisher %s: %w", relay, perr)
+			}
+			publishers[relay] = pub
+		}
+
 		const maxConsecutiveRelayErrs = 3
 		rateLimited := make(map[string]bool, len(relays))
 		consecutiveErrs := make(map[string]int, len(relays))
@@ -344,7 +372,7 @@ func runSyndicateNostr(ctx context.Context, opts syndicateNostrOptions) (*syndic
 					summary.Skipped++
 					continue
 				}
-				res, perr := syndicate.PublishEventToRelay(ctx, relay, ev, relayOpts)
+				res, perr := publishers[relay].Publish(ctx, ev)
 				if perr == nil && res != nil && res.Accepted {
 					consecutiveErrs[relay] = 0
 					summary.PublishedRelay++
@@ -357,11 +385,13 @@ func runSyndicateNostr(ctx context.Context, opts syndicateNostrOptions) (*syndic
 					summary.Failed++
 					if errors.Is(perr, syndicate.ErrRelayRateLimited) {
 						rateLimited[relay] = true
+						_ = publishers[relay].Close()
 						fmt.Fprintf(os.Stderr, "  [rate-limit] %s: backing off for remainder of run\n", relay)
 					} else {
 						consecutiveErrs[relay]++
 						fmt.Fprintf(os.Stderr, "  [relay-err] %s (%s): %v\n", relay, repoID, perr)
 						if consecutiveErrs[relay] >= maxConsecutiveRelayErrs {
+							_ = publishers[relay].Close()
 							fmt.Fprintf(os.Stderr, "  [relay-skip] %s: skipping for remainder of run after %d consecutive errors\n", relay, consecutiveErrs[relay])
 						}
 					}
@@ -721,4 +751,618 @@ func isSafeSyndicateWebSeed(raw string) bool {
 	default:
 		return false
 	}
+}
+
+// --- Wave 2 Protocol-Agnostic Syndication Subcommands ---
+
+type syndicateCatalogTorrentOptions struct {
+	APIURL              string
+	BaseURL             string
+	SignKeyPath         string
+	OutDir              string
+	CacheDir            string
+	Seq                 int64
+	TrustedWitnessesCSV string
+	AllowUnverified     bool
+	AsJSON              bool
+	HTTPClient          *http.Client
+	Out                 io.Writer
+}
+
+func cmdSyndicateCatalogTorrent(args []string) error {
+	fs := flag.NewFlagSet("syndicate catalog-torrent", flag.ExitOnError)
+	apiURL := fs.String("api", "https://openface.co", "OpenFace catalog API URL")
+	baseURL := fs.String("base-url", "", "Optional public base URL for BEP-19 WebSeed (defaults to --api)")
+	signKey := fs.String("sign-key", os.Getenv("OPENFACE_SIGN_KEY"), "Optional Ed25519 witness private key file (hex) to sign BEP-44 catalog DHT record")
+	outDir := fs.String("out", "./catalog-torrent", "Output directory for catalog.jsonl.gz, catalog.torrent, and catalog.dht.json")
+	seq := fs.Int64("seq", 0, "Optional BEP-44 monotonic sequence number (0 = current UTC Unix timestamp)")
+	trustedWitnesses := fs.String("trusted-witnesses", os.Getenv("OPENFACE_TRUSTED_WITNESSES"), "Optional comma-separated Ed25519 witness public keys (hex)")
+	allowUnverified := fs.Bool("allow-unverified", false, "Allow reading catalog snapshots without trusted Ed25519 witness signatures (unsafe)")
+	asJSON := fs.Bool("json", false, "Output bundle metadata as JSON")
+	if err := parseFlagsFlexible(fs, args); err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	_, err := runSyndicateCatalogTorrent(ctx, syndicateCatalogTorrentOptions{
+		APIURL:              *apiURL,
+		BaseURL:             *baseURL,
+		SignKeyPath:         *signKey,
+		OutDir:              *outDir,
+		Seq:                 *seq,
+		TrustedWitnessesCSV: *trustedWitnesses,
+		AllowUnverified:     *allowUnverified,
+		AsJSON:              *asJSON,
+		Out:                 os.Stdout,
+	})
+	return err
+}
+
+func runSyndicateCatalogTorrent(ctx context.Context, opts syndicateCatalogTorrentOptions) (*syndicate.CatalogSnapshotBundle, error) {
+	out := opts.Out
+	if out == nil {
+		out = os.Stdout
+	}
+	apiBase := strings.TrimRight(strings.TrimSpace(opts.APIURL), "/")
+	if apiBase == "" {
+		apiBase = "https://openface.co"
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/")
+	if baseURL == "" {
+		baseURL = apiBase
+	}
+	outDir := strings.TrimSpace(opts.OutDir)
+	if outDir == "" {
+		return nil, errors.New("--out directory is required")
+	}
+
+	var priv ed25519.PrivateKey
+	if strings.TrimSpace(opts.SignKeyPath) != "" {
+		var err error
+		priv, err = loadPrivateKeyHex(strings.TrimSpace(opts.SignKeyPath))
+		if err != nil {
+			return nil, fmt.Errorf("load --sign-key: %w", err)
+		}
+	}
+
+	entries, _, err := snapshotcache.Load(ctx, snapshotcache.Options{
+		APIURL:              apiBase,
+		CacheDir:            opts.CacheDir,
+		ForceRefresh:        true,
+		TrustedWitnessesCSV: opts.TrustedWitnessesCSV,
+		AllowUnverified:     opts.AllowUnverified,
+		Client:              opts.HTTPClient,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("load catalog snapshot from %s: %w", apiBase, err)
+	}
+
+	bundle, err := syndicate.BuildCatalogTorrentBundle(entries, baseURL, priv, opts.Seq, time.Now().UTC())
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return nil, err
+	}
+	if err := writeFileAtomic(filepath.Join(outDir, syndicate.CatalogSnapshotFilename), bundle.CatalogGZ, 0o644); err != nil {
+		return nil, err
+	}
+	if err := writeFileAtomic(filepath.Join(outDir, "catalog.torrent"), bundle.TorrentBytes, 0o644); err != nil {
+		return nil, err
+	}
+	if err := writeFileAtomic(filepath.Join(outDir, "catalog.magnet.txt"), []byte(bundle.MagnetURI+"\n"), 0o644); err != nil {
+		return nil, err
+	}
+	if bundle.DHTRecord != nil {
+		dhtRaw, err := json.MarshalIndent(bundle.DHTRecord, "", "  ")
+		if err != nil {
+			return nil, err
+		}
+		if err := writeFileAtomic(filepath.Join(outDir, "catalog.dht.json"), append(dhtRaw, '\n'), 0o644); err != nil {
+			return nil, err
+		}
+	}
+
+	if opts.AsJSON {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		return bundle, enc.Encode(bundle)
+	}
+	fmt.Fprintf(out, "[OK] Catalog torrent bundle built (%d verified entries) -> %s\n", bundle.EntryCount, outDir)
+	fmt.Fprintf(out, "     InfoHash v2 : %s\n", bundle.InfoHashV2)
+	fmt.Fprintf(out, "     InfoHash v1 : %s\n", bundle.InfoHashV1)
+	fmt.Fprintf(out, "     DHT Signed  : %v\n", bundle.DHTRecord != nil)
+	fmt.Fprintf(out, "     Magnet      : %s\n", bundle.MagnetURI)
+	return bundle, nil
+}
+
+type syndicateGitMirrorOptions struct {
+	APIURL              string
+	BaseURL             string
+	OutDir              string
+	CacheDir            string
+	TrustedWitnessesCSV string
+	AllowUnverified     bool
+	AsJSON              bool
+	HTTPClient          *http.Client
+	Out                 io.Writer
+}
+
+func cmdSyndicateGitMirror(args []string) error {
+	fs := flag.NewFlagSet("syndicate git-mirror", flag.ExitOnError)
+	apiURL := fs.String("api", "https://openface.co", "OpenFace catalog API URL")
+	baseURL := fs.String("base-url", "", "Optional canonical gateway URL written to README.md (defaults to --api)")
+	outDir := fs.String("out", "", "Output directory for deterministic Git mirror (required)")
+	trustedWitnesses := fs.String("trusted-witnesses", os.Getenv("OPENFACE_TRUSTED_WITNESSES"), "Optional comma-separated Ed25519 witness public keys (hex)")
+	allowUnverified := fs.Bool("allow-unverified", false, "Allow reading catalog snapshots without trusted Ed25519 witness signatures (unsafe)")
+	asJSON := fs.Bool("json", false, "Output Git mirror summary as JSON")
+	if err := parseFlagsFlexible(fs, args); err != nil {
+		return err
+	}
+	targetOut := strings.TrimSpace(*outDir)
+	if targetOut == "" && fs.NArg() > 0 {
+		targetOut = strings.TrimSpace(fs.Arg(0))
+	}
+	if targetOut == "" {
+		return fmt.Errorf("usage: openface syndicate git-mirror --api <url> --out <dir>")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	_, err := runSyndicateGitMirror(ctx, syndicateGitMirrorOptions{
+		APIURL:              *apiURL,
+		BaseURL:             *baseURL,
+		OutDir:              targetOut,
+		TrustedWitnessesCSV: *trustedWitnesses,
+		AllowUnverified:     *allowUnverified,
+		AsJSON:              *asJSON,
+		Out:                 os.Stdout,
+	})
+	return err
+}
+
+func runSyndicateGitMirror(ctx context.Context, opts syndicateGitMirrorOptions) (*syndicate.GitMirrorSummary, error) {
+	out := opts.Out
+	if out == nil {
+		out = os.Stdout
+	}
+	apiBase := strings.TrimRight(strings.TrimSpace(opts.APIURL), "/")
+	if apiBase == "" {
+		apiBase = "https://openface.co"
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/")
+	if baseURL == "" {
+		baseURL = apiBase
+	}
+	entries, _, err := snapshotcache.Load(ctx, snapshotcache.Options{
+		APIURL:              apiBase,
+		CacheDir:            opts.CacheDir,
+		ForceRefresh:        true,
+		TrustedWitnessesCSV: opts.TrustedWitnessesCSV,
+		AllowUnverified:     opts.AllowUnverified,
+		Client:              opts.HTTPClient,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("load catalog snapshot from %s: %w", apiBase, err)
+	}
+	summary, err := syndicate.ExportGitMirror(opts.OutDir, entries, baseURL, time.Now().UTC())
+	if err != nil {
+		return nil, err
+	}
+	if opts.AsJSON {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		return summary, enc.Encode(summary)
+	}
+	fmt.Fprintf(out, "[OK] Git mirror exported (%d entries, %d files) -> %s\n", summary.EntryCount, summary.TotalFiles, summary.OutputDir)
+	fmt.Fprintf(out, "     Checksums : %s\n", summary.SHA256Sums)
+	return summary, nil
+}
+
+type syndicateDNSTXTOptions struct {
+	APIURL              string
+	Domain              string
+	CatalogInfoHash     string
+	DHTPubKey           string
+	MirrorsCSV          string
+	TrustedWitnessesCSV string
+	AsJSON              bool
+	HTTPClient          *http.Client
+	Out                 io.Writer
+}
+
+func cmdSyndicateDNSTXT(args []string) error {
+	fs := flag.NewFlagSet("syndicate dns-txt", flag.ExitOnError)
+	apiURL := fs.String("api", "https://openface.co", "OpenFace catalog API URL (used to query /api/v1/dht/catalog when --catalog-infohash is omitted)")
+	domain := fs.String("domain", "openface.co", "Domain for _openface.<domain> TXT zone records")
+	catHash := fs.String("catalog-infohash", "", "Optional 64-char hex catalog torrent infohash_v2")
+	dhtPubKey := fs.String("dht-pubkey", "", "Optional 64-char hex Ed25519 witness pubkey for catalog BEP-44 DHT slot")
+	mirrorsCSV := fs.String("mirrors", "", "Optional comma-separated HTTPS mirror base URLs (defaults to official mirrors)")
+	trustedWitnesses := fs.String("trusted-witnesses", os.Getenv("OPENFACE_TRUSTED_WITNESSES"), "Optional comma-separated Ed25519 witness public keys (hex; defaults to built-in OpenFace pins)")
+	asJSON := fs.Bool("json", false, "Output DNS TXT records as JSON")
+	if err := parseFlagsFlexible(fs, args); err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	_, err := runSyndicateDNSTXT(ctx, syndicateDNSTXTOptions{
+		APIURL:              *apiURL,
+		Domain:              *domain,
+		CatalogInfoHash:     *catHash,
+		DHTPubKey:           *dhtPubKey,
+		MirrorsCSV:          *mirrorsCSV,
+		TrustedWitnessesCSV: *trustedWitnesses,
+		AsJSON:              *asJSON,
+		Out:                 os.Stdout,
+	})
+	return err
+}
+
+func runSyndicateDNSTXT(ctx context.Context, opts syndicateDNSTXTOptions) ([]string, error) {
+	out := opts.Out
+	if out == nil {
+		out = os.Stdout
+	}
+	dom := strings.ToLower(strings.TrimRight(strings.TrimSpace(opts.Domain), "."))
+	dom = strings.TrimPrefix(dom, syndicate.DNSBootstrapLabel+".")
+	if dom == "" {
+		dom = "openface.co"
+	}
+
+	var witnessKeys []string
+	if strings.TrimSpace(opts.TrustedWitnessesCSV) != "" {
+		parsed, err := manifest.ParseTrustedWitnessKeysStrict(opts.TrustedWitnessesCSV)
+		if err != nil {
+			return nil, fmt.Errorf("invalid --trusted-witnesses: %w", err)
+		}
+		for k, ok := range parsed {
+			if ok {
+				witnessKeys = append(witnessKeys, k)
+			}
+		}
+	} else {
+		witnessKeys = append(witnessKeys, manifest.DefaultTrustedWitnessKeys...)
+	}
+	sort.Strings(witnessKeys)
+
+	var mirrors []string
+	if strings.TrimSpace(opts.MirrorsCSV) != "" {
+		for _, raw := range strings.Split(opts.MirrorsCSV, ",") {
+			if s := strings.TrimSpace(raw); s != "" {
+				mirrors = append(mirrors, s)
+			}
+		}
+	} else {
+		apiBase := strings.TrimRight(strings.TrimSpace(opts.APIURL), "/")
+		for _, cand := range mirror.BuildCandidateList(apiBase, nil) {
+			if isAllowedManifestWebSeed(cand, false, "") {
+				mirrors = append(mirrors, cand)
+			}
+		}
+	}
+
+	catHash := strings.ToLower(strings.TrimSpace(opts.CatalogInfoHash))
+	dhtKey := strings.ToLower(strings.TrimSpace(opts.DHTPubKey))
+	if catHash == "" && strings.TrimSpace(opts.APIURL) != "" {
+		client := opts.HTTPClient
+		if client == nil {
+			client = &http.Client{Timeout: 8 * time.Second}
+		}
+		if rec, _, err := fetchCatalogDHTPointerHTTP(ctx, client, strings.TrimRight(opts.APIURL, "/")); err == nil && rec != nil {
+			keyMap := make(map[string]bool, len(witnessKeys))
+			for _, k := range witnessKeys {
+				keyMap[k] = true
+			}
+			if payload, _, verr := syndicate.VerifyCatalogDHTRecord(rec, keyMap); verr == nil {
+				catHash = payload.InfoHashV2
+				if dhtKey == "" {
+					dhtKey = strings.ToLower(strings.TrimSpace(rec.PublicKeyHex))
+				}
+			}
+		}
+	}
+
+	rec := syndicate.DNSBootstrapRecord{
+		Version:             syndicate.DNSBootstrapVersion,
+		WitnessFingerprints: witnessKeys,
+		Mirrors:             mirrors,
+		CatalogInfoHashV2:   catHash,
+		CatalogDHTPubKey:    dhtKey,
+		UpdatedAt:           time.Now().UTC().Unix(),
+	}
+	records, err := syndicate.FormatDNSTXTRecords(rec)
+	if err != nil {
+		return nil, err
+	}
+	if opts.AsJSON {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		return records, enc.Encode(map[string]any{
+			"name":    syndicate.DNSBootstrapLabel + "." + dom,
+			"records": records,
+		})
+	}
+	fmt.Fprintf(out, "; OpenFace DNSSEC Bootstrap TXT records for %s (%d record(s), <=255B each)\n", dom, len(records))
+	for _, r := range records {
+		fmt.Fprintf(out, "%s.%s. 300 IN TXT %q\n", syndicate.DNSBootstrapLabel, dom, r)
+	}
+	return records, nil
+}
+
+type syndicateIPNSBundleOptions struct {
+	APIURL              string
+	BaseURL             string
+	SignKeyPath         string
+	OutDir              string
+	CacheDir            string
+	Seq                 int64
+	TrustedWitnessesCSV string
+	AllowUnverified     bool
+	AsJSON              bool
+	HTTPClient          *http.Client
+	Out                 io.Writer
+}
+
+func cmdSyndicateIPNSBundle(args []string) error {
+	fs := flag.NewFlagSet("syndicate ipns-bundle", flag.ExitOnError)
+	apiURL := fs.String("api", "https://openface.co", "OpenFace catalog API URL")
+	baseURL := fs.String("base-url", "", "Optional public base URL for BEP-19 WebSeed (defaults to --api)")
+	signKey := fs.String("sign-key", os.Getenv("OPENFACE_SIGN_KEY"), "Optional Ed25519 witness private key file (hex) to embed catalog.dht.json")
+	outDir := fs.String("out", "", "Output directory for IPFS/IPNS bundle (required)")
+	seq := fs.Int64("seq", 0, "Optional BEP-44 monotonic sequence number")
+	trustedWitnesses := fs.String("trusted-witnesses", os.Getenv("OPENFACE_TRUSTED_WITNESSES"), "Optional comma-separated Ed25519 witness public keys (hex)")
+	allowUnverified := fs.Bool("allow-unverified", false, "Allow reading catalog snapshots without trusted Ed25519 witness signatures (unsafe)")
+	asJSON := fs.Bool("json", false, "Output IPNS bundle summary as JSON")
+	if err := parseFlagsFlexible(fs, args); err != nil {
+		return err
+	}
+	targetOut := strings.TrimSpace(*outDir)
+	if targetOut == "" && fs.NArg() > 0 {
+		targetOut = strings.TrimSpace(fs.Arg(0))
+	}
+	if targetOut == "" {
+		return fmt.Errorf("usage: openface syndicate ipns-bundle --api <url> --out <dir>")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	_, err := runSyndicateIPNSBundle(ctx, syndicateIPNSBundleOptions{
+		APIURL:              *apiURL,
+		BaseURL:             *baseURL,
+		SignKeyPath:         *signKey,
+		OutDir:              targetOut,
+		Seq:                 *seq,
+		TrustedWitnessesCSV: *trustedWitnesses,
+		AllowUnverified:     *allowUnverified,
+		AsJSON:              *asJSON,
+		Out:                 os.Stdout,
+	})
+	return err
+}
+
+func runSyndicateIPNSBundle(ctx context.Context, opts syndicateIPNSBundleOptions) (*syndicate.CatalogSnapshotBundle, error) {
+	out := opts.Out
+	if out == nil {
+		out = os.Stdout
+	}
+	apiBase := strings.TrimRight(strings.TrimSpace(opts.APIURL), "/")
+	if apiBase == "" {
+		apiBase = "https://openface.co"
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/")
+	if baseURL == "" {
+		baseURL = apiBase
+	}
+	var priv ed25519.PrivateKey
+	if strings.TrimSpace(opts.SignKeyPath) != "" {
+		var err error
+		priv, err = loadPrivateKeyHex(strings.TrimSpace(opts.SignKeyPath))
+		if err != nil {
+			return nil, fmt.Errorf("load --sign-key: %w", err)
+		}
+	}
+	entries, _, err := snapshotcache.Load(ctx, snapshotcache.Options{
+		APIURL:              apiBase,
+		CacheDir:            opts.CacheDir,
+		ForceRefresh:        true,
+		TrustedWitnessesCSV: opts.TrustedWitnessesCSV,
+		AllowUnverified:     opts.AllowUnverified,
+		Client:              opts.HTTPClient,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("load catalog snapshot from %s: %w", apiBase, err)
+	}
+	bundle, err := syndicate.BuildCatalogTorrentBundle(entries, baseURL, priv, opts.Seq, time.Now().UTC())
+	if err != nil {
+		return nil, err
+	}
+	if err := syndicate.ExportIPNSBundle(opts.OutDir, bundle); err != nil {
+		return nil, err
+	}
+	if opts.AsJSON {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		return bundle, enc.Encode(map[string]any{
+			"output_dir":   opts.OutDir,
+			"entry_count":  bundle.EntryCount,
+			"infohash_v2":  bundle.InfoHashV2,
+			"infohash_v1":  bundle.InfoHashV1,
+			"magnet_uri":   bundle.MagnetURI,
+			"dht_signed":   bundle.DHTRecord != nil,
+			"generated_at": bundle.GeneratedAt,
+		})
+	}
+	fmt.Fprintf(out, "[OK] IPNS bundle exported (%d verified entries) -> %s\n", bundle.EntryCount, opts.OutDir)
+	fmt.Fprintf(out, "     Pin & publish: ipfs add -r --cid-version=1 %s\n", opts.OutDir)
+	return bundle, nil
+}
+
+type syndicateBlueskyOptions struct {
+	APIURL              string
+	BaseURL             string
+	PDSURL              string
+	Handle              string
+	AppPasswordEnv      string
+	DedupFile           string
+	CacheDir            string
+	Limit               int
+	DryRun              bool
+	DisableOutbound     bool
+	AllowInsecureLocal  bool
+	TrustedWitnessesCSV string
+	AllowUnverified     bool
+	AsJSON              bool
+	HTTPClient          *http.Client
+	Out                 io.Writer
+}
+
+func cmdSyndicateBluesky(args []string) error {
+	fs := flag.NewFlagSet("syndicate bluesky", flag.ExitOnError)
+	apiURL := fs.String("api", "https://openface.co", "OpenFace catalog API URL")
+	baseURL := fs.String("base-url", "", "Optional canonical OpenFace link URL for posts (defaults to --api)")
+	pdsURL := fs.String("pds", syndicate.DefaultBlueskyPDSURL, "AT Protocol PDS base URL")
+	handle := fs.String("handle", os.Getenv("OPENFACE_BLUESKY_HANDLE"), "Bluesky handle or DID (e.g. openface.co)")
+	appPassEnv := fs.String("app-password-env", "OPENFACE_BLUESKY_APP_PASSWORD", "Environment variable holding the Bluesky App Password (never passed on CLI)")
+	dedupFile := fs.String("dedup-file", filepath.Join(defaultOpenFaceHome(), "bluesky_broadcast_dedup.json"), "JSON deduplication state file preventing duplicate posts")
+	limit := fs.Int("limit", syndicate.DefaultBlueskyMaxPostsPerRun, "Maximum posts created in a single sweep")
+	dryRun := fs.Bool("dry-run", false, "Format and print eligible Tier-0 / RESCUED posts locally without authenticating or posting")
+	disableOutbound := fs.Bool("disable-outbound", false, "Disable all outbound clearnet Bluesky requests (for .onion mirrors)")
+	allowInsecureLocal := fs.Bool("allow-insecure-local", false, "Allow http:// loopback PDS URL (local testing only)")
+	trustedWitnesses := fs.String("trusted-witnesses", os.Getenv("OPENFACE_TRUSTED_WITNESSES"), "Optional comma-separated Ed25519 witness public keys (hex)")
+	allowUnverified := fs.Bool("allow-unverified", false, "Allow reading catalog snapshots without trusted Ed25519 witness signatures (unsafe)")
+	asJSON := fs.Bool("json", false, "Output publish results as JSON")
+	if err := parseFlagsFlexible(fs, args); err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	_, err := runSyndicateBluesky(ctx, syndicateBlueskyOptions{
+		APIURL:              *apiURL,
+		BaseURL:             *baseURL,
+		PDSURL:              *pdsURL,
+		Handle:              *handle,
+		AppPasswordEnv:      *appPassEnv,
+		DedupFile:           *dedupFile,
+		Limit:               *limit,
+		DryRun:              *dryRun,
+		DisableOutbound:     *disableOutbound,
+		AllowInsecureLocal:  *allowInsecureLocal,
+		TrustedWitnessesCSV: *trustedWitnesses,
+		AllowUnverified:     *allowUnverified,
+		AsJSON:              *asJSON,
+		Out:                 os.Stdout,
+	})
+	return err
+}
+
+func runSyndicateBluesky(ctx context.Context, opts syndicateBlueskyOptions) ([]syndicate.BlueskyPublishResult, error) {
+	out := opts.Out
+	if out == nil {
+		out = os.Stdout
+	}
+	apiBase := strings.TrimRight(strings.TrimSpace(opts.APIURL), "/")
+	if apiBase == "" {
+		apiBase = "https://openface.co"
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/")
+	if baseURL == "" {
+		baseURL = apiBase
+	}
+
+	entries, _, err := snapshotcache.Load(ctx, snapshotcache.Options{
+		APIURL:              apiBase,
+		CacheDir:            opts.CacheDir,
+		ForceRefresh:        true,
+		TrustedWitnessesCSV: opts.TrustedWitnessesCSV,
+		AllowUnverified:     opts.AllowUnverified,
+		Client:              opts.HTTPClient,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("load catalog snapshot from %s: %w", apiBase, err)
+	}
+
+	if opts.DryRun {
+		var previews []map[string]string
+		for _, e := range entries {
+			if !e.HasTorrentBlob {
+				continue
+			}
+			if e.Manifest.Tier != 0 && !catalog.IsRescuedUpstream(e.UpstreamStatus) {
+				continue
+			}
+			post := syndicate.FormatBlueskyPost(e, baseURL)
+			previews = append(previews, map[string]string{
+				"repo_id": e.Manifest.RepoID,
+				"text":    post,
+			})
+			if opts.Limit > 0 && len(previews) >= opts.Limit {
+				break
+			}
+		}
+		if opts.AsJSON {
+			enc := json.NewEncoder(out)
+			enc.SetIndent("", "  ")
+			return nil, enc.Encode(map[string]any{"dry_run": true, "posts": previews})
+		}
+		fmt.Fprintf(out, "[OK] syndicate bluesky dry-run (%d eligible Tier-0/RESCUED post(s))\n", len(previews))
+		for i, p := range previews {
+			fmt.Fprintf(out, "\n--- [%d] %s ---\n%s\n", i+1, p["repo_id"], p["text"])
+		}
+		return nil, nil
+	}
+
+	handle := strings.TrimSpace(opts.Handle)
+	if handle == "" {
+		return nil, errors.New("--handle (or OPENFACE_BLUESKY_HANDLE) is required")
+	}
+	envName := strings.TrimSpace(opts.AppPasswordEnv)
+	if envName == "" {
+		envName = "OPENFACE_BLUESKY_APP_PASSWORD"
+	}
+	appPass := os.Getenv(envName)
+	if strings.TrimSpace(appPass) == "" {
+		return nil, fmt.Errorf("Bluesky app password environment variable %s is empty", envName)
+	}
+
+	var deduper *syndicate.BroadcastDeduper
+	if strings.TrimSpace(opts.DedupFile) != "" {
+		deduper, err = syndicate.NewBroadcastDeduper(opts.DedupFile)
+		if err != nil {
+			return nil, fmt.Errorf("open bluesky deduper: %w", err)
+		}
+		defer func() { _ = deduper.Flush() }()
+	}
+
+	results, pubErr := syndicate.PublishBlueskyEntries(ctx, syndicate.BlueskyConfig{
+		PDSURL:             opts.PDSURL,
+		Identifier:         handle,
+		AppPassword:        appPass,
+		BaseURL:            baseURL,
+		DisableOutbound:    opts.DisableOutbound,
+		AllowInsecureLocal: opts.AllowInsecureLocal,
+		MaxPostsPerRun:     opts.Limit,
+		HTTPClient:         opts.HTTPClient,
+	}, entries, deduper)
+	if pubErr != nil {
+		return results, pubErr
+	}
+
+	posted, skipped := 0, 0
+	for _, r := range results {
+		if r.Skipped {
+			skipped++
+		} else if r.URI != "" {
+			posted++
+		}
+	}
+	if opts.AsJSON {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		return results, enc.Encode(map[string]any{
+			"handle":  handle,
+			"posted":  posted,
+			"skipped": skipped,
+			"results": results,
+		})
+	}
+	fmt.Fprintf(out, "[OK] syndicate bluesky complete (handle=%s posted=%d skipped=%d)\n", handle, posted, skipped)
+	return results, nil
 }

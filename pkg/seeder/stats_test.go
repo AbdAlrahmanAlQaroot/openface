@@ -83,7 +83,7 @@ func TestDaemonMetricsHandlerEndpoints(t *testing.T) {
 
 	// 1. /api/stats JSON
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/stats", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/api/stats", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("/api/stats status=%d", rec.Code)
 	}
@@ -97,14 +97,14 @@ func TestDaemonMetricsHandlerEndpoints(t *testing.T) {
 
 	// 2. /metrics Prometheus
 	recProm := httptest.NewRecorder()
-	h.ServeHTTP(recProm, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	h.ServeHTTP(recProm, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/metrics", nil))
 	if recProm.Code != http.StatusOK || !strings.Contains(recProm.Body.String(), "openface_seeder_uploaded_bytes_total 1234567") {
 		t.Fatalf("unexpected /metrics output: %d %s", recProm.Code, recProm.Body.String())
 	}
 
 	// 3. / HTML status page with strict CSP
 	recHTML := httptest.NewRecorder()
-	h.ServeHTTP(recHTML, httptest.NewRequest(http.MethodGet, "/", nil))
+	h.ServeHTTP(recHTML, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/", nil))
 	if recHTML.Code != http.StatusOK || !strings.Contains(recHTML.Body.String(), "OpenFace Local Seeder") {
 		t.Fatalf("unexpected / HTML status=%d", recHTML.Code)
 	}
@@ -252,6 +252,109 @@ func TestMetricsSecurityMiddlewareBlocksDNSRebindingAndCrossOrigin(t *testing.T)
 	if recPost.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("expected 405 on POST /, got %d", recPost.Code)
 	}
+
+	// Docker wildcard bind (:9090) MUST STILL enforce loopback Host by default (protects 127.0.0.1:9090:9090).
+	dDocker, err := NewDaemon(Config{
+		DataDir:       t.TempDir(),
+		StorageBudget: 100_000,
+		MetricsAddr:   ":9090",
+		DryRun:        true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dDocker.Close()
+	hDocker := dDocker.MetricsHandler()
+
+	recDockerLoop := httptest.NewRecorder()
+	hDocker.ServeHTTP(recDockerLoop, httptest.NewRequest(http.MethodGet, "http://[::1]:9090/metrics", nil))
+	if recDockerLoop.Code != http.StatusOK {
+		t.Fatalf("expected 200 on [::1]:9090 with :9090 bind, got %d", recDockerLoop.Code)
+	}
+	recDockerRebind := httptest.NewRecorder()
+	hDocker.ServeHTTP(recDockerRebind, httptest.NewRequest(http.MethodGet, "http://evil.rebind.test:9090/api/stats", nil))
+	if recDockerRebind.Code != http.StatusForbidden {
+		t.Fatalf("SECURITY: :9090 bind must block DNS-rebound Host by default, got %d", recDockerRebind.Code)
+	}
+
+	// Explicit AllowRemoteMetrics opt-in allows non-loopback Host while still blocking cross-origin Origin.
+	dRemote, err := NewDaemon(Config{
+		DataDir:            t.TempDir(),
+		StorageBudget:      100_000,
+		MetricsAddr:        ":9090",
+		AllowRemoteMetrics: true,
+		DryRun:             true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dRemote.Close()
+	hRemote := dRemote.MetricsHandler()
+
+	recRemoteOK := httptest.NewRecorder()
+	hRemote.ServeHTTP(recRemoteOK, httptest.NewRequest(http.MethodGet, "http://seeder.lan:9090/metrics", nil))
+	if recRemoteOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 on remote Host when AllowRemoteMetrics=true, got %d", recRemoteOK.Code)
+	}
+	reqRemoteXOrigin := httptest.NewRequest(http.MethodGet, "http://seeder.lan:9090/api/stats", nil)
+	reqRemoteXOrigin.Header.Set("Origin", "https://attacker.example")
+	recRemoteXOrigin := httptest.NewRecorder()
+	hRemote.ServeHTTP(recRemoteXOrigin, reqRemoteXOrigin)
+	if recRemoteXOrigin.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-origin Origin even when AllowRemoteMetrics=true, got %d", recRemoteXOrigin.Code)
+	}
+
+	// Verify 403 message guides operators to --metrics-allow-remote / OPENFACE_METRICS_ALLOW_REMOTE=true.
+	if body := recDockerRebind.Body.String(); !strings.Contains(body, "--metrics-allow-remote") || !strings.Contains(body, "OPENFACE_METRICS_ALLOW_REMOTE=true") {
+		t.Fatalf("expected actionable 403 message, got %q", body)
+	}
+
+	// Explicit non-wildcard IP bind (e.g. --metrics-addr 192.168.1.50:9090) accepts matching IP Host
+	// while still rejecting DNS-rebinding hostnames and other IPs!
+	dExplicitIP, err := NewDaemon(Config{
+		DataDir:       t.TempDir(),
+		StorageBudget: 100_000,
+		MetricsAddr:   "192.168.1.50:9090",
+		DryRun:        true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dExplicitIP.Close()
+	hExplicit := dExplicitIP.MetricsHandler()
+
+	recMatchIP := httptest.NewRecorder()
+	hExplicit.ServeHTTP(recMatchIP, httptest.NewRequest(http.MethodGet, "http://192.168.1.50:9090/api/stats", nil))
+	if recMatchIP.Code != http.StatusOK {
+		t.Fatalf("expected 200 on Host matching explicit MetricsAddr IP, got %d (%s)", recMatchIP.Code, recMatchIP.Body.String())
+	}
+	recOtherIP := httptest.NewRecorder()
+	hExplicit.ServeHTTP(recOtherIP, httptest.NewRequest(http.MethodGet, "http://192.168.1.99:9090/api/stats", nil))
+	if recOtherIP.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on non-matching IP Host, got %d", recOtherIP.Code)
+	}
+	recRebindIP := httptest.NewRecorder()
+	hExplicit.ServeHTTP(recRebindIP, httptest.NewRequest(http.MethodGet, "http://evil.rebind.test:9090/api/stats", nil))
+	if recRebindIP.Code != http.StatusForbidden {
+		t.Fatalf("SECURITY: explicit IP bind must still block DNS-rebound hostname, got %d", recRebindIP.Code)
+	}
+
+	// Wildcard 0.0.0.0:9090 must NOT treat 0.0.0.0 as an allowed bind IP or allow arbitrary LAN IPs by default.
+	dWildcard, err := NewDaemon(Config{
+		DataDir:       t.TempDir(),
+		StorageBudget: 100_000,
+		MetricsAddr:   "0.0.0.0:9090",
+		DryRun:        true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dWildcard.Close()
+	recWildcardLAN := httptest.NewRecorder()
+	dWildcard.MetricsHandler().ServeHTTP(recWildcardLAN, httptest.NewRequest(http.MethodGet, "http://192.168.1.50:9090/api/stats", nil))
+	if recWildcardLAN.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on LAN IP Host for wildcard 0.0.0.0:9090 bind without AllowRemoteMetrics, got %d", recWildcardLAN.Code)
+	}
 }
 
 func TestRebalanceTier0OnlySkipsNonTier0RescuedAndUsesRescuedThreshold(t *testing.T) {
@@ -367,7 +470,7 @@ func TestLocalMilestonesPersistenceAndDashboardChart(t *testing.T) {
 	}
 	defer d.Close()
 	rec := httptest.NewRecorder()
-	d.MetricsHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	d.MetricsHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/", nil))
 	body := rec.Body.String()
 	for _, want := range []string{"Daily Upload Delivery", "Local Milestones", "Terabyte Club", "helped deliver"} {
 		if !strings.Contains(body, want) {

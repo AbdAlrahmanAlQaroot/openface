@@ -13,6 +13,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/openface-ai/openface/pkg/p2p"
 )
 
 //go:embed logo.png
@@ -20,16 +22,23 @@ var embeddedLogoPNG []byte
 
 // MetricsSnapshot is the JSON payload served by the optional local seeder metrics endpoint (/api/stats).
 type MetricsSnapshot struct {
-	PeerID        string           `json:"peer_id"`
-	Region        string           `json:"region"`
-	Strategy      string           `json:"strategy"`
-	StorageBudget int64            `json:"storage_budget_bytes"`
-	UsedBytes     int64            `json:"used_bytes"`
-	Stats         StatsSummary     `json:"stats"`
-	AdoptedCount  int              `json:"adopted_count"`
-	Adopted       []AdoptedSummary `json:"adopted"`
-	Milestones    []Milestone      `json:"milestones,omitempty"`
-	NextMilestone *NextMilestone   `json:"next_milestone,omitempty"`
+	PeerID           string           `json:"peer_id"`
+	Region           string           `json:"region"`
+	Strategy         string           `json:"strategy"`
+	StorageBudget    int64            `json:"storage_budget_bytes"`
+	UsedBytes        int64            `json:"used_bytes"`
+	DiskFreeBytes    int64            `json:"disk_free_bytes"`
+	MinFreeDiskBytes int64            `json:"min_free_disk_bytes"`
+	ActiveSchedule   string           `json:"active_schedule,omitempty"`
+	MaxUploadBps     int64            `json:"max_upload_bps"`
+	MaxDownloadBps   int64            `json:"max_download_bps"`
+	PinnedRepos      []string         `json:"pinned_repos,omitempty"`
+	NATStatus        *p2p.NATStatus   `json:"nat_status,omitempty"`
+	Stats            StatsSummary     `json:"stats"`
+	AdoptedCount     int              `json:"adopted_count"`
+	Adopted          []AdoptedSummary `json:"adopted"`
+	Milestones       []Milestone      `json:"milestones,omitempty"`
+	NextMilestone    *NextMilestone   `json:"next_milestone,omitempty"`
 }
 
 // AdoptedSummary describes one locally adopted archive in the seeder status page.
@@ -52,7 +61,20 @@ func (d *Daemon) MetricsSnapshot() MetricsSnapshot {
 	used := d.usedBytesSnap
 	items := make([]AdoptedSummary, len(d.adoptedSnap))
 	copy(items, d.adoptedSnap)
+	activeSched := d.activeScheduleRule
+	maxUp := d.activeMaxUpBps
+	maxDown := d.activeMaxDownBps
 	d.mu.RUnlock()
+
+	diskFree, err := d.availableDiskBytes()
+	if err != nil {
+		diskFree = 0
+	}
+	var pinned []string
+	if len(d.pinnedList) > 0 {
+		pinned = append([]string(nil), d.pinnedList...)
+	}
+	natStatus := d.cachedNATStatus()
 
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].RepoID != items[j].RepoID {
@@ -79,16 +101,23 @@ func (d *Daemon) MetricsSnapshot() MetricsSnapshot {
 		Now:              now,
 	})
 	return MetricsSnapshot{
-		PeerID:        d.cfg.PeerID,
-		Region:        d.cfg.Region,
-		Strategy:      d.cfg.Strategy,
-		StorageBudget: d.cfg.StorageBudget,
-		UsedBytes:     used,
-		Stats:         sum,
-		AdoptedCount:  len(items),
-		Adopted:       items,
-		Milestones:    milestones,
-		NextMilestone: nextMilestone,
+		PeerID:           d.cfg.PeerID,
+		Region:           d.cfg.Region,
+		Strategy:         d.cfg.Strategy,
+		StorageBudget:    d.cfg.StorageBudget,
+		UsedBytes:        used,
+		DiskFreeBytes:    diskFree,
+		MinFreeDiskBytes: d.cfg.MinFreeDiskBytes,
+		ActiveSchedule:   activeSched,
+		MaxUploadBps:     maxUp,
+		MaxDownloadBps:   maxDown,
+		PinnedRepos:      pinned,
+		NATStatus:        natStatus,
+		Stats:            sum,
+		AdoptedCount:     len(items),
+		Adopted:          items,
+		Milestones:       milestones,
+		NextMilestone:    nextMilestone,
 	}
 }
 
@@ -127,6 +156,13 @@ func (d *Daemon) MetricsHandler() http.Handler {
 		fmt.Fprintf(w, "openface_seeder_adopted_archives %d\n", snap.AdoptedCount)
 		fmt.Fprintf(w, "openface_seeder_used_bytes %d\n", snap.UsedBytes)
 		fmt.Fprintf(w, "openface_seeder_budget_bytes %d\n", snap.StorageBudget)
+		fmt.Fprintf(w, "openface_seeder_disk_free_bytes %d\n", snap.DiskFreeBytes)
+		fmt.Fprintf(w, "openface_seeder_min_free_disk_bytes %d\n", snap.MinFreeDiskBytes)
+		natOpen := 0
+		if snap.NATStatus != nil && snap.NATStatus.ExternalReachable == p2p.NATReachableOpen {
+			natOpen = 1
+		}
+		fmt.Fprintf(w, "openface_seeder_nat_open %d\n", natOpen)
 	})
 	mux.HandleFunc("/logo.png", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -588,7 +624,7 @@ footer{margin-top:26px;padding-top:16px;border-top:1px solid var(--border);font-
 			rows.String(),
 		)
 	})
-	return metricsSecurityMiddleware(mux, isLoopbackListenAddr(d.cfg.MetricsAddr))
+	return metricsSecurityMiddleware(mux, !d.cfg.AllowRemoteMetrics, explicitBindIP(d.cfg.MetricsAddr))
 }
 
 func pluralS(n int) string {
@@ -598,24 +634,27 @@ func pluralS(n int) string {
 	return "s"
 }
 
-func isLoopbackListenAddr(addr string) bool {
-	addr = strings.TrimSpace(addr)
+func explicitBindIP(listenAddr string) net.IP {
+	addr := strings.TrimSpace(listenAddr)
 	if addr == "" {
-		return false
+		return nil
 	}
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		host = addr
 	}
-	host = strings.Trim(host, "[]")
-	if strings.EqualFold(host, "localhost") {
-		return true
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if host == "" {
+		return nil
 	}
 	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	if ip == nil || ip.IsUnspecified() {
+		return nil
+	}
+	return ip
 }
 
-func isLoopbackHostHeader(hostHeader string) bool {
+func isAllowedMetricsHostHeader(hostHeader string, allowedBindIP net.IP) bool {
 	h := strings.TrimSpace(hostHeader)
 	if h == "" {
 		return false
@@ -624,20 +663,28 @@ func isLoopbackHostHeader(hostHeader string) bool {
 	if parsedHost, _, err := net.SplitHostPort(h); err == nil {
 		host = parsedHost
 	}
-	host = strings.Trim(host, "[]")
+	host = strings.TrimRight(strings.Trim(host, "[]"), ".")
 	if strings.EqualFold(host, "localhost") {
 		return true
 	}
 	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() {
+		return true
+	}
+	return allowedBindIP != nil && ip.Equal(allowedBindIP)
 }
 
 // metricsSecurityMiddleware guards the local metrics dashboard against DNS rebinding
-// (when bound to loopback) and cross-origin browser reads (Origin / Sec-Fetch-Site).
-func metricsSecurityMiddleware(next http.Handler, enforceLoopbackHost bool) http.Handler {
+// (enforced by default even on :9090 Docker bindings unless AllowRemoteMetrics is set,
+// while permitting Host headers matching an explicit non-wildcard MetricsAddr IP)
+// and cross-origin browser reads (Origin / Sec-Fetch-Site).
+func metricsSecurityMiddleware(next http.Handler, enforceLoopbackHost bool, allowedBindIP net.IP) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if enforceLoopbackHost && !isLoopbackHostHeader(r.Host) {
-			http.Error(w, "forbidden host", http.StatusForbidden)
+		if enforceLoopbackHost && !isAllowedMetricsHostHeader(r.Host, allowedBindIP) {
+			http.Error(w, "forbidden host: pass --metrics-allow-remote or OPENFACE_METRICS_ALLOW_REMOTE=true for trusted LAN/Docker access", http.StatusForbidden)
 			return
 		}
 		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {

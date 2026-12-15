@@ -45,19 +45,14 @@ type WrittenSnapshot struct {
 }
 
 // RepoCacheFolder returns the canonical Hugging Face hub folder name (e.g.
-// "models--Qwen--Qwen3-32B" or "datasets--HuggingFaceFW--fineweb-2") after
-// strictly validating repoID to prevent path traversal.
+// "models--Qwen--Qwen3-32B", "models--gpt2", or "datasets--HuggingFaceFW--fineweb-2")
+// after strictly validating repoID to prevent path traversal.
 func RepoCacheFolder(repoType, repoID string) (string, error) {
-	cleanID := strings.Trim(strings.TrimSpace(repoID), "/")
+	cleanID, err := validateRepoID(repoID)
+	if err != nil {
+		return "", fmt.Errorf("hfcache: %w", err)
+	}
 	parts := strings.Split(cleanID, "/")
-	if len(parts) != 2 {
-		return "", fmt.Errorf("hfcache: repo_id must be org/name, got %q", repoID)
-	}
-	for _, seg := range parts {
-		if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, `/\:*?"<>|`+"\x00") {
-			return "", fmt.Errorf("hfcache: unsafe repo_id segment %q", seg)
-		}
-	}
 	prefix := "models--"
 	switch strings.ToLower(strings.TrimSpace(repoType)) {
 	case "", "model":
@@ -66,6 +61,9 @@ func RepoCacheFolder(repoType, repoID string) (string, error) {
 		prefix = "datasets--"
 	default:
 		return "", fmt.Errorf("hfcache: unsupported repo_type %q", repoType)
+	}
+	if len(parts) == 1 {
+		return prefix + parts[0], nil
 	}
 	return prefix + parts[0] + "--" + parts[1], nil
 }

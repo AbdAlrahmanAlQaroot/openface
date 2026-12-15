@@ -605,3 +605,107 @@ func TestTamperedVerifiedGobWithValidBindingHashStillRejectedByEd25519(t *testin
 		}
 	}
 }
+
+func TestLoadPreservesDHTSeqAcrossHTTP304And200(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubHex := hex.EncodeToString(pub)
+	entry := makeSignedEntry(t, priv, "Qwen/Qwen3-0.6B-FP8", "model.safetensors", strings.Repeat("4", 64), 1024)
+	line, err := json.Marshal(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawSnap := append(line, '\n')
+
+	cacheDir := t.TempDir()
+	snapPath := filepath.Join(cacheDir, "catalog-snapshot.jsonl")
+	metaPath := filepath.Join(cacheDir, "catalog-snapshot.meta.json")
+	if err := os.WriteFile(snapPath, rawSnap, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Seed meta as if `openface sync --dht` recorded monotonic dht_seq=42 alongside an ETag.
+	initMeta := Meta{
+		ETag:      `"etag-v1"`,
+		FetchedAt: time.Now().UTC().Add(-24 * time.Hour).Truncate(time.Second),
+		SourceURL: "https://catalog.test",
+		DHTSeq:    42,
+	}
+	if err := writeMetaAtomic(metaPath, initMeta); err != nil {
+		t.Fatal(err)
+	}
+
+	readMeta := func() Meta {
+		t.Helper()
+		b, err := os.ReadFile(metaPath)
+		if err != nil {
+			t.Fatalf("read meta: %v", err)
+		}
+		var m Meta
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatalf("unmarshal meta: %v", err)
+		}
+		return m
+	}
+
+	// 1. HTTP 304 Not Modified refresh MUST preserve dht_seq=42.
+	client304 := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Header.Get("If-None-Match") != `"etag-v1"` {
+				t.Errorf("expected If-None-Match header on 304 request, got %q", req.Header.Get("If-None-Match"))
+			}
+			rec := httptest.NewRecorder()
+			rec.Header().Set("ETag", `"etag-v1"`)
+			rec.WriteHeader(http.StatusNotModified)
+			return rec.Result(), nil
+		}),
+	}
+	_, info304, err := Load(context.Background(), Options{
+		APIURL:              "https://catalog.test",
+		CacheDir:            cacheDir,
+		MaxAge:              time.Minute,
+		TrustedWitnessesCSV: pubHex,
+		Client:              client304,
+	})
+	if err != nil || !info304.NotModified {
+		t.Fatalf("expected 304 NotModified load, got info=%+v err=%v", info304, err)
+	}
+	if got := readMeta(); got.DHTSeq != 42 {
+		t.Fatalf("HTTP 304 wiped dht_seq: got %d, want 42", got.DHTSeq)
+	}
+
+	// 2. HTTP 200 OK force refresh MUST ALSO preserve dht_seq=42 (and even a concurrent bump to 77 on disk!).
+	client200 := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			// Simulate concurrent `openface sync --dht` raising dht_seq on disk while HTTP 200 is in flight.
+			bumped := initMeta
+			bumped.DHTSeq = 77
+			rawBumped, _ := json.MarshalIndent(bumped, "", "  ")
+			_ = os.WriteFile(metaPath, rawBumped, 0o600)
+
+			rec := httptest.NewRecorder()
+			rec.Header().Set("ETag", `"etag-v2"`)
+			rec.WriteHeader(http.StatusOK)
+			_, _ = rec.Write(rawSnap)
+			return rec.Result(), nil
+		}),
+	}
+	_, info200, err := Load(context.Background(), Options{
+		APIURL:              "https://catalog.test",
+		CacheDir:            cacheDir,
+		ForceRefresh:        true,
+		TrustedWitnessesCSV: pubHex,
+		Client:              client200,
+	})
+	if err != nil || info200.FromCache {
+		t.Fatalf("expected live 200 load, got info=%+v err=%v", info200, err)
+	}
+	got200 := readMeta()
+	if got200.DHTSeq != 77 {
+		t.Fatalf("HTTP 200 failed to preserve max(existing, new) dht_seq: got %d, want 77", got200.DHTSeq)
+	}
+	if got200.ETag != `"etag-v2"` {
+		t.Fatalf("expected updated ETag %q, got %q", `"etag-v2"`, got200.ETag)
+	}
+}

@@ -92,9 +92,18 @@ func cmdCoSign(args []string) error {
 	if *repoID == "" && fs.NArg() > 0 {
 		*repoID = fs.Arg(0)
 	}
-	if strings.TrimSpace(*repoID) == "" {
+	*repoID = strings.TrimSpace(*repoID)
+	if *repoID == "" {
 		return fmt.Errorf("usage: openface co-sign <org/repo> --sign-key <path> --witness-id <id> [--from-hf | --dir <path>]")
 	}
+	if err := validateRepoID(*repoID); err != nil {
+		return err
+	}
+	validType, err := validateRepoType(*repoType)
+	if err != nil {
+		return err
+	}
+	*repoType = validType
 	if strings.TrimSpace(*signKeyPath) == "" {
 		return fmt.Errorf("--sign-key (or OPENFACE_SIGN_KEY) is required")
 	}
@@ -223,6 +232,16 @@ func repackManifestFromDir(dir string, m manifest.Manifest) (*torrentpack.PackRe
 	if err := validateManifestFilePaths(m.Files); err != nil {
 		return nil, err
 	}
+	if !torrentpack.IsCanonicalManifestPackingVersion(m.PackingVersion) {
+		return nil, fmt.Errorf("non-canonical manifest packing_version %q (expected \"\", %q, or %q)", m.PackingVersion, torrentpack.PackProfileV1, torrentpack.PackProfileV1_1)
+	}
+	profile, err := torrentpack.NormalizePackProfile(m.PackingVersion)
+	if err != nil {
+		return nil, err
+	}
+	if !torrentpack.IsValidPieceLength(m.PieceLength) {
+		return nil, fmt.Errorf("invalid manifest piece_length %d (must be a power of 2 in [%d, %d])", m.PieceLength, torrentpack.BlockSize, torrentpack.MaxPieceLength)
+	}
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
@@ -240,7 +259,7 @@ func repackManifestFromDir(dir string, m manifest.Manifest) (*torrentpack.PackRe
 	// For full-repo (non-subset, non-partitioned) manifests, enforce exact 1-to-1 file set equality
 	// against the local directory so truncated or omitted-file manifests are never co-signed.
 	if m.Subset == "" && len(m.IncludePrefixes) == 0 && m.PartTotal == 0 {
-		dirSpecs, err := torrentpack.CollectDirectoryFiles(absDir)
+		dirSpecs, err := torrentpack.CollectDirectoryFilesWithProfile(absDir, profile)
 		if err != nil {
 			return nil, fmt.Errorf("collect directory files in %s: %w", dir, err)
 		}
@@ -290,12 +309,20 @@ func repackManifestFromDir(dir string, m manifest.Manifest) (*torrentpack.PackRe
 	}
 	return torrentpack.PackStream(specs, torrentpack.PackOptions{
 		Name:        torrentpack.CanonicalSubsetName(m.RepoID, m.Subset, m.Revision),
+		Profile:     profile,
 		PieceLength: m.PieceLength,
 		Concurrency: defaultHashConcurrency(),
 	})
 }
 
 func verifyCoSignHFTree(ctx context.Context, hf *hfclient.Client, m manifest.Manifest) error {
+	if !torrentpack.IsCanonicalManifestPackingVersion(m.PackingVersion) {
+		return fmt.Errorf("non-canonical manifest packing_version %q (expected \"\", %q, or %q)", m.PackingVersion, torrentpack.PackProfileV1, torrentpack.PackProfileV1_1)
+	}
+	profile, err := torrentpack.NormalizePackProfile(m.PackingVersion)
+	if err != nil {
+		return err
+	}
 	rev := strings.ToLower(strings.TrimSpace(m.Revision))
 	if !isValidHex40(rev) {
 		return fmt.Errorf("SECURITY: refusing --from-hf co-sign for non-commit revision %q (require 40-char hex commit SHA)", m.Revision)
@@ -309,7 +336,7 @@ func verifyCoSignHFTree(ctx context.Context, hf *hfclient.Client, m manifest.Man
 			}
 			for _, te := range partTree {
 				rel := strings.TrimPrefix(te.Path, "/")
-				if !torrentpack.ShouldExcludePath(rel) {
+				if !torrentpack.ShouldExcludePathForProfile(profile, rel) {
 					upstream[rel] = te
 				}
 			}
@@ -321,7 +348,7 @@ func verifyCoSignHFTree(ctx context.Context, hf *hfclient.Client, m manifest.Man
 		}
 		for _, te := range tree {
 			rel := strings.TrimPrefix(te.Path, "/")
-			if !torrentpack.ShouldExcludePath(rel) {
+			if !torrentpack.ShouldExcludePathForProfile(profile, rel) {
 				upstream[rel] = te
 			}
 		}
@@ -357,6 +384,16 @@ func repackManifestFromHF(ctx context.Context, hf *hfclient.Client, m manifest.M
 	if err := validateManifestFilePaths(m.Files); err != nil {
 		return nil, err
 	}
+	if !torrentpack.IsCanonicalManifestPackingVersion(m.PackingVersion) {
+		return nil, fmt.Errorf("non-canonical manifest packing_version %q (expected \"\", %q, or %q)", m.PackingVersion, torrentpack.PackProfileV1, torrentpack.PackProfileV1_1)
+	}
+	profile, err := torrentpack.NormalizePackProfile(m.PackingVersion)
+	if err != nil {
+		return nil, err
+	}
+	if !torrentpack.IsValidPieceLength(m.PieceLength) {
+		return nil, fmt.Errorf("invalid manifest piece_length %d (must be a power of 2 in [%d, %d])", m.PieceLength, torrentpack.BlockSize, torrentpack.MaxPieceLength)
+	}
 	if err := verifyCoSignHFTree(ctx, hf, m); err != nil {
 		return nil, err
 	}
@@ -381,6 +418,7 @@ func repackManifestFromHF(ctx context.Context, hf *hfclient.Client, m manifest.M
 	}
 	return torrentpack.PackStream(specs, torrentpack.PackOptions{
 		Name:        torrentpack.CanonicalSubsetName(m.RepoID, m.Subset, m.Revision),
+		Profile:     profile,
 		PieceLength: m.PieceLength,
 		Concurrency: defaultHashConcurrency(),
 		OnAbort:     packCancel,
@@ -394,6 +432,13 @@ func repackManifestFromHF(ctx context.Context, hf *hfclient.Client, m manifest.M
 func verifyAndCoSignManifest(m manifest.Manifest, packRes *torrentpack.PackResult, witnessID string, priv ed25519.PrivateKey) (manifest.Attestation, error) {
 	if packRes == nil {
 		return manifest.Attestation{}, fmt.Errorf("nil pack result")
+	}
+	if !torrentpack.IsCanonicalManifestPackingVersion(m.PackingVersion) {
+		return manifest.Attestation{}, fmt.Errorf("non-canonical manifest packing_version %q (expected \"\", %q, or %q)", m.PackingVersion, torrentpack.PackProfileV1, torrentpack.PackProfileV1_1)
+	}
+	profile, err := torrentpack.NormalizePackProfile(m.PackingVersion)
+	if err != nil {
+		return manifest.Attestation{}, err
 	}
 	cleanID, err := validateWitnessID(witnessID)
 	if err != nil {
@@ -414,11 +459,9 @@ func verifyAndCoSignManifest(m manifest.Manifest, packRes *torrentpack.PackResul
 	if m.TotalSizeBytes != packRes.TotalBytes {
 		return manifest.Attestation{}, fmt.Errorf("total_size_bytes mismatch: computed=%d manifest=%d", packRes.TotalBytes, m.TotalSizeBytes)
 	}
-	if m.PieceLength > 0 {
-		canonPL := torrentpack.CanonicalPieceLength(packRes.TotalBytes)
-		if packRes.PieceLength != m.PieceLength || m.PieceLength != canonPL {
-			return manifest.Attestation{}, fmt.Errorf("piece_length mismatch: manifest=%d computed=%d canonical=%d", m.PieceLength, packRes.PieceLength, canonPL)
-		}
+	canonPL := torrentpack.CanonicalPieceLengthForProfile(profile, packRes.TotalBytes)
+	if m.PieceLength != canonPL || packRes.PieceLength != canonPL {
+		return manifest.Attestation{}, fmt.Errorf("piece_length mismatch: manifest=%d computed=%d canonical=%d", m.PieceLength, packRes.PieceLength, canonPL)
 	}
 	expectedSec := manifest.AuditSecurity(m.Files)
 	if m.Security.Status != expectedSec.Status ||

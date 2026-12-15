@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -569,7 +570,9 @@ func TestRelayPublishQueryFrameCapAndKeylessMirrorRebroadcast(t *testing.T) {
 	mu.Unlock()
 
 	// 3. Query verifies EVERY returned event and drops forged + wrong-author events!
-	got, err := QueryNIP35FromRelays(context.Background(), []string{wsURL}, []string{nostrPub}, "model", "Qwen/Qwen3-32B-GGUF", opts)
+	queryOpts := opts
+	queryOpts.Subset = "q4_k_m"
+	got, err := QueryNIP35FromRelays(context.Background(), []string{wsURL}, []string{nostrPub}, "model", "Qwen/Qwen3-32B-GGUF", queryOpts)
 	if err != nil {
 		t.Fatalf("QueryNIP35FromRelays failed: %v", err)
 	}
@@ -625,6 +628,9 @@ func TestRelaySSRFBlocking(t *testing.T) {
 	for _, u := range blockedURLs {
 		if _, err := PublishEventToRelay(context.Background(), u, ev, strictOpts); !errors.Is(err, ErrRelayBlocked) {
 			t.Errorf("SECURITY: PublishEventToRelay(%q) expected ErrRelayBlocked, got err=%v", u, err)
+		}
+		if _, err := NewRelayPublisher(u, strictOpts); !errors.Is(err, ErrRelayBlocked) {
+			t.Errorf("SECURITY: NewRelayPublisher(%q) expected ErrRelayBlocked, got err=%v", u, err)
 		}
 		if _, err := QueryNIP35FromRelays(context.Background(), []string{u}, nil, "", "", strictOpts); !errors.Is(err, ErrRelayBlocked) {
 			t.Errorf("SECURITY: QueryNIP35FromRelays(%q) expected ErrRelayBlocked, got err=%v", u, err)
@@ -1114,6 +1120,7 @@ func TestNIP35Over64ArchivesIndexedTopicResolution(t *testing.T) {
 	// to verify backward-compatibility fallback REQ.
 	legacyEntry := makeTestEntryWithWitness(t, edPriv, 1)
 	legacyEntry.Manifest.RepoID = "LegacyOrg/OldModel"
+	legacyEntry.Manifest.Subset = ""
 	legacyEntry.Manifest.InfoHashV2 = strings.Repeat("77", 32)
 	legacyEntry.Manifest.InfoHashV1 = strings.Repeat("88", 20)
 	legacyEv, err := BuildNIP35Event(legacyEntry, "https://openface.co", nostrPriv, baseTime.Add(500*time.Second))
@@ -1540,12 +1547,12 @@ func TestNIP35SubsetAwareFallbackAndNoticeSubTimeout(t *testing.T) {
 
 	// Subset A: v0.4.3 event carrying BOTH #t:openface:dataset:org/ds AND #t:openface.
 	evSubsetA := makeDatasetEvent("A", strings.Repeat("a1", 32), strings.Repeat("a1", 20), now.Add(-10*time.Second), false)
-	// Subset b (lowercase): v0.4.3 event carrying targeted #t; must NOT match Subset:"B" (case-sensitive).
-	evSubsetLowerB := makeDatasetEvent("b", strings.Repeat("b0", 32), strings.Repeat("b0", 20), now.Add(-5*time.Second), false)
+	// Subset C: another v0.4.3 event carrying targeted #t; must NOT shadow legacy Subset:"B".
+	evSubsetC := makeDatasetEvent("C", strings.Repeat("b0", 32), strings.Repeat("b0", 20), now.Add(-5*time.Second), false)
 	// Subset B: pre-v0.4.3 legacy event carrying ONLY #t:openface (NO openface:dataset:org/ds).
 	evSubsetB := makeDatasetEvent("B", strings.Repeat("b2", 32), strings.Repeat("b2", 20), now, true)
 
-	stored := []*NostrEvent{evSubsetA, evSubsetLowerB, evSubsetB}
+	stored := []*NostrEvent{evSubsetA, evSubsetC, evSubsetB}
 
 	var (
 		mu              sync.Mutex
@@ -1637,7 +1644,7 @@ func TestNIP35SubsetAwareFallbackAndNoticeSubTimeout(t *testing.T) {
 	}
 	defer func() { relayDialClientFn = origFactory }()
 
-	// (a) Querying Subset:"B" must NOT be shadowed by v0.4.3 Subset:"A" or lowercase "b":
+	// (a) Querying Subset:"B" (or case-insensitive "b") must NOT be shadowed by v0.4.3 Subset:"A" or "C":
 	//     targeted REQ yields 0 matching events for "B", triggers #t:["openface"] fallback, and returns Subset:"B".
 	gotB, err := QueryNIP35FromRelays(
 		context.Background(),
@@ -1748,4 +1755,402 @@ func TestNIP35SubsetAwareFallbackAndNoticeSubTimeout(t *testing.T) {
 		t.Fatalf("expected targeted REQ -> sub-timeout -> [openface] fallback REQ, got %+v", seenTopics)
 	}
 	mu.Unlock()
+}
+
+func TestRelayPublisherPersistentDialReconnectAndHardening(t *testing.T) {
+	nostrPriv, _, err := GenerateNostrKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, edPriv, err := manifest.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseTime := time.Now().UTC().Truncate(time.Second)
+
+	makeEvent := func(idx int) *NostrEvent {
+		t.Helper()
+		entry := makeTestEntryWithWitness(t, edPriv, 1)
+		entry.Manifest.RepoID = fmt.Sprintf("Qwen/Persist-%02d", idx)
+		entry.Manifest.InfoHashV2 = fmt.Sprintf("%064x", idx+1)
+		entry.Manifest.InfoHashV1 = fmt.Sprintf("%040x", idx+1)
+		ev, err := BuildNIP35Event(entry, "https://openface.co", nostrPriv, baseTime.Add(time.Duration(idx)*time.Second))
+		if err != nil {
+			t.Fatalf("BuildNIP35Event(%d): %v", idx, err)
+		}
+		return ev
+	}
+
+	var (
+		dialCount    atomic.Int32
+		mu           sync.Mutex
+		receivedIDs  []string
+		dropAfterOK  bool   // close socket right after sending OK
+		dropBeforeOK string // drop socket once upon receiving this event ID before sending OK
+		nextMode     string // "", "reject", "duplicate", "ratelimit-notice"
+		droppedOnce  bool
+	)
+
+	relayHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		dialCount.Add(1)
+		defer conn.CloseNow()
+		conn.SetReadLimit(1 << 20)
+
+		for {
+			_, raw, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			var arr []json.RawMessage
+			if err := json.Unmarshal(raw, &arr); err != nil || len(arr) < 2 {
+				continue
+			}
+			var verb string
+			_ = json.Unmarshal(arr[0], &verb)
+			if verb != "EVENT" {
+				continue
+			}
+			var ev NostrEvent
+			if err := json.Unmarshal(arr[1], &ev); err != nil {
+				continue
+			}
+
+			mu.Lock()
+			shouldDropMidFlight := dropBeforeOK != "" && ev.ID == dropBeforeOK && !droppedOnce
+			if shouldDropMidFlight {
+				droppedOnce = true
+			}
+			mode := nextMode
+			nextMode = ""
+			shouldDropAfter := dropAfterOK
+			dropAfterOK = false
+			mu.Unlock()
+
+			if shouldDropMidFlight {
+				// Simulate abrupt server-side drop mid-flight before replying OK.
+				_ = conn.CloseNow()
+				return
+			}
+
+			// Interleave unrelated NOTICE and unrelated OK frames before the real OK to prove skipping works.
+			notice, _ := json.Marshal([]any{"NOTICE", "welcome to openface test relay"})
+			_ = conn.Write(r.Context(), websocket.MessageText, notice)
+			otherOK, _ := json.Marshal([]any{"OK", strings.Repeat("00", 32), true, ""})
+			_ = conn.Write(r.Context(), websocket.MessageText, otherOK)
+
+			switch mode {
+			case "reject":
+				resp, _ := json.Marshal([]any{"OK", ev.ID, false, "blocked: policy rejection"})
+				_ = conn.Write(r.Context(), websocket.MessageText, resp)
+			case "duplicate":
+				resp, _ := json.Marshal([]any{"OK", ev.ID, false, "duplicate: already have this event"})
+				_ = conn.Write(r.Context(), websocket.MessageText, resp)
+			case "ratelimit-notice":
+				resp, _ := json.Marshal([]any{"NOTICE", "rate-limited: slow down"})
+				_ = conn.Write(r.Context(), websocket.MessageText, resp)
+			default:
+				mu.Lock()
+				receivedIDs = append(receivedIDs, ev.ID)
+				mu.Unlock()
+				resp, _ := json.Marshal([]any{"OK", ev.ID, true, ""})
+				_ = conn.Write(r.Context(), websocket.MessageText, resp)
+			}
+
+			if shouldDropAfter {
+				_ = conn.CloseNow()
+				return
+			}
+		}
+	})
+
+	pipeLn := newInMemPipeListener()
+	srv := &http.Server{Handler: relayHandler}
+	go func() { _ = srv.Serve(pipeLn) }()
+	defer func() {
+		_ = srv.Close()
+		_ = pipeLn.Close()
+	}()
+
+	origFactory := relayDialClientFn
+	relayDialClientFn = func(_ RelayClientOptions) (*http.Client, func()) {
+		tr := &http.Transport{DialContext: pipeLn.DialContext}
+		return &http.Client{Transport: tr}, tr.CloseIdleConnections
+	}
+	defer func() { relayDialClientFn = origFactory }()
+
+	pub, err := NewRelayPublisher("ws://inmem-persist.local", RelayClientOptions{
+		AllowInsecureRelay: true,
+		Timeout:            5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewRelayPublisher: %v", err)
+	}
+	defer pub.Close()
+
+	// 1. Publish 10 events -> MUST perform EXACTLY 1 WebSocket dial (dialCount == 1)!
+	for i := 0; i < 10; i++ {
+		ev := makeEvent(i)
+		res, err := pub.Publish(context.Background(), ev)
+		if err != nil || res == nil || !res.Accepted || res.EventID != ev.ID {
+			t.Fatalf("Publish event %d failed: res=%+v err=%v", i, res, err)
+		}
+	}
+	if got := dialCount.Load(); got != 1 {
+		t.Fatalf("expected exact 1 WebSocket dial for 10 events, got %d", got)
+	}
+	mu.Lock()
+	if len(receivedIDs) != 10 {
+		mu.Unlock()
+		t.Fatalf("expected 10 events received by relay, got %d", len(receivedIDs))
+	}
+	mu.Unlock()
+
+	// 2. Mid-batch drop AFTER OK (idle socket closed before next Publish) -> clean single reconnect!
+	mu.Lock()
+	dropAfterOK = true
+	mu.Unlock()
+	ev10 := makeEvent(10)
+	if res, err := pub.Publish(context.Background(), ev10); err != nil || !res.Accepted {
+		t.Fatalf("Publish event 10 failed: res=%+v err=%v", res, err)
+	}
+	// Give the server handler goroutine a brief moment to execute CloseNow() so the peer drop hits the client.
+	time.Sleep(25 * time.Millisecond)
+
+	ev11 := makeEvent(11)
+	if res, err := pub.Publish(context.Background(), ev11); err != nil || !res.Accepted || res.EventID != ev11.ID {
+		t.Fatalf("Publish event 11 after idle server drop should reconnect cleanly once: res=%+v err=%v", res, err)
+	}
+	if got := dialCount.Load(); got != 2 {
+		t.Fatalf("expected dialCount == 2 after 1 idle server drop reconnect, got %d", got)
+	}
+
+	// Subsequent event reuses the reconnected socket without redialing.
+	ev12 := makeEvent(12)
+	if res, err := pub.Publish(context.Background(), ev12); err != nil || !res.Accepted {
+		t.Fatalf("Publish event 12 failed: res=%+v err=%v", res, err)
+	}
+	if got := dialCount.Load(); got != 2 {
+		t.Fatalf("expected dialCount to remain 2 on reused reconnected socket, got %d", got)
+	}
+
+	// 3. Mid-flight drop BEFORE OK -> clean single reconnect and retry!
+	ev13 := makeEvent(13)
+	mu.Lock()
+	dropBeforeOK = ev13.ID
+	droppedOnce = false
+	mu.Unlock()
+	if res, err := pub.Publish(context.Background(), ev13); err != nil || !res.Accepted || res.EventID != ev13.ID {
+		t.Fatalf("Publish event 13 after mid-flight drop should reconnect cleanly once: res=%+v err=%v", res, err)
+	}
+	if got := dialCount.Load(); got != 3 {
+		t.Fatalf("expected dialCount == 3 after mid-flight drop reconnect, got %d", got)
+	}
+
+	// 4. Policy rejection, duplicate, and rate-limit NOTICE do NOT trigger reconnects.
+	mu.Lock()
+	nextMode = "reject"
+	mu.Unlock()
+	if res, err := pub.Publish(context.Background(), makeEvent(14)); err == nil || res == nil || res.Accepted {
+		t.Fatalf("expected policy rejection error, got res=%+v err=%v", res, err)
+	}
+	mu.Lock()
+	nextMode = "duplicate"
+	mu.Unlock()
+	if res, err := pub.Publish(context.Background(), makeEvent(15)); err == nil || res == nil || !res.Duplicate {
+		t.Fatalf("expected duplicate PublishResult, got res=%+v err=%v", res, err)
+	}
+	mu.Lock()
+	nextMode = "ratelimit-notice"
+	mu.Unlock()
+	if res, err := pub.Publish(context.Background(), makeEvent(16)); !errors.Is(err, ErrRelayRateLimited) || res == nil || !res.RateLimited {
+		t.Fatalf("expected ErrRelayRateLimited from rate-limit NOTICE, got res=%+v err=%v", res, err)
+	}
+	if got := dialCount.Load(); got != 3 {
+		t.Fatalf("expected policy/duplicate/rate-limit responses not to redial (dialCount=3), got %d", got)
+	}
+
+	// 5. MaxEventWireMargin enforcement rejects events exceeding DefaultMaxFrameBytes - MaxEventWireMargin.
+	oversized := makeEvent(17)
+	oversized.Content = strings.Repeat("x", int(DefaultMaxFrameBytes)-MaxEventWireMargin)
+	if err := SignEvent(oversized, nostrPriv); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pub.Publish(context.Background(), oversized); err == nil || !strings.Contains(err.Error(), "wire frame margin") {
+		t.Fatalf("expected MaxEventWireMargin rejection, got err=%v", err)
+	}
+
+	// 6. Close is idempotent and subsequent Publish fails cleanly without redialing.
+	if err := pub.Close(); err != nil {
+		t.Fatalf("first Close failed: %v", err)
+	}
+	if err := pub.Close(); err != nil {
+		t.Fatalf("second Close failed: %v", err)
+	}
+	if _, err := pub.Publish(context.Background(), makeEvent(18)); err == nil {
+		t.Fatal("expected error when publishing after Close")
+	}
+	if got := dialCount.Load(); got != 3 {
+		t.Fatalf("expected no dials after Close, got %d", got)
+	}
+}
+
+func TestRelayPublisherCloseInterruptsInflightPublishDelegationAndOnionBlock(t *testing.T) {
+	// 1. ValidateRelayURL strictly blocks .onion hosts regardless of allowInsecure!
+	for _, onionRelay := range []string{
+		"wss://" + manifest.DefaultTorOnionHost,
+		"wss://" + manifest.DefaultTorOnionHost + "/relay",
+		"ws://" + manifest.DefaultTorOnionHost + ":8080/relay",
+		"wss://sub." + manifest.DefaultTorOnionHost + ".",
+	} {
+		if _, err := ValidateRelayURL(onionRelay, false); !errors.Is(err, ErrRelayBlocked) {
+			t.Errorf("SECURITY: ValidateRelayURL(%q, false) expected ErrRelayBlocked, got %v", onionRelay, err)
+		}
+		if _, err := ValidateRelayURL(onionRelay, true); !errors.Is(err, ErrRelayBlocked) {
+			t.Errorf("SECURITY: ValidateRelayURL(%q, true) expected ErrRelayBlocked, got %v", onionRelay, err)
+		}
+	}
+
+	nostrPriv, _, err := GenerateNostrKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, edPriv, err := manifest.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev, err := BuildNIP35Event(makeTestEntryWithWitness(t, edPriv, 1), "https://openface.co", nostrPriv, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. RelayPublisher.Close() MUST interrupt an in-flight Publish() blocked on a stalled relay
+	//    immediately without waiting on opMu / the 10s Timeout!
+	readEntered := make(chan struct{})
+	releaseServer := make(chan struct{})
+	stalledHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		// Read the EVENT frame from the client, then intentionally stall forever without replying OK.
+		if _, _, err := conn.Read(r.Context()); err == nil {
+			select {
+			case <-readEntered:
+			default:
+				close(readEntered)
+			}
+		}
+		select {
+		case <-releaseServer:
+		case <-r.Context().Done():
+		}
+	})
+	pipeLn := newInMemPipeListener()
+	srv := &http.Server{Handler: stalledHandler}
+	go func() { _ = srv.Serve(pipeLn) }()
+	defer func() {
+		close(releaseServer)
+		_ = srv.Close()
+		_ = pipeLn.Close()
+	}()
+
+	origFactory := relayDialClientFn
+	relayDialClientFn = func(_ RelayClientOptions) (*http.Client, func()) {
+		tr := &http.Transport{DialContext: pipeLn.DialContext}
+		return &http.Client{Transport: tr}, tr.CloseIdleConnections
+	}
+	defer func() { relayDialClientFn = origFactory }()
+
+	pub, err := NewRelayPublisher("ws://inmem-stalled.local", RelayClientOptions{
+		AllowInsecureRelay: true,
+		Timeout:            10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pubDone := make(chan error, 1)
+	go func() {
+		_, perr := pub.Publish(context.Background(), ev)
+		pubDone <- perr
+	}()
+
+	select {
+	case <-readEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Publish to send EVENT to stalled relay")
+	}
+
+	closeStart := time.Now()
+	if err := pub.Close(); err != nil {
+		t.Fatalf("pub.Close() returned unexpected error: %v", err)
+	}
+	if elapsed := time.Since(closeStart); elapsed > 1*time.Second {
+		t.Fatalf("RelayPublisher.Close() blocked for %v while Publish() was in flight (expected instant interrupt)", elapsed)
+	}
+	select {
+	case perr := <-pubDone:
+		if perr == nil {
+			t.Fatal("expected interrupted Publish() to return an error after Close()")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight Publish() did not abort promptly after Close()")
+	}
+
+	// 3. PublishEventToRelay delegates to RelayPublisher: skips benign NOTICE frames before OK
+	//    AND enforces MaxEventWireMargin consistently!
+	noticeOKHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		_, raw, err := conn.Read(r.Context())
+		if err != nil {
+			return
+		}
+		var arr []json.RawMessage
+		_ = json.Unmarshal(raw, &arr)
+		var gotEv NostrEvent
+		_ = json.Unmarshal(arr[1], &gotEv)
+		notice, _ := json.Marshal([]any{"NOTICE", "welcome: indexing openface torrents"})
+		_ = conn.Write(r.Context(), websocket.MessageText, notice)
+		okFrame, _ := json.Marshal([]any{"OK", gotEv.ID, true, ""})
+		_ = conn.Write(r.Context(), websocket.MessageText, okFrame)
+	})
+	pipeLn2 := newInMemPipeListener()
+	srv2 := &http.Server{Handler: noticeOKHandler}
+	go func() { _ = srv2.Serve(pipeLn2) }()
+	defer func() {
+		_ = srv2.Close()
+		_ = pipeLn2.Close()
+	}()
+	relayDialClientFn = func(_ RelayClientOptions) (*http.Client, func()) {
+		tr := &http.Transport{DialContext: pipeLn2.DialContext}
+		return &http.Client{Transport: tr}, tr.CloseIdleConnections
+	}
+
+	res, err := PublishEventToRelay(context.Background(), "ws://inmem-notice.local", ev, RelayClientOptions{
+		AllowInsecureRelay: true,
+		Timeout:            5 * time.Second,
+	})
+	if err != nil || res == nil || !res.Accepted || res.EventID != ev.ID {
+		t.Fatalf("expected PublishEventToRelay to skip benign NOTICE and accept OK, got res=%+v err=%v", res, err)
+	}
+	oversized := *ev
+	oversized.Content = strings.Repeat("x", int(DefaultMaxFrameBytes)-MaxEventWireMargin)
+	if err := SignEvent(&oversized, nostrPriv); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PublishEventToRelay(context.Background(), "ws://inmem-notice.local", &oversized, RelayClientOptions{
+		AllowInsecureRelay: true,
+		Timeout:            5 * time.Second,
+	}); err == nil || !strings.Contains(err.Error(), "wire frame margin") {
+		t.Fatalf("expected PublishEventToRelay to enforce MaxEventWireMargin, got err=%v", err)
+	}
 }

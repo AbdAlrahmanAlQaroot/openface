@@ -11,9 +11,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/openface-ai/openface/pkg/bencode"
 	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/manifest"
 	"github.com/openface-ai/openface/pkg/p2p"
@@ -412,6 +414,567 @@ func TestParallelCandidateHashingDeterministicAcrossRuns(t *testing.T) {
 			first = res
 		} else if !reflect.DeepEqual(res.Matches, first.Matches) {
 			t.Fatalf("run %d produced non-deterministic match results", run)
+		}
+	}
+}
+
+func makeSyntheticPadTorrent(t *testing.T, pieceLen int64, files []map[string]any) []byte {
+	t.Helper()
+	bfiles := make([]any, len(files))
+	for i, f := range files {
+		bfiles[i] = f
+	}
+	info := map[string]any{
+		"name":         "pad-test",
+		"piece length": pieceLen,
+		"pieces":       bytes.Repeat([]byte{0x11}, 20),
+		"files":        bfiles,
+	}
+	raw, err := bencode.Marshal(map[string]any{"info": info})
+	if err != nil {
+		t.Fatalf("bencode.Marshal synthetic torrent: %v", err)
+	}
+	return raw
+}
+
+func TestStagePadFilesSecurityCapsAndSymlinkGuards(t *testing.T) {
+	// 1. StagePadFilesFromTorrent rejects oversized PieceLength (> 256 MiB) and undersized (< 16 KiB).
+	for _, badPL := range []int64{0, 8192, (256 << 20) + 1, 512 << 20} {
+		raw := makeSyntheticPadTorrent(t, badPL, []map[string]any{
+			{"length": int64(100), "path": []any{".pad", "100"}},
+		})
+		dst := t.TempDir()
+		if err := StagePadFilesFromTorrent(dst, raw); err == nil {
+			t.Fatalf("expected StagePadFilesFromTorrent to reject piece length %d", badPL)
+		}
+		if _, err := os.Lstat(filepath.Join(dst, ".pad")); !os.IsNotExist(err) {
+			t.Fatalf("StagePadFilesFromTorrent created .pad despite invalid piece length %d", badPL)
+		}
+	}
+
+	// 2. StagePadFilesFromTorrent rejects mismatched padName vs f.Length, leading zeros, out-of-range index,
+	//    and f.Length >= PieceLength.
+	const pieceLen int64 = 256 << 10
+	badPadCases := []struct {
+		name   string
+		path   []any
+		length int64
+	}{
+		{"mismatched v1.0 length", []any{".pad", "100"}, 200},
+		{"mismatched v1.1 length", []any{".pad", "1-100"}, 200},
+		{"leading zero v1.0", []any{".pad", "0100"}, 100},
+		{"leading zero index", []any{".pad", "01-100"}, 100},
+		{"leading zero len", []any{".pad", "1-0100"}, 100},
+		{"index zero", []any{".pad", "0-100"}, 100},
+		{"index exceeds 1_000_000", []any{".pad", "1000001-100"}, 100},
+		{"length equals piece length", []any{".pad", fmt.Sprintf("%d", pieceLen)}, pieceLen},
+		{"length exceeds piece length", []any{".pad", fmt.Sprintf("%d", pieceLen+1)}, pieceLen + 1},
+		{"zero length", []any{".pad", "0"}, 0},
+		{"nested .pad path", []any{".pad", "sub", "100"}, 100},
+		{"traversal pad name", []any{".pad", "../100"}, 100},
+	}
+	for _, tc := range badPadCases {
+		raw := makeSyntheticPadTorrent(t, pieceLen, []map[string]any{
+			{"length": tc.length, "path": tc.path},
+		})
+		dst := t.TempDir()
+		if err := StagePadFilesFromTorrent(dst, raw); err == nil {
+			t.Fatalf("case %q: expected StagePadFilesFromTorrent to reject invalid .pad entry", tc.name)
+		}
+		if _, err := os.Lstat(filepath.Join(dst, ".pad")); !os.IsNotExist(err) {
+			t.Fatalf("case %q: .pad directory should not have been created", tc.name)
+		}
+	}
+
+	// 3. StagePadFiles rejects oversized PieceLength (> 256 MiB), negative/undersized PieceLength,
+	//    and invalid PackingVersion (previously silently discarded).
+	validFiles := []manifest.FileEntry{
+		{Path: "a.safetensors", SizeBytes: 100},
+		{Path: "b.safetensors", SizeBytes: 200},
+	}
+	matched := []MatchedFile{
+		{ManifestPath: "a.safetensors", SizeBytes: 100},
+	}
+	if err := StagePadFiles(t.TempDir(), manifest.Manifest{
+		PieceLength: torrentpack.MaxPieceLength + 1,
+		Files:       validFiles,
+	}, matched); err == nil {
+		t.Fatal("expected StagePadFiles to reject PieceLength > MaxPieceLength")
+	}
+	if err := StagePadFiles(t.TempDir(), manifest.Manifest{
+		PieceLength: -1,
+		Files:       validFiles,
+	}, matched); err == nil {
+		t.Fatal("expected StagePadFiles to reject negative PieceLength")
+	}
+	if err := StagePadFiles(t.TempDir(), manifest.Manifest{
+		PieceLength:    pieceLen,
+		PackingVersion: "2.0",
+		Files:          validFiles,
+	}, matched); err == nil {
+		t.Fatal("expected StagePadFiles to return NormalizePackProfile error for PackingVersion=2.0")
+	}
+
+	// 4. Valid v1.1 torrent stages cleanly and is idempotent on repeat calls.
+	validPadLen := pieceLen - 100
+	validPadName := fmt.Sprintf("1-%d", validPadLen)
+	validTorrent := makeSyntheticPadTorrent(t, pieceLen, []map[string]any{
+		{"length": int64(100), "path": []any{"a.safetensors"}},
+		{"length": validPadLen, "path": []any{".pad", validPadName}},
+		{"length": int64(200), "path": []any{"b.safetensors"}},
+	})
+	okDir := t.TempDir()
+	if err := StagePadFilesFromTorrent(okDir, validTorrent); err != nil {
+		t.Fatalf("valid StagePadFilesFromTorrent failed: %v", err)
+	}
+	if err := StagePadFilesFromTorrent(okDir, validTorrent); err != nil {
+		t.Fatalf("idempotent second StagePadFilesFromTorrent failed: %v", err)
+	}
+	st, err := os.Lstat(filepath.Join(okDir, ".pad", validPadName))
+	if err != nil || !st.Mode().IsRegular() || st.Size() != validPadLen {
+		t.Fatalf("expected regular pad file of size %d, got st=%v err=%v", validPadLen, st, err)
+	}
+
+	// 4b. Real hybrid BEP-52 v1+v2 torrent from torrentpack (v1.1) MUST also materialize .pad/<n>-<len> files!
+	hybridPack, err := torrentpack.PackStream([]torrentpack.FileSpec{
+		{RelPath: "a.safetensors", Size: 100, Open: func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("a"), 100))), nil }},
+		{RelPath: "b.safetensors", Size: 200, Open: func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("b"), 200))), nil }},
+	}, torrentpack.PackOptions{
+		Name:        "org--hybrid-pad@rev1",
+		Profile:     torrentpack.PackProfileV1_1,
+		PieceLength: pieceLen,
+	})
+	if err != nil {
+		t.Fatalf("PackStream hybrid v1.1: %v", err)
+	}
+	hybridDir := t.TempDir()
+	if err := StagePadFilesFromTorrent(hybridDir, hybridPack.TorrentBytes); err != nil {
+		t.Fatalf("StagePadFilesFromTorrent on hybrid v1+v2 torrent failed: %v", err)
+	}
+	for _, wantPad := range []struct {
+		name string
+		size int64
+	}{
+		{fmt.Sprintf("1-%d", pieceLen-100), pieceLen - 100},
+		{fmt.Sprintf("2-%d", pieceLen-200), pieceLen - 200},
+	} {
+		hst, herr := os.Lstat(filepath.Join(hybridDir, ".pad", wantPad.name))
+		if herr != nil || !hst.Mode().IsRegular() || hst.Size() != wantPad.size {
+			t.Fatalf("expected hybrid v1+v2 pad file %s of size %d, got st=%v err=%v", wantPad.name, wantPad.size, hst, herr)
+		}
+	}
+
+	// 5. Symlink guards for BOTH StagePadFilesFromTorrent and StagePadFiles:
+	//    - symlinked .pad directory MUST fail with security error without creating files outside
+	//    - symlinked .pad/<name> target file MUST fail with security error without truncating victim!
+	if runtime.GOOS != "windows" {
+		// 5a. Symlinked .pad directory
+		outsideDir := t.TempDir()
+		symDirRoot := t.TempDir()
+		if err := os.Symlink(outsideDir, filepath.Join(symDirRoot, ".pad")); err != nil {
+			t.Fatal(err)
+		}
+		if err := StagePadFilesFromTorrent(symDirRoot, validTorrent); err == nil || !strings.Contains(err.Error(), "SECURITY") {
+			t.Fatalf("SECURITY: StagePadFilesFromTorrent must reject symlinked .pad dir, got %v", err)
+		}
+		if err := StagePadFiles(symDirRoot, manifest.Manifest{
+			PieceLength:    pieceLen,
+			PackingVersion: torrentpack.PackProfileV1_1,
+			Files:          validFiles,
+		}, matched); err == nil || !strings.Contains(err.Error(), "SECURITY") {
+			t.Fatalf("SECURITY: StagePadFiles must reject symlinked .pad dir, got %v", err)
+		}
+		if entries, _ := os.ReadDir(outsideDir); len(entries) != 0 {
+			t.Fatalf("SECURITY: pad file leaked into symlinked outsideDir: %+v", entries)
+		}
+
+		// 5b. Symlinked .pad/<name> target file (must NOT truncate or overwrite external victim!)
+		victimContent := []byte("important-host-file-must-not-be-truncated")
+		victimPath := filepath.Join(t.TempDir(), "victim.txt")
+		if err := os.WriteFile(victimPath, victimContent, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		symFileRoot := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(symFileRoot, ".pad"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(victimPath, filepath.Join(symFileRoot, ".pad", validPadName)); err != nil {
+			t.Fatal(err)
+		}
+		if err := StagePadFilesFromTorrent(symFileRoot, validTorrent); err == nil || !strings.Contains(err.Error(), "SECURITY") {
+			t.Fatalf("SECURITY: StagePadFilesFromTorrent must reject symlinked pad file, got %v", err)
+		}
+		if err := StagePadFiles(symFileRoot, manifest.Manifest{
+			PieceLength:    pieceLen,
+			PackingVersion: torrentpack.PackProfileV1_1,
+			Files:          validFiles,
+		}, matched); err == nil || !strings.Contains(err.Error(), "SECURITY") {
+			t.Fatalf("SECURITY: StagePadFiles must reject symlinked pad file, got %v", err)
+		}
+		gotVictim, err := os.ReadFile(victimPath)
+		if err != nil || !bytes.Equal(gotVictim, victimContent) {
+			t.Fatalf("SECURITY: victim file was modified/truncated via symlink! got=%q err=%v", string(gotVictim), err)
+		}
+	}
+}
+
+func TestStagePadFilesNonSparseByteCapAndCopyIndependentOExcl(t *testing.T) {
+	origSparseFn := markPadFileSparseFn
+	t.Cleanup(func() { markPadFileSparseFn = origSparseFn })
+
+	const bigPiece int64 = 256 << 20 // 256 MiB (MaxPieceLength)
+	// Two 1-byte files under v1.1 -> two pad files of (256 MiB - 1) each (~512 MiB total).
+	padLen := bigPiece - 1
+	files := []manifest.FileEntry{
+		{Path: "a.safetensors", SizeBytes: 1},
+		{Path: "b.safetensors", SizeBytes: 1},
+	}
+	matched := []MatchedFile{
+		{ManifestPath: "a.safetensors", SizeBytes: 1},
+		{ManifestPath: "b.safetensors", SizeBytes: 1},
+	}
+	torBytes := makeSyntheticPadTorrent(t, bigPiece, []map[string]any{
+		{"length": int64(1), "path": []any{"a.safetensors"}},
+		{"length": padLen, "path": []any{".pad", fmt.Sprintf("1-%d", padLen)}},
+		{"length": int64(1), "path": []any{"b.safetensors"}},
+		{"length": padLen, "path": []any{".pad", fmt.Sprintf("2-%d", padLen)}},
+	})
+
+	// 1. When filesystem lacks sparse support (markPadFileSparseFn returns false), cumulative > 256 MiB MUST fail closed!
+	markPadFileSparseFn = func(_ *os.File) (bool, error) {
+		return false, errors.New("FSCTL_SET_SPARSE unsupported on FAT32")
+	}
+
+	nonSparseDir1 := t.TempDir()
+	err := StagePadFiles(nonSparseDir1, manifest.Manifest{
+		PieceLength:    bigPiece,
+		PackingVersion: torrentpack.PackProfileV1_1,
+		Files:          files,
+	}, matched)
+	if err == nil || !strings.Contains(err.Error(), "256 MiB") {
+		t.Fatalf("expected StagePadFiles to enforce 256 MiB non-sparse cap, got %v", err)
+	}
+	if _, statErr := os.Lstat(filepath.Join(nonSparseDir1, ".pad", fmt.Sprintf("2-%d", padLen))); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("exceeding pad file must not be left behind on disk, statErr=%v", statErr)
+	}
+
+	nonSparseDir2 := t.TempDir()
+	err = StagePadFilesFromTorrent(nonSparseDir2, torBytes)
+	if err == nil || !strings.Contains(err.Error(), "256 MiB") {
+		t.Fatalf("expected StagePadFilesFromTorrent to enforce 256 MiB non-sparse cap, got %v", err)
+	}
+	if _, statErr := os.Lstat(filepath.Join(nonSparseDir2, ".pad", fmt.Sprintf("2-%d", padLen))); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("exceeding torrent pad file must not be left behind on disk, statErr=%v", statErr)
+	}
+
+	// Single pad file <= 256 MiB succeeds even on non-sparse FS.
+	nonSparseOK := t.TempDir()
+	if err := StagePadFiles(nonSparseOK, manifest.Manifest{
+		PieceLength:    bigPiece,
+		PackingVersion: torrentpack.PackProfileV1_1,
+		Files:          files,
+	}, matched[:1]); err != nil {
+		t.Fatalf("expected single pad file <= 256 MiB to succeed on non-sparse FS, got %v", err)
+	}
+
+	// 2. When sparse IS supported (markPadFileSparseFn returns true), > 256 MiB cumulative sparse padding succeeds!
+	markPadFileSparseFn = func(_ *os.File) (bool, error) {
+		return true, nil
+	}
+	sparseOK := t.TempDir()
+	if err := StagePadFiles(sparseOK, manifest.Manifest{
+		PieceLength:    bigPiece,
+		PackingVersion: torrentpack.PackProfileV1_1,
+		Files:          files,
+	}, matched); err != nil {
+		t.Fatalf("expected > 256 MiB cumulative sparse padding to succeed when sparse is supported, got %v", err)
+	}
+	if err := StagePadFilesFromTorrent(t.TempDir(), torBytes); err != nil {
+		t.Fatalf("expected > 256 MiB cumulative torrent sparse padding to succeed when sparse is supported, got %v", err)
+	}
+
+	// 3. copyIndependentFile MUST open with O_EXCL and never follow a pre-planted symlink!
+	if runtime.GOOS != "windows" {
+		src := filepath.Join(t.TempDir(), "src.bin")
+		_ = os.WriteFile(src, []byte("overwrite-attempt"), 0o644)
+		victim := filepath.Join(t.TempDir(), "victim.txt")
+		_ = os.WriteFile(victim, []byte("precious-victim"), 0o600)
+		dstSym := filepath.Join(t.TempDir(), "dst.bin")
+		if err := os.Symlink(victim, dstSym); err != nil {
+			t.Fatal(err)
+		}
+		if err := copyIndependentFile(src, dstSym); err == nil {
+			t.Fatal("SECURITY: copyIndependentFile must fail with O_EXCL on pre-planted symlink")
+		}
+		got, err := os.ReadFile(victim)
+		if err != nil || string(got) != "precious-victim" {
+			t.Fatalf("SECURITY: copyIndependentFile modified symlink victim! got=%q err=%v", string(got), err)
+		}
+	}
+}
+
+func TestStagePadFilesRollbackRetryCapAndCorruptedReuseGuard(t *testing.T) {
+	origSparseFn := markPadFileSparseFn
+	t.Cleanup(func() { markPadFileSparseFn = origSparseFn })
+
+	const bigPiece int64 = 256 << 20 // 256 MiB
+	pad200 := int64(200 << 20)
+	pad40 := int64(40 << 20)
+	fileA := bigPiece - pad200 // needs 200 MiB pad
+	fileB := bigPiece - pad40  // needs 40 MiB pad
+	fileC := bigPiece - pad40  // needs 40 MiB pad (200 + 40 + 40 = 280 MiB > 256 MiB cap!)
+
+	files := []manifest.FileEntry{
+		{Path: "a.safetensors", SizeBytes: fileA},
+		{Path: "b.safetensors", SizeBytes: fileB},
+		{Path: "c.safetensors", SizeBytes: fileC},
+	}
+	m := manifest.Manifest{
+		PieceLength:    bigPiece,
+		PackingVersion: torrentpack.PackProfileV1_1,
+		Files:          files,
+	}
+
+	// (a) Non-sparse mount: rollback newly created pad files on mid-way cap failure AND count
+	//     existing .pad/* regular files across retries so retries can NEVER bypass 256 MiB!
+	markPadFileSparseFn = func(_ *os.File) (bool, error) {
+		return false, errors.New("simulated non-sparse FAT32 mount")
+	}
+
+	// a1. Mid-way failure on a fresh dir rolls back file #1 and file #2 cleanly.
+	freshDir := t.TempDir()
+	err := StagePadFiles(freshDir, m, []MatchedFile{
+		{ManifestPath: "a.safetensors", SizeBytes: fileA},
+		{ManifestPath: "b.safetensors", SizeBytes: fileB},
+		{ManifestPath: "c.safetensors", SizeBytes: fileC},
+	})
+	if err == nil || !strings.Contains(err.Error(), "256 MiB") {
+		t.Fatalf("expected 256 MiB cap error on fresh non-sparse dir, got %v", err)
+	}
+	for _, padName := range []string{
+		fmt.Sprintf("1-%d", pad200),
+		fmt.Sprintf("2-%d", pad40),
+		fmt.Sprintf("3-%d", pad40),
+	} {
+		if _, statErr := os.Lstat(filepath.Join(freshDir, ".pad", padName)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected mid-way failure to roll back .pad/%s, statErr=%v", padName, statErr)
+		}
+	}
+
+	// a2. Cross-run retry cap: Run 1 succeeds with 200 MiB (.pad/1-*); Run 2 tries to add 40 MiB + 40 MiB
+	//     (200 existing + 80 new = 280 MiB > 256 MiB) -> MUST fail, roll back partial .pad/2-*, and keep .pad/1-*!
+	retryDir := t.TempDir()
+	if err := StagePadFiles(retryDir, m, []MatchedFile{
+		{ManifestPath: "a.safetensors", SizeBytes: fileA},
+	}); err != nil {
+		t.Fatalf("initial 200 MiB non-sparse stage failed: %v", err)
+	}
+	err = StagePadFiles(retryDir, m, []MatchedFile{
+		{ManifestPath: "a.safetensors", SizeBytes: fileA},
+		{ManifestPath: "b.safetensors", SizeBytes: fileB},
+		{ManifestPath: "c.safetensors", SizeBytes: fileC},
+	})
+	if err == nil || !strings.Contains(err.Error(), "256 MiB") {
+		t.Fatalf("SECURITY: retry on non-sparse mount MUST count existing .pad/* files against 256 MiB cap, got %v", err)
+	}
+	if _, statErr := os.Lstat(filepath.Join(retryDir, ".pad", fmt.Sprintf("1-%d", pad200))); statErr != nil {
+		t.Fatalf("pre-existing valid .pad/1-%d from earlier successful run must remain intact, statErr=%v", pad200, statErr)
+	}
+	if _, statErr := os.Lstat(filepath.Join(retryDir, ".pad", fmt.Sprintf("2-%d", pad40))); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("partial .pad/2-%d created by failed retry must be rolled back, statErr=%v", pad40, statErr)
+	}
+	if _, statErr := os.Lstat(filepath.Join(retryDir, ".pad", fmt.Sprintf("3-%d", pad40))); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("rejected .pad/3-%d must not exist, statErr=%v", pad40, statErr)
+	}
+
+	// Same retry-cap + rollback verification for StagePadFilesFromTorrent.
+	torBytes := makeSyntheticPadTorrent(t, bigPiece, []map[string]any{
+		{"length": fileA, "path": []any{"a.safetensors"}},
+		{"length": pad200, "path": []any{".pad", fmt.Sprintf("1-%d", pad200)}},
+		{"length": fileB, "path": []any{"b.safetensors"}},
+		{"length": pad40, "path": []any{".pad", fmt.Sprintf("2-%d", pad40)}},
+		{"length": fileC, "path": []any{"c.safetensors"}},
+		{"length": pad40, "path": []any{".pad", fmt.Sprintf("3-%d", pad40)}},
+	})
+	if err := StagePadFilesFromTorrent(retryDir, torBytes); err == nil || !strings.Contains(err.Error(), "256 MiB") {
+		t.Fatalf("SECURITY: StagePadFilesFromTorrent retry must enforce 256 MiB cumulative cap, got %v", err)
+	}
+	if _, statErr := os.Lstat(filepath.Join(retryDir, ".pad", fmt.Sprintf("2-%d", pad40))); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("StagePadFilesFromTorrent retry must roll back partial .pad/2-%d, statErr=%v", pad40, statErr)
+	}
+
+	// (b) Pre-existing corrupted (non-zero) .pad/* file of exact matching size MUST NOT be silently reused!
+	markPadFileSparseFn = func(_ *os.File) (bool, error) { return true, nil }
+	const smallPiece int64 = 512 << 10 // 512 KiB (> 256 KiB chunk boundary)
+	padCorruptLen := smallPiece - 100
+	corruptFiles := []manifest.FileEntry{
+		{Path: "w1.safetensors", SizeBytes: 100},
+		{Path: "w2.safetensors", SizeBytes: 100},
+	}
+	corruptManifest := manifest.Manifest{
+		PieceLength:    smallPiece,
+		PackingVersion: torrentpack.PackProfileV1_1,
+		Files:          corruptFiles,
+	}
+	corruptDir := t.TempDir()
+	padDir := filepath.Join(corruptDir, ".pad")
+	if err := os.MkdirAll(padDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	corruptName := fmt.Sprintf("1-%d", padCorruptLen)
+	corruptPath := filepath.Join(padDir, corruptName)
+	dirtyPayload := make([]byte, padCorruptLen)
+	dirtyPayload[len(dirtyPayload)-1] = 0xAB // 1 poisoned byte at final offset!
+	if err := os.WriteFile(corruptPath, dirtyPayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := StagePadFiles(corruptDir, corruptManifest, []MatchedFile{
+		{ManifestPath: "w1.safetensors", SizeBytes: 100},
+	}); err != nil {
+		t.Fatalf("StagePadFiles over corrupted pad file failed: %v", err)
+	}
+	gotBytes, err := os.ReadFile(corruptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int64(len(gotBytes)) != padCorruptLen || !bytes.Equal(gotBytes, make([]byte, padCorruptLen)) {
+		t.Fatalf("SECURITY: corrupted .pad/%s was silently reused instead of replaced with all-zero bytes!", corruptName)
+	}
+
+	// Verify StagePadFilesFromTorrent also replaces corrupted pre-existing .pad/* files.
+	if err := os.WriteFile(corruptPath, dirtyPayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	corruptTor := makeSyntheticPadTorrent(t, smallPiece, []map[string]any{
+		{"length": int64(100), "path": []any{"w1.safetensors"}},
+		{"length": padCorruptLen, "path": []any{".pad", corruptName}},
+		{"length": int64(100), "path": []any{"w2.safetensors"}},
+	})
+	if err := StagePadFilesFromTorrent(corruptDir, corruptTor); err != nil {
+		t.Fatalf("StagePadFilesFromTorrent over corrupted pad file failed: %v", err)
+	}
+	gotBytes, err = os.ReadFile(corruptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int64(len(gotBytes)) != padCorruptLen || !bytes.Equal(gotBytes, make([]byte, padCorruptLen)) {
+		t.Fatalf("SECURITY: StagePadFilesFromTorrent silently reused corrupted .pad/%s!", corruptName)
+	}
+}
+
+func TestWriteSparsePadFileReplacesTwoCorrupted100MiBPadsWithoutFalseCapFailure(t *testing.T) {
+	origSparseFn := markPadFileSparseFn
+	t.Cleanup(func() { markPadFileSparseFn = origSparseFn })
+
+	markPadFileSparseFn = func(_ *os.File) (bool, error) {
+		return false, errors.New("simulated non-sparse mount")
+	}
+
+	const bigPiece int64 = 256 << 20 // 256 MiB
+	const pad100 int64 = 100 << 20   // 100 MiB each (200 MiB total < 256 MiB safety cap)
+	const fileSize int64 = bigPiece - pad100
+
+	files := []manifest.FileEntry{
+		{Path: "shard-1.safetensors", SizeBytes: fileSize},
+		{Path: "shard-2.safetensors", SizeBytes: fileSize},
+		{Path: "shard-3.safetensors", SizeBytes: fileSize},
+	}
+	m := manifest.Manifest{
+		PieceLength:    bigPiece,
+		PackingVersion: torrentpack.PackProfileV1_1,
+		Files:          files,
+	}
+
+	writeCorrupt100MiB := func(t *testing.T, p string) {
+		t.Helper()
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Truncate(pad100); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if _, err := f.WriteAt([]byte{0xAB}, 0); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pad1Name := fmt.Sprintf("1-%d", pad100)
+	pad2Name := fmt.Sprintf("2-%d", pad100)
+
+	// 1. StagePadFiles: two pre-existing corrupted 100 MiB pad files (200 MiB < 256 MiB cap)
+	//    MUST both be replaced cleanly without double-counting replaced bytes against the 256 MiB cap.
+	dir1 := t.TempDir()
+	padDir1 := filepath.Join(dir1, ".pad")
+	if err := os.MkdirAll(padDir1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pad1Path := filepath.Join(padDir1, pad1Name)
+	pad2Path := filepath.Join(padDir1, pad2Name)
+	writeCorrupt100MiB(t, pad1Path)
+	writeCorrupt100MiB(t, pad2Path)
+
+	if err := StagePadFiles(dir1, m, []MatchedFile{
+		{ManifestPath: "shard-1.safetensors", SizeBytes: fileSize},
+		{ManifestPath: "shard-2.safetensors", SizeBytes: fileSize},
+	}); err != nil {
+		t.Fatalf("StagePadFiles replacing two corrupted 100 MiB pads falsely failed: %v", err)
+	}
+	for _, p := range []string{pad1Path, pad2Path} {
+		fi, err := os.Lstat(p)
+		if err != nil {
+			t.Fatalf("expected replaced pad file %s to exist (not rolled back), err=%v", p, err)
+		}
+		if fi.Size() != pad100 {
+			t.Fatalf("replaced pad file %s size=%d, want %d", p, fi.Size(), pad100)
+		}
+		if !isAllZeroPadFile(p, pad100) {
+			t.Fatalf("replaced pad file %s is not all-zero!", p)
+		}
+	}
+
+	// Adding a 3rd 100 MiB pad (300 MiB > 256 MiB cap) MUST still enforce the cap.
+	if err := StagePadFiles(dir1, m, []MatchedFile{
+		{ManifestPath: "shard-1.safetensors", SizeBytes: fileSize},
+		{ManifestPath: "shard-2.safetensors", SizeBytes: fileSize},
+		{ManifestPath: "shard-3.safetensors", SizeBytes: fileSize},
+	}); err == nil || !strings.Contains(err.Error(), "256 MiB") {
+		t.Fatalf("expected 300 MiB cumulative non-sparse padding to enforce 256 MiB cap, got %v", err)
+	}
+
+	// 2. StagePadFilesFromTorrent: same regression test replacing two corrupted 100 MiB pads.
+	dir2 := t.TempDir()
+	padDir2 := filepath.Join(dir2, ".pad")
+	if err := os.MkdirAll(padDir2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tPad1Path := filepath.Join(padDir2, pad1Name)
+	tPad2Path := filepath.Join(padDir2, pad2Name)
+	writeCorrupt100MiB(t, tPad1Path)
+	writeCorrupt100MiB(t, tPad2Path)
+
+	torBytes := makeSyntheticPadTorrent(t, bigPiece, []map[string]any{
+		{"length": fileSize, "path": []any{"shard-1.safetensors"}},
+		{"length": pad100, "path": []any{".pad", pad1Name}},
+		{"length": fileSize, "path": []any{"shard-2.safetensors"}},
+		{"length": pad100, "path": []any{".pad", pad2Name}},
+	})
+	if err := StagePadFilesFromTorrent(dir2, torBytes); err != nil {
+		t.Fatalf("StagePadFilesFromTorrent replacing two corrupted 100 MiB pads falsely failed: %v", err)
+	}
+	for _, p := range []string{tPad1Path, tPad2Path} {
+		fi, err := os.Lstat(p)
+		if err != nil {
+			t.Fatalf("expected replaced torrent pad file %s to exist, err=%v", p, err)
+		}
+		if fi.Size() != pad100 || !isAllZeroPadFile(p, pad100) {
+			t.Fatalf("replaced torrent pad file %s invalid: size=%d", p, fi.Size())
 		}
 	}
 }

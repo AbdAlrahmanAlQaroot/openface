@@ -46,11 +46,13 @@ func TestBuildLocalStatusReportMergesSeedAndSeederStats(t *testing.T) {
 	st2.RecordSessionCounters(now, 8_000_000_000, 1_500_000_000, 1, 5, 5_000_000_000)
 	_ = st2.Flush()
 
-	// Local catalog snapshot cache identifying Tier-0 + Rescued + Endangered
+	// Local catalog snapshot cache identifying Tier-0 + Rescued + Endangered + UpstreamAhead
 	e1 := catalog.Entry{
-		Manifest:       manifest.Manifest{RepoID: "Qwen/Qwen3-0.6B-FP8", Tier: 0, InfoHashV2: ih1},
-		Health:         catalog.HealthEndangered,
-		HasTorrentBlob: true,
+		Manifest:          manifest.Manifest{RepoID: "Qwen/Qwen3-0.6B-FP8", Tier: 0, InfoHashV2: ih1},
+		Health:            catalog.HealthEndangered,
+		HasTorrentBlob:    true,
+		UpstreamAhead:     true,
+		UpstreamCommitSHA: strings.Repeat("d", 40),
 	}
 	e2 := catalog.Entry{
 		Manifest:       manifest.Manifest{RepoID: "org/deleted-gem", Tier: 1, InfoHashV2: ih2},
@@ -100,5 +102,22 @@ func TestBuildLocalStatusReportMergesSeedAndSeederStats(t *testing.T) {
 	}
 	if rep.NextMilestone == nil || rep.NextMilestone.ID != "club_100gb" {
 		t.Fatalf("expected next milestone club_100gb for 10GB uploaded, got %+v", rep.NextMilestone)
+	}
+	if rep.NATStatus == nil {
+		t.Fatal("expected additive NATStatus on localStatusReport")
+	}
+	if !strings.Contains(txt, "UPSTREAM AHEAD") {
+		t.Fatalf("expected UPSTREAM AHEAD badge in status text:\n%s", txt)
+	}
+	// Verify additive UI status fields also populate cleanly.
+	cfg := loadSeedConfig(seedHome)
+	cfg.MaxDownloadBytesPerS = 10_000_000
+	cfg.BandwidthSchedule = "23:00-07:00=unlimited"
+	cfg.PinnedRepos = []string{"Qwen/Qwen3-0.6B-FP8"}
+	cfg.MinFreeDiskBytes = 10 << 30
+	_ = saveSeedConfig(seedHome, cfg)
+	uiSt := buildLocalUIStatus(seedHome, seederDir, now)
+	if uiSt.DownloadCapBytes != 10_000_000 || uiSt.BandwidthSchedule != "23:00-07:00=unlimited" || len(uiSt.PinnedRepos) != 1 || uiSt.MinFreeDiskBytes != 10<<30 || uiSt.NATStatus == nil {
+		t.Fatalf("unexpected additive UI local status fields: %+v", uiSt)
 	}
 }

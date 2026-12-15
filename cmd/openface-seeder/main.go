@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/openface-ai/openface/pkg/manifest"
 	"github.com/openface-ai/openface/pkg/p2p"
@@ -21,29 +22,38 @@ import (
 	"github.com/openface-ai/openface/pkg/updater"
 )
 
-var version = "0.4.3"
+var version = "0.4.4"
 
 func main() {
 	api := flag.String("api", envOr("OPENFACE_API", "https://openface.co"), "OpenFace catalog API URL")
 	mirrorsStr := flag.String("mirrors", envOr("OPENFACE_MIRRORS", ""), "Optional comma-separated failover mirror URLs (default: automatic global HTTPS mirrors when using openface.co)")
 	trustedWitnessesCSV := flag.String("trusted-witnesses", envOr("OPENFACE_TRUSTED_WITNESSES", ""), "Optional comma-separated Ed25519 witness public keys (hex) overriding OpenFace's pinned witnesses")
-	allowUnverified := flag.Bool("allow-unverified", envOr("OPENFACE_ALLOW_UNVERIFIED", "false") == "true", "Allow adopting manifests without a trusted Ed25519 witness signature (unsafe)")
+	allowUnverified := flag.Bool("allow-unverified", envBoolOr("OPENFACE_ALLOW_UNVERIFIED", false), "Allow adopting manifests without a trusted Ed25519 witness signature (unsafe)")
 	peerID := flag.String("peer-id", envOr("OPENFACE_PEER_ID", ""), "Unique seeder node identifier")
 	region := flag.String("region", envOr("OPENFACE_REGION", "global"), "Geographic region label (e.g. eu-central, us-east)")
 	dataDir := flag.String("data-dir", envOr("OPENFACE_DATA_DIR", "/data"), "Local storage directory")
 	watchDir := flag.String("watch-dir", envOr("TORRENT_WATCH_DIR", ""), "Optional BitTorrent client watch folder (defaults to <data-dir>/watch)")
 	budgetStr := flag.String("budget", envOr("STORAGE_BUDGET", "500GB"), "Maximum storage budget (e.g. 100GB, 500GB, 2TB)")
 	strategy := flag.String("strategy", envOr("STRATEGY", "endangered-first"), "Replication strategy: endangered-first or tier0-only")
-	enableP2P := flag.Bool("p2p", envOr("ENABLE_P2P", "true") == "true", "Run embedded BitTorrent + Mainline DHT + WebSeed engine")
+	enableP2P := flag.Bool("p2p", envBoolOr("ENABLE_P2P", true), "Run embedded BitTorrent + Mainline DHT + WebSeed engine")
+	enableUPnP := flag.Bool("upnp", envBoolOr("ENABLE_UPNP", true), "Enable automatic UPnP port forwarding on the BitTorrent listen port")
 	listenPort := flag.Int("listen-port", envIntOr("TORRENT_PORT", 6881), "BitTorrent TCP/UDP listen port (0 = ephemeral)")
 	maxUploadStr := flag.String("max-upload", envOr("MAX_UPLOAD_RATE", ""), "Optional upload rate cap per second (e.g. 10MB, 50MB, 0=unlimited)")
+	maxDownloadStr := flag.String("max-download", envOr("MAX_DOWNLOAD_RATE", ""), "Optional download rate cap per second (e.g. 10MB, 50MB, 0=unlimited)")
+	scheduleStr := flag.String("schedule", envOr("BANDWIDTH_SCHEDULE", ""), "Optional Quiet Hours bandwidth schedule (e.g. 23:00-07:00=unlimited,07:00-23:00=5MB)")
+	pinStr := flag.String("pin", envOr("PIN_REPOS", ""), "Optional comma-separated repos to prioritize and never evict (e.g. Qwen/Qwen3-0.6B-FP8,dataset/org/repo)")
+	modelsOnly := flag.Bool("models-only", envBoolOr("MODELS_ONLY", false), "Adopt only model archives (skips datasets unless explicitly pinned)")
+	onlyOrgStr := flag.String("only-org", envOr("ONLY_ORGS", ""), "Optional comma-separated allowlist of orgs to seed (e.g. Qwen,meta-llama)")
+	excludeStr := flag.String("exclude", envOr("EXCLUDE_REPOS", ""), "Optional comma-separated glob/prefix patterns to exclude (e.g. org/*,org/legacy-*)")
+	minFreeDiskStr := flag.String("min-free-disk", envOr("MIN_FREE_DISK", "10GB"), "Minimum free disk safety floor before adopting new archives/slices (e.g. 10GB, 50GiB; 0 disables)")
 	latencyPadStr := flag.String("latency-pad", envOr("LATENCY_PAD_MS", ""), "Optional P2P/DHT outbound RTT padding to resist timing geolocation (e.g. 50ms-200ms)")
-	enableRebalance := flag.Bool("rebalance", envOr("ENABLE_REBALANCE", "true") == "true", "Automatically swap over-replicated repos (>25 seeders) to rescue endangered Tier-0 repos (<3 seeders)")
+	enableRebalance := flag.Bool("rebalance", envBoolOr("ENABLE_REBALANCE", true), "Automatically swap over-replicated repos (>25 seeders) to rescue endangered Tier-0 repos (<3 seeders)")
 	overSeeders := flag.Int("rebalance-over-seeders", envIntOr("REBALANCE_OVER_SEEDERS", seeder.DefaultOverReplicatedThreshold), "Over-replicated seeder count threshold for rebalancing eviction")
 	endangeredSeeders := flag.Int("rebalance-endangered-seeders", envIntOr("REBALANCE_ENDANGERED_SEEDERS", seeder.DefaultEndangeredThreshold), "Tier-0 seeder count threshold triggering rescue rebalancing")
 	minHoldStr := flag.String("rebalance-min-hold", envOr("REBALANCE_MIN_HOLD", "30m"), "Minimum duration to hold an adopted repo before eligible for rebalance swap")
 	pollSec := flag.Int("poll-seconds", 300, "Swarm rebalance & heartbeat interval in seconds")
 	metricsAddr := flag.String("metrics-addr", envOr("OPENFACE_METRICS_ADDR", ""), "Optional local HTTP status & Prometheus metrics listen addr (e.g. 127.0.0.1:9090; empty = disabled)")
+	allowRemoteMetrics := flag.Bool("metrics-allow-remote", envBoolOr("OPENFACE_METRICS_ALLOW_REMOTE", false), "Allow non-loopback Host headers on the metrics server (default false protects Docker 127.0.0.1:9090:9090 mappings from DNS rebinding)")
 	dryRun := flag.Bool("dry-run", false, "Log planned adoptions without writing files or sending heartbeats")
 	once := flag.Bool("once", false, "Run a single sync cycle and exit")
 	showVersion := flag.Bool("version", false, "Print version info and exit")
@@ -62,13 +72,17 @@ func main() {
 	if err != nil {
 		log.Fatalf("invalid REBALANCE_MIN_HOLD %q: %v", *minHoldStr, err)
 	}
-	var maxUploadBps int64
-	if raw := strings.TrimSpace(*maxUploadStr); raw != "" && raw != "0" && !strings.EqualFold(raw, "unlimited") {
-		raw = strings.TrimSuffix(strings.TrimSuffix(raw, "/s"), "/S")
-		maxUploadBps, err = seeder.ParseByteSize(raw)
-		if err != nil {
-			log.Fatalf("invalid MAX_UPLOAD_RATE %q: %v", *maxUploadStr, err)
-		}
+	maxUploadBps, err := parseRateFlag(*maxUploadStr)
+	if err != nil {
+		log.Fatalf("invalid MAX_UPLOAD_RATE %q: %v", *maxUploadStr, err)
+	}
+	maxDownloadBps, err := parseRateFlag(*maxDownloadStr)
+	if err != nil {
+		log.Fatalf("invalid MAX_DOWNLOAD_RATE %q: %v", *maxDownloadStr, err)
+	}
+	minFreeDiskBytes, err := parseMinFreeDiskFlag(*minFreeDiskStr)
+	if err != nil {
+		log.Fatalf("invalid MIN_FREE_DISK %q: %v", *minFreeDiskStr, err)
 	}
 	padMin, padMax, err := p2p.ParseLatencyPad(*latencyPadStr)
 	if err != nil {
@@ -80,10 +94,10 @@ func main() {
 		resolvedWatchDir = filepath.Join(*dataDir, "watch")
 	}
 
-	var extraMirrors []string
-	if strings.TrimSpace(*mirrorsStr) != "" {
-		extraMirrors = strings.Split(*mirrorsStr, ",")
-	}
+	extraMirrors := splitCSV(*mirrorsStr)
+	pinnedRepos := splitCSV(*pinStr)
+	onlyOrgs := splitCSV(*onlyOrgStr)
+	excludePatterns := splitCSV(*excludeStr)
 
 	var trustedSet map[string]bool
 	if strings.TrimSpace(*trustedWitnessesCSV) != "" {
@@ -109,6 +123,14 @@ func main() {
 		EnableEmbeddedP2P:       *enableP2P,
 		ListenPort:              *listenPort,
 		MaxUploadBytesPerSec:    maxUploadBps,
+		MaxDownloadBytesPerSec:  maxDownloadBps,
+		BandwidthSchedule:       strings.TrimSpace(*scheduleStr),
+		PinnedRepos:             pinnedRepos,
+		ModelsOnly:              *modelsOnly,
+		OnlyOrgs:                onlyOrgs,
+		ExcludePatterns:         excludePatterns,
+		MinFreeDiskBytes:        minFreeDiskBytes,
+		DisableUPnP:             !*enableUPnP,
 		LatencyPadMin:           padMin,
 		LatencyPadMax:           padMax,
 		DisableRebalance:        !*enableRebalance,
@@ -116,6 +138,7 @@ func main() {
 		EndangeredThreshold:     *endangeredSeeders,
 		MinHoldDuration:         minHold,
 		MetricsAddr:             strings.TrimSpace(*metricsAddr),
+		AllowRemoteMetrics:      *allowRemoteMetrics,
 		DryRun:                  *dryRun,
 	})
 	if err != nil {
@@ -185,4 +208,53 @@ func envIntOr(key string, fallback int) int {
 		}
 	}
 	return fallback
+}
+
+func envBoolOr(key string, fallback bool) bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	if v == "" {
+		return fallback
+	}
+	switch v {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return fallback
+	}
+}
+
+func splitCSV(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func parseRateFlag(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "0" || strings.EqualFold(s, "0b") || strings.EqualFold(s, "unlimited") {
+		return 0, nil
+	}
+	s = strings.TrimSuffix(strings.TrimSuffix(s, "/s"), "/S")
+	return seeder.ParseByteSize(s)
+}
+
+func parseMinFreeDiskFlag(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "0" || strings.EqualFold(s, "0b") || strings.EqualFold(s, "off") || strings.EqualFold(s, "disabled") || strings.EqualFold(s, "none") {
+		return 0, nil
+	}
+	return seeder.ParseByteSize(s)
 }

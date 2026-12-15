@@ -14,11 +14,13 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -651,8 +653,14 @@ func StageMatchWithOptions(stageBaseDir, torrentName string, files []MatchedFile
 			return "", stats, err
 		}
 		if mf.SizeBytes == 0 && strings.TrimSpace(mf.LocalPath) == "" {
-			_ = os.Remove(dst)
-			if err := os.WriteFile(dst, nil, 0o644); err != nil {
+			if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return "", stats, fmt.Errorf("crossseed: remove existing destination %s: %w", dst, err)
+			}
+			ef, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+			if err != nil {
+				return "", stats, fmt.Errorf("crossseed: create empty file %s: %w", dst, err)
+			}
+			if err := ef.Close(); err != nil {
 				return "", stats, fmt.Errorf("crossseed: create empty file %s: %w", dst, err)
 			}
 			continue
@@ -668,7 +676,9 @@ func StageMatchWithOptions(stageBaseDir, torrentName string, files []MatchedFile
 		if fi, err := os.Stat(realSrc); err != nil || !fi.Mode().IsRegular() {
 			return "", stats, fmt.Errorf("crossseed: missing regular file %s", src)
 		}
-		_ = os.Remove(dst)
+		if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", stats, fmt.Errorf("crossseed: remove existing destination %s: %w", dst, err)
+		}
 		if seenSources[realSrc] {
 			if err := copyIndependentFile(realSrc, dst); err != nil {
 				return "", stats, fmt.Errorf("crossseed: copy duplicate blob %s -> %s: %w", realSrc, dst, err)
@@ -730,7 +740,7 @@ func copyIndependentFile(src, dst string) error {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		return err
 	}
@@ -742,13 +752,272 @@ func copyIndependentFile(src, dst string) error {
 	return out.Close()
 }
 
-// StagePadFiles creates zero-block sparse BEP-47 .pad/<len> files under linkRoot for any
-// matched file whose trailing boundary piece overlaps padding, ensuring v1 piece verification
-// succeeds cleanly for partial cross-seeded torrents without consuming disk blocks.
-func StagePadFiles(linkRoot string, m manifest.Manifest, matched []MatchedFile) error {
-	if m.PieceLength <= 0 || len(m.Files) == 0 {
+const (
+	maxStagedPadFiles    = 250_000
+	maxPadFileIndex      = 1_000_000
+	maxNonSparsePadBytes = int64(256 << 20) // 256 MiB cumulative cap when filesystem lacks sparse-file support (e.g. FAT32/exFAT)
+)
+
+var markPadFileSparseFn = markPadFileSparse
+
+func parsePositiveCanonicalPadInt(s string, maxVal int64) (int64, bool) {
+	if len(s) == 0 || len(s) > 10 || s[0] == '0' {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n <= 0 || n > maxVal {
+		return 0, false
+	}
+	return n, true
+}
+
+// parseCanonicalPadFileName strictly parses a BEP-47 (v1.0 "<len>") or Packing Standard v1.1
+// ("<n>-<len>") pad filename, rejecting leading zeros, non-canonical syntax, index > 1_000_000,
+// and lengths outside [1, maxLen].
+func parseCanonicalPadFileName(name string, maxLen int64) (int64, bool) {
+	if name == "" || len(name) > 21 || maxLen <= 0 {
+		return 0, false
+	}
+	if idxStr, lenStr, hasDash := strings.Cut(name, "-"); hasDash {
+		if _, ok := parsePositiveCanonicalPadInt(idxStr, maxPadFileIndex); !ok {
+			return 0, false
+		}
+		return parsePositiveCanonicalPadInt(lenStr, maxLen)
+	}
+	return parsePositiveCanonicalPadInt(name, maxLen)
+}
+
+func ensureSafePadDir(linkRoot, padDir string) error {
+	fi, err := os.Lstat(padDir)
+	if err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("crossseed: SECURITY refusing symlinked .pad directory %s", padDir)
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("crossseed: SECURITY refusing non-directory .pad path %s", padDir)
+		}
 		return nil
 	}
+	if !os.IsNotExist(err) {
+		return err
+	}
+	if lfi, lerr := os.Lstat(linkRoot); lerr == nil && lfi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("crossseed: SECURITY refusing symlinked staging root %s", linkRoot)
+	}
+	if err := os.MkdirAll(padDir, 0o755); err != nil {
+		return err
+	}
+	fi, err = os.Lstat(padDir)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return fmt.Errorf("crossseed: SECURITY refusing unsafe .pad directory %s", padDir)
+	}
+	return nil
+}
+
+type padStageState struct {
+	nonSparseUsed   int64
+	countedExisting bool
+	probedDir       bool
+	dirSparseOK     bool
+	dirSparseErr    error
+	createdPaths    []string
+}
+
+func (s *padStageState) rollback() {
+	if s == nil {
+		return
+	}
+	for i := len(s.createdPaths) - 1; i >= 0; i-- {
+		_ = os.Remove(s.createdPaths[i])
+	}
+	s.createdPaths = nil
+}
+
+const padZeroCheckChunkSize = 256 << 10
+
+var padZeroCheckRefBuf [padZeroCheckChunkSize]byte
+
+// isAllZeroPadFile verifies via O_NOFOLLOW streaming reads that path is a regular file of exact
+// size expectedSize whose contents are strictly all 0x00 bytes.
+func isAllZeroPadFile(path string, expectedSize int64) bool {
+	if expectedSize <= 0 {
+		return false
+	}
+	f, err := openRegularPadFileNoFollow(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() != expectedSize {
+		return false
+	}
+	buf := make([]byte, padZeroCheckChunkSize)
+	var total int64
+	for {
+		n, rerr := f.Read(buf)
+		if n > 0 {
+			total += int64(n)
+			if total > expectedSize {
+				return false
+			}
+			if !bytes.Equal(buf[:n], padZeroCheckRefBuf[:n]) {
+				return false
+			}
+		}
+		if errors.Is(rerr, io.EOF) {
+			return total == expectedSize
+		}
+		if rerr != nil {
+			return false
+		}
+	}
+}
+
+// existingPadDirBytes sums the byte lengths of existing regular files in padDir (excluding
+// excludeName and temporary sparse probe files) so retries on non-sparse filesystems cannot
+// bypass maxNonSparsePadBytes across runs.
+func existingPadDirBytes(padDir, excludeName string) (int64, error) {
+	entries, err := os.ReadDir(padDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	var total int64
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == excludeName || strings.HasPrefix(name, ".openface-sparse-probe-") {
+			continue
+		}
+		fi, lerr := os.Lstat(filepath.Join(padDir, name))
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				continue
+			}
+			return 0, lerr
+		}
+		if !fi.Mode().IsRegular() || fi.Size() <= 0 {
+			continue
+		}
+		sz := fi.Size()
+		if total > math.MaxInt64-sz {
+			total = math.MaxInt64
+		} else {
+			total += sz
+		}
+	}
+	return total, nil
+}
+
+func writeSparsePadFile(linkRoot, padDir, padName string, padLen int64, state *padStageState) error {
+	if err := ensureSafePadDir(linkRoot, padDir); err != nil {
+		return err
+	}
+	padPath := filepath.Join(padDir, padName)
+	if fi, err := os.Lstat(padPath); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("crossseed: SECURITY refusing symlinked pad file %s", padPath)
+		}
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("crossseed: SECURITY refusing non-regular pad file %s", padPath)
+		}
+		if fi.Size() == padLen && isAllZeroPadFile(padPath, padLen) {
+			return nil
+		}
+		removedSize := fi.Size()
+		if err := os.Remove(padPath); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		} else if state != nil && state.countedExisting && removedSize > 0 {
+			if state.nonSparseUsed > removedSize {
+				state.nonSparseUsed -= removedSize
+			} else {
+				state.nonSparseUsed = 0
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	pf, err := os.OpenFile(padPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	var markedSparse bool
+	var sparseErr error
+	if perFileSparseIoctl || state == nil {
+		markedSparse, sparseErr = markPadFileSparseFn(pf)
+	} else if !state.probedDir {
+		markedSparse, sparseErr = markPadFileSparseFn(pf)
+		state.probedDir = true
+		state.dirSparseOK = markedSparse
+		state.dirSparseErr = sparseErr
+	} else {
+		markedSparse = state.dirSparseOK
+		sparseErr = state.dirSparseErr
+	}
+	if !markedSparse {
+		if state != nil && !state.countedExisting {
+			existingBytes, bErr := existingPadDirBytes(padDir, padName)
+			if bErr != nil {
+				_ = pf.Close()
+				_ = os.Remove(padPath)
+				return fmt.Errorf("crossseed: inspect existing .pad directory %s: %w", padDir, bErr)
+			}
+			state.nonSparseUsed = existingBytes
+			state.countedExisting = true
+		}
+		if padLen > maxNonSparsePadBytes || (state != nil && state.nonSparseUsed > maxNonSparsePadBytes-padLen) {
+			_ = pf.Close()
+			_ = os.Remove(padPath)
+			return fmt.Errorf("crossseed: refusing non-sparse .pad/%s (%d bytes): cumulative non-sparse padding would exceed %d MiB safety cap on filesystem without sparse-file support (%v); use NTFS/ReFS/APFS/ext4",
+				padName, padLen, maxNonSparsePadBytes>>20, sparseErr)
+		}
+		if state != nil {
+			state.nonSparseUsed += padLen
+		}
+	}
+	if err := pf.Truncate(padLen); err != nil {
+		_ = pf.Close()
+		_ = os.Remove(padPath)
+		return err
+	}
+	if err := pf.Close(); err != nil {
+		_ = os.Remove(padPath)
+		return err
+	}
+	if state != nil {
+		state.createdPaths = append(state.createdPaths, padPath)
+	}
+	return nil
+}
+
+// StagePadFiles creates zero-block sparse BEP-47 .pad/<len> (v1.0) or .pad/<n>-<len> (v1.1)
+// files under linkRoot for any matched file whose trailing boundary piece overlaps padding,
+// ensuring v1 piece verification succeeds cleanly for partial cross-seeded torrents without consuming disk blocks.
+func StagePadFiles(linkRoot string, m manifest.Manifest, matched []MatchedFile) error {
+	if m.PieceLength < 0 || m.PieceLength > torrentpack.MaxPieceLength || (m.PieceLength > 0 && m.PieceLength < torrentpack.BlockSize) {
+		return fmt.Errorf("crossseed: invalid manifest piece length %d (must be in [%d, %d])", m.PieceLength, torrentpack.BlockSize, torrentpack.MaxPieceLength)
+	}
+	profile, err := torrentpack.NormalizePackProfile(m.PackingVersion)
+	if err != nil {
+		return err
+	}
+	if m.PieceLength == 0 || len(m.Files) == 0 {
+		return nil
+	}
+	isV11 := profile == torrentpack.PackProfileV1_1
 	matchedSet := make(map[string]bool, len(matched))
 	for _, mf := range matched {
 		matchedSet[normalizeRel(mf.ManifestPath)] = true
@@ -758,6 +1027,9 @@ func StagePadFiles(linkRoot string, m manifest.Manifest, matched []MatchedFile) 
 	sort.Slice(sorted, func(i, j int) bool {
 		return torrentpack.CompareCanonicalPaths(normalizeRel(sorted[i].Path), normalizeRel(sorted[j].Path)) < 0
 	})
+	if isV11 && len(sorted) <= 1 {
+		return nil
+	}
 	lastNonEmpty := -1
 	for i, f := range sorted {
 		if f.SizeBytes > 0 {
@@ -765,8 +1037,19 @@ func StagePadFiles(linkRoot string, m manifest.Manifest, matched []MatchedFile) 
 		}
 	}
 	padDir := filepath.Join(linkRoot, ".pad")
+	staged := 0
+	var padState padStageState
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			padState.rollback()
+		}
+	}()
 	for i, f := range sorted {
-		if i >= lastNonEmpty || f.SizeBytes <= 0 {
+		if f.SizeBytes <= 0 {
+			continue
+		}
+		if !isV11 && i >= lastNonEmpty {
 			continue
 		}
 		if !matchedSet[normalizeRel(f.Path)] {
@@ -777,30 +1060,24 @@ func StagePadFiles(linkRoot string, m manifest.Manifest, matched []MatchedFile) 
 			continue
 		}
 		padLen := m.PieceLength - rem
-		if err := os.MkdirAll(padDir, 0o755); err != nil {
-			return err
+		padName := fmt.Sprintf("%d", padLen)
+		if isV11 {
+			padName = fmt.Sprintf("%d-%d", i+1, padLen)
 		}
-		padPath := filepath.Join(padDir, fmt.Sprintf("%d", padLen))
-		if fi, err := os.Stat(padPath); err == nil && fi.Size() == padLen {
-			continue
+		staged++
+		if staged > maxStagedPadFiles {
+			return fmt.Errorf("crossseed: manifest exceeds maximum %d staged .pad files", maxStagedPadFiles)
 		}
-		pf, err := os.OpenFile(padPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-		if err != nil {
-			return err
-		}
-		if err := pf.Truncate(padLen); err != nil {
-			_ = pf.Close()
-			return err
-		}
-		if err := pf.Close(); err != nil {
+		if err := writeSparsePadFile(linkRoot, padDir, padName, padLen, &padState); err != nil {
 			return err
 		}
 	}
+	succeeded = true
 	return nil
 }
 
-// StagePadFilesFromTorrent materializes zero-block sparse BEP-47 .pad/<len> files
-// referenced in a canonical .torrent blob (for daemon restarts when only the .torrent is cached).
+// StagePadFilesFromTorrent materializes zero-block sparse BEP-47 .pad/<len> or .pad/<n>-<len>
+// files referenced in a canonical .torrent blob (for daemon restarts when only the .torrent is cached).
 func StagePadFilesFromTorrent(linkRoot string, torrentBytes []byte) error {
 	mi, err := metainfo.Load(bytes.NewReader(torrentBytes))
 	if err != nil {
@@ -810,29 +1087,45 @@ func StagePadFilesFromTorrent(linkRoot string, torrentBytes []byte) error {
 	if err != nil {
 		return err
 	}
+	if info.PieceLength < torrentpack.BlockSize || info.PieceLength > torrentpack.MaxPieceLength {
+		return fmt.Errorf("crossseed: invalid torrent piece length %d (must be in [%d, %d])", info.PieceLength, torrentpack.BlockSize, torrentpack.MaxPieceLength)
+	}
 	padDir := filepath.Join(linkRoot, ".pad")
-	for _, f := range info.UpvertedFiles() {
-		if len(f.Path) == 2 && f.Path[0] == ".pad" && f.Length > 0 && f.Length <= info.PieceLength {
-			if err := os.MkdirAll(padDir, 0o755); err != nil {
-				return err
-			}
-			padPath := filepath.Join(padDir, fmt.Sprintf("%d", f.Length))
-			if fi, err := os.Stat(padPath); err == nil && fi.Size() == f.Length {
-				continue
-			}
-			pf, err := os.OpenFile(padPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-			if err != nil {
-				return err
-			}
-			if err := pf.Truncate(f.Length); err != nil {
-				_ = pf.Close()
-				return err
-			}
-			if err := pf.Close(); err != nil {
-				return err
-			}
+	staged := 0
+	var padState padStageState
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			padState.rollback()
+		}
+	}()
+	// Iterate info.Files (the BEP-3 v1 file list) rather than info.UpvertedFiles():
+	// on hybrid BEP-52 v1+v2 torrents, UpvertedFiles() walks only the v2 file tree,
+	// which omits BEP-47 .pad/* entries!
+	for _, f := range info.Files {
+		if len(f.Path) == 0 || f.Path[0] != ".pad" {
+			continue
+		}
+		if len(f.Path) != 2 {
+			return fmt.Errorf("crossseed: invalid .pad entry path %v", f.Path)
+		}
+		if f.Length <= 0 || f.Length >= info.PieceLength {
+			return fmt.Errorf("crossseed: invalid .pad file length %d for piece length %d", f.Length, info.PieceLength)
+		}
+		padName := f.Path[1]
+		encodedLen, ok := parseCanonicalPadFileName(padName, info.PieceLength-1)
+		if !ok || encodedLen != f.Length {
+			return fmt.Errorf("crossseed: invalid or mismatched .pad filename %q for length %d", padName, f.Length)
+		}
+		staged++
+		if staged > maxStagedPadFiles {
+			return fmt.Errorf("crossseed: torrent exceeds maximum %d staged .pad files", maxStagedPadFiles)
+		}
+		if err := writeSparsePadFile(linkRoot, padDir, padName, f.Length, &padState); err != nil {
+			return err
 		}
 	}
+	succeeded = true
 	return nil
 }
 

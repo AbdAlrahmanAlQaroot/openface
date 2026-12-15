@@ -19,6 +19,8 @@ import (
 	"github.com/openface-ai/openface/pkg/hfclient"
 	"github.com/openface-ai/openface/pkg/manifest"
 	"github.com/openface-ai/openface/pkg/mirror"
+	"github.com/openface-ai/openface/pkg/p2p"
+	"github.com/openface-ai/openface/pkg/seeder"
 )
 
 type doctorCheck struct {
@@ -44,6 +46,7 @@ type doctorOptions struct {
 	Offline          bool
 	HTTPClient       *http.Client
 	LinkProbeBaseDir string
+	NATProbeFn       func(ctx context.Context, listenPort int, upnpEnabled bool) p2p.NATStatus
 }
 
 func cmdDoctor(args []string) error {
@@ -111,7 +114,9 @@ func runDoctorChecks(ctx context.Context, opts doctorOptions) doctorReport {
 		doctorCheckGateway(ctx, opts),
 		doctorCheckWitnessPinning(opts),
 		doctorCheckHFCacheAndDisk(opts.HFCacheDir),
+		doctorCheckDiskSpace(opts.SeedHome),
 		doctorCheckSeedDaemon(opts.SeedHome),
+		doctorCheckNATReachability(ctx, opts),
 		doctorCheckOllama(),
 		doctorCheckLinks(opts.LinkProbeBaseDir),
 	}
@@ -230,19 +235,9 @@ func doctorCheckHFCacheAndDisk(cacheDir string) doctorCheck {
 			}
 		}
 	}
-	// Walk upward to nearest existing parent so Statfs works even before ~/.cache/huggingface/hub is created.
-	probePath := dir
-	for {
-		if _, err := os.Stat(probePath); err == nil {
-			break
-		}
-		parent := filepath.Dir(probePath)
-		if parent == probePath {
-			break
-		}
-		probePath = parent
-	}
-	freeB, err := diskFreeBytes(probePath)
+	// Walk upward to nearest existing parent so AvailableDiskBytes works even before ~/.cache/huggingface/hub is created.
+	probePath := nearestExistingPath(dir)
+	freeB, err := seeder.AvailableDiskBytes(probePath)
 	if err != nil {
 		status := "ok"
 		if !exists {
@@ -255,7 +250,7 @@ func doctorCheckHFCacheAndDisk(cacheDir string) doctorCheck {
 			Detail:  err.Error(),
 		}
 	}
-	const warnFreeBytes = 10_000_000_000 // 10 GB
+	const warnFreeBytes = int64(10_000_000_000) // 10 GB
 	status := "ok"
 	detail := ""
 	if freeB < warnFreeBytes {
@@ -269,7 +264,7 @@ func doctorCheckHFCacheAndDisk(cacheDir string) doctorCheck {
 	return doctorCheck{
 		Name:    "hf_cache_disk",
 		Status:  status,
-		Summary: fmt.Sprintf("%s (%s, %s free)", dir, stateNote, formatSeedBytes(int64(freeB))),
+		Summary: fmt.Sprintf("%s (%s, %s free)", dir, stateNote, formatSeedBytes(freeB)),
 		Detail:  detail,
 	}
 }
@@ -324,6 +319,126 @@ func doctorCheckSeedDaemon(home string) doctorCheck {
 		Name:    "seed_daemon",
 		Status:  "ok",
 		Summary: fmt.Sprintf("stopped (%d registered repo(s); start anytime with `openface seed on`)", len(reg)),
+	}
+}
+
+func nearestExistingPath(p string) string {
+	probePath := strings.TrimSpace(p)
+	if probePath == "" {
+		return "."
+	}
+	for {
+		if _, err := os.Stat(probePath); err == nil {
+			return probePath
+		}
+		parent := filepath.Dir(probePath)
+		if parent == probePath {
+			return probePath
+		}
+		probePath = parent
+	}
+}
+
+func doctorCheckDiskSpace(seedHome string) doctorCheck {
+	cfg := loadSeedConfig(seedHome)
+	minFloor := cfg.MinFreeDiskBytes
+	if minFloor <= 0 {
+		minFloor = seeder.DefaultMinFreeDiskBytes
+	}
+	probe := nearestExistingPath(seedHome)
+	freeBytes, err := seeder.AvailableDiskBytes(probe)
+	if err != nil {
+		return doctorCheck{
+			Name:    "disk_space",
+			Status:  "warn",
+			Summary: fmt.Sprintf("could not inspect free disk space at %s", probe),
+			Detail:  err.Error(),
+		}
+	}
+	if freeBytes < minFloor {
+		return doctorCheck{
+			Name:    "disk_space",
+			Status:  "warn",
+			Summary: fmt.Sprintf("%s free on %s (below safety floor %s)", formatSeedBytes(freeBytes), probe, formatSeedBytes(minFloor)),
+			Detail:  "free up disk space or adjust with `openface seed on --min-free-disk <size>`",
+		}
+	}
+	return doctorCheck{
+		Name:    "disk_space",
+		Status:  "ok",
+		Summary: fmt.Sprintf("%s free on %s (safety floor %s)", formatSeedBytes(freeBytes), probe, formatSeedBytes(minFloor)),
+	}
+}
+
+func doctorCheckNATReachability(ctx context.Context, opts doctorOptions) doctorCheck {
+	if opts.Offline {
+		return doctorCheck{
+			Name:    "nat_reachability",
+			Status:  "skip",
+			Summary: "skipped (--offline)",
+		}
+	}
+	cfg := loadSeedConfig(opts.SeedHome)
+	port := cfg.ListenPort
+	if port <= 0 {
+		port = defaultSeedListenPort
+	}
+	probeFn := opts.NATProbeFn
+	if probeFn == nil {
+		probeFn = p2p.ProbePortNAT
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	st := probeFn(probeCtx, port, !cfg.DisableUPnP)
+
+	if st.ExternalReachable == p2p.NATReachableOpen || st.UPnPMapped {
+		summary := fmt.Sprintf("Open (UPnP) on port %d", port)
+		if !st.UPnPEnabled {
+			summary = fmt.Sprintf("Open on port %d", port)
+		}
+		detail := st.Detail
+		if st.ExternalIP != "" {
+			if detail != "" {
+				detail += " · "
+			}
+			detail += "external IP " + st.ExternalIP
+		}
+		if st.IPv6Available {
+			if detail != "" {
+				detail += " · "
+			}
+			detail += "IPv6 available"
+		}
+		return doctorCheck{
+			Name:    "nat_reachability",
+			Status:  "ok",
+			Summary: summary,
+			Detail:  detail,
+		}
+	}
+
+	if st.UPnPEnabled && st.ExternalIP != "" && st.ExternalReachable != p2p.NATReachableFirewalled &&
+		strings.Contains(strings.ToLower(st.Detail), "upnp gateway") {
+		return doctorCheck{
+			Name:    "nat_reachability",
+			Status:  "ok",
+			Summary: fmt.Sprintf("Open (UPnP) on port %d", port),
+			Detail:  fmt.Sprintf("%s (external IP %s)", st.Detail, st.ExternalIP),
+		}
+	}
+
+	detail := st.Detail
+	if st.IPv6Available {
+		if detail != "" {
+			detail += " · "
+		}
+		detail += "IPv6 global unicast available"
+	}
+	return doctorCheck{
+		Name:    "nat_reachability",
+		Status:  "warn",
+		Summary: fmt.Sprintf("Firewalled/NAT — forward TCP/UDP %d for 3-5x uploads", port),
+		Detail:  detail,
 	}
 }
 

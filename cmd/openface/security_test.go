@@ -65,6 +65,24 @@ func TestVerifyEntryWitnessPinning(t *testing.T) {
 		t.Fatalf("expected repo-substitution attack to be rejected, got %v", err)
 	}
 
+	// 2b. Subset substitution attack: requesting full repo (wantSubset == "") MUST reject a validly signed
+	//     Subset: "part-01" manifest, while matching wantSubset == "part-01" succeeds and requesting
+	//     wantSubset == "part-01" rejects a full-repo (Subset: "") manifest!
+	subManifest := baseManifest
+	subManifest.Subset = "part-01"
+	if err := subManifest.Sign("test-witness", trustedPriv); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyEntryWitness(&catalog.Entry{Manifest: subManifest, HasTorrentBlob: true}, "model", "Qwen/Qwen3-0.6B-FP8", "", "https://openface.co", trustedHex, false, &logBuf); err == nil || !strings.Contains(err.Error(), "substituted subset") {
+		t.Fatalf("SECURITY: full-repo request (wantSubset==\"\") must reject validly signed Subset:\"part-01\" manifest, got %v", err)
+	}
+	if err := verifyEntryWitness(&catalog.Entry{Manifest: subManifest, HasTorrentBlob: true}, "model", "Qwen/Qwen3-0.6B-FP8", "part-01", "https://openface.co", trustedHex, false, &logBuf); err != nil {
+		t.Fatalf("expected matching subset \"part-01\" to pass, got %v", err)
+	}
+	if err := verifyEntryWitness(&catalog.Entry{Manifest: good, HasTorrentBlob: true}, "model", "Qwen/Qwen3-0.6B-FP8", "part-01", "https://openface.co", trustedHex, false, &logBuf); err == nil || !strings.Contains(err.Error(), "substituted subset") {
+		t.Fatalf("SECURITY: subset request must reject full-repo manifest with empty Subset, got %v", err)
+	}
+
 	// 3. Tampered manifest fails closed.
 	tampered := good
 	tampered.InfoHashV2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -149,14 +167,17 @@ func TestVerifyManifestAgainstHF(t *testing.T) {
 }
 
 func TestValidateRepoIDRejectsTraversalInPullAndResolve(t *testing.T) {
-	for _, good := range []string{"Qwen/Qwen3-0.6B-FP8", "meta-llama/Llama-3.1_8B", "org.name/repo-1.2"} {
+	for _, good := range []string{"Qwen/Qwen3-0.6B-FP8", "meta-llama/Llama-3.1_8B", "org.name/repo-1.2", "gpt2", "bert-base-uncased", "squad"} {
 		if err := validateRepoID(good); err != nil {
 			t.Fatalf("expected valid repo_id %q to pass, got %v", good, err)
 		}
 	}
 
 	traversalCases := []string{
+		"",
+		".",
 		"..",
+		"bad..repo",
 		"../evil",
 		"org/../../etc",
 		`org\..\..\evil`,
@@ -166,7 +187,7 @@ func TestValidateRepoIDRejectsTraversalInPullAndResolve(t *testing.T) {
 		"/org/name",
 		"org/name/",
 		"org//name",
-		"single",
+		"a/b/c",
 		"org/name:8080",
 		"org/bad\x00name",
 		"org/bad name",
@@ -415,4 +436,143 @@ func TestFetchVerifiedCanonicalTorrentAndSeedDaemonSanitizeHostileOuterFields(t 
 		t.Fatalf("read partial cached torrent: %v", err)
 	}
 	assertSanitized("registerPartialPulledRepoForSeeding", diskPartial)
+}
+
+func TestNonCanonicalIPv4IPv6AndOnionWebSeedGate(t *testing.T) {
+	clearProxyEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{"ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"} {
+			t.Setenv(k, "")
+		}
+	}
+
+	// 1. Non-canonical IPv4 and IPv6 literals MUST fail closed in isLocalOrPrivateURLHost,
+	//    isAllowedManifestWebSeed, and catalogAllowsLocalOrigin.
+	nonCanonicalHosts := []string{
+		"0169.0254.0169.0254",
+		"08.0.0.1",
+		"[::ffff:0169.0254.0169.0254]",
+		"::ffff:0169.0254.0169.0254",
+		"0251.0376.0251.0376",
+		"2852039166",
+		"0xa9fea9fe",
+		"127.1",
+		"0177.0.0.1",
+		"[::ffff:0177.0.0.1]",
+		"[::ffff:127.1]",
+		"[::ffff:169.254.169.254]",
+	}
+	for _, h := range nonCanonicalHosts {
+		if !isLocalOrPrivateURLHost(h) {
+			t.Fatalf("SECURITY: isLocalOrPrivateURLHost(%q) = false, want true", h)
+		}
+		if isAllowedManifestWebSeed("https://"+h+"/ws/", false, "") {
+			t.Fatalf("SECURITY: isAllowedManifestWebSeed allowed non-canonical host %q", h)
+		}
+		if allow, _, _ := catalogAllowsLocalOrigin("http://" + h + "/"); allow {
+			t.Fatalf("SECURITY: catalogAllowsLocalOrigin allowed non-canonical/metadata host %q", h)
+		}
+	}
+	for _, pubHost := range []string{"1.1.1.1", "2606:4700:4700::1111", "[2606:4700:4700::1111]", "cdn.openface.co"} {
+		if isLocalOrPrivateURLHost(pubHost) {
+			t.Fatalf("isLocalOrPrivateURLHost(%q) = true, want false", pubHost)
+		}
+	}
+	if !isAllowedManifestWebSeed("https://[2606:4700:4700::1111]/ws/", false, "") {
+		t.Fatal("expected canonical public IPv6 HTTPS WebSeed to be allowed")
+	}
+
+	// 2. Clearnet (no socks5h:// proxy configured): ALL .onion WebSeeds MUST be skipped to prevent clearnet DNS leaks.
+	v3Onion := manifest.DefaultTorOnionHost
+	t.Run("clearnet_blocks_onion_webseeds", func(t *testing.T) {
+		clearProxyEnv(t)
+		for _, ws := range []string{
+			"https://" + v3Onion + "/ws/",
+			"http://" + v3Onion + "/ws/",
+			"https://" + v3Onion + "./ws/",
+			"https://.onion/ws/",
+			"http://.onion/ws/",
+			"https://onion/ws/",
+		} {
+			if isAllowedManifestWebSeed(ws, false, "") {
+				t.Fatalf("SECURITY: clearnet must skip .onion WebSeed %q", ws)
+			}
+		}
+
+		// Non-socks5h proxies (http:// or socks5:// without remote DNS 'h') MUST still block .onion!
+		t.Setenv("ALL_PROXY", "socks5://127.0.0.1:9050")
+		t.Setenv("HTTP_PROXY", "http://127.0.0.1:8080")
+		if isAllowedManifestWebSeed("https://"+v3Onion+"/ws/", false, "") || isAllowedManifestWebSeed("http://"+v3Onion+"/ws/", false, "") {
+			t.Fatal("SECURITY: socks5:// (without h) and http:// proxy must NOT enable .onion WebSeeds")
+		}
+
+		// Verify buildManifestPullFiles filters .onion WebSeeds on clearnet while keeping public HTTPS WebSeeds.
+		clearProxyEnv(t)
+		hf := hfclient.NewClient("")
+		entry := &catalog.Entry{
+			HasTorrentBlob: true,
+			Manifest: manifest.Manifest{
+				RepoID:   "org/model",
+				RepoType: "model",
+				Revision: strings.Repeat("b", 40),
+				WebSeeds: []string{
+					"https://" + v3Onion + "/ws/",
+					"http://" + v3Onion + "/ws/",
+					"https://0169.0254.0169.0254/ws/",
+					"https://[::ffff:0169.0254.0169.0254]/ws/",
+					"https://cdn.openface.co/ws/",
+				},
+				Files: []manifest.FileEntry{{Path: "config.json", SizeBytes: 10, SHA256: strings.Repeat("1", 64)}},
+			},
+		}
+		pulled := buildManifestPullFiles(entry, "model", "org/model", hf, false, "")
+		if len(pulled) != 1 || len(pulled[0].urls) != 2 {
+			t.Fatalf("expected only public HTTPS WebSeed + HF fallback on clearnet, got %v", pulled[0].urls)
+		}
+		for _, u := range pulled[0].urls {
+			if strings.Contains(u, ".onion") || strings.Contains(u, "0169") {
+				t.Fatalf("SECURITY: blocked WebSeed leaked into pull URLs: %q", u)
+			}
+		}
+	})
+
+	// 3. Tor socks5h:// proxy configured via any supported env var preserves valid .onion WebSeeds
+	//    while still blocking bare/malformed .onion, cleartext clearnet HTTP, and NO_PROXY bypasses.
+	for _, envKey := range []string{"ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"} {
+		t.Run("socks5h_"+envKey, func(t *testing.T) {
+			clearProxyEnv(t)
+			t.Setenv(envKey, "socks5h://127.0.0.1:9050")
+			if !isAllowedManifestWebSeed("http://"+v3Onion+"/ws/", false, "") {
+				t.Fatalf("%s=socks5h:// should permit valid http:// .onion WebSeed", envKey)
+			}
+			if !isAllowedManifestWebSeed("https://"+v3Onion+"/ws/", false, "") {
+				t.Fatalf("%s=socks5h:// should permit valid https:// .onion WebSeed", envKey)
+			}
+			for _, bad := range []string{
+				"http://.onion/ws/",
+				"https://.onion/ws/",
+				"https://onion/ws/",
+				"http://bad..host.onion/ws/",
+				"ftp://" + v3Onion + "/ws/",
+				"http://openface.co/ws/",
+			} {
+				if isAllowedManifestWebSeed(bad, false, "") {
+					t.Fatalf("SECURITY: %s=socks5h:// must still reject %q", envKey, bad)
+				}
+			}
+			// NO_PROXY=localhost,127.0.0.1 must NOT block .onion; NO_PROXY=* or .onion MUST block .onion.
+			t.Setenv("NO_PROXY", "localhost,127.0.0.1")
+			if !isAllowedManifestWebSeed("http://"+v3Onion+"/ws/", false, "") {
+				t.Fatalf("NO_PROXY=localhost,127.0.0.1 should not block .onion WebSeed")
+			}
+			t.Setenv("NO_PROXY", "*")
+			if isAllowedManifestWebSeed("http://"+v3Onion+"/ws/", false, "") {
+				t.Fatal("SECURITY: NO_PROXY=* bypasses Tor proxy and must block .onion WebSeed")
+			}
+			t.Setenv("NO_PROXY", ".onion")
+			if isAllowedManifestWebSeed("https://"+v3Onion+"/ws/", false, "") {
+				t.Fatal("SECURITY: NO_PROXY=.onion bypasses Tor proxy and must block .onion WebSeed")
+			}
+		})
+	}
 }

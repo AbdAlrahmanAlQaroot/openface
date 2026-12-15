@@ -109,3 +109,100 @@ func TestBencodeRejectsDuplicateUnsortedAndTrailingGarbage(t *testing.T) {
 		t.Fatal("expected ExtractInfoRaw to reject non-dictionary info value")
 	}
 }
+
+func TestBencodeStrictBEP3CanonicalSyntaxAndNestedDictKeys(t *testing.T) {
+	// 1. Duplicate and unsorted keys inside info and deeply nested dicts must be rejected
+	//    by BOTH Unmarshal and ExtractInfoRaw.
+	badNestedTorrents := []struct {
+		name string
+		raw  string
+	}{
+		{"dup_key_inside_info", "d4:infod4:name1:a4:name1:bee"},
+		{"unsorted_keys_inside_info", "d4:infod1:bi1e1:ai2eee"},
+		{"dup_key_inside_file_tree", "d4:infod9:file treed1:ad1:bi1e1:bi2eeeee"},
+		{"unsorted_key_inside_list_dict", "d4:infod5:filesld1:bi1e1:ai2eeeee"},
+		{"dup_key_in_sibling_dict", "d1:ad1:xi1e1:xi2ee4:infod4:name1:aee"},
+	}
+	for _, tc := range badNestedTorrents {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Unmarshal([]byte(tc.raw)); err == nil {
+				t.Errorf("SECURITY: Unmarshal accepted %s (%q)", tc.name, tc.raw)
+			}
+			if _, err := ExtractInfoRaw([]byte(tc.raw)); err == nil {
+				t.Errorf("SECURITY: ExtractInfoRaw accepted %s (%q)", tc.name, tc.raw)
+			}
+		})
+	}
+
+	// 2. Non-canonical integers must be rejected by BOTH Unmarshal and ExtractInfoRaw.
+	badInts := []string{"ie", "i-e", "i-0e", "i-01e", "i00e", "i01e", "i+0e", "i+1e", "i12ae", "i 1e"}
+	for _, bi := range badInts {
+		if _, err := Unmarshal([]byte(bi)); err == nil {
+			t.Errorf("SECURITY: Unmarshal accepted non-canonical integer %q", bi)
+		}
+		wrapped := "d4:infod1:a" + bi + "ee"
+		if _, err := Unmarshal([]byte(wrapped)); err == nil {
+			t.Errorf("SECURITY: Unmarshal accepted wrapped non-canonical integer %q", wrapped)
+		}
+		if _, err := ExtractInfoRaw([]byte(wrapped)); err == nil {
+			t.Errorf("SECURITY: ExtractInfoRaw accepted wrapped non-canonical integer %q", wrapped)
+		}
+	}
+
+	// 3. Non-canonical byte-string lengths must be rejected by BOTH Unmarshal and ExtractInfoRaw.
+	badStrTorrents := []string{
+		"d04:infod4:name1:aee",
+		"d+4:infod4:name1:aee",
+		"d-0:i1e4:infod4:name1:aee",
+		"d00:i1e4:infod4:name1:aee",
+		"d4:infod04:name1:aee",
+		"d4:infod4:name01:aee",
+		"d4:infod4:name+1:aee",
+		"d4:infod4:name00:ee",
+	}
+	for _, bs := range badStrTorrents {
+		if _, err := Unmarshal([]byte(bs)); err == nil {
+			t.Errorf("SECURITY: Unmarshal accepted non-canonical string length in %q", bs)
+		}
+		if _, err := ExtractInfoRaw([]byte(bs)); err == nil {
+			t.Errorf("SECURITY: ExtractInfoRaw accepted non-canonical string length in %q", bs)
+		}
+	}
+	for _, bs := range []string{"00:", "04:info", "+4:info", "-0:", "1a:x"} {
+		if _, err := Unmarshal([]byte(bs)); err == nil {
+			t.Errorf("SECURITY: Unmarshal accepted bare non-canonical string %q", bs)
+		}
+	}
+
+	// 4. Canonical edge values (0, -1, MinInt64, MaxInt64, empty string 0:) remain valid.
+	validTorrent := []byte("d4:infod0:0:1:ai0e1:bi-1e1:ci-9223372036854775808e1:di9223372036854775807eee")
+	if _, err := Unmarshal(validTorrent); err != nil {
+		t.Fatalf("Unmarshal rejected canonical torrent: %v", err)
+	}
+	if _, err := ExtractInfoRaw(validTorrent); err != nil {
+		t.Fatalf("ExtractInfoRaw rejected canonical torrent: %v", err)
+	}
+}
+
+func TestBencodeExtractInfoRawEnforcesInt64Range(t *testing.T) {
+	overflowCases := []struct {
+		name string
+		raw  string
+	}{
+		{"huge_positive", "d4:infod1:ai99999999999999999999999999eee"},
+		{"huge_negative", "d4:infod1:ai-99999999999999999999999999eee"},
+		{"max_int64_plus_one", "d4:infod1:ai9223372036854775808eee"},
+		{"min_int64_minus_one", "d4:infod1:ai-9223372036854775809eee"},
+		{"overflow_outside_info", "d1:ai99999999999999999999999999e4:infod4:name1:aee"},
+	}
+	for _, tc := range overflowCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ExtractInfoRaw([]byte(tc.raw)); err == nil {
+				t.Fatalf("SECURITY: ExtractInfoRaw accepted out-of-int64-range integer in %q", tc.raw)
+			}
+			if _, err := Unmarshal([]byte(tc.raw)); err == nil {
+				t.Fatalf("SECURITY: Unmarshal accepted out-of-int64-range integer in %q", tc.raw)
+			}
+		})
+	}
+}

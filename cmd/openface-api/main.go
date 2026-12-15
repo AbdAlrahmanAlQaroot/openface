@@ -5,8 +5,8 @@
 package main
 
 import (
-	"compress/gzip"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
@@ -19,6 +19,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -41,7 +42,7 @@ import (
 	"github.com/openface-ai/openface/pkg/tracker"
 )
 
-var version = "0.4.3"
+var version = "0.4.4"
 
 const defaultTrustedProxyCIDRs = "127.0.0.0/8,::1/128"
 
@@ -58,35 +59,213 @@ type apiConfig struct {
 	upstreamHF         string
 	previewOfflineOnly bool
 	previewHTTPClient  *http.Client // optional override for unit tests; nil uses fastfetch.NewSafeTransport + SafeCheckRedirect
-	nostrPubKey        string
-	nostrRelays        []string
-	nostrStore         *nostrEventStore
+	nostrPubKey               string
+	nostrRelays               []string
+	nostrStore                *nostrEventStore
+	publicURL                 string
+	onionMode                 bool
+	apDomain                  string
+	apPublicKeyPEM            string
+	atprotoHandle             string
+	atprotoPDS                string
+	atprotoKey                string
+	witnessPrivKey            ed25519.PrivateKey
+	presignedCatalogDHT       *dhtkeep.Record
+	webhookURLs               []string
+	webhookSecret             string
+	webhookDedupFile          string
+	webhookAllowInsecureLocal bool
+	webhookHTTPClient         *http.Client
+	wave2                     *wave2Service
+}
+
+func resolveEffectiveOnion(onionFlag bool, publicURL, apDomain string) bool {
+	return onionFlag || isOnionURLOrHost(publicURL) || isOnionURLOrHost(apDomain)
+}
+
+func applyOnionIsolation(cfg apiConfig) apiConfig {
+	if resolveEffectiveOnion(cfg.onionMode, cfg.publicURL, cfg.apDomain) {
+		cfg.onionMode = true
+		cfg.previewOfflineOnly = true
+	}
+	return cfg
+}
+
+type backgroundLoopPlan struct {
+	scrapeTrackers bool
+	dhtRepublish   bool
+	nostrRepublish bool
+	upstreamCanary bool
+}
+
+// resolveBackgroundLoopPlan enforces Tor .onion isolation by unconditionally disabling
+// all clearnet outbound background loops (UDP tracker scrape, Mainline DHT republish,
+// clearnet Nostr relay republish, and Hugging Face upstream canary) when effectiveOnion is true.
+func resolveBackgroundLoopPlan(effectiveOnion, scrapeTrackers, dhtRepublish, nostrRepublish bool, nostrRelays []string, upstreamCanary bool) backgroundLoopPlan {
+	if effectiveOnion {
+		return backgroundLoopPlan{}
+	}
+	return backgroundLoopPlan{
+		scrapeTrackers: scrapeTrackers,
+		dhtRepublish:   dhtRepublish,
+		nostrRepublish: nostrRepublish && len(nostrRelays) > 0,
+		upstreamCanary: upstreamCanary,
+	}
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(strings.Trim(host, "[]"))), ".")
+	if h == "" {
+		return false
+	}
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+// isStrictLoopbackMirrorHost reports whether rawHost is strictly exact "localhost"
+// (case-insensitive, no subdomains and no trailing dot) or a literal loopback IP
+// (127.0.0.0/8 or ::1, without IPv6 zone IDs). Subdomains like *.localhost are
+// intentionally rejected because pure-Go resolvers can send clearnet UDP/53 DNS queries.
+func isStrictLoopbackMirrorHost(rawHost string) bool {
+	h := strings.ToLower(strings.TrimSpace(rawHost))
+	if h == "" || strings.Contains(h, "%") {
+		return false
+	}
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		ip := net.ParseIP(h[1 : len(h)-1])
+		return ip != nil && ip.IsLoopback()
+	}
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+func hasExplicitATProtoConfig(cfg apiConfig) bool {
+	return strings.TrimSpace(cfg.atprotoHandle) != "" ||
+		strings.TrimSpace(cfg.atprotoPDS) != "" ||
+		strings.TrimSpace(cfg.atprotoKey) != ""
+}
+
+// validateStartupDIDConfig validates ATProto did:web startup configuration.
+// On loopback local-dev URLs (localhost/127.0.0.1/::1) where no ATProto flags were explicitly set,
+// DID document serving is cleanly skipped instead of fatally aborting startup.
+func validateStartupDIDConfig(cfg apiConfig) (serve bool, err error) {
+	_, _, didDomain := resolveWave2Origins(cfg)
+	if isLoopbackHost(didDomain) && !hasExplicitATProtoConfig(cfg) {
+		return false, nil
+	}
+	if _, err := syndicate.BuildDIDDocument(didDomain, cfg.atprotoHandle, cfg.atprotoPDS, cfg.atprotoKey); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func firstNonEmptyEnv(getenv func(string) string, names ...string) string {
+	for _, name := range names {
+		if v := strings.TrimSpace(getenv(name)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// resolveMirrorSyncAllowed enforces Tor .onion isolation on --upstream-mirror syncs.
+// When effectiveOnion is true, mirror syncing is refused unless the upstream mirror host is
+// strictly loopback OR a remote-DNS socks5h:// proxy is explicitly configured for the upstream
+// scheme via HTTPS_PROXY/HTTP_PROXY or ALL_PROXY. When a socks5h:// proxy is required, its
+// parsed URL is returned so the mirror HTTP transport pins it unconditionally.
+func resolveMirrorSyncAllowed(effectiveOnion bool, upstreamMirror string, getenv func(string) string) (allowed bool, pinnedProxy *url.URL, reason string) {
+	upstream := strings.TrimSpace(upstreamMirror)
+	if upstream == "" {
+		return false, nil, "no upstream mirror configured"
+	}
+	if !effectiveOnion {
+		return true, nil, ""
+	}
+	u, err := url.Parse(upstream)
+	scheme := ""
+	if u != nil {
+		scheme = strings.ToLower(strings.TrimSpace(u.Scheme))
+	}
+	if err != nil || (scheme != "http" && scheme != "https") || strings.TrimSpace(u.Hostname()) == "" {
+		return false, nil, fmt.Sprintf("invalid upstream mirror URL %q", upstreamMirror)
+	}
+	if isStrictLoopbackMirrorHost(u.Hostname()) {
+		return true, nil, ""
+	}
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	var proxyRaw string
+	var schemeEnv string
+	if scheme == "https" {
+		schemeEnv = "HTTPS_PROXY"
+		proxyRaw = firstNonEmptyEnv(getenv, "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")
+	} else {
+		schemeEnv = "HTTP_PROXY"
+		proxyRaw = firstNonEmptyEnv(getenv, "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
+	}
+	if proxyRaw == "" {
+		return false, nil, fmt.Sprintf("refusing outbound mirror sync to %q in Tor .onion mode without a socks5h:// remote-DNS proxy (set ALL_PROXY or %s=socks5h://127.0.0.1:9050)", upstreamMirror, schemeEnv)
+	}
+	pu, perr := url.Parse(proxyRaw)
+	if perr != nil || !strings.EqualFold(pu.Scheme, "socks5h") || strings.TrimSpace(pu.Hostname()) == "" {
+		return false, nil, fmt.Sprintf("refusing outbound mirror sync to %q in Tor .onion mode: configured proxy must use socks5h:// for remote DNS resolution", upstreamMirror)
+	}
+	return true, pu, ""
 }
 
 func main() {
+	readOnlyDefault, readOnlyEnvErr := envBoolStrictOr("OPENFACE_READ_ONLY", false)
+	previewOfflineDefault, previewOfflineEnvErr := envBoolStrictOr("OPENFACE_PREVIEW_OFFLINE_ONLY", false)
+	onionModeDefault, onionModeEnvErr := envBoolStrictOr("OPENFACE_ONION_MODE", false)
+
 	addr := flag.String("addr", envOr("OPENFACE_ADDR", ":8080"), "HTTP listen address")
 	dataDir := flag.String("data-dir", envOr("OPENFACE_DATA_DIR", "./data"), "Catalog persistence directory")
 	seedFile := flag.String("seed-file", envOr("OPENFACE_SEED_FILE", "./spec/seed_tier0_noahs_ark.json"), "Initial Tier-0 Noah's Ark seed JSON")
 	webDir := flag.String("web-dir", envOr("OPENFACE_WEB_DIR", "./web"), "Static frontend directory for openface.co")
 	upstreamMirror := flag.String("upstream-mirror", envOr("OPENFACE_UPSTREAM_MIRROR", ""), "Optional upstream OpenFace URL to continuously mirror")
-	scrapeTrackers := flag.Bool("scrape-trackers", envOr("OPENFACE_SCRAPE_TRACKERS", "false") == "true", "Periodically scrape public BEP-15 UDP trackers for live global seeder counts")
-	dhtRepublish := flag.Bool("dht-republish", envOr("OPENFACE_DHT_REPUBLISH", "false") == "true", "Periodically republish pre-signed BEP-44 DHT pointers to Mainline DHT (keyless, zero private keys needed)")
-	upstreamCanary := flag.Bool("upstream-canary", envOr("OPENFACE_UPSTREAM_CANARY", "false") == "true", "Periodically probe upstream Hugging Face liveness to flag deleted/gated RESCUED archives")
+	scrapeTrackers := flag.Bool("scrape-trackers", envBoolOr("OPENFACE_SCRAPE_TRACKERS", false), "Periodically scrape public BEP-15 UDP trackers for live global seeder counts")
+	dhtRepublish := flag.Bool("dht-republish", envBoolOr("OPENFACE_DHT_REPUBLISH", false), "Periodically republish pre-signed BEP-44 DHT pointers to Mainline DHT (keyless, zero private keys needed)")
+	upstreamCanary := flag.Bool("upstream-canary", envBoolOr("OPENFACE_UPSTREAM_CANARY", false), "Periodically probe upstream Hugging Face liveness to flag deleted/gated RESCUED archives")
 	canaryIntervalStr := flag.String("upstream-canary-interval", envOr("OPENFACE_UPSTREAM_CANARY_INTERVAL", "25s"), "Interval between upstream canary repo checks (e.g. 25s)")
+	autoRefreshDrift := flag.Bool("auto-refresh-drift", envBoolOr("OPENFACE_AUTO_REFRESH_DRIFT", false), "Automatically enqueue refresh archive jobs for drifted Tier-0 or Official Org repos (max 1 per repo per 24h)")
 	trustedCSV := flag.String("trusted-witnesses", envOr("OPENFACE_TRUSTED_WITNESSES", ""), "Comma-separated Ed25519 public keys (hex) authorized to publish verified manifests")
 	cosignCSV := flag.String("cosign-witnesses", envOr("OPENFACE_COSIGN_WITNESSES", ""), "Optional comma-separated Ed25519 public keys (hex) authorized to append v2 co-signatures (defaults to --trusted-witnesses)")
 	publishToken := flag.String("publish-token", envOr("OPENFACE_PUBLISH_TOKEN", ""), "Optional Bearer token authorizing trusted workers to claim jobs and publish manifests")
 	adminToken := flag.String("admin-token", envOr("OPENFACE_ADMIN_TOKEN", ""), "Bearer token for admin PATCH/DELETE (admin writes are disabled when unset)")
-	readOnly := flag.Bool("read-only", envOr("OPENFACE_READ_ONLY", "false") == "true", "Disable write endpoints (auto-enabled when --upstream-mirror is set)")
-	insecureDev := flag.Bool("insecure-dev-mode", envOr("OPENFACE_INSECURE_DEV_MODE", "false") == "true", "Allow unauthenticated publish/worker endpoints for local development only")
-	trustProxy := flag.Bool("trust-proxy", envOr("OPENFACE_TRUST_PROXY", "false") == "true", "Trust reverse-proxy forwarded IP headers from Caddy/nginx (enable behind reverse proxy)")
+	readOnly := flag.Bool("read-only", readOnlyDefault, "Disable write endpoints (auto-enabled when --upstream-mirror is set)")
+	insecureDev := flag.Bool("insecure-dev-mode", envBoolOr("OPENFACE_INSECURE_DEV_MODE", false), "Allow unauthenticated publish/worker endpoints for local development only")
+	trustProxy := flag.Bool("trust-proxy", envBoolOr("OPENFACE_TRUST_PROXY", false), "Trust reverse-proxy forwarded IP headers from Caddy/nginx (enable behind reverse proxy)")
 	trustedProxyCSV := flag.String("trusted-proxy-cidrs", envOr("OPENFACE_TRUSTED_PROXY_CIDRS", defaultTrustedProxyCIDRs), "Comma-separated CIDRs permitted to supply X-Real-IP/X-Forwarded-For when --trust-proxy is enabled (defaults to loopback only)")
-	trustCloudflare := flag.Bool("trust-cloudflare", envOr("OPENFACE_TRUST_CLOUDFLARE", "false") == "true", "Trust CF-Connecting-IP header (enable ONLY when behind Cloudflare orange-cloud proxy)")
-	previewOfflineOnly := flag.Bool("preview-offline-only", envOr("OPENFACE_PREVIEW_OFFLINE_ONLY", "false") == "true", "Disable outbound upstream fetches for /api/v1/preview (serve local cache only; auto-enabled on .onion requests)")
+	trustCloudflare := flag.Bool("trust-cloudflare", envBoolOr("OPENFACE_TRUST_CLOUDFLARE", false), "Trust CF-Connecting-IP header (enable ONLY when behind Cloudflare orange-cloud proxy)")
+	previewOfflineOnly := flag.Bool("preview-offline-only", previewOfflineDefault, "Disable outbound upstream fetches for /api/v1/preview (serve local cache only; auto-enabled on .onion requests)")
 	nostrPubKeyRaw := flag.String("nostr-pubkey", envOr("OPENFACE_NOSTR_PUBKEY", ""), "Hex 64-char x-only Nostr public key (or npub1...) for NIP-05 /.well-known/nostr.json and event allowlisting")
-	nostrRepublish := flag.Bool("nostr-republish", envOr("OPENFACE_NOSTR_REPUBLISH", "false") == "true", "Periodically republish verified pre-signed NIP-35 events to --nostr-relays (keyless; opt-in so Tor .onion mirrors never touch clearnet)")
+	nostrRepublish := flag.Bool("nostr-republish", envBoolOr("OPENFACE_NOSTR_REPUBLISH", false), "Periodically republish verified pre-signed NIP-35 events to --nostr-relays (keyless; opt-in so Tor .onion mirrors never touch clearnet)")
 	nostrRelaysCSV := flag.String("nostr-relays", envOr("OPENFACE_NOSTR_RELAYS", ""), "Comma-separated wss:// Nostr relay URLs for NIP-05 advertisement and optional keyless republishing")
+	publicURL := flag.String("public-url", envOr("OPENFACE_PUBLIC_URL", ""), "Canonical public gateway URL (e.g. https://openface.co) for ActivityPub, DID, snapshot torrent WebSeed, and webhooks")
+	onionMode := flag.Bool("onion-mode", onionModeDefault, "Tor .onion mirror isolation mode (strictly disables clearnet outbound webhooks)")
+	apDomain := flag.String("ap-domain", envOr("OPENFACE_AP_DOMAIN", ""), "ActivityPub domain for WebFinger and /ap/actor (defaults to --public-url host)")
+	apPubKeyFile := flag.String("ap-public-key-file", envOr("OPENFACE_AP_PUBLIC_KEY_FILE", ""), "Optional PEM file containing ActivityPub PUBLIC KEY (private keys strictly rejected)")
+	atprotoHandle := flag.String("atproto-handle", envOr("OPENFACE_ATPROTO_HANDLE", ""), "Optional AT Protocol / Bluesky handle for /.well-known/did.json")
+	atprotoPDS := flag.String("atproto-pds", envOr("OPENFACE_ATPROTO_PDS", ""), "Optional HTTPS AT Protocol PDS URL for /.well-known/did.json")
+	atprotoKey := flag.String("atproto-key", envOr("OPENFACE_ATPROTO_KEY", ""), "Optional base58btc Multikey (z...) verification key for /.well-known/did.json")
+	witnessKeyFile := flag.String("witness-key", envOr("OPENFACE_WITNESS_KEY", ""), "Optional Ed25519 witness private key hex file for signing BEP-44 catalog snapshot DHT records")
+	webhookURLsCSV := flag.String("webhook-urls", envOr("OPENFACE_WEBHOOK_URLS", ""), "Optional comma-separated HTTPS webhook URLs for signed archive.verified / archive.rescued notifications")
+	webhookSecret := flag.String("webhook-secret", envOr("OPENFACE_WEBHOOK_SECRET", ""), "HMAC-SHA256 signing secret for outbound webhooks (required when --webhook-urls is set)")
+	webhookDedupFile := flag.String("webhook-dedup-file", envOr("OPENFACE_WEBHOOK_DEDUP_FILE", ""), "Optional dedup state file path for idempotent outbound webhook delivery")
 	flag.Parse()
+
+	for _, envErr := range []error{readOnlyEnvErr, previewOfflineEnvErr, onionModeEnvErr} {
+		if envErr != nil {
+			log.Fatalf("invalid security configuration: %v", envErr)
+		}
+	}
 
 	store, err := catalog.NewStore(*dataDir)
 	if err != nil {
@@ -151,7 +330,37 @@ func main() {
 		log.Fatalf("failed to open Nostr event store: %v", nostrErr)
 	}
 
-	cfg := apiConfig{
+	apPubPEM, apKeyErr := loadActivityPubPublicKeyPEM(*apPubKeyFile)
+	if apKeyErr != nil {
+		log.Fatalf("invalid --ap-public-key-file configuration: %v", apKeyErr)
+	}
+	var witnessPriv ed25519.PrivateKey
+	if strings.TrimSpace(*witnessKeyFile) != "" {
+		if effectiveReadOnly {
+			log.Printf("[openface-api] ignoring --witness-key in read-only mode (serving keyless catalog snapshot bundle)")
+		} else {
+			var wErr error
+			witnessPriv, wErr = loadWitnessPrivateKeyFile(*witnessKeyFile)
+			if wErr != nil {
+				log.Fatalf("invalid --witness-key configuration: %v", wErr)
+			}
+		}
+	}
+	effectiveOnion := resolveEffectiveOnion(*onionMode, *publicURL, *apDomain)
+	var parsedWebhookURLs []string
+	if strings.TrimSpace(*webhookURLsCSV) != "" {
+		if effectiveReadOnly || effectiveOnion {
+			log.Printf("[openface-webhook] outbound webhooks disabled (read_only=%v onion_mode=%v)", effectiveReadOnly, effectiveOnion)
+		} else {
+			var whErr error
+			parsedWebhookURLs, whErr = parseWebhookURLsCSV(*webhookURLsCSV, false)
+			if whErr != nil {
+				log.Fatalf("invalid --webhook-urls configuration: %v", whErr)
+			}
+		}
+	}
+
+	cfg := applyOnionIsolation(apiConfig{
 		dataDir:            *dataDir,
 		trustedWitnesses:   parsedWitnesses,
 		cosignWitnesses:    parsedCosignWitnesses,
@@ -162,10 +371,27 @@ func main() {
 		trustedProxyCIDRs:  proxyCIDRs,
 		trustCloudflare:    *trustCloudflare,
 		upstreamHF:         "https://huggingface.co",
-		previewOfflineOnly: *previewOfflineOnly,
+		previewOfflineOnly: *previewOfflineOnly || effectiveOnion,
 		nostrPubKey:        parsedNostrPubKey,
 		nostrRelays:        parsedNostrRelays,
 		nostrStore:         nostrStore,
+		publicURL:          strings.TrimSpace(*publicURL),
+		onionMode:          effectiveOnion,
+		apDomain:           strings.TrimSpace(*apDomain),
+		apPublicKeyPEM:     apPubPEM,
+		atprotoHandle:      strings.TrimSpace(*atprotoHandle),
+		atprotoPDS:         strings.TrimSpace(*atprotoPDS),
+		atprotoKey:         strings.TrimSpace(*atprotoKey),
+		witnessPrivKey:     witnessPriv,
+		webhookURLs:        parsedWebhookURLs,
+		webhookSecret:      strings.TrimSpace(*webhookSecret),
+		webhookDedupFile:   strings.TrimSpace(*webhookDedupFile),
+	})
+	if serveDID, didErr := validateStartupDIDConfig(cfg); didErr != nil {
+		log.Fatalf("invalid ATProto DID configuration: %v", didErr)
+	} else if !serveDID {
+		_, _, didDomain := resolveWave2Origins(cfg)
+		log.Printf("[openface-api] skipping /.well-known/did.json on loopback development URL (%s)", didDomain)
 	}
 	if len(cfg.trustedWitnesses) > 0 || cfg.publishToken != "" || cfg.readOnly {
 		log.Printf("[openface-api] publish protection ACTIVE (trusted_witnesses=%d token_set=%v admin_split=%v read_only=%v)",
@@ -174,8 +400,20 @@ func main() {
 		log.Printf("[openface-api] WARNING: running in --insecure-dev-mode (unauthenticated publish/worker endpoints enabled)")
 	}
 
+	var mirrorProxy *url.URL
+	if isMirror {
+		allowed, pinnedProxy, reason := resolveMirrorSyncAllowed(effectiveOnion, *upstreamMirror, os.Getenv)
+		if !allowed {
+			log.Fatalf("[openface-api] Tor .onion isolation blocked --upstream-mirror: %s", reason)
+		}
+		mirrorProxy = pinnedProxy
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	wave2Svc := newWave2Service(ctx, store, cfg)
+	cfg.wave2 = wave2Svc
 
 	var bgWG sync.WaitGroup
 	if isMirror {
@@ -192,39 +430,49 @@ func main() {
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
-			runMirrorSyncLoop(ctx, store, nostrStore, strings.TrimRight(*upstreamMirror, "/"), mirrorWitnesses, enforceMirrorWitness)
+			runMirrorSyncLoop(ctx, store, nostrStore, strings.TrimRight(*upstreamMirror, "/"), mirrorWitnesses, enforceMirrorWitness, effectiveOnion, mirrorProxy)
 		}()
 	}
-	if *scrapeTrackers {
+	bgPlan := resolveBackgroundLoopPlan(effectiveOnion, *scrapeTrackers, *dhtRepublish, *nostrRepublish, parsedNostrRelays, *upstreamCanary)
+	if effectiveOnion {
+		log.Printf("[openface-api] Tor .onion isolation ACTIVE: preview-offline-only enforced; clearnet background loops (tracker-scrape, dht-republish, nostr-republish, upstream-canary) disabled")
+	}
+	if bgPlan.scrapeTrackers {
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
 			runTrackerScrapeLoop(ctx, store)
 		}()
 	}
-	if *dhtRepublish {
+	if bgPlan.dhtRepublish {
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
 			runDHTRepublishLoop(ctx, store)
 		}()
 	}
-	if *nostrRepublish && len(parsedNostrRelays) > 0 {
+	if bgPlan.nostrRepublish {
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
 			runNostrRepublishLoop(ctx, nostrStore, *dataDir, strings.TrimRight(*upstreamMirror, "/"), parsedNostrRelays, syndicate.RelayClientOptions{})
 		}()
 	}
-	if *upstreamCanary {
+	if bgPlan.upstreamCanary {
 		cInterval, perr := time.ParseDuration(strings.TrimSpace(*canaryIntervalStr))
 		if perr != nil || cInterval < 2*time.Second {
 			cInterval = 25 * time.Second
 		}
+		canaryOpts := canaryOptions{
+			autoRefreshDrift: *autoRefreshDrift,
+			readOnly:         cfg.readOnly,
+			refreshCooldown:  24 * time.Hour,
+			onRescued:        wave2Svc.NotifyArchiveRescued,
+		}
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
-			runUpstreamCanaryLoop(ctx, store, cfg.upstreamHF, cInterval)
+			runUpstreamCanaryLoop(ctx, store, cfg.upstreamHF, cInterval, canaryOpts)
 		}()
 	}
 
@@ -258,10 +506,16 @@ func main() {
 	}
 	stop()
 	bgWG.Wait()
+	wave2Svc.WaitWebhooks()
 }
 
 func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handler {
+	cfg = applyOnionIsolation(cfg)
 	mux := http.NewServeMux()
+	wave2Svc := cfg.wave2
+	if wave2Svc == nil {
+		wave2Svc = newWave2Service(context.Background(), store, cfg)
+	}
 	jobsLimiter := newRateLimiter(5, time.Minute)
 	jobsReadLimiter := newRateLimiter(120, time.Minute)
 	hbLimiter := newRateLimiter(60, time.Minute)
@@ -276,7 +530,7 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 	witnessesLimiter := newRateLimiter(120, time.Minute)
 	torrentLimiter := newRateLimiter(180, time.Minute)
 	padLimiter := newRateLimiter(240, time.Minute)
-	padByteLimiter := newRateLimiter(256*1024, time.Minute) // 256 MiB/min per IP byte budget (KiB units)
+	padByteLimiter := newRateLimiter(512*1024, time.Minute) // 512 MiB/min per IP byte budget (KiB units; >= 256 MiB burst for v1.1)
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -570,6 +824,9 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 					entry = updated
 				}
 			}
+			if entry != nil {
+				wave2Svc.NotifyArchiveVerified(*entry)
+			}
 			writeJSON(w, http.StatusCreated, entry)
 
 		default:
@@ -640,17 +897,42 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 		}
 		repoType, repoID := parts[0], parts[1]
 		subset := strings.TrimSpace(r.URL.Query().Get("subset"))
+		fallbackFirst := r.URL.Query().Get("default_subset") == "1" || strings.EqualFold(r.URL.Query().Get("default_subset"), "true")
+		detailRateChecked := false
 
 		// Direct per-repo torrent download alias used by RSS/Torznab <enclosure> URLs:
 		//   GET /api/v1/repos/{model|dataset}/{org}/{repo}/torrent[?subset=...]
-		if strings.HasSuffix(repoID, "/torrent") && strings.Count(strings.TrimSuffix(repoID, "/torrent"), "/") == 1 &&
-			(r.Method == http.MethodGet || r.Method == http.MethodHead) {
-			if !torrentLimiter.allow(clientIP(r, cfg)) {
-				writeError(w, http.StatusTooManyRequests, "torrent download rate limit exceeded")
-				return
+		//   GET /api/v1/repos/{model|dataset}/{repo}/torrent[?subset=...] (1-segment HF repos like gpt2)
+		isTorrentReq := false
+		var torrentRepoID string
+		if strings.HasSuffix(repoID, "/torrent") && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			cand := strings.TrimSuffix(repoID, "/torrent")
+			slashCount := strings.Count(cand, "/")
+			if slashCount == 1 {
+				if !torrentLimiter.allow(clientIP(r, cfg)) {
+					writeError(w, http.StatusTooManyRequests, "torrent download rate limit exceeded")
+					return
+				}
+				isTorrentReq = true
+				torrentRepoID = cand
+			} else if slashCount == 0 && cand != "" {
+				if !repoDetailLimiter.allow(clientIP(r, cfg)) {
+					writeError(w, http.StatusTooManyRequests, "repo lookup rate limit exceeded; retry shortly")
+					return
+				}
+				detailRateChecked = true
+				if !store.HasRepo(repoType, repoID, subset, fallbackFirst) {
+					if !torrentLimiter.allow(clientIP(r, cfg)) {
+						writeError(w, http.StatusTooManyRequests, "torrent download rate limit exceeded")
+						return
+					}
+					isTorrentReq = true
+					torrentRepoID = cand
+				}
 			}
-			actualRepoID := strings.TrimSuffix(repoID, "/torrent")
-			entry, ok := store.GetSubset(repoType, actualRepoID, subset)
+		}
+		if isTorrentReq {
+			entry, ok := store.GetSubset(repoType, torrentRepoID, subset)
 			if !ok || !entry.HasTorrentBlob {
 				writeError(w, http.StatusNotFound, "verified torrent not found for this repository")
 				return
@@ -678,17 +960,70 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 			return
 		}
 
+		// Format & Quantization Switcher endpoint:
+		//   GET /api/v1/repos/{model|dataset}/{org}/{repo}/variants
+		//   GET /api/v1/repos/{model|dataset}/{repo}/variants (1-segment HF repos like gpt2)
+		isVariantsReq := false
+		var variantsRepoID string
+		if strings.HasSuffix(repoID, "/variants") && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			cand := strings.TrimSuffix(repoID, "/variants")
+			slashCount := strings.Count(cand, "/")
+			if slashCount == 1 || (slashCount == 0 && cand != "") {
+				if !repoDetailLimiter.allow(clientIP(r, cfg)) {
+					writeError(w, http.StatusTooManyRequests, "repo lookup rate limit exceeded; retry shortly")
+					return
+				}
+				detailRateChecked = true
+				if slashCount == 1 {
+					isVariantsReq = true
+					variantsRepoID = cand
+				} else if !store.HasRepo(repoType, repoID, subset, fallbackFirst) {
+					isVariantsReq = true
+					variantsRepoID = cand
+				}
+			}
+		}
+		if isVariantsReq {
+			entry, _, ok := store.GetSubsetWithSubsets(repoType, variantsRepoID, subset, true)
+			if !ok {
+				writeError(w, http.StatusNotFound, "repository not found in OpenFace catalog")
+				return
+			}
+			variants := store.RelatedVariants(entry.Manifest.RepoType, entry.Manifest.RepoID)
+			if variants == nil {
+				variants = []catalog.VariantSummary{}
+			}
+			w.Header().Set("Cache-Control", "public, max-age=30")
+			if r.Method == http.MethodHead {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"repo_id":   entry.Manifest.RepoID,
+				"repo_type": entry.Manifest.RepoType,
+				"format":    catalog.DetectArchiveFormat(entry),
+				"family":    catalog.NormalizeModelFamily(entry),
+				"count":     len(variants),
+				"variants":  variants,
+				"items":     variants,
+			})
+			return
+		}
+
 		switch r.Method {
 		case http.MethodGet:
-			if !repoDetailLimiter.allow(clientIP(r, cfg)) {
+			if !detailRateChecked && !repoDetailLimiter.allow(clientIP(r, cfg)) {
 				writeError(w, http.StatusTooManyRequests, "repo lookup rate limit exceeded; retry shortly")
 				return
 			}
-			fallbackFirst := r.URL.Query().Get("default_subset") == "1" || strings.EqualFold(r.URL.Query().Get("default_subset"), "true")
 			entry, _, ok := store.GetSubsetWithSubsets(repoType, repoID, subset, fallbackFirst)
 			if !ok {
 				writeError(w, http.StatusNotFound, "repository not found in OpenFace catalog")
 				return
+			}
+			if variants := store.RelatedVariants(entry.Manifest.RepoType, entry.Manifest.RepoID); len(variants) > 0 {
+				entry.Variants = variants
 			}
 			writeJSON(w, http.StatusOK, entry)
 
@@ -977,17 +1312,26 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 	})
 
 	mux.HandleFunc("/api/v1/snapshot/catalog.jsonl", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
 		if !snapshotLimiter.allow(clientIP(r, cfg)) {
 			writeError(w, http.StatusTooManyRequests, "snapshot export rate limit exceeded; retry shortly")
 			return
 		}
-		data, etag, err := store.ExportSnapshotJSONLWithETag()
+		slim := isTruthyQuery(r.URL.Query().Get("slim"))
+		raw, gz, etag, err := store.ExportSnapshotJSONLEncoded(slim)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		filename := "openface-catalog-snapshot.jsonl"
+		if slim {
+			filename = "openface-catalog-snapshot-slim.jsonl"
+		}
 		w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
-		w.Header().Set("Content-Disposition", `attachment; filename="openface-catalog-snapshot.jsonl"`)
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
 		w.Header().Set("Cache-Control", "public, max-age=60")
 		w.Header().Set("ETag", etag)
 		w.Header().Set("Vary", "Accept-Encoding")
@@ -995,20 +1339,20 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
-		if r.Method == http.MethodHead {
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		if acceptsGzip(r.Header.Get("Accept-Encoding")) {
+		if acceptsGzip(r.Header.Get("Accept-Encoding")) && len(gz) > 0 {
 			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("Content-Length", strconv.Itoa(len(gz)))
 			w.WriteHeader(http.StatusOK)
-			gz := gzip.NewWriter(w)
-			_, _ = gz.Write(data)
-			_ = gz.Close()
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(gz)
+			}
 			return
 		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(data)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(raw)
+		}
 	})
 
 	previewSvc := newPreviewService(store, cfg)
@@ -1018,14 +1362,33 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 	mux.HandleFunc("/api/v1/rss", feedSvc.handleRSS)
 	mux.HandleFunc("/api/v1/feed.xml", feedSvc.handleRSS)
 	mux.HandleFunc("/feed.xml", feedSvc.handleRSS)
+	mux.HandleFunc("/api/v1/feed.json", feedSvc.handleJSONFeed)
+	mux.HandleFunc("/feed.json", feedSvc.handleJSONFeed)
 	mux.HandleFunc("/api/v1/torznab", feedSvc.handleTorznab)
+
+	badgeSvc := newBadgeService(store, cfg)
+	mux.HandleFunc("/api/v1/badge/", badgeSvc.handleBadge)
 
 	nostrSvc := newNostrService(cfg, pubLimiter)
 	mux.HandleFunc("/.well-known/nostr.json", nostrSvc.handleWellKnownNostr)
 	mux.HandleFunc("/api/v1/nostr/events", nostrSvc.handleEvents)
 
+	mux.HandleFunc("/.well-known/webfinger", wave2Svc.handleWebFinger)
+	mux.HandleFunc("/ap/actor", wave2Svc.handleActivityPubActor)
+	mux.HandleFunc("/ap/outbox", wave2Svc.handleActivityPubOutbox)
+	mux.HandleFunc("/ap/inbox", wave2Svc.handleActivityPubInbox)
+	mux.HandleFunc("/.well-known/did.json", wave2Svc.handleWellKnownDID)
+	mux.HandleFunc("/api/v1/dht/catalog", wave2Svc.handleDHTCatalog)
+	mux.HandleFunc("/api/v1/snapshot/catalog.torrent", wave2Svc.handleCatalogSnapshotTorrent)
+	mux.HandleFunc("/api/v1/snapshot/openface-catalog-snapshot/catalog.jsonl.gz", wave2Svc.handleCatalogSnapshotGZ)
+
+	seoSvc := newSEOService(store, webDir, cfg)
+	mux.HandleFunc("/sitemap.xml", seoSvc.handleSitemap)
+
 	if webDir != "" {
 		if fi, err := os.Stat(webDir); err == nil && fi.IsDir() {
+			mux.HandleFunc("/models/", seoSvc.handleModelPage)
+			mux.HandleFunc("/datasets/", seoSvc.handleDatasetPage)
 			mux.Handle("/", serveStaticBuffered(webDir))
 		}
 	}
@@ -1046,18 +1409,66 @@ func handleWebSeedRedirect(w http.ResponseWriter, r *http.Request, store *catalo
 		return
 	}
 	trimmed := strings.TrimPrefix(r.URL.Path, "/ws/")
-	parts := strings.SplitN(trimmed, "/", 6)
-	if len(parts) < 6 {
-		http.Error(w, "expected /ws/{model|dataset}/{org}/{repo}/{rev}/{torrent_root}/{file_path}", http.StatusBadRequest)
+	parts5 := strings.SplitN(trimmed, "/", 5)
+	if len(parts5) < 5 {
+		http.Error(w, "expected /ws/{model|dataset}/{repo_id}/{rev}/{torrent_root}/{file_path}", http.StatusBadRequest)
 		return
 	}
-	repoType, org, repo, rev, _, filePath := parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]
+	repoType := parts5[0]
 	if repoType != "model" && repoType != "dataset" {
 		http.Error(w, "invalid repo type", http.StatusBadRequest)
 		return
 	}
-	if !isSafeSegment(org) || !isSafeSegment(repo) || !isSafeSegment(rev) {
+
+	parts6 := strings.SplitN(trimmed, "/", 6)
+	var (
+		repoID    string
+		rev       string
+		filePath  string
+		maxPadLen = maxBEP47PadBytes
+		matched   bool
+		validForm bool
+	)
+	// Try 2-segment /ws/{type}/{org}/{repo}/{rev}/{root}/{file...} first.
+	if len(parts6) == 6 && isStrictRepoSegment(parts6[1]) && isStrictRepoSegment(parts6[2]) && isSafeSegment(parts6[3]) && parts6[4] != "" {
+		validForm = true
+		candRepo := parts6[1] + "/" + parts6[2]
+		candRev := parts6[3]
+		candFile := parts6[5]
+		if store == nil {
+			repoID, rev, filePath, matched = candRepo, candRev, candFile, true
+		} else if repoMaxPad, ok := store.MaxPadLengthForRepo(repoType, candRepo, candRev); ok {
+			repoID, rev, filePath, matched = candRepo, candRev, candFile, true
+			if repoMaxPad > 0 && repoMaxPad < maxPadLen {
+				maxPadLen = repoMaxPad
+			}
+		}
+	}
+	// Fall back to 1-segment /ws/{type}/{repo}/{rev}/{root}/{file...} (e.g. gpt2, squad).
+	if !matched && isStrictRepoSegment(parts5[1]) && isSafeSegment(parts5[2]) && parts5[3] != "" {
+		validForm = true
+		candRepo := parts5[1]
+		candRev := parts5[2]
+		candFile := parts5[4]
+		if store == nil {
+			repoID, rev, filePath, matched = candRepo, candRev, candFile, true
+		} else if repoMaxPad, ok := store.MaxPadLengthForRepo(repoType, candRepo, candRev); ok {
+			repoID, rev, filePath, matched = candRepo, candRev, candFile, true
+			if repoMaxPad > 0 && repoMaxPad < maxPadLen {
+				maxPadLen = repoMaxPad
+			}
+		}
+	}
+	if !validForm {
 		http.Error(w, "invalid repository identifier", http.StatusBadRequest)
+		return
+	}
+	if !matched {
+		if strings.Contains(trimmed, "..") || strings.ContainsAny(trimmed, "\\\r\n?#") {
+			http.Error(w, "invalid file path", http.StatusBadRequest)
+			return
+		}
+		http.NotFound(w, r)
 		return
 	}
 	if strings.Contains(filePath, "..") || strings.ContainsAny(filePath, "\\\r\n?#") || filePath == "" {
@@ -1065,22 +1476,9 @@ func handleWebSeedRedirect(w http.ResponseWriter, r *http.Request, store *catalo
 		return
 	}
 
-	// Only serve or redirect repositories currently active and verified in this gateway's catalog.
-	maxPadLen := maxBEP47PadBytes
-	if store != nil {
-		repoMaxPad, ok := store.MaxPadLengthForRepo(repoType, org+"/"+repo, rev)
-		if !ok {
-			http.NotFound(w, r)
-			return
-		}
-		if repoMaxPad > 0 && repoMaxPad < maxPadLen {
-			maxPadLen = repoMaxPad
-		}
-	}
-
-	// Synthesize BEP-47/BEP-52 zero-byte alignment padding files (.pad/<len>) with RFC 7233 Range
-	// support so v1-only WebSeed clients (such as Ubuntu 24.04 transmission-cli 4.0.5) pass piece
-	// verification on file boundaries without hitting 404.
+	// Synthesize BEP-47/BEP-52 zero-byte alignment padding files (.pad/<len> for v1.0 and
+	// .pad/<n>-<len> for Packing Standard v1.1) with RFC 7233 Range support so v1-only WebSeed
+	// clients (such as transmission-cli) pass piece verification on file boundaries without 404.
 	if strings.HasPrefix(filePath, ".pad/") {
 		padLen, ok := parsePadLength(strings.TrimPrefix(filePath, ".pad/"))
 		if !ok || padLen > maxPadLen {
@@ -1093,7 +1491,15 @@ func handleWebSeedRedirect(w http.ResponseWriter, r *http.Request, store *catalo
 			return
 		}
 		if r.Method != http.MethodHead && padByteLimiter != nil {
-			costKiB := int((padLen + 1023) / 1024)
+			var ifRange string
+			for _, v := range r.Header.Values("If-Range") {
+				if v != "" {
+					ifRange = v
+					break
+				}
+			}
+			reqBytes := effectivePadRequestBytes(r.Header.Get("Range"), ifRange, padLen)
+			costKiB := int((reqBytes + 1023) / 1024)
 			if costKiB < 1 {
 				costKiB = 1
 			}
@@ -1110,11 +1516,12 @@ func handleWebSeedRedirect(w http.ResponseWriter, r *http.Request, store *catalo
 	}
 
 	base := strings.TrimRight(cfg.upstreamHF, "/")
+	escapedRepo := escapeRepoPath(repoID)
 	var target string
 	if repoType == "dataset" {
-		target = fmt.Sprintf("%s/datasets/%s/%s/resolve/%s/%s", base, url.PathEscape(org), url.PathEscape(repo), url.PathEscape(rev), escapePathSegments(filePath))
+		target = fmt.Sprintf("%s/datasets/%s/resolve/%s/%s", base, escapedRepo, url.PathEscape(rev), escapePathSegments(filePath))
 	} else {
-		target = fmt.Sprintf("%s/%s/%s/resolve/%s/%s", base, url.PathEscape(org), url.PathEscape(repo), url.PathEscape(rev), escapePathSegments(filePath))
+		target = fmt.Sprintf("%s/%s/resolve/%s/%s", base, escapedRepo, url.PathEscape(rev), escapePathSegments(filePath))
 	}
 
 	w.Header().Set("Cache-Control", "public, max-age=86400")
@@ -1122,22 +1529,99 @@ func handleWebSeedRedirect(w http.ResponseWriter, r *http.Request, store *catalo
 	http.Redirect(w, r, target, http.StatusFound)
 }
 
-const maxBEP47PadBytes int64 = 32 << 20 // 32 MiB upper bound (canonical piece length max is 32 MiB)
+const (
+	maxBEP47PadBytes int64 = (256 << 20) - 1 // 256 MiB - 1 upper bound (strictly < Packing Standard v1.1 max piece length 256 MiB)
+	maxBEP47PadIndex int64 = 1_000_000       // Max 1-based real-file index in Packing Standard v1.1 .pad/<n>-<len>
+)
 
-func parsePadLength(raw string) (int64, bool) {
-	if raw == "" || len(raw) > 10 {
+func parsePositiveCanonicalInt(s string, maxVal int64) (int64, bool) {
+	if len(s) == 0 || len(s) > 10 || s[0] == '0' {
 		return 0, false
 	}
-	for i := 0; i < len(raw); i++ {
-		if raw[i] < '0' || raw[i] > '9' {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
 			return 0, false
 		}
 	}
-	n, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || n <= 0 || n > maxBEP47PadBytes {
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n <= 0 || n > maxVal {
 		return 0, false
 	}
 	return n, true
+}
+
+// parsePadLength parses both legacy v1.0 bare "<len>" and Packing Standard v1.1 indexed "<n>-<len>"
+// BEP-47 padding filenames, rejecting leading zeros, out-of-range values, and malformed syntax.
+func parsePadLength(raw string) (int64, bool) {
+	if raw == "" || len(raw) > 21 {
+		return 0, false
+	}
+	if idxStr, lenStr, hasDash := strings.Cut(raw, "-"); hasDash {
+		if _, ok := parsePositiveCanonicalInt(idxStr, maxBEP47PadIndex); !ok {
+			return 0, false
+		}
+		return parsePositiveCanonicalInt(lenStr, maxBEP47PadBytes)
+	}
+	return parsePositiveCanonicalInt(raw, maxBEP47PadBytes)
+}
+
+// effectivePadRequestBytes computes the exact byte cost for padByteLimiter:
+// a single valid RFC 7233 byte range charges its requested byte span, while full GETs,
+// requests with a non-empty If-Range header (which http.ServeContent with zero modtime
+// and no ETag serves as a full HTTP 200), multi-ranges, or malformed Range headers
+// conservatively charge the full padLen.
+func effectivePadRequestBytes(rangeHeader, ifRangeHeader string, padLen int64) int64 {
+	// Match Go stdlib net/http/fs.go:checkIfRange, which treats ANY raw non-empty If-Range
+	// header (including ASCII/Unicode whitespace such as UTF-8 NBSP) as present and serves
+	// the full entity (HTTP 200) when modtime is zero and no ETag is set.
+	if ifRangeHeader != "" {
+		return padLen
+	}
+	raw := strings.TrimSpace(rangeHeader)
+	if raw == "" {
+		return padLen
+	}
+	if !strings.HasPrefix(raw, "bytes=") {
+		return padLen
+	}
+	spec := strings.TrimSpace(strings.TrimPrefix(raw, "bytes="))
+	if spec == "" || strings.Contains(spec, ",") {
+		return padLen
+	}
+	startStr, endStr, ok := strings.Cut(spec, "-")
+	if !ok {
+		return padLen
+	}
+	startStr = strings.TrimSpace(startStr)
+	endStr = strings.TrimSpace(endStr)
+	if startStr == "" {
+		suffix, err := strconv.ParseInt(endStr, 10, 64)
+		if err != nil || suffix <= 0 {
+			return padLen
+		}
+		if suffix > padLen {
+			return padLen
+		}
+		return suffix
+	}
+	start, err := strconv.ParseInt(startStr, 10, 64)
+	if err != nil || start < 0 {
+		return padLen
+	}
+	if start >= padLen {
+		return 1
+	}
+	if endStr == "" {
+		return padLen - start
+	}
+	end, err := strconv.ParseInt(endStr, 10, 64)
+	if err != nil || end < start {
+		return padLen
+	}
+	if end >= padLen {
+		end = padLen - 1
+	}
+	return end - start + 1
 }
 
 // zeroReadSeeker is an allocation-free io.ReadSeeker yielding N zero bytes (0x00)
@@ -1177,6 +1661,20 @@ func (z *zeroReadSeeker) Seek(offset int64, whence int) (int64, error) {
 	}
 	z.off = next
 	return next, nil
+}
+
+func isStrictRepoSegment(s string) bool {
+	if s == "" || len(s) > 120 || s == "." || s == ".." || strings.Contains(s, "..") {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func isSafeSegment(s string) bool {
@@ -1454,6 +1952,25 @@ func isIPInCIDRs(ipStr string, cidrs []*net.IPNet) bool {
 	return false
 }
 
+// parseIPToken parses an IP token from forwarded headers, stripping an optional :port
+// suffix (e.g. "203.0.113.5:54321" or "[2001:db8::1]:443") while keeping bare IPv6
+// literals intact. Returns "" if the token is not a valid IP address.
+func parseIPToken(raw string) string {
+	tok := strings.TrimSpace(raw)
+	if tok == "" {
+		return ""
+	}
+	if ip := net.ParseIP(tok); ip != nil {
+		return tok
+	}
+	if host, _, err := net.SplitHostPort(tok); err == nil {
+		if ip := net.ParseIP(host); ip != nil {
+			return host
+		}
+	}
+	return ""
+}
+
 func clientIP(r *http.Request, cfg apiConfig) string {
 	remoteHost := strings.TrimSpace(r.RemoteAddr)
 	if host, _, err := net.SplitHostPort(remoteHost); err == nil {
@@ -1461,17 +1978,49 @@ func clientIP(r *http.Request, cfg apiConfig) string {
 	}
 	directPeer := ""
 	if cfg.trustProxy && isIPInCIDRs(remoteHost, cfg.trustedProxyCIDRs) {
-		// Prefer X-Real-IP set directly by Caddy (`header_up X-Real-IP {remote_host}`),
-		// falling back to the RIGHTMOST valid X-Forwarded-For IP appended by the trusted proxy.
-		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" && net.ParseIP(xri) != nil {
-			directPeer = xri
-		} else if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			parts := strings.Split(xff, ",")
-			for i := len(parts) - 1; i >= 0; i-- {
-				if ip := strings.TrimSpace(parts[i]); ip != "" && net.ParseIP(ip) != nil {
+		// Prefer rightmost X-Real-IP set directly by Caddy (`header_up X-Real-IP {remote_host}`).
+		// Fail closed if empty or unparseable (never skip left into earlier forged headers or fall
+		// through to X-Forwarded-For). If X-Real-IP itself is a trusted proxy hop AND X-Forwarded-For
+		// is present (2-tier LB -> Caddy chain), traverse X-Forwarded-For right-to-left instead.
+		useXFF := true
+		if xriVals := r.Header.Values("X-Real-IP"); len(xriVals) > 0 {
+			useXFF = false
+			xri := parseIPToken(xriVals[len(xriVals)-1])
+			if xri == "" {
+				directPeer = remoteHost
+			} else if isIPInCIDRs(xri, cfg.trustedProxyCIDRs) && len(r.Header.Values("X-Forwarded-For")) > 0 {
+				useXFF = true
+			} else {
+				directPeer = xri
+			}
+		}
+		if useXFF {
+			xffVals := r.Header.Values("X-Forwarded-For")
+			var lastTrusted string
+			failedClosed := false
+		xffLoop:
+			for h := len(xffVals) - 1; h >= 0; h-- {
+				parts := strings.Split(xffVals[h], ",")
+				for i := len(parts) - 1; i >= 0; i-- {
+					ip := parseIPToken(parts[i])
+					if ip == "" {
+						// Unparseable/empty token (e.g. "unknown", garbage): stop immediately and
+						// fail closed to remoteHost instead of scanning left into forged tokens.
+						failedClosed = true
+						break xffLoop
+					}
+					if isIPInCIDRs(ip, cfg.trustedProxyCIDRs) {
+						lastTrusted = ip
+						continue
+					}
 					directPeer = ip
-					break
+					break xffLoop
 				}
+			}
+			if failedClosed {
+				directPeer = remoteHost
+			} else if directPeer == "" && lastTrusted != "" {
+				directPeer = lastTrusted
 			}
 		}
 	}
@@ -1479,8 +2028,11 @@ func clientIP(r *http.Request, cfg apiConfig) string {
 		directPeer = remoteHost
 	}
 	if cfg.trustCloudflare && isCloudflareIP(directPeer) {
-		if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" && net.ParseIP(cf) != nil {
-			return cf
+		if cfVals := r.Header.Values("CF-Connecting-IP"); len(cfVals) > 0 {
+			if cf := parseIPToken(cfVals[len(cfVals)-1]); cf != "" {
+				return cf
+			}
+			return directPeer
 		}
 	}
 	return directPeer
@@ -1574,7 +2126,7 @@ func syncMirrorOnceVerified(ctx context.Context, client *http.Client, store *cat
 		return 0, 0, fmt.Errorf("invalid upstream mirror URL %q (must use http or https)", upstream)
 	}
 	hostLower := strings.ToLower(u.Hostname())
-	isLocal := hostLower == "localhost" || hostLower == "127.0.0.1" || hostLower == "::1" || strings.HasSuffix(hostLower, ".test")
+	isLocal := isStrictLoopbackMirrorHost(u.Hostname()) || strings.HasSuffix(hostLower, ".test")
 	if u.Scheme == "http" && !isLocal && !strings.HasSuffix(hostLower, ".onion") {
 		return 0, 0, fmt.Errorf("refusing cleartext http:// upstream mirror %q (use https://)", upstream)
 	}
@@ -1650,25 +2202,167 @@ func syncMirrorOnceVerified(ctx context.Context, client *http.Client, store *cat
 	return imported, mirroredTorrents, nil
 }
 
-func runMirrorSyncLoop(ctx context.Context, store *catalog.Store, nostrStore *nostrEventStore, upstream string, trustedWitnesses map[string]bool, enforceWitness bool) {
-	client := &http.Client{
-		Timeout: 60 * time.Second,
+// newSafeUpstreamHTTPClient constructs an SSRF- and DNS-rebinding-hardened *http.Client
+// backed by fastfetch.NewSafeTransport + fastfetch.SafeCheckRedirect. Only an explicitly
+// configured loopback upstream host (e.g. unit-test httptest server) is allowlisted at dial
+// time; redirects ALWAYS require HTTPS and strictly block loopback, RFC1918, CGNAT, NAT64,
+// link-local, metadata (IMDS), IPv6 zone IDs, and local/internal hostnames.
+func newSafeUpstreamHTTPClient(upstreamURL string, timeout time.Duration) *http.Client {
+	var allowedLocal []string
+	if u, err := url.Parse(strings.TrimSpace(upstreamURL)); err == nil && u.Hostname() != "" {
+		h := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+		if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+			allowedLocal = append(allowedLocal, h)
+		} else if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+			allowedLocal = append(allowedLocal, ip.String())
+		}
+	}
+	tr := fastfetch.NewSafeTransport(false, 4, allowedLocal...)
+	return &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return fmt.Errorf("too many redirects")
+			if err := fastfetch.SafeCheckRedirect(req, via); err != nil {
+				return err
 			}
-			if req.URL.Scheme != "https" {
+			if len(via) >= 5 {
+				return errors.New("too many redirects")
+			}
+			if !strings.EqualFold(req.URL.Scheme, "https") {
 				return fmt.Errorf("refusing non-HTTPS redirect to %s", req.URL.Scheme)
 			}
-			h := strings.TrimRight(strings.ToLower(req.URL.Hostname()), ".")
-			if h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") {
-				return fmt.Errorf("refusing redirect to local host %q", h)
+			h := strings.TrimRight(strings.ToLower(strings.TrimSpace(req.URL.Hostname())), ".")
+			if h == "" || strings.Contains(h, "%") ||
+				h == "onion" || strings.HasSuffix(h, ".onion") ||
+				h == "localhost" || strings.HasSuffix(h, ".localhost") ||
+				h == "local" || strings.HasSuffix(h, ".local") ||
+				h == "internal" || strings.HasSuffix(h, ".internal") ||
+				h == "home.arpa" || strings.HasSuffix(h, ".home.arpa") ||
+				h == "metadata.google.internal" {
+				return fmt.Errorf("refusing redirect to local/internal host %q", h)
 			}
-			if ip := net.ParseIP(h); ip != nil && fastfetch.IsBlockedIP(ip, false) {
-				return fmt.Errorf("refusing redirect to private/reserved IP %q", h)
+			if strings.Contains(h, ":") {
+				if _, err := netip.ParseAddr(h); err != nil {
+					return fmt.Errorf("refusing redirect to malformed/non-canonical IPv6 host %q", h)
+				}
+			}
+			if fastfetch.IsNonCanonicalIPv4Literal(h) {
+				return fmt.Errorf("refusing redirect to non-canonical numeric host %q", h)
+			}
+			if ip := fastfetch.ParseHostIP(h); ip != nil {
+				if fastfetch.IsBlockedIP(ip, false) {
+					return fmt.Errorf("refusing redirect to private/loopback/reserved IP %q", h)
+				}
 			}
 			return nil
 		},
+	}
+}
+
+// newLoopbackOnlyDialContext returns a strict DialContext for Tor .onion loopback mirror
+// syncing (effectiveOnion && pinnedProxy == nil). It never invokes DNS resolution:
+// exact "localhost" is dialed directly as 127.0.0.1 (with [::1] fallback), literal
+// loopback IPs are dialed directly, and net.Dialer.Control enforces ip.IsLoopback()
+// at the socket layer so zero public or non-loopback private TCP connections can occur.
+func newLoopbackOnlyDialContext() func(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control: func(_ string, resolvedAddr string, _ syscall.RawConn) error {
+			ipStr := resolvedAddr
+			if h, _, err := net.SplitHostPort(resolvedAddr); err == nil {
+				ipStr = h
+			}
+			ip := net.ParseIP(strings.Trim(ipStr, "[]"))
+			if ip == nil || !ip.IsLoopback() {
+				return fmt.Errorf("tor .onion isolation: blocked non-loopback connection to %s", resolvedAddr)
+			}
+			return nil
+		},
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("tor .onion isolation: invalid mirror dial address %q: %w", addr, err)
+		}
+		if !isStrictLoopbackMirrorHost(host) {
+			return nil, fmt.Errorf("tor .onion isolation: refusing non-loopback mirror dial to %q", host)
+		}
+		switch network {
+		case "tcp", "tcp4", "tcp6":
+		default:
+			return nil, fmt.Errorf("tor .onion isolation: refusing unsupported dial network %q", network)
+		}
+		if strings.EqualFold(strings.TrimSpace(host), "localhost") {
+			if network == "tcp6" {
+				return dialer.DialContext(ctx, "tcp6", net.JoinHostPort("::1", port))
+			}
+			conn, err4 := dialer.DialContext(ctx, "tcp4", net.JoinHostPort("127.0.0.1", port))
+			if err4 == nil || network == "tcp4" {
+				return conn, err4
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			conn6, err6 := dialer.DialContext(ctx, "tcp6", net.JoinHostPort("::1", port))
+			if err6 == nil {
+				return conn6, nil
+			}
+			return nil, fmt.Errorf("tor .onion isolation: localhost loopback dial failed (ipv4: %v; ipv6: %v)", err4, err6)
+		}
+		ip := net.ParseIP(strings.Trim(strings.TrimSpace(host), "[]"))
+		if ip == nil || !ip.IsLoopback() {
+			return nil, fmt.Errorf("tor .onion isolation: refusing non-loopback mirror dial to %q", host)
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+	}
+}
+
+func newMirrorSyncHTTPClient(upstream string, timeout time.Duration, effectiveOnion bool, pinnedProxy *url.URL) *http.Client {
+	client := newSafeUpstreamHTTPClient(upstream, timeout)
+	if pinnedProxy != nil {
+		if tr, ok := client.Transport.(*http.Transport); ok {
+			tr.Proxy = http.ProxyURL(pinnedProxy)
+		}
+		return client
+	}
+	if effectiveOnion {
+		// Tor .onion loopback mirror isolation: never allow a local loopback tunnel
+		// (e.g. http://127.0.0.1:8080) to redirect to any clearnet or non-loopback host,
+		// never route through ambient HTTP_PROXY/HTTPS_PROXY environment variables, and
+		// enforce a loopback-only dialer that never performs clearnet DNS resolution.
+		if tr, ok := client.Transport.(*http.Transport); ok {
+			tr.Proxy = nil
+			tr.DialContext = newLoopbackOnlyDialContext()
+		}
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("too many redirects")
+			}
+			scheme := strings.ToLower(strings.TrimSpace(req.URL.Scheme))
+			if scheme != "http" && scheme != "https" {
+				return fmt.Errorf("tor .onion isolation: refusing redirect to unsupported scheme %q", req.URL.Scheme)
+			}
+			for _, prev := range via {
+				if prev != nil && prev.URL != nil && strings.EqualFold(prev.URL.Scheme, "https") && scheme != "https" {
+					return fmt.Errorf("tor .onion isolation: refusing HTTPS-to-HTTP redirect downgrade to %s", req.URL.Host)
+				}
+			}
+			rawHost := strings.TrimSpace(req.URL.Hostname())
+			if rawHost == "" || strings.Contains(rawHost, "%") || !isStrictLoopbackMirrorHost(rawHost) {
+				return fmt.Errorf("tor .onion isolation: refusing redirect to non-loopback host %q", req.URL.Hostname())
+			}
+			req.Header.Del("Authorization")
+			return nil
+		}
+	}
+	return client
+}
+
+func runMirrorSyncLoop(ctx context.Context, store *catalog.Store, nostrStore *nostrEventStore, upstream string, trustedWitnesses map[string]bool, enforceWitness bool, effectiveOnion bool, pinnedProxy *url.URL) {
+	client := newMirrorSyncHTTPClient(upstream, 60*time.Second, effectiveOnion, pinnedProxy)
+	if tr, ok := client.Transport.(*http.Transport); ok {
+		defer tr.CloseIdleConnections()
 	}
 	syncOnce := func() {
 		n, tCount, err := syncMirrorOnceVerified(ctx, client, store, upstream, trustedWitnesses, enforceWitness, true)
@@ -1771,21 +2465,63 @@ func runTrackerScrapeLoop(ctx context.Context, store *catalog.Store) {
 	}
 }
 
+func isReservedHFUIRoute(seg string) bool {
+	switch strings.ToLower(seg) {
+	case "tree", "blob", "resolve", "raw", "commit", "commits", "discussions", "viewer", "settings", "edit":
+		return true
+	default:
+		return false
+	}
+}
+
+func trimPrefixFold(s, prefix string) (string, bool) {
+	if len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix) {
+		return s[len(prefix):], true
+	}
+	return s, false
+}
+
 func normalizeHFInput(repoType, repoID, repoURL string) (string, string) {
+	repoType = strings.ToLower(strings.TrimSpace(repoType))
 	raw := strings.TrimSpace(repoID)
 	if raw == "" {
 		raw = strings.TrimSpace(repoURL)
 	}
-	raw = strings.TrimPrefix(raw, "https://huggingface.co/")
-	raw = strings.TrimPrefix(raw, "http://huggingface.co/")
-	raw = strings.TrimPrefix(raw, "huggingface.co/")
-	if strings.HasPrefix(raw, "datasets/") {
-		repoType = "dataset"
-		raw = strings.TrimPrefix(raw, "datasets/")
+	if idx := strings.IndexAny(raw, "?#"); idx >= 0 {
+		raw = raw[:idx]
 	}
-	parts := strings.Split(strings.Trim(raw, "/"), "/")
+	candidate := raw
+	if rest, ok := trimPrefixFold(candidate, "https://"); ok {
+		candidate = rest
+	} else if rest, ok := trimPrefixFold(candidate, "http://"); ok {
+		candidate = rest
+	}
+	for _, host := range []string{"huggingface.co/", "www.huggingface.co/", "hf.co/"} {
+		if rest, ok := trimPrefixFold(candidate, host); ok {
+			raw = rest
+			break
+		}
+	}
+	raw = strings.TrimLeft(raw, "/")
+	if rest, ok := trimPrefixFold(raw, "datasets/"); ok {
+		repoType = "dataset"
+		raw = rest
+	} else if rest, ok := trimPrefixFold(raw, "models/"); ok {
+		repoType = "model"
+		raw = rest
+	} else if _, ok := trimPrefixFold(raw, "spaces/"); ok {
+		return "", ""
+	}
+	trimmed := strings.Trim(raw, "/")
+	parts := strings.Split(trimmed, "/")
 	if len(parts) >= 2 {
-		raw = parts[0] + "/" + parts[1]
+		if isReservedHFUIRoute(parts[1]) {
+			raw = parts[0]
+		} else {
+			raw = parts[0] + "/" + parts[1]
+		}
+	} else {
+		raw = trimmed
 	}
 	if repoType != "dataset" {
 		repoType = "model"
@@ -1886,6 +2622,41 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func parseEnvBool(raw string) (val bool, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true, true
+	case "0", "false", "no", "off":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func envBoolOr(key string, fallback bool) bool {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	if val, ok := parseEnvBool(raw); ok {
+		return val
+	}
+	return fallback
+}
+
+// envBoolStrictOr parses a fail-closed security boolean env var. Unset/empty returns fallback;
+// any non-empty unrecognized value returns an error so security flags never silently fail open.
+func envBoolStrictOr(key string, fallback bool) (bool, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	if val, ok := parseEnvBool(raw); ok {
+		return val, nil
+	}
+	return false, fmt.Errorf("invalid boolean value %q for %s (expected 1/true/yes/on or 0/false/no/off)", raw, key)
 }
 
 func etagMatches(ifNoneMatch, current string) bool {
@@ -2002,10 +2773,17 @@ func probeUpstreamRepo(ctx context.Context, client *http.Client, upstreamHF, rep
 		kind = "datasets"
 	}
 	parts := strings.Split(strings.Trim(strings.TrimSpace(repoID), "/"), "/")
-	if len(parts) != 2 {
+	if len(parts) != 1 && len(parts) != 2 {
 		return "", "", 0, fmt.Errorf("invalid repo id %q", repoID)
 	}
-	endpoint := fmt.Sprintf("%s/api/%s/%s/%s?expand[]=sha&expand[]=gated", base, kind, url.PathEscape(parts[0]), url.PathEscape(parts[1]))
+	escapedParts := make([]string, len(parts))
+	for i, seg := range parts {
+		if !isStrictRepoSegment(seg) {
+			return "", "", 0, fmt.Errorf("invalid repo id %q", repoID)
+		}
+		escapedParts[i] = url.PathEscape(seg)
+	}
+	endpoint := fmt.Sprintf("%s/api/%s/%s?expand[]=sha&expand[]=gated", base, kind, strings.Join(escapedParts, "/"))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return "", "", 0, err
@@ -2025,14 +2803,15 @@ func probeUpstreamRepo(ctx context.Context, client *http.Client, upstreamHF, rep
 			SHA   string `json:"sha"`
 			Gated any    `json:"gated"`
 		}
-		if derr := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&meta); derr != nil {
+		if derr := json.NewDecoder(io.LimitReader(resp.Body, 512<<10)).Decode(&meta); derr != nil {
 			return "", "", 0, derr
 		}
+		sha := strings.ToLower(strings.TrimSpace(meta.SHA))
 		// Hugging Face returns `"gated": "auto"` or `"gated": "manual"` on gated repos even on HTTP 200.
 		if isHFGatedField(meta.Gated) {
-			return catalog.UpstreamGated, strings.TrimSpace(meta.SHA), 0, nil
+			return catalog.UpstreamGated, sha, 0, nil
 		}
-		return catalog.UpstreamAlive, strings.TrimSpace(meta.SHA), 0, nil
+		return catalog.UpstreamAlive, sha, 0, nil
 	case http.StatusNotFound, http.StatusGone, http.StatusUnavailableForLegalReasons:
 		return catalog.UpstreamDeleted, "", 0, nil
 	case http.StatusUnauthorized, http.StatusForbidden:
@@ -2067,15 +2846,140 @@ func isHFGatedField(v any) bool {
 	}
 }
 
-func runUpstreamCanaryLoop(ctx context.Context, store *catalog.Store, upstreamHF string, interval time.Duration) {
-	client := &http.Client{Timeout: 12 * time.Second}
+type canaryOptions struct {
+	autoRefreshDrift bool
+	readOnly         bool
+	refreshCooldown  time.Duration
+	onRescued        func(catalog.Entry)
+}
+
+// processCanaryCheck executes one upstream liveness + revision drift check for (repoType, repoID).
+// When opts.autoRefreshDrift is enabled on a writable primary gateway, drifted Tier-0 or Official Org
+// single-archive repos are safely enqueued for refresh at most once per repo per refreshCooldown (24h).
+func processCanaryCheck(
+	ctx context.Context,
+	client *http.Client,
+	store *catalog.Store,
+	upstreamHF, repoType, repoID string,
+	opts canaryOptions,
+	autoRefreshLast map[string]time.Time,
+	now time.Time,
+) (retryAfter time.Duration, drifted bool, autoEnqueued bool, err error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	obs, latestRev, retryAfter, err := probeUpstreamRepo(ctx, client, upstreamHF, repoType, repoID)
+	if err != nil {
+		return retryAfter, false, false, err
+	}
+	if obs == "" {
+		return 0, false, false, nil
+	}
+
+	changed, confirmed := store.RecordUpstreamCheck(repoType, repoID, obs, latestRev, now)
+	if changed && catalog.IsRescuedUpstream(confirmed) {
+		log.Printf("[upstream-canary] RESCUED CONFIRMED: %s/%s is %s upstream — promoted to rescue priority",
+			repoType, repoID, confirmed)
+		if opts.onRescued != nil {
+			if rescuedEntry, _, found := store.GetSubsetWithSubsets(repoType, repoID, "", true); found && rescuedEntry != nil {
+				opts.onRescued(*rescuedEntry)
+			}
+		}
+	}
+
+	if obs != catalog.UpstreamAlive && obs != catalog.UpstreamModified {
+		return 0, false, false, nil
+	}
+
+	entry, subsets, ok := store.GetSubsetWithSubsets(repoType, repoID, "", true)
+	if !ok || entry == nil || !entry.HasTorrentBlob || !entry.UpstreamAhead {
+		return 0, false, false, nil
+	}
+	drifted = true
+
+	if !opts.autoRefreshDrift || opts.readOnly {
+		return 0, drifted, false, nil
+	}
+	// Only auto-refresh Tier-0 or Official Org single-archive repos (skip multi-subset TB datasets).
+	if len(subsets) > 1 || entry.Manifest.Subset != "" || (entry.Manifest.Tier != 0 && !entry.VerifiedOrg) {
+		return 0, drifted, false, nil
+	}
+	sha := strings.ToLower(strings.TrimSpace(entry.UpstreamCommitSHA))
+	if len(sha) != 40 {
+		return 0, drifted, false, nil
+	}
+
+	cooldown := opts.refreshCooldown
+	if cooldown <= 0 {
+		cooldown = 24 * time.Hour
+	}
+	wantType := strings.ToLower(strings.TrimSpace(repoType))
+	if wantType == "" {
+		wantType = "model"
+	}
+	wantID := strings.ToLower(strings.Trim(strings.TrimSpace(repoID), "/"))
+	repoKey := wantType + ":" + wantID
+	if autoRefreshLast != nil {
+		if last, exists := autoRefreshLast[repoKey]; exists && now.Sub(last) < cooldown {
+			return 0, drifted, false, nil
+		}
+	}
+	// Inspect all retained persisted archive jobs (<=500) so process restarts never bypass cooldown or spam the queue.
+	for _, job := range store.ListArchiveJobs(0) {
+		if job == nil {
+			continue
+		}
+		jType := strings.ToLower(strings.TrimSpace(job.RepoType))
+		if jType == "" {
+			jType = "model"
+		}
+		jID := strings.ToLower(strings.Trim(strings.TrimSpace(job.RepoID), "/"))
+		if jType != wantType || jID != wantID {
+			continue
+		}
+		if job.Status == "queued" || job.Status == "indexing" {
+			if autoRefreshLast != nil {
+				autoRefreshLast[repoKey] = now
+			}
+			return 0, drifted, false, nil
+		}
+		refTime := job.UpdatedAt
+		if refTime.IsZero() || job.CreatedAt.After(refTime) {
+			refTime = job.CreatedAt
+		}
+		if !refTime.IsZero() && now.Sub(refTime) < cooldown {
+			if autoRefreshLast != nil {
+				autoRefreshLast[repoKey] = refTime
+			}
+			return 0, drifted, false, nil
+		}
+	}
+
+	// Record cooldown before submitting so transient submit errors cannot spam the queue on every tick.
+	if autoRefreshLast != nil {
+		autoRefreshLast[repoKey] = now
+	}
+	if _, jerr := store.SubmitArchiveJob(repoType, repoID, sha, "upstream-canary"); jerr != nil {
+		log.Printf("[upstream-canary] auto-refresh enqueue skipped for %s/%s@%s: %v", repoType, repoID, sha[:12], jerr)
+		return 0, drifted, false, nil
+	}
+	log.Printf("[upstream-canary] auto-enqueued drift refresh for %s/%s -> %s", repoType, repoID, sha[:12])
+	return 0, drifted, true, nil
+}
+
+func runUpstreamCanaryLoop(ctx context.Context, store *catalog.Store, upstreamHF string, interval time.Duration, opts canaryOptions) {
+	client := newSafeUpstreamHTTPClient(upstreamHF, 12*time.Second)
+	if tr, ok := client.Transport.(*http.Transport); ok {
+		defer tr.CloseIdleConnections()
+	}
 	const (
 		minRecheckAge = 30 * time.Minute
 		errorBackoff  = 20 * time.Minute
 	)
 	skipUntil := make(map[string]time.Time)
-	log.Printf("[upstream-canary] monitoring upstream availability (interval=%s, min_recheck=%s, confirmations=%d/%s)",
-		interval, minRecheckAge, catalog.CanaryMinConfirmations, catalog.CanaryMinConfirmSpan)
+	autoRefreshLast := make(map[string]time.Time)
+	log.Printf("[upstream-canary] monitoring upstream availability (interval=%s, min_recheck=%s, confirmations=%d/%s, auto_refresh_drift=%v)",
+		interval, minRecheckAge, catalog.CanaryMinConfirmations, catalog.CanaryMinConfirmSpan, opts.autoRefreshDrift && !opts.readOnly)
 
 	timer := time.NewTimer(15 * time.Second)
 	defer timer.Stop()
@@ -2093,12 +2997,21 @@ func runUpstreamCanaryLoop(ctx context.Context, store *catalog.Store, upstreamHF
 				delete(skipUntil, k)
 			}
 		}
+		cooldown := opts.refreshCooldown
+		if cooldown <= 0 {
+			cooldown = 24 * time.Hour
+		}
+		for k, ts := range autoRefreshLast {
+			if now.Sub(ts) >= cooldown {
+				delete(autoRefreshLast, k)
+			}
+		}
 
 		nextWait := interval
 		repoType, repoID, ok := store.NextCanaryTarget(now, minRecheckAge, skipUntil)
 		if ok {
 			pctx, cancel := context.WithTimeout(ctx, 12*time.Second)
-			obs, latestRev, retryAfter, err := probeUpstreamRepo(pctx, client, upstreamHF, repoType, repoID)
+			retryAfter, _, _, err := processCanaryCheck(pctx, client, store, upstreamHF, repoType, repoID, opts, autoRefreshLast, time.Now().UTC())
 			cancel()
 			if err != nil {
 				// Back off this single failing repo so it never head-of-line starves the catalog.
@@ -2106,12 +3019,6 @@ func runUpstreamCanaryLoop(ctx context.Context, store *catalog.Store, upstreamHF
 				skipUntil[skipKey] = time.Now().UTC().Add(errorBackoff)
 				if retryAfter > nextWait {
 					nextWait = retryAfter
-				}
-			} else if obs != "" {
-				changed, confirmed := store.RecordUpstreamCheck(repoType, repoID, obs, latestRev, time.Now().UTC())
-				if changed && catalog.IsRescuedUpstream(confirmed) {
-					log.Printf("[upstream-canary] RESCUED CONFIRMED: %s/%s is %s upstream — promoted to rescue priority",
-						repoType, repoID, confirmed)
 				}
 			}
 		}

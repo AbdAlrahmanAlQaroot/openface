@@ -5,11 +5,33 @@ import (
 	"io"
 	"math"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 )
+
+var (
+	ansiCSISeqRe = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+	ansiOSCSeqRe = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+)
+
+// sanitizeProgressLabel strips ANSI escape sequences and C0/C1 control characters
+// so untrusted remote repo names or filenames can never inject terminal escape sequences.
+func sanitizeProgressLabel(s string) string {
+	cleaned := ansiOSCSeqRe.ReplaceAllString(s, "")
+	cleaned = ansiCSISeqRe.ReplaceAllString(cleaned, "")
+	var b strings.Builder
+	b.Grow(len(cleaned))
+	for _, r := range cleaned {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || r == '\u2028' || r == '\u2029' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
 
 // progressRenderer renders a live TTY-aware transfer bar (visual bar, human bytes,
 // EWMA instantaneous speed, ETA, and transfer mode) with a clean line-by-line fallback
@@ -68,7 +90,7 @@ func newProgressRendererWithMode(out io.Writer, label string, interactive bool) 
 	return &progressRenderer{
 		out:          out,
 		interactive:  interactive,
-		label:        strings.TrimSpace(label),
+		label:        sanitizeProgressLabel(label),
 		barWidth:     20,
 		startedAt:    now,
 		lastSampleAt: now,
@@ -251,14 +273,14 @@ func (p *progressRenderer) formatLineLocked(done, total int64, modeLabel string,
 	prefix := "  "
 	if p.label != "" {
 		lbl := p.label
-		if len(lbl) > 30 {
-			lbl = "..." + lbl[len(lbl)-27:]
+		if runes := []rune(lbl); len(runes) > 30 {
+			lbl = "..." + string(runes[len(runes)-27:])
 		}
 		prefix = fmt.Sprintf("  %-30s ", lbl)
 	}
 	modePart := ""
-	if strings.TrimSpace(modeLabel) != "" {
-		modePart = " | " + strings.TrimSpace(modeLabel)
+	if cleanMode := sanitizeProgressLabel(modeLabel); cleanMode != "" {
+		modePart = " | " + cleanMode
 	}
 	return fmt.Sprintf("%s%s %5.1f%% (%s) | %s | ETA %s%s",
 		prefix, bar, pct, bytesPart, speedStr, etaStr, modePart)
@@ -290,6 +312,79 @@ func formatP2PModeLabel(peers int, withWebSeed bool) string {
 		return fmt.Sprintf("P2P (%d %s) + WebSeed", peers, peerWord)
 	}
 	return fmt.Sprintf("P2P (%d %s)", peers, peerWord)
+}
+
+func formatP2PWebSeedSplitLabel(p2pBPS, webSeedBPS float64, peers int) string {
+	peerWord := "peers"
+	if peers == 1 {
+		peerWord = "peer"
+	}
+	if p2pBPS < 0 {
+		p2pBPS = 0
+	}
+	if webSeedBPS < 0 {
+		webSeedBPS = 0
+	}
+	return fmt.Sprintf("P2P: %.1f MB/s (%d %s) · WebSeed: %.1f MB/s",
+		p2pBPS/1e6, peers, peerWord, webSeedBPS/1e6)
+}
+
+// p2pSplitTracker computes smoothed EWMA P2P vs WebSeed throughput from cumulative
+// TorrentProgress byte counters so live P2P pulls show exact P2P vs WebSeed speed splits.
+type p2pSplitTracker struct {
+	mu           sync.Mutex
+	initialized  bool
+	lastAt       time.Time
+	lastP2P      int64
+	lastWebSeed  int64
+	ewmaP2PBPS   float64
+	ewmaWSBPS    float64
+}
+
+func (t *p2pSplitTracker) Update(p2pBytes, webSeedBytes int64, peers int, now time.Time) string {
+	if t == nil {
+		return formatP2PWebSeedSplitLabel(0, 0, peers)
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if !t.initialized {
+		t.initialized = true
+		t.lastAt = now
+		t.lastP2P = p2pBytes
+		t.lastWebSeed = webSeedBytes
+		return formatP2PWebSeedSplitLabel(0, 0, peers)
+	}
+	dt := now.Sub(t.lastAt).Seconds()
+	if dt >= 0.15 {
+		const alpha = 0.35
+		dp2p := p2pBytes - t.lastP2P
+		dws := webSeedBytes - t.lastWebSeed
+		if dp2p < 0 {
+			dp2p = 0
+		}
+		if dws < 0 {
+			dws = 0
+		}
+		instP2P := float64(dp2p) / dt
+		instWS := float64(dws) / dt
+		if t.ewmaP2PBPS <= 0 {
+			t.ewmaP2PBPS = instP2P
+		} else {
+			t.ewmaP2PBPS = alpha*instP2P + (1-alpha)*t.ewmaP2PBPS
+		}
+		if t.ewmaWSBPS <= 0 {
+			t.ewmaWSBPS = instWS
+		} else {
+			t.ewmaWSBPS = alpha*instWS + (1-alpha)*t.ewmaWSBPS
+		}
+		t.lastAt = now
+		t.lastP2P = p2pBytes
+		t.lastWebSeed = webSeedBytes
+	}
+	return formatP2PWebSeedSplitLabel(t.ewmaP2PBPS, t.ewmaWSBPS, peers)
 }
 
 func formatHTTPModeLabel(concurrency int) string {

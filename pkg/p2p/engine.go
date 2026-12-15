@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -20,6 +21,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	g "github.com/anacrolix/generics"
@@ -37,40 +39,61 @@ import (
 
 // Config configures the embedded OpenFace BitTorrent P2P swarm client.
 type Config struct {
-	DataDir              string
-	ListenPort           int           // 0 = ephemeral port
-	Seed                 bool          // Continue seeding pieces back to the swarm
-	DisableDHT           bool
-	DisableWebSeeds      bool          // Disable BEP-19 HTTP WebSeeds (e.g. untrusted raw magnet pulls)
-	MaxUploadBytesPerSec int64         // 0 = unlimited; caps peer upload bandwidth when > 0
-	LatencyPadMin        time.Duration // Optional minimum outbound P2P/DHT RTT padding (0 = disabled)
-	LatencyPadMax        time.Duration // Optional maximum outbound P2P/DHT RTT padding (0 = disabled)
+	DataDir                string
+	ListenPort             int           // 0 = ephemeral port
+	Seed                   bool          // Continue seeding pieces back to the swarm
+	DisableDHT             bool
+	DisableWebSeeds        bool          // Disable BEP-19 HTTP WebSeeds (e.g. untrusted raw magnet pulls)
+	DisableUPnP            bool          // Disable automatic UPnP port forwarding
+	MaxUploadBytesPerSec   int64         // 0 = unlimited; caps peer upload bandwidth when > 0
+	MaxDownloadBytesPerSec int64         // 0 = unlimited; caps peer & WebSeed download bandwidth when > 0
+	LatencyPadMin          time.Duration // Optional minimum outbound P2P/DHT RTT padding (0 = disabled)
+	LatencyPadMax          time.Duration // Optional maximum outbound P2P/DHT RTT padding (0 = disabled)
 }
 
 // SwarmStats reports live telemetry from the embedded P2P engine.
 type SwarmStats struct {
-	ActiveTorrents int   `json:"active_torrents"`
-	ConnectedPeers int   `json:"connected_peers"`
-	BytesRead      int64 `json:"bytes_read"`
-	BytesWritten   int64 `json:"bytes_written"`
+	ActiveTorrents   int   `json:"active_torrents"`
+	ConnectedPeers   int   `json:"connected_peers"`
+	BytesRead        int64 `json:"bytes_read"`
+	BytesWritten     int64 `json:"bytes_written"`
+	P2PBytesRead     int64 `json:"p2p_bytes_read"`
+	WebSeedBytesRead int64 `json:"webseed_bytes_read"`
 }
 
 // TorrentProgress captures live download/verification/seeding progress for a single torrent.
 type TorrentProgress struct {
-	InfoHash       string
-	Name           string
-	BytesCompleted int64
-	TargetBytes    int64
-	TotalBytes     int64
-	ActivePeers    int
-	Seeding        bool
+	InfoHash         string `json:"infohash"`
+	Name             string `json:"name"`
+	BytesCompleted   int64  `json:"bytes_completed"`
+	TargetBytes      int64  `json:"target_bytes"`
+	TotalBytes       int64  `json:"total_bytes"`
+	ActivePeers      int    `json:"active_peers"`
+	ConnectedPeers   int    `json:"connected_peers"`
+	Seeding          bool   `json:"seeding"`
+	P2PBytesRead     int64  `json:"p2p_bytes_read"`
+	WebSeedBytesRead int64  `json:"webseed_bytes_read"`
 }
 
 // Engine manages native BitTorrent/DHT/WebSeed swarms inside OpenFace binaries.
 type Engine struct {
-	client    *torrent.Client
-	dataDir   string
-	extraLnrs []io.Closer
+	client      *torrent.Client
+	dataDir     string
+	upnpEnabled bool
+	extraLnrs   []io.Closer
+
+	// Dynamic upload/download rate limiters shared with anacrolix/torrent so Quiet Hours
+	// schedules can adjust bandwidth caps at runtime without restarting the client.
+	rateMu          sync.Mutex
+	uploadLimiter   *rate.Limiter
+	downloadLimiter *rate.Limiter
+	maxUpBps        int64
+	maxDownBps      int64
+
+	// webSeedTracker counts HTTP response body bytes streamed through safeWebSeedRoundTripper.
+	webSeedTracker *webSeedByteTracker
+	// incomingPeers tracks accepted inbound BitTorrent peer handshakes (NAT reachability proof).
+	incomingPeers *atomic.Int64
 
 	// fsProbe records filesystem capabilities probed on DataDir at startup.
 	// noSeekData is true only when SEEK_DATA failed so zero-value test Engines keep defaults.
@@ -126,6 +149,7 @@ func NewEngine(cfg Config) (*Engine, error) {
 	tc.Seed = cfg.Seed
 	tc.NoDHT = cfg.DisableDHT
 	tc.DisableWebseeds = cfg.DisableWebSeeds
+	tc.NoDefaultPortForwarding = cfg.DisableUPnP
 	tc.ListenPort = cfg.ListenPort
 	tc.HTTPUserAgent = "openface-p2p/1.0 (+https://openface.co)"
 
@@ -148,7 +172,8 @@ func NewEngine(cfg Config) (*Engine, error) {
 		WriteBufferSize:       64 * 1024,
 		DisableCompression:    true,
 	}
-	tc.WebTransport = safeWebSeedRoundTripper{inner: baseWebTransport}
+	wsTracker := newWebSeedByteTracker()
+	tc.WebTransport = safeWebSeedRoundTripper{inner: baseWebTransport, tracker: wsTracker}
 	// Guard HTTP/HTTPS and UDP tracker resolution/dialing against DNS-rebinding & private IP SSRF.
 	tc.TrackerDialContext = fastfetch.SafeDialContext(false)
 	tc.LookupTrackerIp = lookupSafeTrackerIP
@@ -172,13 +197,28 @@ func NewEngine(cfg Config) (*Engine, error) {
 	tc.DisableWebtorrent = true
 	tc.DropMutuallyCompletePeers = true
 	tc.DropDuplicatePeerIds = true
-	if cfg.MaxUploadBytesPerSec > 0 {
-		burst := int(cfg.MaxUploadBytesPerSec)
-		if burst < 256*1024 {
-			burst = 256 * 1024
-		}
-		tc.UploadRateLimiter = rate.NewLimiter(rate.Limit(cfg.MaxUploadBytesPerSec), burst)
+
+	// Always initialize dedicated dynamic upload & download limiters so SetRateLimits can
+	// safely update caps at runtime (e.g. Quiet Hours transitions) without restarting the client.
+	initUp := cfg.MaxUploadBytesPerSec
+	if initUp < 0 {
+		initUp = 0
 	}
+	initDown := cfg.MaxDownloadBytesPerSec
+	if initDown < 0 {
+		initDown = 0
+	}
+	upLimiter := newDynamicRateLimiter(initUp, minUploadRateLimiterBurst)
+	downLimiter := newDynamicRateLimiter(initDown, minDownloadRateLimiterBurst)
+	tc.UploadRateLimiter = upLimiter
+	tc.DownloadRateLimiter = downLimiter
+
+	incomingPeers := &atomic.Int64{}
+	tc.Callbacks.PeerConnAdded = append(tc.Callbacks.PeerConnAdded, func(pc *torrent.PeerConn) {
+		if pc != nil && pc.Discovery == torrent.PeerSourceIncoming {
+			incomingPeers.Add(1)
+		}
+	})
 
 	padEnabled := cfg.LatencyPadMax > 0 || cfg.LatencyPadMin > 0
 	padMin, padMax := cfg.LatencyPadMin, cfg.LatencyPadMax
@@ -209,12 +249,19 @@ func NewEngine(cfg Config) (*Engine, error) {
 	}
 
 	eng := &Engine{
-		client:         cl,
-		dataDir:        cfg.DataDir,
-		fsProbe:        fsProbe,
-		noSeekData:     !fsProbe.SupportsSeekData,
-		defaultStorage: defaultStorage,
-		ownedStorages:  make(map[string]storage.ClientImplCloser),
+		client:          cl,
+		dataDir:         cfg.DataDir,
+		upnpEnabled:     !cfg.DisableUPnP,
+		uploadLimiter:   upLimiter,
+		downloadLimiter: downLimiter,
+		maxUpBps:        initUp,
+		maxDownBps:      initDown,
+		webSeedTracker:  wsTracker,
+		incomingPeers:   incomingPeers,
+		fsProbe:         fsProbe,
+		noSeekData:      !fsProbe.SupportsSeekData,
+		defaultStorage:  defaultStorage,
+		ownedStorages:   make(map[string]storage.ClientImplCloser),
 	}
 	if padEnabled {
 		// Outgoing latency-padded TCP dialers (IPv4 + IPv6).
@@ -233,6 +280,100 @@ func NewEngine(cfg Config) (*Engine, error) {
 		}
 	}
 	return eng, nil
+}
+
+const (
+	minUploadRateLimiterBurst   = 256 << 10 // 256 KiB >= MaxAllocPeerRequestDataPerConn
+	minDownloadRateLimiterBurst = 1 << 20   // 1 MiB >= anacrolix/torrent default webseed burst
+)
+
+func computeRateBurst(bps int64, minBurst int) int {
+	if bps <= 0 {
+		return minBurst
+	}
+	if bps < int64(minBurst) {
+		return minBurst
+	}
+	if bps > math.MaxInt {
+		return math.MaxInt
+	}
+	return int(bps)
+}
+
+func newDynamicRateLimiter(bps int64, minBurst int) *rate.Limiter {
+	if bps <= 0 {
+		return rate.NewLimiter(rate.Inf, minBurst)
+	}
+	return rate.NewLimiter(rate.Limit(bps), computeRateBurst(bps, minBurst))
+}
+
+func updateDynamicRateLimiter(l *rate.Limiter, bps int64, minBurst int) {
+	if l == nil {
+		return
+	}
+	if bps <= 0 {
+		l.SetLimit(rate.Inf)
+		l.SetBurst(minBurst)
+		return
+	}
+	l.SetBurst(computeRateBurst(bps, minBurst))
+	l.SetLimit(rate.Limit(bps))
+}
+
+// SetRateLimits dynamically updates upload and download bandwidth caps in bytes/sec without
+// restarting the BitTorrent client (0 or negative sets unlimited via rate.Inf).
+func (e *Engine) SetRateLimits(maxUpBytesPerSec, maxDownBytesPerSec int64) {
+	if e == nil {
+		return
+	}
+	if maxUpBytesPerSec < 0 {
+		maxUpBytesPerSec = 0
+	}
+	if maxDownBytesPerSec < 0 {
+		maxDownBytesPerSec = 0
+	}
+	e.rateMu.Lock()
+	defer e.rateMu.Unlock()
+	e.maxUpBps = maxUpBytesPerSec
+	e.maxDownBps = maxDownBytesPerSec
+	updateDynamicRateLimiter(e.uploadLimiter, maxUpBytesPerSec, minUploadRateLimiterBurst)
+	updateDynamicRateLimiter(e.downloadLimiter, maxDownBytesPerSec, minDownloadRateLimiterBurst)
+}
+
+// RateLimits returns the currently configured upload and download caps in bytes/sec (0 = unlimited).
+func (e *Engine) RateLimits() (maxUpBytesPerSec, maxDownBytesPerSec int64) {
+	if e == nil {
+		return 0, 0
+	}
+	e.rateMu.Lock()
+	defer e.rateMu.Unlock()
+	return e.maxUpBps, e.maxDownBps
+}
+
+// ListenPort returns the actual TCP/UDP listen port bound by the embedded BitTorrent client.
+func (e *Engine) ListenPort() int {
+	if e == nil || e.client == nil {
+		return 0
+	}
+	return e.client.LocalPort()
+}
+
+// WebSeedBytesRead returns cumulative bytes read from BEP-19 HTTP WebSeeds across the engine lifetime.
+func (e *Engine) WebSeedBytesRead() int64 {
+	if e == nil {
+		return 0
+	}
+	var total int64
+	if e.webSeedTracker != nil {
+		total = e.webSeedTracker.Total()
+	}
+	if e.client != nil {
+		clStats := e.client.Stats()
+		if ws := clStats.WebSeeds.BytesReadData.Int64(); ws > total {
+			total = ws
+		}
+	}
+	return total
 }
 
 // DataDirFSProbe returns the filesystem capabilities detected for the engine's data directory.
@@ -383,8 +524,212 @@ func sanitizeMetaInfo(mi *metainfo.MetaInfo) {
 	}
 }
 
+const maxTrackedWebSeedKeys = 2048
+
+// webSeedByteTracker counts HTTP response body bytes served through safeWebSeedRoundTripper
+// both globally and attributed by torrent name / repository path without adding per-Read allocations.
+type webSeedByteTracker struct {
+	total     atomic.Int64
+	mu        sync.RWMutex
+	known     map[string]struct{}      // lowercased registered torrent root names
+	perBucket map[string]*atomic.Int64 // lowercased torrent name or org/repo -> atomic byte counter
+}
+
+func newWebSeedByteTracker() *webSeedByteTracker {
+	return &webSeedByteTracker{
+		known:     make(map[string]struct{}),
+		perBucket: make(map[string]*atomic.Int64),
+	}
+}
+
+func (tr *webSeedByteTracker) Total() int64 {
+	if tr == nil {
+		return 0
+	}
+	return tr.total.Load()
+}
+
+func (tr *webSeedByteTracker) RegisterTorrent(name string) {
+	if tr == nil {
+		return
+	}
+	norm := strings.ToLower(strings.Trim(strings.TrimSpace(name), "/"))
+	if norm == "" {
+		return
+	}
+	tr.mu.Lock()
+	if len(tr.known) < maxTrackedWebSeedKeys {
+		tr.known[norm] = struct{}{}
+	}
+	tr.mu.Unlock()
+}
+
+func (tr *webSeedByteTracker) UnregisterTorrent(name string) {
+	if tr == nil {
+		return
+	}
+	norm := strings.ToLower(strings.Trim(strings.TrimSpace(name), "/"))
+	if norm == "" {
+		return
+	}
+	repoKey := canonicalRepoKeyFromTorrentName(norm)
+	tr.mu.Lock()
+	delete(tr.known, norm)
+	delete(tr.perBucket, norm)
+	if repoKey != "" {
+		stillUsed := false
+		for k := range tr.known {
+			if canonicalRepoKeyFromTorrentName(k) == repoKey {
+				stillUsed = true
+				break
+			}
+		}
+		if !stillUsed {
+			delete(tr.perBucket, repoKey)
+		}
+	}
+	tr.mu.Unlock()
+}
+
+func (tr *webSeedByteTracker) bucketForURL(u *url.URL) *atomic.Int64 {
+	if tr == nil || u == nil {
+		return nil
+	}
+	key := tr.extractKey(u.Path)
+	if key == "" {
+		return nil
+	}
+	tr.mu.RLock()
+	ctr := tr.perBucket[key]
+	tr.mu.RUnlock()
+	if ctr != nil {
+		return ctr
+	}
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if ctr = tr.perBucket[key]; ctr != nil {
+		return ctr
+	}
+	if len(tr.perBucket) >= maxTrackedWebSeedKeys {
+		return nil
+	}
+	ctr = &atomic.Int64{}
+	tr.perBucket[key] = ctr
+	return ctr
+}
+
+func (tr *webSeedByteTracker) extractKey(rawPath string) string {
+	cleaned := strings.Trim(path.Clean("/"+rawPath), "/")
+	if cleaned == "" || cleaned == "." {
+		return ""
+	}
+	segs := strings.Split(cleaned, "/")
+	// 1. Exact BEP-19 match against any registered torrent root name segment.
+	tr.mu.RLock()
+	for _, seg := range segs {
+		low := strings.ToLower(seg)
+		if _, ok := tr.known[low]; ok {
+			tr.mu.RUnlock()
+			return low
+		}
+	}
+	tr.mu.RUnlock()
+
+	// 2. Hugging Face / OpenFace WebSeed layout:
+	//    /[datasets|spaces|ws/model|ws/dataset]/<org>/<repo>/resolve/<rev>/...
+	//    and single-segment HF repos:
+	//    /<repo>/resolve/<rev>/..., /[datasets|spaces|models]/<repo>/resolve/<rev>/...,
+	//    /ws/<model|dataset|space>/<repo>/resolve/<rev>/...
+	for i := 0; i < len(segs); i++ {
+		if strings.EqualFold(segs[i], "resolve") {
+			if i >= 2 {
+				prev2 := strings.ToLower(segs[i-2])
+				if prev2 == "datasets" || prev2 == "spaces" || prev2 == "models" ||
+					(i >= 3 && strings.EqualFold(segs[i-3], "ws") && (prev2 == "model" || prev2 == "dataset" || prev2 == "space")) {
+					return strings.ToLower(segs[i-1])
+				}
+				return strings.ToLower(segs[i-2] + "/" + segs[i-1])
+			}
+			if i == 1 {
+				return strings.ToLower(segs[0])
+			}
+		}
+	}
+	// Do not insert arbitrary unrecognized redirect path prefixes (e.g. CDN presigned paths)
+	// into perBucket; aggregate bytes are still counted via tr.total.
+	return ""
+}
+
+// canonicalRepoKeyFromTorrentName maps canonical OpenFace torrent names like
+// "org--repo@rev", "org--repo--subset@rev", or single-segment "gpt2@rev"
+// to "org/repo" or "gpt2" for Hugging Face WebSeed attribution.
+func canonicalRepoKeyFromTorrentName(name string) string {
+	base := strings.ToLower(strings.Trim(strings.TrimSpace(name), "/"))
+	atIdx := strings.IndexByte(base, '@')
+	if atIdx >= 0 {
+		base = base[:atIdx]
+	}
+	if base == "" {
+		return ""
+	}
+	parts := strings.Split(base, "--")
+	if len(parts) >= 2 && parts[0] != "" && parts[1] != "" {
+		return parts[0] + "/" + parts[1]
+	}
+	if atIdx > 0 && len(parts) == 1 && !strings.ContainsAny(base, "/\\") {
+		return base
+	}
+	return ""
+}
+
+func (tr *webSeedByteTracker) BytesForTorrent(name string) int64 {
+	if tr == nil {
+		return 0
+	}
+	norm := strings.ToLower(strings.Trim(strings.TrimSpace(name), "/"))
+	if norm == "" {
+		return 0
+	}
+	tr.mu.RLock()
+	var best int64
+	if ctr := tr.perBucket[norm]; ctr != nil {
+		best = ctr.Load()
+	}
+	if repoKey := canonicalRepoKeyFromTorrentName(norm); repoKey != "" {
+		if ctr := tr.perBucket[repoKey]; ctr != nil {
+			if v := ctr.Load(); v > best {
+				best = v
+			}
+		}
+	}
+	tr.mu.RUnlock()
+	return best
+}
+
+type countingReadCloser struct {
+	rc     io.ReadCloser
+	total  *atomic.Int64
+	bucket *atomic.Int64
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.rc.Read(p)
+	if n > 0 {
+		c.total.Add(int64(n))
+		if c.bucket != nil {
+			c.bucket.Add(int64(n))
+		}
+	}
+	return n, err
+}
+
+func (c *countingReadCloser) Close() error {
+	return c.rc.Close()
+}
+
 type safeWebSeedRoundTripper struct {
-	inner http.RoundTripper
+	inner   http.RoundTripper
+	tracker *webSeedByteTracker
 }
 
 func (rt safeWebSeedRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -396,64 +741,37 @@ func (rt safeWebSeedRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 			return ""
 		}())
 	}
-	return rt.inner.RoundTrip(req)
+	resp, err := rt.inner.RoundTrip(req)
+	if err != nil || resp == nil || resp.Body == nil || rt.tracker == nil {
+		return resp, err
+	}
+	resp.Body = &countingReadCloser{
+		rc:     resp.Body,
+		total:  &rt.tracker.total,
+		bucket: rt.tracker.bucketForURL(req.URL),
+	}
+	return resp, nil
 }
 
 func isPrivateOrReservedIP(ip net.IP) bool {
 	return fastfetch.IsBlockedIP(ip, false)
 }
 
-func isInetAtonPart(s string) bool {
-	if s == "" {
-		return false
-	}
-	if len(s) > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
-		for i := 2; i < len(s); i++ {
-			c := s[i]
-			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
-				return false
-			}
-		}
-		return true
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return true
-}
-
-func isNonCanonicalIPv4Literal(host string) bool {
-	if net.ParseIP(host) != nil {
-		return false
-	}
-	parts := strings.Split(host, ".")
-	if len(parts) == 0 || len(parts) > 4 {
-		return false
-	}
-	for _, p := range parts {
-		if !isInetAtonPart(p) {
-			return false
-		}
-	}
-	return true
-}
-
 func isSafePublicHost(rawHost string) bool {
-	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(rawHost)), ".")
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(strings.Trim(rawHost, "[]"))), ".")
 	if host == "" || strings.Contains(host, "%") ||
 		host == "localhost" || strings.HasSuffix(host, ".localhost") ||
 		host == "local" || strings.HasSuffix(host, ".local") ||
 		host == "internal" || strings.HasSuffix(host, ".internal") ||
-		host == "home.arpa" || strings.HasSuffix(host, ".home.arpa") {
+		host == "home.arpa" || strings.HasSuffix(host, ".home.arpa") ||
+		host == "onion" || strings.HasSuffix(host, ".onion") {
 		return false
 	}
-	if ip := net.ParseIP(host); ip != nil {
+	if fastfetch.IsNonCanonicalIPv4Literal(rawHost) {
+		return false
+	}
+	if ip := fastfetch.ParseHostIP(rawHost); ip != nil {
 		return !isPrivateOrReservedIP(ip)
-	}
-	if isNonCanonicalIPv4Literal(host) {
-		return false
 	}
 	return true
 }
@@ -668,6 +986,9 @@ func (e *Engine) AddTorrentBytes(raw []byte) (*torrent.Torrent, error) {
 	if err != nil {
 		return nil, err
 	}
+	if e.webSeedTracker != nil && t.Info() != nil {
+		e.webSeedTracker.RegisterTorrent(t.Name())
+	}
 	t.AddTrackers(defaultTrackerTiers())
 	return t, nil
 }
@@ -719,17 +1040,36 @@ func (e *Engine) SeedArchiveSlice(torrentBytes []byte, magnetURI string, allowed
 			}
 		}
 	}
+	apply := func() {
+		if e.webSeedTracker != nil && t.Info() != nil {
+			e.webSeedTracker.RegisterTorrent(t.Name())
+		}
+		if len(allowCopy) == 0 {
+			rootPrefix := strings.Trim(filepath.ToSlash(t.Name()), "/")
+			for _, f := range t.Files() {
+				dp := normalizeTorrentRelPath(rootPrefix, f.DisplayPath())
+				if isPadPath(dp) {
+					f.SetPriority(torrent.PiecePriorityNone)
+					continue
+				}
+				f.SetPriority(torrent.PiecePriorityNormal)
+			}
+			t.DownloadAll()
+			return
+		}
+		applySlicePriorities(t, allowCopy)
+	}
+	if t.Info() != nil {
+		apply()
+		return t, nil
+	}
 	go func() {
 		select {
 		case <-t.GotInfo():
 		case <-t.Closed():
 			return
 		}
-		if len(allowCopy) == 0 {
-			t.DownloadAll()
-			return
-		}
-		applySlicePriorities(t, allowCopy)
+		apply()
 	}()
 	return t, nil
 }
@@ -832,6 +1172,9 @@ func (e *Engine) SeedExistingLocalWith(torrentBytes []byte, opts SeedLocalOption
 	}
 	t.AddTrackers(defaultTrackerTiers())
 	<-t.GotInfo()
+	if e.webSeedTracker != nil && t.Info() != nil {
+		e.webSeedTracker.RegisterTorrent(t.Name())
+	}
 	// Ensure zero files are queued for download (pure verification & seeding).
 	for _, f := range t.Files() {
 		f.SetPriority(torrent.PiecePriorityNone)
@@ -1122,6 +1465,9 @@ func (e *Engine) DropArchive(infoHashV2, infoHashV1, torrentName string) (string
 		if matched {
 			t.Drop()
 			e.closeStorage(ih)
+			if e.webSeedTracker != nil {
+				e.webSeedTracker.UnregisterTorrent(name)
+			}
 			return name, true
 		}
 	}
@@ -1131,6 +1477,7 @@ func (e *Engine) DropArchive(infoHashV2, infoHashV1, torrentName string) (string
 // applySlicePriorities enables Normal priority on assigned slice files and None on all others
 // (including BEP-47 .pad alignment files).
 func applySlicePriorities(t *torrent.Torrent, allowed map[string]bool) int {
+	t.CancelPieces(0, t.NumPieces())
 	selected := 0
 	rootPrefix := strings.Trim(filepath.ToSlash(t.Name()), "/")
 	for _, f := range t.Files() {
@@ -1439,10 +1786,23 @@ func (e *Engine) Stats() SwarmStats {
 	for _, t := range torrents {
 		st.ConnectedPeers += t.Stats().ActivePeers
 	}
-	cs := e.client.ConnStats()
-	st.BytesRead = cs.BytesReadData.Int64()
-	st.BytesWritten = cs.BytesWrittenData.Int64()
+	clStats := e.client.Stats()
+	st.BytesRead = clStats.BytesReadData.Int64()
+	st.BytesWritten = clStats.BytesWrittenData.Int64()
+	st.P2PBytesRead = clStats.PeerConns.BytesReadData.Int64()
+	wsRead := clStats.WebSeeds.BytesReadData.Int64()
+	if e.webSeedTracker != nil {
+		if tracked := e.webSeedTracker.Total(); tracked > wsRead {
+			wsRead = tracked
+		}
+	}
+	st.WebSeedBytesRead = wsRead
 	return st
+}
+
+// TransferStats returns cumulative swarm transfer counters including P2P vs WebSeed read splits.
+func (e *Engine) TransferStats() SwarmStats {
+	return e.Stats()
 }
 
 // Progress returns live download, verification, and seeding progress per active torrent.
@@ -1454,14 +1814,25 @@ func (e *Engine) Progress() []TorrentProgress {
 	torrents := e.client.Torrents()
 	out := make([]TorrentProgress, 0, len(torrents))
 	for _, t := range torrents {
+		ts := t.Stats()
+		name := t.Name()
+		wsRead := ts.WebSeeds.BytesReadData.Int64()
+		if e.webSeedTracker != nil && name != "" {
+			if tracked := e.webSeedTracker.BytesForTorrent(name); tracked > wsRead {
+				wsRead = tracked
+			}
+		}
 		tp := TorrentProgress{
-			InfoHash:    strings.ToLower(t.InfoHash().HexString()),
-			Name:        t.Name(),
-			ActivePeers: t.Stats().ActivePeers,
+			InfoHash:         strings.ToLower(t.InfoHash().HexString()),
+			Name:             name,
+			ActivePeers:      ts.ActivePeers,
+			ConnectedPeers:   ts.ActivePeers,
+			P2PBytesRead:     ts.PeerConns.BytesReadData.Int64(),
+			WebSeedBytesRead: wsRead,
 		}
 		if t.Info() != nil {
 			tp.TotalBytes = t.Length()
-			rootPrefix := strings.Trim(filepath.ToSlash(t.Name()), "/")
+			rootPrefix := strings.Trim(filepath.ToSlash(name), "/")
 			var done, target int64
 			allVerified := true
 			for _, f := range t.Files() {

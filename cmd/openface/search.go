@@ -102,33 +102,41 @@ func cmdSearch(args []string) error {
 	}
 
 	type searchRow struct {
-		RepoID      string `json:"repo_id"`
-		RepoType    string `json:"repo_type"`
-		Subset      string `json:"subset,omitempty"`
-		Tier        int    `json:"tier"`
-		SizeBytes   int64  `json:"size_bytes"`
-		Seeders     int    `json:"seeders"`
-		OfficialOrg bool   `json:"official_org"`
-		HasPickle   bool   `json:"has_pickle_files,omitempty"`
-		HasPython   bool   `json:"has_python_code,omitempty"`
-		HasDHT      bool   `json:"has_dht_record,omitempty"`
-		InfoHashV2  string `json:"infohash_v2"`
+		RepoID            string `json:"repo_id"`
+		RepoType          string `json:"repo_type"`
+		Subset            string `json:"subset,omitempty"`
+		Tier              int    `json:"tier"`
+		SizeBytes         int64  `json:"size_bytes"`
+		Seeders           int    `json:"seeders"`
+		OfficialOrg       bool   `json:"official_org"`
+		HasPickle         bool   `json:"has_pickle_files,omitempty"`
+		HasPython         bool   `json:"has_python_code,omitempty"`
+		HasDHT            bool   `json:"has_dht_record,omitempty"`
+		UpstreamAhead     bool   `json:"upstream_ahead,omitempty"`
+		UpstreamCommitSHA string `json:"upstream_commit_sha,omitempty"`
+		InfoHashV2        string `json:"infohash_v2"`
 	}
 	rows := make([]searchRow, 0, len(matched))
 	for _, e := range matched {
 		sec := manifest.EffectiveSecurity(e.Manifest)
+		upSHA := strings.TrimSpace(e.UpstreamCommitSHA)
+		if upSHA == "" {
+			upSHA = strings.TrimSpace(e.UpstreamLatestRev)
+		}
 		rows = append(rows, searchRow{
-			RepoID:      e.Manifest.RepoID,
-			RepoType:    e.Manifest.RepoType,
-			Subset:      e.Manifest.Subset,
-			Tier:        e.Manifest.Tier,
-			SizeBytes:   e.Manifest.TotalSizeBytes,
-			Seeders:     e.SeederCount,
-			OfficialOrg: catalog.IsOfficialOrg(e.Manifest.RepoID),
-			HasPickle:   sec.HasPickleFiles,
-			HasPython:   sec.HasPythonCode,
-			HasDHT:      e.DHTRecord != nil,
-			InfoHashV2:  e.Manifest.InfoHashV2,
+			RepoID:            e.Manifest.RepoID,
+			RepoType:          e.Manifest.RepoType,
+			Subset:            e.Manifest.Subset,
+			Tier:              e.Manifest.Tier,
+			SizeBytes:         e.Manifest.TotalSizeBytes,
+			Seeders:           e.SeederCount,
+			OfficialOrg:       catalog.IsOfficialOrg(e.Manifest.RepoID),
+			HasPickle:         sec.HasPickleFiles,
+			HasPython:         sec.HasPythonCode,
+			HasDHT:            e.DHTRecord != nil,
+			UpstreamAhead:     e.UpstreamAhead,
+			UpstreamCommitSHA: upSHA,
+			InfoHashV2:        e.Manifest.InfoHashV2,
 		})
 	}
 
@@ -176,6 +184,9 @@ func cmdSearch(args []string) error {
 		}
 		if r.HasPython {
 			flags = append(flags, "CUSTOM-.PY")
+		}
+		if r.UpstreamAhead {
+			flags = append(flags, "UPSTREAM-AHEAD")
 		}
 		flagStr := ""
 		if len(flags) > 0 {

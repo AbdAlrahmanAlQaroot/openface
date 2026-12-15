@@ -1,7 +1,9 @@
 package catalog
 
 import (
+	"bytes"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -317,5 +319,425 @@ func TestStoreCompactJSONAndDebouncedFlush(t *testing.T) {
 	}
 	if st := reloaded.Stats(); st.ActiveSeedNodes != 1 || st.MaxSwarmSeeders != 5 || st.ActiveSwarmLeechers != 9 {
 		t.Fatalf("reloaded stats mismatch: %+v", st)
+	}
+}
+
+func TestComputeMinQuantBytesZeroAllocIncompleteShardsAndImatrix(t *testing.T) {
+	// 1. Non-GGUF repos MUST return 0 with ZERO heap allocations!
+	nonGGUF := []manifest.FileEntry{
+		{Path: "README.md", SizeBytes: 4096},
+		{Path: "Config.json", SizeBytes: 1024},
+		{Path: "Model-00001-of-00010.safetensors", SizeBytes: 4_500_000_000},
+		{Path: "Model-00002-of-00010.safetensors", SizeBytes: 4_500_000_000},
+	}
+	if got := ComputeMinQuantBytes(nonGGUF); got != 0 {
+		t.Fatalf("expected 0 for non-GGUF repo, got %d", got)
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		_ = ComputeMinQuantBytes(nonGGUF)
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocations for non-GGUF repo, got %.1f allocs/run", allocs)
+	}
+
+	// 2. Skip imatrix*.gguf calibration files, incomplete split shard sets, and invalid shard indices (idx==0 or idx>total).
+	const (
+		gb = int64(1_000_000_000)
+		mb = int64(1_000_000)
+	)
+	files := []manifest.FileEntry{
+		{Path: "imatrix.gguf", SizeBytes: 15 * mb},
+		{Path: "calibration/IMATRIX_unsloth.gguf", SizeBytes: 12 * mb},
+		// Invalid shard indices: MUST be skipped, never treated as standalone quants!
+		{Path: "Llama-70B-Q2_K-00000-of-00002.gguf", SizeBytes: 1 * gb},
+		{Path: "Llama-70B-Q2_K-00003-of-00002.gguf", SizeBytes: 1 * gb},
+		{Path: "Llama-70B-Q2_K-00001-of-00000.gguf", SizeBytes: 1 * gb},
+		// Incomplete 1-of-2 split set (missing shard 2): MUST be ignored!
+		{Path: "Llama-70B-IQ3_XS-00001-of-00002.gguf", SizeBytes: 14 * gb},
+		// Duplicate shard index 1 (4-digit + 5-digit) missing shard 2: MUST be ignored!
+		{Path: "Llama-70B-IQ3_M-0001-of-00002.gguf", SizeBytes: 10 * gb},
+		{Path: "Llama-70B-IQ3_M-00001-of-00002.gguf", SizeBytes: 10 * gb},
+		// Complete 2-of-2 split set (40 GB total) -> smallest valid quant!
+		{Path: "Q4_K_M/Llama-70B-Q4_K_M-00001-of-00002.gguf", SizeBytes: 20 * gb},
+		{Path: "Q4_K_M/Llama-70B-Q4_K_M-00002-of-00002.gguf", SizeBytes: 20 * gb},
+		// Larger valid single-file quant (70 GB)
+		{Path: "Llama-70B-Q8_0.gguf", SizeBytes: 70 * gb},
+		// VLM vision projectors -> smallest (500 MB) added to min quant
+		{Path: "mmproj-F16.gguf", SizeBytes: 900 * mb},
+		{Path: "mmproj-Q8_0.gguf", SizeBytes: 500 * mb},
+	}
+	want := 40*gb + 500*mb
+	if got := ComputeMinQuantBytes(files); got != want {
+		t.Fatalf("ComputeMinQuantBytes = %d, want %d", got, want)
+	}
+
+	// 3. Repo containing ONLY imatrix.gguf and mmproj.gguf has no viable model quant -> returns 0!
+	onlyAux := []manifest.FileEntry{
+		{Path: "imatrix.gguf", SizeBytes: 15 * mb},
+		{Path: "mmproj-F16.gguf", SizeBytes: 500 * mb},
+		{Path: "broken-00001-of-00003.gguf", SizeBytes: 5 * gb},
+	}
+	if got := ComputeMinQuantBytes(onlyAux); got != 0 {
+		t.Fatalf("expected 0 when only imatrix/mmproj/incomplete shards exist, got %d", got)
+	}
+}
+
+func TestMaxPadLengthForRepoSupportsV1_1PieceLengthsAndPerRepoCeiling(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		repoID   string
+		pieceLen int64
+		wantMax  int64
+	}{
+		{"org/small-256k", 256 << 10, (256 << 10) - 1},
+		{"org/large-64m", 64 << 20, (64 << 20) - 1},
+		{"org/huge-128m", 128 << 20, (128 << 20) - 1},
+		{"org/mega-256m", 256 << 20, (256 << 20) - 1},
+	}
+	for _, tc := range cases {
+		pack, err := torrentpack.PackStream([]torrentpack.FileSpec{
+			{
+				RelPath: "model.safetensors",
+				Size:    16,
+				Open:    func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("a"), 16))), nil },
+			},
+		}, torrentpack.PackOptions{
+			Name:        torrentpack.CanonicalRepoName(tc.repoID, "rev1"),
+			Profile:     torrentpack.PackProfileV1_1,
+			PieceLength: tc.pieceLen,
+		})
+		if err != nil {
+			t.Fatalf("PackStream(%s): %v", tc.repoID, err)
+		}
+		if _, err := store.UpsertManifest(manifest.Manifest{
+			SchemaVersion:  manifest.SchemaVersion,
+			PackingVersion: torrentpack.PackProfileV1_1,
+			RepoID:         tc.repoID,
+			RepoType:       "model",
+			Revision:       "rev1",
+			TotalSizeBytes: pack.TotalBytes,
+			PieceLength:    pack.PieceLength,
+			InfoHashV1:     pack.InfoHashV1,
+			InfoHashV2:     pack.InfoHashV2,
+			MagnetURI:      pack.MagnetURI,
+		}, pack.TorrentBytes); err != nil {
+			t.Fatalf("UpsertManifest(%s): %v", tc.repoID, err)
+		}
+
+		gotMax, ok := store.MaxPadLengthForRepo("model", tc.repoID, "rev1")
+		if !ok || gotMax != tc.wantMax {
+			t.Fatalf("MaxPadLengthForRepo(%s) = (%d, %v), want (%d, true)", tc.repoID, gotMax, ok, tc.wantMax)
+		}
+	}
+
+	// Clamp defensive test: legacy/corrupt tiny positive PieceLength (< BlockSize) clamps up to BlockSize-1,
+	// and oversized PieceLength (> MaxPieceLength) clamps down to MaxPieceLength-1.
+	store.mu.Lock()
+	eSmall := store.entries[entrySubsetKey("model", "org/small-256k", "")]
+	eSmall.Manifest.PieceLength = 1
+	eMega := store.entries[entrySubsetKey("model", "org/mega-256m", "")]
+	eMega.Manifest.PieceLength = 512 << 20
+	store.mu.Unlock()
+
+	if got, ok := store.MaxPadLengthForRepo("model", "org/small-256k", "rev1"); !ok || got != torrentpack.BlockSize-1 {
+		t.Fatalf("expected tiny PieceLength clamped to BlockSize-1 (%d), got (%d, %v)", torrentpack.BlockSize-1, got, ok)
+	}
+	if got, ok := store.MaxPadLengthForRepo("model", "org/mega-256m", "rev1"); !ok || got != torrentpack.MaxPieceLength-1 {
+		t.Fatalf("expected oversized PieceLength clamped to MaxPieceLength-1 (%d), got (%d, %v)", torrentpack.MaxPieceLength-1, got, ok)
+	}
+}
+
+func TestValidateAndSanitizeManifestPackingVersionAndPieceLength(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pack, err := torrentpack.PackStream([]torrentpack.FileSpec{
+		{
+			RelPath: "model.safetensors",
+			Size:    16,
+			Open:    func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("z"), 16))), nil },
+		},
+	}, torrentpack.PackOptions{
+		Name:    torrentpack.CanonicalRepoName("org/validate-test", "rev1"),
+		Profile: torrentpack.PackProfileV1_1,
+	})
+	if err != nil {
+		t.Fatalf("PackStream: %v", err)
+	}
+
+	base := manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		PackingVersion: torrentpack.PackProfileV1_1,
+		RepoID:         "org/validate-test",
+		RepoType:       "model",
+		Revision:       "rev1",
+		TotalSizeBytes: pack.TotalBytes,
+		PieceLength:    pack.PieceLength,
+		InfoHashV1:     pack.InfoHashV1,
+		InfoHashV2:     pack.InfoHashV2,
+		MagnetURI:      pack.MagnetURI,
+	}
+
+	// 1. Non-canonical PackingVersion MUST be rejected even when NormalizePackProfile would accept aliases.
+	for _, badPV := range []string{"v1.1", "1.1 ", " 1.1", "1", "v1.0", "1.0 ", "2.0"} {
+		m := base
+		m.PackingVersion = badPV
+		if _, err := store.UpsertManifest(m, pack.TorrentBytes); err == nil {
+			t.Fatalf("expected UpsertManifest to reject non-canonical packing_version %q", badPV)
+		}
+	}
+
+	// 2. Invalid PieceLength with hasTorrent=true MUST be rejected (0, negative, <16KiB, non-pow2, >256MiB).
+	for _, badPL := range []int64{0, -1, 8192, 300000, (256 << 20) + 1, 512 << 20} {
+		m := base
+		m.PieceLength = badPL
+		if _, err := store.UpsertManifest(m, pack.TorrentBytes); err == nil {
+			t.Fatalf("expected UpsertManifest(hasTorrent=true) to reject piece_length=%d", badPL)
+		}
+	}
+
+	// 3. Invalid non-zero PieceLength with hasTorrent=false MUST be rejected, while 0 is allowed for unverified targets.
+	for _, badPL := range []int64{-1, 8192, 300000, 512 << 20} {
+		m := base
+		m.PieceLength = badPL
+		if _, err := store.UpsertManifest(m, nil); err == nil {
+			t.Fatalf("expected UpsertManifest(hasTorrent=false) to reject invalid piece_length=%d", badPL)
+		}
+	}
+	unverifiedTarget := base
+	unverifiedTarget.RepoID = "org/unverified-target"
+	unverifiedTarget.PieceLength = 0
+	if _, err := store.UpsertManifest(unverifiedTarget, nil); err != nil {
+		t.Fatalf("expected unverified target without torrent and piece_length=0 to succeed, got %v", err)
+	}
+
+	// 4. Canonical "", "1.0", and "1.1" with valid power-of-2 PieceLength succeed.
+	for _, okPV := range []string{"", "1.0", "1.1"} {
+		m := base
+		m.PackingVersion = okPV
+		if _, err := store.UpsertManifest(m, pack.TorrentBytes); err != nil {
+			t.Fatalf("expected canonical packing_version %q to succeed, got %v", okPV, err)
+		}
+	}
+}
+
+func TestUpsertManifestRepublishWithoutTorrentEnforcesVerifiedValidation(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pack, err := torrentpack.PackStream([]torrentpack.FileSpec{
+		{
+			RelPath: "model.safetensors",
+			Size:    32,
+			Open:    func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("m"), 32))), nil },
+		},
+	}, torrentpack.PackOptions{
+		Name:    torrentpack.CanonicalRepoName("org/republish-verified", "rev1"),
+		Profile: torrentpack.PackProfileV1_1,
+	})
+	if err != nil {
+		t.Fatalf("PackStream: %v", err)
+	}
+
+	valid := manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		PackingVersion: torrentpack.PackProfileV1_1,
+		RepoID:         "org/republish-verified",
+		RepoType:       "model",
+		Revision:       "rev1",
+		TotalSizeBytes: pack.TotalBytes,
+		PieceLength:    pack.PieceLength,
+		InfoHashV1:     pack.InfoHashV1,
+		InfoHashV2:     pack.InfoHashV2,
+		MagnetURI:      pack.MagnetURI,
+	}
+	if _, err := store.UpsertManifest(valid, pack.TorrentBytes); err != nil {
+		t.Fatalf("initial verified UpsertManifest: %v", err)
+	}
+
+	// 1. Re-publishing existing verified entry with torrentBytes==nil and PieceLength: 0 MUST be rejected
+	//    and leave the stored verified entry completely untouched.
+	badPiece := valid
+	badPiece.PieceLength = 0
+	if _, err := store.UpsertManifest(badPiece, nil); err == nil {
+		t.Fatal("SECURITY: re-publishing verified entry with torrentBytes=nil and PieceLength=0 succeeded")
+	}
+	got, ok := store.Get("model", "org/republish-verified")
+	if !ok || !got.HasTorrentBlob || got.Manifest.PieceLength != pack.PieceLength {
+		t.Fatalf("stored entry corrupted after rejected PieceLength=0 republish: ok=%v entry=%+v", ok, got)
+	}
+
+	// 2. Re-publishing existing verified entry with torrentBytes==nil and mismatched MagnetURI MUST be rejected
+	//    and preserve the stored MagnetURI.
+	badMagnet := valid
+	badMagnet.MagnetURI = "magnet:?xt=urn:btmh:1220" + strings.Repeat("f", 64) + "&dn=poisoned"
+	if _, err := store.UpsertManifest(badMagnet, nil); err == nil {
+		t.Fatal("SECURITY: re-publishing verified entry with torrentBytes=nil and mismatched MagnetURI succeeded")
+	}
+	got, ok = store.Get("model", "org/republish-verified")
+	if !ok || !got.HasTorrentBlob || got.Manifest.MagnetURI != pack.MagnetURI {
+		t.Fatalf("stored entry corrupted after rejected MagnetURI republish: ok=%v magnet=%q", ok, got.Manifest.MagnetURI)
+	}
+
+	// 3. Re-publishing existing verified entry with torrentBytes==nil and valid PieceLength + matching MagnetURI succeeds
+	//    and preserves HasTorrentBlob=true.
+	if res, err := store.UpsertManifest(valid, nil); err != nil || !res.HasTorrentBlob || res.Manifest.PieceLength != pack.PieceLength {
+		t.Fatalf("expected valid verified republish without torrentBytes to succeed, got res=%+v err=%v", res, err)
+	}
+}
+
+func TestUpsertManifestPreventsUnverifiedDowngradeAndInfoHashV1Desync(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pack1, err := torrentpack.PackStream([]torrentpack.FileSpec{
+		{
+			RelPath: "model.safetensors",
+			Size:    64,
+			Open:    func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("a"), 64))), nil },
+		},
+	}, torrentpack.PackOptions{
+		Name:    torrentpack.CanonicalRepoName("org/verified-guard", "rev1"),
+		Profile: torrentpack.PackProfileV1_1,
+	})
+	if err != nil {
+		t.Fatalf("PackStream pack1: %v", err)
+	}
+	pack2, err := torrentpack.PackStream([]torrentpack.FileSpec{
+		{
+			RelPath: "model.safetensors",
+			Size:    64,
+			Open:    func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("b"), 64))), nil },
+		},
+	}, torrentpack.PackOptions{
+		Name:    torrentpack.CanonicalRepoName("org/verified-guard", "rev2"),
+		Profile: torrentpack.PackProfileV1_1,
+	})
+	if err != nil {
+		t.Fatalf("PackStream pack2: %v", err)
+	}
+	if pack1.InfoHashV2 == pack2.InfoHashV2 || pack1.InfoHashV1 == pack2.InfoHashV1 {
+		t.Fatal("test setup error: expected distinct pack1 and pack2 infohashes")
+	}
+
+	m1 := manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		PackingVersion: torrentpack.PackProfileV1_1,
+		RepoID:         "org/verified-guard",
+		RepoType:       "model",
+		Revision:       "rev1",
+		TotalSizeBytes: pack1.TotalBytes,
+		PieceLength:    pack1.PieceLength,
+		InfoHashV1:     pack1.InfoHashV1,
+		InfoHashV2:     pack1.InfoHashV2,
+		MagnetURI:      pack1.MagnetURI,
+		License:        "mit",
+		Files:          []manifest.FileEntry{{Path: "model.safetensors", SizeBytes: pack1.TotalBytes}},
+	}
+	if _, err := store.UpsertManifest(m1, pack1.TorrentBytes); err != nil {
+		t.Fatalf("initial verified UpsertManifest: %v", err)
+	}
+	store.RecordHeartbeatFromSource("seed-node-1", "eu-west", "198.51.100.1", []string{pack1.InfoHashV2}, nil)
+	store.UpdateTrackerScrapeBatch(map[string]TrackerCounts{
+		pack1.InfoHashV1: {Seeders: 7, Leechers: 2},
+	})
+
+	blobPath1 := store.torrentPath(pack1.InfoHashV2)
+	origDiskBytes, err := os.ReadFile(blobPath1)
+	if err != nil || !bytes.Equal(origDiskBytes, pack1.TorrentBytes) {
+		t.Fatalf("expected verified .torrent blob on disk before tests, err=%v", err)
+	}
+
+	// (a) Unverified UpsertManifest(m2, nil) with a DIFFERENT InfoHashV2 MUST fail and leave
+	//     the verified entry, .torrent file on disk, heartbeats, and tracker counts completely intact.
+	m2Different := m1
+	m2Different.Revision = "rev2"
+	m2Different.InfoHashV1 = pack2.InfoHashV1
+	m2Different.InfoHashV2 = pack2.InfoHashV2
+	m2Different.MagnetURI = pack2.MagnetURI
+	if _, err := store.UpsertManifest(m2Different, nil); err == nil || !strings.Contains(err.Error(), "cannot replace a verified archive with a different infohash_v2 without uploading the matching .torrent blob") {
+		t.Fatalf("SECURITY: expected unverified hash-change downgrade error, got err=%v", err)
+	}
+	got, ok := store.Get("model", "org/verified-guard")
+	if !ok || !got.HasTorrentBlob || got.Manifest.InfoHashV2 != pack1.InfoHashV2 || got.Manifest.InfoHashV1 != pack1.InfoHashV1 {
+		t.Fatalf("verified entry corrupted after rejected unverified hash change: ok=%v entry=%+v", ok, got)
+	}
+	if got.SeederCount != 7 || got.TrackerSeeders != 7 {
+		t.Fatalf("expected heartbeats/tracker counts preserved (7), got seeder=%d tracker=%d", got.SeederCount, got.TrackerSeeders)
+	}
+	store.hbMu.Lock()
+	hbCount := len(store.heartbeats[pack1.InfoHashV2])
+	store.hbMu.Unlock()
+	if hbCount != 1 {
+		t.Fatalf("SECURITY: heartbeats for %s were wiped on rejected unverified upsert (got %d)", pack1.InfoHashV2, hbCount)
+	}
+	if afterBytes, rErr := os.ReadFile(blobPath1); rErr != nil || !bytes.Equal(afterBytes, pack1.TorrentBytes) {
+		t.Fatalf("SECURITY: .torrent blob on disk deleted or modified on rejected unverified upsert (err=%v)", rErr)
+	}
+
+	// (b) Same InfoHashV2 with MISMATCHED InfoHashV1 and torrentBytes==nil MUST fail and preserve original entry.
+	mBadV1 := m1
+	mBadV1.InfoHashV1 = pack2.InfoHashV1
+	mBadV1.MagnetURI = "magnet:?xt=urn:btmh:1220" + pack1.InfoHashV2 + "&xt=urn:btih:" + pack2.InfoHashV1
+	if _, err := store.UpsertManifest(mBadV1, nil); err == nil || !strings.Contains(err.Error(), "infohash_v1 does not match existing verified torrent blob") {
+		t.Fatalf("SECURITY: expected infohash_v1 mismatch rejection, got err=%v", err)
+	}
+	got, ok = store.Get("model", "org/verified-guard")
+	if !ok || !got.HasTorrentBlob || got.Manifest.InfoHashV1 != pack1.InfoHashV1 || got.Manifest.MagnetURI != pack1.MagnetURI {
+		t.Fatalf("original entry corrupted after rejected InfoHashV1 desync: ok=%v entry=%+v", ok, got)
+	}
+
+	// (b2) Same InfoHashV2 with empty InfoHashV1 and a poisoned v1 MagnetURI MUST fail because
+	//      existing.Manifest.InfoHashV1 is preserved before verified magnet validation.
+	mEmptyV1PoisonMagnet := m1
+	mEmptyV1PoisonMagnet.InfoHashV1 = ""
+	mEmptyV1PoisonMagnet.MagnetURI = "magnet:?xt=urn:btmh:1220" + pack1.InfoHashV2 + "&xt=urn:btih:" + pack2.InfoHashV1
+	if _, err := store.UpsertManifest(mEmptyV1PoisonMagnet, nil); err == nil {
+		t.Fatal("SECURITY: empty InfoHashV1 bypassed MagnetURI urn:btih validation against existing verified InfoHashV1")
+	}
+
+	// (b3) Same InfoHashV2 metadata-only update omitting InfoHashV1 preserves existing InfoHashV1 & TrackerSeeders.
+	mEmptyV1Meta := m1
+	mEmptyV1Meta.InfoHashV1 = ""
+	mEmptyV1Meta.License = "apache-2.0"
+	resEmptyV1, err := store.UpsertManifest(mEmptyV1Meta, nil)
+	if err != nil {
+		t.Fatalf("expected same-hash metadata update omitting InfoHashV1 to preserve InfoHashV1 and succeed, got %v", err)
+	}
+	if !resEmptyV1.HasTorrentBlob || resEmptyV1.Manifest.InfoHashV1 != pack1.InfoHashV1 || resEmptyV1.Manifest.License != "apache-2.0" || resEmptyV1.TrackerSeeders != 7 {
+		t.Fatalf("unexpected entry after empty-InfoHashV1 metadata update: %+v", resEmptyV1)
+	}
+
+	// (c) Same InfoHashV2 with matching InfoHashV1 (case-insensitive) and valid metadata update succeeds.
+	mMatchV1Meta := m1
+	mMatchV1Meta.InfoHashV1 = strings.ToUpper(pack1.InfoHashV1)
+	mMatchV1Meta.Tags = []string{"llm", "verified"}
+	resMatch, err := store.UpsertManifest(mMatchV1Meta, nil)
+	if err != nil {
+		t.Fatalf("expected same-hash update with matching InfoHashV1 to succeed, got %v", err)
+	}
+	if !resMatch.HasTorrentBlob || len(resMatch.Manifest.Tags) != 2 || resMatch.TrackerSeeders != 7 {
+		t.Fatalf("unexpected entry after matching-InfoHashV1 metadata update: %+v", resMatch)
+	}
+	if _, err := os.Stat(blobPath1); err != nil {
+		t.Fatalf("expected .torrent blob preserved on same-hash metadata update: %v", err)
+	}
+
+	// (d) Replacing with a DIFFERENT InfoHashV2 WITH the matching new .torrent blob still succeeds cleanly.
+	resReplaced, err := store.UpsertManifest(m2Different, pack2.TorrentBytes)
+	if err != nil {
+		t.Fatalf("expected verified replacement with new matching .torrent blob to succeed, got %v", err)
+	}
+	if !resReplaced.HasTorrentBlob || resReplaced.Manifest.InfoHashV2 != pack2.InfoHashV2 || resReplaced.Manifest.InfoHashV1 != pack2.InfoHashV1 {
+		t.Fatalf("unexpected entry after verified replacement: %+v", resReplaced)
+	}
+	if _, err := os.Stat(blobPath1); !os.IsNotExist(err) {
+		t.Fatalf("expected superseded pack1 blob garbage-collected after verified replacement, stat err=%v", err)
 	}
 }

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Zero-dependency reference verifier for OpenFace Canonical Packing Spec v1.
+"""Zero-dependency reference verifier for OpenFace Canonical Packing Spec v1.0 & Packing Standard v1.1.
 
-Implements OpenFace Spec v1 (Hybrid BEP-52 v1+v2 packing, per-component UTF-8
-sorting, BEP-47 .pad alignment, 16 KiB SHA-256 Merkle trees, and strict canonical
-bencoding) using only the Python 3 standard library.
+Implements both OpenFace Spec v1.0 (legacy) and Packing Standard v1.1 (Hybrid BEP-52
+v1+v2 packing, per-component UTF-8 sorting, BEP-47 .pad alignment, 16 KiB SHA-256
+Merkle trees, piece-length curve up to 256 MiB, and strict canonical bencoding) using
+only the Python 3 standard library.
 
 Usage:
     python3 spec/verify_packing.py
@@ -23,15 +24,30 @@ import sys
 from typing import Any
 
 BLOCK_SIZE = 16384  # 16 KiB BEP-52 leaf block size
+MAX_PIECE_LENGTH = 256 * 1024 * 1024  # 256 MiB Packing Standard v1.1 hard ceiling
 ZERO_HASH = b"\x00" * 32
 MAX_BENCODE_DEPTH = 64
 
-_INT_RE = re.compile(rb"^(?:0|-?[1-9][0-9]*)$")
-_LEN_RE = re.compile(rb"^(?:0|[1-9][0-9]*)$")
+_INT_RE = re.compile(rb"\A(?:0|-?[1-9][0-9]*)\Z")
+_LEN_RE = re.compile(rb"\A(?:0|[1-9][0-9]*)\Z")
 
 
 def is_valid_piece_length(n: int) -> bool:
-    return isinstance(n, int) and not isinstance(n, bool) and n >= BLOCK_SIZE and (n & (n - 1)) == 0
+    return (
+        isinstance(n, int)
+        and not isinstance(n, bool)
+        and BLOCK_SIZE <= n <= MAX_PIECE_LENGTH
+        and (n & (n - 1)) == 0
+    )
+
+
+def normalize_profile(raw: str | None) -> str:
+    val = (raw or "").strip().lower()
+    if val in ("", "1", "1.0", "v1", "v1.0"):
+        return "1.0"
+    if val in ("1.1", "v1.1"):
+        return "1.1"
+    raise ValueError(f"unsupported packing profile: {raw!r}")
 
 
 def canonical_piece_length(total_bytes: int) -> int:
@@ -44,6 +60,21 @@ def canonical_piece_length(total_bytes: int) -> int:
     if total_bytes <= 32 * 1024 * 1024 * 1024:
         return 8 * 1024 * 1024
     return 16 * 1024 * 1024
+
+
+def canonical_piece_length_v1_1(total_bytes: int) -> int:
+    exp = 18  # 256 KiB
+    while exp < 26 and total_bytes > 2000 * (1 << exp):
+        exp += 1
+    while exp < 28 and total_bytes > 57000 * (1 << exp):
+        exp += 1
+    return 1 << exp
+
+
+def canonical_piece_length_for_profile(profile: str, total_bytes: int) -> int:
+    if normalize_profile(profile) == "1.1":
+        return canonical_piece_length_v1_1(total_bytes)
+    return canonical_piece_length(total_bytes)
 
 
 def bencode(obj: Any) -> bytes:
@@ -248,6 +279,11 @@ def expand_file_content(spec: dict[str, Any]) -> bytes:
         length = int(pat["length"])
         seed = int(pat.get("seed", 0))
         return bytes(((i * 31 + seed) & 0xFF) for i in range(length))
+    if "repeat" in spec:
+        rep = spec["repeat"]
+        unit = str(rep["utf8"]).encode("utf-8")
+        count = int(rep["count"])
+        return unit * count
     raise ValueError(f"file spec missing content field: {spec!r}")
 
 
@@ -255,19 +291,24 @@ def pack_vector(vec: dict[str, Any]) -> dict[str, Any]:
     raw_files = vec.get("files") or []
     if not raw_files:
         raise ValueError("vector must contain at least one file")
+    profile = normalize_profile(vec.get("profile"))
 
     files = []
     for f in raw_files:
-        rel = f["path"].lstrip("/")
-        if not rel or ".." in rel.split("/"):
-            raise ValueError(f"invalid file path in vector: {f['path']!r}")
+        raw_path = f["path"]
+        if "\\" in raw_path or "\x00" in raw_path:
+            raise ValueError(f"invalid file path in vector: {raw_path!r}")
+        rel = raw_path.lstrip("/")
+        parts = rel.split("/") if rel else []
+        if not rel or any(seg in ("", ".", "..") for seg in parts) or parts[0] == ".pad":
+            raise ValueError(f"invalid file path in vector: {raw_path!r}")
         files.append((rel, expand_file_content(f)))
     files.sort(key=lambda item: canonical_path_key(item[0]))
 
     total_bytes = sum(len(data) for _, data in files)
-    piece_length = int(vec.get("piece_length") or canonical_piece_length(total_bytes))
+    piece_length = int(vec.get("piece_length") or canonical_piece_length_for_profile(profile, total_bytes))
     if not is_valid_piece_length(piece_length):
-        raise ValueError(f"invalid piece_length {piece_length} (must be power of two >= {BLOCK_SIZE})")
+        raise ValueError(f"invalid piece_length {piece_length} (must be power of two in [{BLOCK_SIZE}, {MAX_PIECE_LENGTH}])")
 
     last_non_empty = -1
     for i, (_, data) in enumerate(files):
@@ -281,7 +322,7 @@ def pack_vector(vec: dict[str, Any]) -> dict[str, Any]:
     packed_files = []
 
     for i, (rel, data) in enumerate(files):
-        has_later = i < last_non_empty
+        pad_this = (len(files) > 1) if profile == "1.1" else (i < last_non_empty)
         parts = rel.split("/")
         pieces_root, piece_layer = merkle_file(data, piece_length)
 
@@ -297,15 +338,16 @@ def pack_vector(vec: dict[str, Any]) -> dict[str, Any]:
             piece_layers[pieces_root] = piece_layer
 
         v1_files.append({b"length": len(data), b"path": [p.encode("utf-8") for p in parts]})
-        v1_pieces.extend(v1_file_pieces(data, piece_length, has_later))
+        v1_pieces.extend(v1_file_pieces(data, piece_length, pad_this))
 
-        if len(data) > 0 and has_later and (len(data) % piece_length != 0):
+        if len(data) > 0 and pad_this and (len(data) % piece_length != 0):
             pad_len = piece_length - (len(data) % piece_length)
+            pad_name = f"{i + 1}-{pad_len}" if profile == "1.1" else str(pad_len)
             v1_files.append(
                 {
                     b"attr": b"p",
                     b"length": pad_len,
-                    b"path": [b".pad", str(pad_len).encode("ascii")],
+                    b"path": [b".pad", pad_name.encode("ascii")],
                 }
             )
 
@@ -328,19 +370,25 @@ def pack_vector(vec: dict[str, Any]) -> dict[str, Any]:
     }
     info_raw = bencode(info_dict)
     piece_layers_raw = bencode(piece_layers)
+    torrent_raw = bencode({b"info": info_dict, b"piece layers": piece_layers})
     return {
+        "profile": profile,
         "piece_length": piece_length,
+        "info_dict_len": len(info_raw),
         "infohash_v1": hashlib.sha1(info_raw).hexdigest(),
         "infohash_v2": hashlib.sha256(info_raw).hexdigest(),
         "piece_layers_sha256": hashlib.sha256(piece_layers_raw).hexdigest(),
         "files": packed_files,
         "piece_layers_count": len(piece_layers),
+        "torrent_bytes": torrent_raw,
     }
 
 
 def walk_file_tree(tree: Any, prefix: list[str] | None = None) -> list[tuple[str, int, bytes]]:
     if not isinstance(tree, dict):
         raise ValueError("file tree node must be a dictionary")
+    if not tree:
+        raise ValueError("empty directory in file tree")
     prefix = prefix or []
     out: list[tuple[str, int, bytes]] = []
     for k in sorted(tree.keys()):
@@ -348,8 +396,10 @@ def walk_file_tree(tree: Any, prefix: list[str] | None = None) -> list[tuple[str
         if k == b"":
             raise ValueError("unexpected empty file-tree key at non-leaf level")
         seg = k.decode("utf-8")
-        if seg in ("", ".", "..") or "/" in seg or "\\" in seg:
+        if seg in ("", ".", "..") or "/" in seg or "\\" in seg or "\x00" in seg:
             raise ValueError(f"invalid file tree path segment: {seg!r}")
+        if not prefix and seg == ".pad":
+            raise ValueError("reserved BEP-47 top-level '.pad' path is not allowed for real files in file tree")
         if not isinstance(val, dict):
             raise ValueError(f"file tree entry {seg!r} must be a dictionary")
         if b"" in val:
@@ -373,7 +423,11 @@ def walk_file_tree(tree: Any, prefix: list[str] | None = None) -> list[tuple[str
     return out
 
 
-def verify_torrent_bytes(raw: bytes, label: str = "<bytes>") -> tuple[str, str]:
+def verify_torrent_bytes(raw: bytes, label: str = "<bytes>", profile: str = "auto") -> tuple[str, str]:
+    strict_profile: str | None = None
+    if profile and profile.strip().lower() != "auto":
+        strict_profile = normalize_profile(profile)
+
     root, info_raw = bdecode_torrent(raw)
     ih1 = hashlib.sha1(info_raw).hexdigest()
     ih2 = hashlib.sha256(info_raw).hexdigest()
@@ -384,6 +438,19 @@ def verify_torrent_bytes(raw: bytes, label: str = "<bytes>") -> tuple[str, str]:
     name = info.get(b"name")
     if not isinstance(name, bytes) or not name:
         raise ValueError("torrent missing valid info.name")
+    try:
+        name_str = name.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("torrent info.name is not valid UTF-8") from exc
+    if (
+        not name_str.strip()
+        or name_str in (".", "..")
+        or "/" in name_str
+        or "\\" in name_str
+        or "\x00" in name_str
+        or any(ord(c) < 0x20 or ord(c) == 0x7F for c in name_str)
+    ):
+        raise ValueError(f"torrent has unsafe info.name: {name_str!r}")
     piece_length = info.get(b"piece length")
     if not is_valid_piece_length(piece_length):
         raise ValueError(f"invalid piece length: {piece_length!r}")
@@ -396,9 +463,11 @@ def verify_torrent_bytes(raw: bytes, label: str = "<bytes>") -> tuple[str, str]:
     if not isinstance(v1_files, list) or not v1_files:
         raise ValueError("hybrid torrent missing non-empty info.files list")
 
-    # Validate v1 real files, exact BEP-47 .pad placement/paths (rejecting spurious/trailing pads),
+    # Validate v1 real files, exact BEP-47 .pad placement/paths (supporting both v1.0 .pad/<len>
+    # and Packing Standard v1.1 .pad/<n>-<len> consistently, or strictly enforcing --profile),
     # and exact SHA-1 piece count.
     real_indices = []
+    detected_profile: str | None = strict_profile
     for idx, entry in enumerate(v1_files):
         if not isinstance(entry, dict):
             raise ValueError(f"info.files[{idx}] is not a dict")
@@ -408,8 +477,14 @@ def verify_torrent_bytes(raw: bytes, label: str = "<bytes>") -> tuple[str, str]:
         path_parts = entry.get(b"path")
         if not isinstance(path_parts, list) or not path_parts or not all(isinstance(p, bytes) and p for p in path_parts):
             raise ValueError(f"info.files[{idx}] has invalid path")
-        if entry.get(b"attr") != b"p":
+        if entry.get(b"attr") == b"p":
+            if detected_profile is None and len(path_parts) == 2 and path_parts[0] == b".pad":
+                detected_profile = "1.1" if b"-" in path_parts[1] else "1.0"
+        else:
             real_indices.append(idx)
+
+    if detected_profile is None:
+        detected_profile = "1.1" if len(real_indices) == 1 else "1.0"
 
     last_non_empty_real = -1
     for idx in real_indices:
@@ -419,7 +494,8 @@ def verify_torrent_bytes(raw: bytes, label: str = "<bytes>") -> tuple[str, str]:
     v1_real: list[tuple[str, int]] = []
     total_real_bytes = 0
     total_v1_stream_bytes = 0
-    expected_pad_next: int | None = None
+    expected_pad_next: tuple[int, bytes] | None = None
+    real_file_num = 0
 
     for idx, entry in enumerate(v1_files):
         length = entry[b"length"]
@@ -428,9 +504,10 @@ def verify_torrent_bytes(raw: bytes, label: str = "<bytes>") -> tuple[str, str]:
         if is_pad:
             if expected_pad_next is None:
                 raise ValueError(f"spurious BEP-47 pad entry at info.files[{idx}]")
-            if length != expected_pad_next:
-                raise ValueError(f"BEP-47 pad length mismatch at info.files[{idx}]: got={length} want={expected_pad_next}")
-            want_path = [b".pad", str(expected_pad_next).encode("ascii")]
+            want_len, want_name = expected_pad_next
+            if length != want_len:
+                raise ValueError(f"BEP-47 pad length mismatch at info.files[{idx}]: got={length} want={want_len}")
+            want_path = [b".pad", want_name]
             if path_parts != want_path:
                 raise ValueError(f"BEP-47 pad path mismatch at info.files[{idx}]: got={path_parts!r} want={want_path!r}")
             total_v1_stream_bytes += length
@@ -438,20 +515,30 @@ def verify_torrent_bytes(raw: bytes, label: str = "<bytes>") -> tuple[str, str]:
             continue
 
         if expected_pad_next is not None:
-            raise ValueError(f"missing required BEP-47 pad ({expected_pad_next} bytes) before info.files[{idx}]")
+            raise ValueError(f"missing required BEP-47 pad ({expected_pad_next[0]} bytes) before info.files[{idx}]")
 
+        real_file_num += 1
         segs = [p.decode("utf-8") for p in path_parts]
         for seg in segs:
-            if seg in ("", ".", "..") or "/" in seg or "\\" in seg:
+            if seg in ("", ".", "..") or "/" in seg or "\\" in seg or "\x00" in seg:
                 raise ValueError(f"invalid v1 path segment: {seg!r}")
+        if segs[0] == ".pad":
+            raise ValueError(f"reserved BEP-47 '.pad' path is not allowed for real file: {'/'.join(segs)!r}")
         rel = "/".join(segs)
         v1_real.append((rel, length))
         total_real_bytes += length
         total_v1_stream_bytes += length
 
-        has_later_non_empty = idx < last_non_empty_real
-        if length > 0 and has_later_non_empty and (length % piece_length != 0):
-            expected_pad_next = piece_length - (length % piece_length)
+        if detected_profile == "1.1":
+            needs_pad = len(real_indices) > 1 and length > 0 and (length % piece_length != 0)
+            if needs_pad:
+                pad_len = piece_length - (length % piece_length)
+                expected_pad_next = (pad_len, f"{real_file_num}-{pad_len}".encode("ascii"))
+        else:
+            has_later_non_empty = idx < last_non_empty_real
+            if length > 0 and has_later_non_empty and (length % piece_length != 0):
+                pad_len = piece_length - (length % piece_length)
+                expected_pad_next = (pad_len, str(pad_len).encode("ascii"))
 
     if expected_pad_next is not None:
         raise ValueError("missing required BEP-47 pad entry at end of info.files")
@@ -460,6 +547,13 @@ def verify_torrent_bytes(raw: bytes, label: str = "<bytes>") -> tuple[str, str]:
     if v1_real != v2_order:
         raise ValueError("v1 file order does not match v2 file tree order")
 
+    if strict_profile is not None:
+        want_piece_length = canonical_piece_length_for_profile(strict_profile, total_real_bytes)
+        if piece_length != want_piece_length:
+            raise ValueError(
+                f"piece length {piece_length} does not match canonical v{strict_profile} piece length {want_piece_length} for {total_real_bytes} bytes"
+            )
+
     pieces = info.get(b"pieces")
     if not isinstance(pieces, bytes):
         raise ValueError("torrent missing info.pieces bytes")
@@ -467,12 +561,19 @@ def verify_torrent_bytes(raw: bytes, label: str = "<bytes>") -> tuple[str, str]:
     if len(pieces) != 20 * expected_v1_pieces:
         raise ValueError(f"info.pieces length mismatch: got={len(pieces)} want={20 * expected_v1_pieces}")
 
-    # Validate BEP-52 piece layers for every file > piece_length.
+    # Validate BEP-52 piece layers for every file > piece_length, including
+    # folding the 32-byte piece hashes to assert the Merkle root matches pieces root.
     piece_layers = root.get(b"piece layers")
     if piece_layers is None:
         piece_layers = {}
     if not isinstance(piece_layers, dict):
         raise ValueError("torrent piece layers must be a dictionary")
+    blocks_per_piece = piece_length // BLOCK_SIZE
+    pad_piece = ZERO_HASH
+    steps = blocks_per_piece
+    while steps > 1:
+        pad_piece = hashlib.sha256(pad_piece + pad_piece).digest()
+        steps >>= 1
     expected_layer_roots: set[bytes] = set()
     for rel, length, root_hash in v2_entries:
         if length > piece_length:
@@ -481,6 +582,18 @@ def verify_torrent_bytes(raw: bytes, label: str = "<bytes>") -> tuple[str, str]:
             want_len = 32 * ((length + piece_length - 1) // piece_length)
             if not isinstance(layer, bytes) or len(layer) != want_len:
                 raise ValueError(f"invalid or missing piece layer for {rel}: got={len(layer) if isinstance(layer, bytes) else None} want={want_len}")
+            piece_hashes = [layer[i : i + 32] for i in range(0, len(layer), 32)]
+            target = next_pow2(len(piece_hashes))
+            top = piece_hashes + [pad_piece] * (target - len(piece_hashes))
+            while len(top) > 1:
+                top = [
+                    hashlib.sha256(top[i] + top[i + 1]).digest()
+                    for i in range(0, len(top), 2)
+                ]
+            if top[0] != root_hash:
+                raise ValueError(
+                    f"piece layer Merkle root mismatch for {rel}: got={top[0].hex()} want={root_hash.hex()}"
+                )
     for layer_root in piece_layers:
         if layer_root not in expected_layer_roots:
             raise ValueError("unexpected piece layer for file <= piece length or unknown pieces root")
@@ -489,8 +602,8 @@ def verify_torrent_bytes(raw: bytes, label: str = "<bytes>") -> tuple[str, str]:
     return ih1, ih2
 
 
-def verify_torrent_file(path: pathlib.Path) -> None:
-    verify_torrent_bytes(path.read_bytes(), str(path))
+def verify_torrent_file(path: pathlib.Path, profile: str = "auto") -> None:
+    verify_torrent_bytes(path.read_bytes(), str(path), profile=profile)
 
 
 def verify_vectors_file(path: pathlib.Path) -> None:
@@ -506,6 +619,11 @@ def verify_vectors_file(path: pathlib.Path) -> None:
                 raise AssertionError(
                     f"[{name}] {field} mismatch: got={got[field]!r} want={vec['expected'][field]!r}"
                 )
+        if "info_dict_len" in vec["expected"]:
+            if got["info_dict_len"] != vec["expected"]["info_dict_len"]:
+                raise AssertionError(
+                    f"[{name}] info_dict_len mismatch: got={got['info_dict_len']!r} want={vec['expected']['info_dict_len']!r}"
+                )
         if "piece_layers_sha256" in vec["expected"]:
             if got["piece_layers_sha256"] != vec["expected"]["piece_layers_sha256"]:
                 raise AssertionError(
@@ -515,8 +633,12 @@ def verify_vectors_file(path: pathlib.Path) -> None:
             raise AssertionError(
                 f"[{name}] files mismatch:\n  got ={got['files']}\n  want={vec['expected']['files']}"
             )
+        verify_profile = "auto" if vec.get("piece_length") else got["profile"]
+        ih1, ih2 = verify_torrent_bytes(got["torrent_bytes"], f"vector:{name}", profile=verify_profile)
+        if ih1 != got["infohash_v1"] or ih2 != got["infohash_v2"]:
+            raise AssertionError(f"[{name}] verify_torrent_bytes infohash mismatch")
         print(
-            f"PASS {name}: ih1={got['infohash_v1'][:12]}... ih2={got['infohash_v2'][:12]}... files={len(got['files'])}"
+            f"PASS {name} (v{got['profile']}): ih1={got['infohash_v1'][:12]}... ih2={got['infohash_v2'][:12]}... files={len(got['files'])}"
         )
 
 
@@ -529,10 +651,16 @@ def main() -> int:
         help="Path to spec/test_vectors.json",
     )
     parser.add_argument("--torrent", type=pathlib.Path, help="Optional .torrent file to verify")
+    parser.add_argument(
+        "--profile",
+        choices=("auto", "1.0", "1.1"),
+        default="auto",
+        help="Packing profile to enforce for --torrent verification (auto, 1.0, or 1.1)",
+    )
     args = parser.parse_args()
 
     if args.torrent:
-        verify_torrent_file(args.torrent)
+        verify_torrent_file(args.torrent, profile=args.profile)
     else:
         verify_vectors_file(args.vectors)
     return 0

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -96,5 +97,98 @@ func TestFindSinglePullGGUFAndDeriveOllamaName(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir7, "model-00002-of-00002.gguf"), []byte("GGUF2"), 0o644)
 	if _, err := findSinglePullGGUF(dir7, []string{"model-00001-of-00002.gguf", "model-00001-of-00002.gguf", "model-00002-of-00002.gguf"}); err == nil || !strings.Contains(err.Error(), "duplicate split GGUF shard") {
 		t.Fatalf("expected duplicate split shard index to fail, got %v", err)
+	}
+
+	// VLM pull with companion mmproj*.gguf MUST ignore mmproj and pick the main GGUF!
+	dirVLM := t.TempDir()
+	vlmMain := filepath.Join(dirVLM, "Qwen3-VL-8B-Q4_K_M.gguf")
+	vlmMM := filepath.Join(dirVLM, "mmproj-Qwen3-VL-8B-F16.gguf")
+	_ = os.WriteFile(vlmMain, []byte("MAIN-GGUF"), 0o644)
+	_ = os.WriteFile(vlmMM, []byte("MMPROJ-GGUF"), 0o644)
+	gotVLM, err := findSinglePullGGUF(dirVLM, nil)
+	if err != nil || gotVLM != vlmMain {
+		t.Fatalf("VLM dir walk should skip mmproj and return %s, got %q err=%v", vlmMain, gotVLM, err)
+	}
+	gotVLMScoped, err := findSinglePullGGUF(dirVLM, []string{"Qwen3-VL-8B-Q4_K_M.gguf", "mmproj-Qwen3-VL-8B-F16.gguf"})
+	if err != nil || gotVLMScoped != vlmMain {
+		t.Fatalf("VLM scoped pull should skip mmproj and return %s, got %q err=%v", vlmMain, gotVLMScoped, err)
+	}
+
+	// 4-digit split GGUF (\d{4,5}) must also be recognized consistently with hwfit/localrun.
+	dir4d := t.TempDir()
+	s41 := filepath.Join(dir4d, "model-0001-of-0002.gguf")
+	s42 := filepath.Join(dir4d, "model-0002-of-0002.gguf")
+	_ = os.WriteFile(s41, []byte("S1"), 0o644)
+	_ = os.WriteFile(s42, []byte("S2"), 0o644)
+	got4d, err := findSinglePullGGUF(dir4d, nil)
+	if err != nil || got4d != s41 {
+		t.Fatalf("expected 4-digit split GGUF shard 1 %s, got %q err=%v", s41, got4d, err)
+	}
+
+	// Hardened validateOllamaGGUFPath rejects C1 controls (\u0085) and quotes unicode.IsSpace.
+	if err := validateOllamaGGUFPath("/tmp/bad\u0085nel.gguf"); err == nil {
+		t.Fatal("SECURITY: validateOllamaGGUFPath must reject C1 control char \\u0085")
+	}
+	nbspPath := "/tmp/model\u00a0name.gguf"
+	if gotArg := formatOllamaFromArg(nbspPath); gotArg != `"`+nbspPath+`"` {
+		t.Fatalf("formatOllamaFromArg must quote Unicode whitespace, got %q", gotArg)
+	}
+}
+
+func TestFindSinglePullGGUFRejectsTraversalAndEscapingSymlinks(t *testing.T) {
+	parent := t.TempDir()
+	outsideGGUF := filepath.Join(parent, "outside.gguf")
+	if err := os.WriteFile(outsideGGUF, []byte("OUTSIDE-GGUF"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pullDir := filepath.Join(parent, "pull")
+	if err := os.MkdirAll(pullDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Reject ../outside.gguf in selectedRelPaths via safeJoinUnder.
+	if got, err := findSinglePullGGUF(pullDir, []string{"../outside.gguf"}); err == nil {
+		t.Fatalf("SECURITY: findSinglePullGGUF must reject ../outside.gguf, got %q", got)
+	}
+	if got, err := findSinglePullGGUF(pullDir, []string{"/etc/outside.gguf"}); err == nil {
+		t.Fatalf("SECURITY: findSinglePullGGUF must reject absolute path, got %q", got)
+	}
+
+	// 2. Reject escaping symlink inside pullDir (both selectedRelPaths and WalkDir) while
+	//    permitting valid HF cache snapshot -> ../../blobs/<sha> symlinks.
+	if runtime.GOOS != "windows" {
+		escLink := filepath.Join(pullDir, "escape.gguf")
+		if err := os.Symlink(outsideGGUF, escLink); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := findSinglePullGGUF(pullDir, []string{"escape.gguf"}); err == nil {
+			t.Fatalf("SECURITY: findSinglePullGGUF(selected) must reject escaping symlink, got %q", got)
+		}
+		if got, err := findSinglePullGGUF(pullDir, nil); err == nil {
+			t.Fatalf("SECURITY: findSinglePullGGUF(walk) must reject escaping symlink, got %q", got)
+		}
+
+		// Valid HF cache layout: <repoRoot>/blobs/<sha> + <repoRoot>/snapshots/<rev>/model-Q4_K_M.gguf -> ../../blobs/<sha>
+		hfRepoRoot := filepath.Join(parent, "models--org--demo")
+		blobsDir := filepath.Join(hfRepoRoot, "blobs")
+		snapDir := filepath.Join(hfRepoRoot, "snapshots", "abcdef123456")
+		if err := os.MkdirAll(blobsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(snapDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		blobFile := filepath.Join(blobsDir, strings.Repeat("a", 64))
+		if err := os.WriteFile(blobFile, []byte("VERIFIED-HF-BLOB"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		snapLink := filepath.Join(snapDir, "model-Q4_K_M.gguf")
+		if err := os.Symlink(filepath.Join("..", "..", "blobs", strings.Repeat("a", 64)), snapLink); err != nil {
+			t.Fatal(err)
+		}
+		gotHF, err := findSinglePullGGUF(snapDir, []string{"model-Q4_K_M.gguf"})
+		if err != nil || filepath.Base(gotHF) != "model-Q4_K_M.gguf" {
+			t.Fatalf("expected valid HF cache snapshot symlink to pass confinement, got %q err=%v", gotHF, err)
+		}
 	}
 }

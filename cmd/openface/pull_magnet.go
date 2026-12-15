@@ -23,19 +23,23 @@ type rawPullTarget struct {
 }
 
 type rawPullOptions struct {
-	OutDir           string
-	HFCache          bool
-	VerifyHF         bool
-	TrustedWitnesses string
-	ForceSeed        bool
-	CatalogOnly      bool
+	OutDir               string
+	HFCache              bool
+	VerifyHF             bool
+	TrustedWitnesses     string
+	ForceSeed            bool
+	CatalogOnly          bool
 	Revision             string
 	IncludeGlobs         []string
 	IncludeCaseSensitive bool
 	ExactFiles           map[string]bool
-	LatencyPad       string
-	OllamaImport     bool
-	OllamaName       string
+	LatencyPad           string
+	OllamaImport         bool
+	OllamaName           string
+	LMStudioExport       bool
+	ComfyUIExport        bool
+	VRAMGB               int
+	Quant                string
 }
 
 // isPublicUDPTrackerURL permits strictly udp:// trackers pointing to public hosts (blocking
@@ -190,6 +194,15 @@ func pullRawMagnetTarget(ctx context.Context, target *rawPullTarget, opts rawPul
 	}
 	if strings.TrimSpace(opts.Revision) != "" {
 		return fmt.Errorf("--revision cannot be used with a raw %s", target.Kind)
+	}
+	if opts.LMStudioExport {
+		return fmt.Errorf("--lmstudio requires a verified catalog repository ID (org/repo), not a raw %s", target.Kind)
+	}
+	if opts.ComfyUIExport {
+		return fmt.Errorf("--comfyui requires a verified catalog repository ID (org/repo), not a raw %s", target.Kind)
+	}
+	if opts.VRAMGB > 0 || strings.TrimSpace(opts.Quant) != "" {
+		return fmt.Errorf("--vram/--quant hardware-fit selection requires a catalog manifest (org/repo), not a raw %s", target.Kind)
 	}
 	if opts.OllamaImport && strings.TrimSpace(opts.OllamaName) != "" && !isValidOllamaName(strings.TrimSpace(opts.OllamaName)) {
 		return fmt.Errorf("invalid --ollama-name %q (use letters, digits, '.', '_', ':', '/', '-', no '..')", strings.TrimSpace(opts.OllamaName))

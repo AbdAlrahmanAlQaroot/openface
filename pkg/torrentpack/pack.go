@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -29,6 +30,70 @@ var DefaultTrackers = []string{
 	"udp://open.stealth.si:80/announce",
 	"udp://tracker.torrent.eu.org:451/announce",
 	"udp://exodus.desync.com:6969/announce",
+}
+
+const (
+	// PackProfileV1 is the legacy OpenFace Spec v1.0 packing profile (preserved bit-for-bit).
+	PackProfileV1 = "1.0"
+	// PackProfileV1_1 is the cross-ecosystem Packing Standard v1.1 profile (Issue #12).
+	PackProfileV1_1 = "1.1"
+	// DefaultPackProfile is the default packing profile used by CLI and indexer commands.
+	// Inside PackOptions, zero-value Profile == "" continues to default to PackProfileV1 so
+	// existing library callers and v1 swarms remain 100% unchanged.
+	DefaultPackProfile = PackProfileV1_1
+)
+
+// IsCanonicalManifestPackingVersion reports whether raw is an exact canonical manifest
+// packing_version value ("", "1.0", or "1.1"), rejecting whitespace and CLI aliases ("v1.1", "1").
+func IsCanonicalManifestPackingVersion(raw string) bool {
+	return raw == "" || raw == PackProfileV1 || raw == PackProfileV1_1
+}
+
+// IsValidPieceLength reports whether n is a power of two within [BlockSize, MaxPieceLength].
+func IsValidPieceLength(n int64) bool {
+	return n >= BlockSize && n <= MaxPieceLength && (n&(n-1)) == 0
+}
+
+// NormalizePackProfile normalizes a user- or manifest-supplied packing profile string.
+// Empty, "1", "1.0", "v1", and "v1.0" map to PackProfileV1; "1.1" and "v1.1" map to PackProfileV1_1.
+func NormalizePackProfile(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "1", "1.0", "v1", "v1.0":
+		return PackProfileV1, nil
+	case "1.1", "v1.1":
+		return PackProfileV1_1, nil
+	default:
+		return "", fmt.Errorf("torrentpack: unsupported packing profile %q (expected %q or %q)", raw, PackProfileV1, PackProfileV1_1)
+	}
+}
+
+// CanonicalPieceLengthV1_1 computes the deterministic piece length per Packing Standard v1.1 Section 4:
+//   - MIN_EXP = 18 (256 KiB), MAX_EXP = 26 (64 MiB) targeting <= 2,000 pieces
+//   - Hard ceiling exp = 28 (256 MiB) targeting <= 57,000 pieces for multi-terabyte archives.
+func CanonicalPieceLengthV1_1(totalBytes int64) int64 {
+	const (
+		minExp       = 18 // 256 KiB
+		maxExp       = 26 // 64 MiB
+		hardMaxExp   = 28 // 256 MiB
+		targetPieces = 2000
+		maxPieces    = 57000
+	)
+	exp := minExp
+	for exp < maxExp && totalBytes > int64(targetPieces)*(int64(1)<<exp) {
+		exp++
+	}
+	for exp < hardMaxExp && totalBytes > int64(maxPieces)*(int64(1)<<exp) {
+		exp++
+	}
+	return int64(1) << exp
+}
+
+// CanonicalPieceLengthForProfile returns the canonical piece length for the given packing profile.
+func CanonicalPieceLengthForProfile(profile string, totalBytes int64) int64 {
+	if p, err := NormalizePackProfile(profile); err == nil && p == PackProfileV1_1 {
+		return CanonicalPieceLengthV1_1(totalBytes)
+	}
+	return CanonicalPieceLength(totalBytes)
 }
 
 // FileSpec describes a single file to include in a canonical OpenFace torrent.
@@ -57,7 +122,8 @@ type PackedFile struct {
 // sit outside the `info` dictionary and therefore never alter InfoHashV1 or InfoHashV2.
 type PackOptions struct {
 	Name        string
-	PieceLength int64 // 0 = auto-select via CanonicalPieceLength(totalBytes)
+	Profile     string // "" or "1.0" = OpenFace v1 legacy; "1.1" = Packing Standard v1.1
+	PieceLength int64  // 0 = auto-select via CanonicalPieceLengthForProfile(Profile, totalBytes)
 	Trackers    []string
 	WebSeeds    []string
 	Comment     string
@@ -94,20 +160,38 @@ type PackResult struct {
 // PackDirectory walks dir, dereferences symlinks (supporting ~/.cache/huggingface/hub snapshots),
 // excludes non-canonical metadata files, sorts paths strictly, and packs a canonical Hybrid v1+v2 torrent.
 func PackDirectory(dir string, opts PackOptions) (*PackResult, error) {
-	specs, err := CollectDirectoryFiles(dir)
+	specs, err := CollectDirectoryFilesWithProfile(dir, opts.Profile)
 	if err != nil {
 		return nil, err
 	}
 	if opts.Name == "" {
-		opts.Name = filepath.Base(filepath.Clean(dir))
+		base := filepath.Base(filepath.Clean(dir))
+		if base == "" || base == "." || base == ".." || base == "/" || base == "\\" || base == string(filepath.Separator) {
+			base = "openface-archive"
+		}
+		opts.Name = base
 	}
 	return PackStream(specs, opts)
 }
 
-// CollectDirectoryFiles gathers all canonical files inside dir, dereferencing symlinks
-// safely with cycle detection so symlink loops can never cause unbounded recursion.
+// CollectDirectoryFiles gathers all canonical files inside dir under the legacy v1.0 profile,
+// dereferencing symlinks safely with cycle detection so symlink loops can never cause unbounded recursion.
 func CollectDirectoryFiles(dir string) ([]FileSpec, error) {
-	specs, err := collectDirectoryFilesVisited(dir, make(map[string]bool))
+	return CollectDirectoryFilesWithProfile(dir, PackProfileV1)
+}
+
+// CollectDirectoryFilesWithProfile gathers all canonical files inside dir using the exclusion rules
+// of the specified packing profile (""/"1.0" or "1.1"), dereferencing symlinks safely with cycle detection.
+func CollectDirectoryFilesWithProfile(dir, profile string) ([]FileSpec, error) {
+	normProfile, err := NormalizePackProfile(profile)
+	if err != nil {
+		return nil, err
+	}
+	budget := &dirWalkBudget{
+		maxSymlinks: maxSymlinkExpansions,
+		maxFiles:    maxCollectedFiles,
+	}
+	specs, err := collectDirectoryFilesVisited(dir, normProfile, make(map[string]bool), 0, budget)
 	if err != nil {
 		return nil, err
 	}
@@ -161,7 +245,23 @@ func CompareCanonicalPaths(a, b string) int {
 	}
 }
 
-func collectDirectoryFilesVisited(dir string, visited map[string]bool) ([]FileSpec, error) {
+const (
+	maxSymlinkDirDepth   = 64
+	maxSymlinkExpansions = 4096
+	maxCollectedFiles    = 200000
+)
+
+type dirWalkBudget struct {
+	symlinkExpansions int
+	collectedFiles    int
+	maxSymlinks       int
+	maxFiles          int
+}
+
+func collectDirectoryFilesVisited(dir, profile string, visited map[string]bool, depth int, budget *dirWalkBudget) ([]FileSpec, error) {
+	if depth > maxSymlinkDirDepth {
+		return nil, fmt.Errorf("torrentpack: symlink directory recursion exceeds max depth %d at %s", maxSymlinkDirDepth, dir)
+	}
 	absRoot, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
@@ -174,21 +274,22 @@ func collectDirectoryFilesVisited(dir string, visited map[string]bool) ([]FileSp
 		return nil, nil
 	}
 	visited[realRoot] = true
+	defer delete(visited, realRoot)
 
 	var specs []FileSpec
-	err = filepath.WalkDir(absRoot, func(path string, d os.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(realRoot, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if path == absRoot {
+		if path == realRoot {
 			return nil
 		}
-		rel, err := filepath.Rel(absRoot, path)
+		rel, err := filepath.Rel(realRoot, path)
 		if err != nil {
 			return err
 		}
 		norm := filepath.ToSlash(rel)
-		if shouldExcludePath(norm) {
+		if ShouldExcludePathForProfile(profile, norm) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -201,21 +302,72 @@ func collectDirectoryFilesVisited(dir string, visited map[string]bool) ([]FileSp
 			return err
 		}
 		if info.IsDir() {
-			if d.Type()&os.ModeSymlink != 0 {
-				// Walk symlinked subdirectory with shared cycle guard.
-				subSpecs, err := collectDirectoryFilesVisited(path, visited)
-				if err != nil {
-					return err
+			if d.Type()&os.ModeSymlink == 0 {
+				if visited[path] {
+					return filepath.SkipDir
 				}
-				for _, s := range subSpecs {
-					s.RelPath = norm + "/" + s.RelPath
-					specs = append(specs, s)
+				return nil
+			}
+			targetReal, evalErr := filepath.EvalSymlinks(path)
+			if evalErr != nil {
+				return evalErr
+			}
+			// Mark intermediate regular subdirectories along the chain from realRoot to this
+			// symlink's parent directory as active ancestors so 2-hop mutual symlink cycles
+			// through regular subdirectories are caught immediately without duplicating files.
+			var pushedAncestors []string
+			sep := string(filepath.Separator)
+			cur := filepath.Dir(path)
+			for cur != realRoot && strings.HasPrefix(cur, realRoot+sep) {
+				if !visited[cur] {
+					visited[cur] = true
+					pushedAncestors = append(pushedAncestors, cur)
 				}
+				parent := filepath.Dir(cur)
+				if parent == cur {
+					break
+				}
+				cur = parent
+			}
+			popAncestors := func() {
+				for _, anc := range pushedAncestors {
+					delete(visited, anc)
+				}
+			}
+			if visited[targetReal] {
+				popAncestors()
+				return nil
+			}
+			parentDir := filepath.Dir(path)
+			if (targetReal == realRoot || strings.HasPrefix(targetReal, realRoot+sep)) &&
+				(parentDir == targetReal || strings.HasPrefix(parentDir, targetReal+sep)) {
+				popAncestors()
+				return nil
+			}
+			budget.symlinkExpansions++
+			if budget.symlinkExpansions > budget.maxSymlinks {
+				popAncestors()
+				return fmt.Errorf("torrentpack: symlink directory expansions exceed max limit %d at %s", budget.maxSymlinks, path)
+			}
+			// Walk symlinked subdirectory with active-ancestor cycle guard + depth & expansion budgets.
+			subSpecs, err := collectDirectoryFilesVisited(path, profile, visited, depth+1, budget)
+			popAncestors()
+			if err != nil {
+				return err
+			}
+			for _, s := range subSpecs {
+				s.RelPath = norm + "/" + s.RelPath
+				specs = append(specs, s)
 			}
 			return nil
 		}
 		if !info.Mode().IsRegular() {
 			return nil
+		}
+
+		budget.collectedFiles++
+		if budget.collectedFiles > budget.maxFiles {
+			return fmt.Errorf("torrentpack: collected file count exceeds max limit %d at %s", budget.maxFiles, path)
 		}
 
 		filePath := path
@@ -239,25 +391,98 @@ func collectDirectoryFilesVisited(dir string, visited map[string]bool) ([]FileSp
 	return specs, nil
 }
 
+func normalizeAndValidateRelPath(raw string) (string, error) {
+	rel := strings.ReplaceAll(raw, "\\", "/")
+	if rel == "" {
+		return "", fmt.Errorf("torrentpack: empty file relative path")
+	}
+	if strings.HasPrefix(rel, "/") || strings.HasSuffix(rel, "/") {
+		return "", fmt.Errorf("torrentpack: relative path %q must not start or end with '/'", raw)
+	}
+	if strings.IndexByte(rel, 0) >= 0 {
+		return "", fmt.Errorf("torrentpack: relative path %q contains NUL byte", raw)
+	}
+	segs := strings.Split(rel, "/")
+	for _, seg := range segs {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fmt.Errorf("torrentpack: invalid relative path segment %q in %q", seg, raw)
+		}
+	}
+	if segs[0] == ".pad" {
+		return "", fmt.Errorf("torrentpack: reserved BEP-47 padding path %q is not allowed for real files", raw)
+	}
+	return rel, nil
+}
+
+func validateTorrentName(name string) error {
+	if name == "" || strings.TrimSpace(name) == "" || name == "." || name == ".." {
+		return fmt.Errorf("torrentpack: invalid torrent name %q", name)
+	}
+	if strings.ContainsAny(name, "/\\\x00") {
+		return fmt.Errorf("torrentpack: invalid torrent name %q", name)
+	}
+	for i := 0; i < len(name); i++ {
+		if name[i] < 0x20 || name[i] == 0x7f {
+			return fmt.Errorf("torrentpack: invalid control character in torrent name %q", name)
+		}
+	}
+	return nil
+}
+
 // PackStream packs an arbitrary sequence of FileSpecs (local files or remote HTTP streams)
 // into a deterministic Hybrid BitTorrent v1+v2 .torrent in a single pass with fixed RAM.
 func PackStream(specs []FileSpec, opts PackOptions) (*PackResult, error) {
 	if len(specs) == 0 {
 		return nil, fmt.Errorf("torrentpack: cannot pack empty repository")
 	}
+	profile, err := NormalizePackProfile(opts.Profile)
+	if err != nil {
+		return nil, err
+	}
+	name := opts.Name
+	if name == "" {
+		name = "openface-archive"
+	}
+	if err := validateTorrentName(name); err != nil {
+		return nil, err
+	}
 
 	sorted := make([]FileSpec, len(specs))
 	copy(sorted, specs)
 	for i := range sorted {
-		sorted[i].RelPath = strings.TrimPrefix(filepath.ToSlash(sorted[i].RelPath), "/")
+		rel, err := normalizeAndValidateRelPath(sorted[i].RelPath)
+		if err != nil {
+			return nil, err
+		}
+		sorted[i].RelPath = rel
+		if sorted[i].Open == nil {
+			return nil, fmt.Errorf("torrentpack: file %q has nil Open reader factory", rel)
+		}
+		if sorted[i].Size < 0 {
+			return nil, fmt.Errorf("torrentpack: file %q has negative size %d", rel, sorted[i].Size)
+		}
 	}
 	sort.Slice(sorted, func(i, j int) bool {
 		return CompareCanonicalPaths(sorted[i].RelPath, sorted[j].RelPath) < 0
 	})
 
+	for i := 1; i < len(sorted); i++ {
+		prev := sorted[i-1].RelPath
+		cur := sorted[i].RelPath
+		if cur == prev {
+			return nil, fmt.Errorf("torrentpack: duplicate file path %q", cur)
+		}
+		if strings.HasPrefix(cur, prev+"/") {
+			return nil, fmt.Errorf("torrentpack: file/directory path collision between %q and %q", prev, cur)
+		}
+	}
+
 	var totalBytes int64
 	lastNonEmptyIdx := -1
 	for i, s := range sorted {
+		if s.Size > math.MaxInt64-totalBytes {
+			return nil, fmt.Errorf("torrentpack: total repository size overflows int64")
+		}
 		totalBytes += s.Size
 		if s.Size > 0 {
 			lastNonEmptyIdx = i
@@ -266,10 +491,17 @@ func PackStream(specs []FileSpec, opts PackOptions) (*PackResult, error) {
 
 	pieceLen := opts.PieceLength
 	if pieceLen <= 0 {
-		pieceLen = CanonicalPieceLength(totalBytes)
+		pieceLen = CanonicalPieceLengthForProfile(profile, totalBytes)
 	}
-	if pieceLen < BlockSize || (pieceLen&(pieceLen-1)) != 0 {
-		return nil, fmt.Errorf("torrentpack: piece length %d must be a power of 2 >= %d", pieceLen, BlockSize)
+	if pieceLen < BlockSize || pieceLen > MaxPieceLength || (pieceLen&(pieceLen-1)) != 0 {
+		return nil, fmt.Errorf("torrentpack: piece length %d must be a power of 2 in [%d, %d]", pieceLen, BlockSize, MaxPieceLength)
+	}
+
+	shouldPadFile := func(idx int) bool {
+		if profile == PackProfileV1_1 {
+			return len(sorted) > 1
+		}
+		return idx < lastNonEmptyIdx
 	}
 
 	type hashedSlot struct {
@@ -287,8 +519,8 @@ func PackStream(specs []FileSpec, opts PackOptions) (*PackResult, error) {
 	}
 	if workers <= 1 {
 		for i, s := range sorted {
-			hasLaterNonEmpty := i < lastNonEmptyIdx
-			res, reused, err := hashFileSpec(s, pieceLen, hasLaterNonEmpty, opts.HashCache)
+			padFinal := shouldPadFile(i)
+			res, reused, err := hashFileSpec(s, pieceLen, padFinal, opts.HashCache)
 			if err != nil {
 				return nil, err
 			}
@@ -316,8 +548,8 @@ func PackStream(specs []FileSpec, opts PackOptions) (*PackResult, error) {
 					if failed.Load() {
 						return
 					}
-					hasLaterNonEmpty := i < lastNonEmptyIdx
-					res, reused, err := hashFileSpec(sorted[i], pieceLen, hasLaterNonEmpty, cache)
+					padFinal := shouldPadFile(i)
+					res, reused, err := hashFileSpec(sorted[i], pieceLen, padFinal, cache)
 					if err != nil {
 						slots[i] = hashedSlot{err: err}
 						failed.Store(true)
@@ -348,7 +580,7 @@ func PackStream(specs []FileSpec, opts PackOptions) (*PackResult, error) {
 	var reusedBytes int64
 
 	for i, s := range sorted {
-		hasLaterNonEmpty := i < lastNonEmptyIdx
+		padFinal := shouldPadFile(i)
 		res := slots[i].res
 		if slots[i].reused {
 			reusedFiles++
@@ -357,7 +589,9 @@ func PackStream(specs []FileSpec, opts PackOptions) (*PackResult, error) {
 
 		actualTotal += res.SizeBytes
 		parts := strings.Split(s.RelPath, "/")
-		insertFileTree(fileTree, parts, res.SizeBytes, res.PiecesRoot)
+		if err := insertFileTree(fileTree, parts, res.SizeBytes, res.PiecesRoot); err != nil {
+			return nil, err
+		}
 		if len(res.PieceLayer) > 0 && len(res.PiecesRoot) == 32 {
 			pieceLayers[string(res.PiecesRoot)] = res.PieceLayer
 		}
@@ -368,14 +602,21 @@ func PackStream(specs []FileSpec, opts PackOptions) (*PackResult, error) {
 		})
 		v1PiecesBuf = append(v1PiecesBuf, res.V1PieceSHA1...)
 
-		// Hybrid BEP-52 / BEP-47 padding file between non-empty files so next file aligns on a piece boundary.
-		if res.SizeBytes > 0 && hasLaterNonEmpty {
+		// Hybrid BEP-52 / BEP-47 padding file so real files align on piece boundaries.
+		// - v1.0: emit .pad/<padLen> for every non-empty file followed by another non-empty file.
+		// - v1.1: when len(sorted) > 1, emit .pad/<1-based-index>-<padLen> for EVERY non-empty file
+		//   (including the final file); single-file torrents emit no pad entries.
+		if res.SizeBytes > 0 && padFinal {
 			if rem := res.SizeBytes % pieceLen; rem != 0 {
 				padLen := pieceLen - rem
+				padName := fmt.Sprintf("%d", padLen)
+				if profile == PackProfileV1_1 {
+					padName = fmt.Sprintf("%d-%d", i+1, padLen)
+				}
 				v1Files = append(v1Files, map[string]any{
 					"attr":   "p",
 					"length": padLen,
-					"path":   []string{".pad", fmt.Sprintf("%d", padLen)},
+					"path":   []string{".pad", padName},
 				})
 			}
 		}
@@ -390,11 +631,6 @@ func PackStream(specs []FileSpec, opts PackOptions) (*PackResult, error) {
 			SHA256Hex:     res.SHA256Hex,
 			PiecesRootHex: rootHex,
 		})
-	}
-
-	name := opts.Name
-	if name == "" {
-		name = "openface-archive"
 	}
 
 	infoDict := map[string]any{
@@ -492,17 +728,53 @@ func CanonicalRepoName(repoID, revision string) string {
 	return CanonicalSubsetName(repoID, "", revision)
 }
 
+func hasASCIIAlphaNum(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			return true
+		}
+	}
+	return false
+}
+
+func stripUnsafeNameControlChars(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == 0x7f || c == ':' {
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
 // CanonicalSubsetName creates a deterministic filesystem-safe torrent root name for a repo commit
-// and optional v0.2 logical subset/partition label. When subset is empty it is bit-identical to v0.1.
+// and optional v0.2 logical subset/partition label per Packing Standard v1.1 Section 2.
 func CanonicalSubsetName(repoID, subset, revision string) string {
-	safeRepo := strings.ReplaceAll(strings.Trim(repoID, "/"), "/", "--")
+	safeRepo := strings.TrimSpace(repoID)
+	safeRepo = strings.ReplaceAll(safeRepo, "\\", "/")
+	safeRepo = strings.Trim(safeRepo, "/")
+	safeRepo = strings.ReplaceAll(safeRepo, "/", "--")
+	safeRepo = stripUnsafeNameControlChars(safeRepo)
+	safeRepo = strings.Trim(safeRepo, " .")
+	if safeRepo == "" || !hasASCIIAlphaNum(safeRepo) {
+		safeRepo = "openface-archive"
+	}
 	cleanSub := SanitizeSubsetLabel(subset)
 	if cleanSub != "" {
 		safeRepo = safeRepo + "--" + cleanSub
 	}
-	rev := strings.TrimSpace(revision)
+	rev := strings.ToLower(strings.TrimSpace(revision))
+	rev = strings.Trim(rev, " ./\\")
+	for strings.Contains(rev, "..") {
+		rev = strings.ReplaceAll(rev, "..", "/")
+	}
+	rev = SanitizeSubsetLabel(rev)
 	if len(rev) > 12 {
-		rev = rev[:12]
+		rev = strings.TrimRight(rev[:12], "-.")
 	}
 	if rev == "" {
 		return safeRepo
@@ -541,16 +813,31 @@ func VerifyTorrentInfoHashes(torrentBytes []byte) (infoHashV1, infoHashV2 string
 	return hex.EncodeToString(v1[:]), hex.EncodeToString(v2[:]), nil
 }
 
-func insertFileTree(root map[string]any, pathParts []string, length int64, piecesRoot []byte) {
+func insertFileTree(root map[string]any, pathParts []string, length int64, piecesRoot []byte) error {
+	if len(pathParts) == 0 {
+		return fmt.Errorf("torrentpack: empty file tree path")
+	}
 	cur := root
 	for i := 0; i < len(pathParts)-1; i++ {
 		seg := pathParts[i]
-		next, ok := cur[seg].(map[string]any)
-		if !ok {
-			next = make(map[string]any)
+		if existing, exists := cur[seg]; exists {
+			next, ok := existing.(map[string]any)
+			if !ok {
+				return fmt.Errorf("torrentpack: invalid file tree node at %q", strings.Join(pathParts[:i+1], "/"))
+			}
+			if _, isLeaf := next[""]; isLeaf {
+				return fmt.Errorf("torrentpack: file/directory collision at %q", strings.Join(pathParts[:i+1], "/"))
+			}
+			cur = next
+		} else {
+			next := make(map[string]any)
 			cur[seg] = next
+			cur = next
 		}
-		cur = next
+	}
+	leafName := pathParts[len(pathParts)-1]
+	if _, exists := cur[leafName]; exists {
+		return fmt.Errorf("torrentpack: duplicate or colliding file tree entry %q", strings.Join(pathParts, "/"))
 	}
 	leafMeta := map[string]any{
 		"length": length,
@@ -558,26 +845,72 @@ func insertFileTree(root map[string]any, pathParts []string, length int64, piece
 	if len(piecesRoot) == 32 {
 		leafMeta["pieces root"] = piecesRoot
 	}
-	cur[pathParts[len(pathParts)-1]] = map[string]any{
+	cur[leafName] = map[string]any{
 		"": leafMeta,
 	}
+	return nil
 }
 
 // ShouldExcludePath reports whether a repo-relative slash path is excluded by OpenFace's
-// canonical packing rules (VCS/cache metadata, OS junk, and transient temp/lock files).
+// legacy v1.0 canonical packing rules (VCS/cache metadata, OS junk, and transient temp/lock files).
 func ShouldExcludePath(normPath string) bool {
 	return shouldExcludePath(normPath)
 }
 
-func shouldExcludePath(normPath string) bool {
-	if normPath == ".git" || strings.HasPrefix(normPath, ".git/") ||
-		normPath == ".huggingface" || strings.HasPrefix(normPath, ".huggingface/") ||
-		normPath == ".no_exist" || strings.HasPrefix(normPath, ".no_exist/") {
+// ShouldExcludePathV1_1 reports whether a repo-relative slash path is excluded under
+// Packing Standard v1.1 Section 3:
+//   - Any path component starting with '.' (all dotfiles and dot-directories)
+//   - Any component equal to "__pycache__"
+//   - Any path component starting with "id_rsa"
+//   - Filenames ending with ".pem", ".key", ".incomplete", ".lock", ".part"
+//   - OpenFace local junk ("Thumbs.db", "*.tmp", "*.metadata", "*.openface.torrent", "openface.manifest.v1.json").
+func ShouldExcludePathV1_1(normPath string) bool {
+	p := strings.Trim(strings.ReplaceAll(normPath, "\\", "/"), "/")
+	if p == "" {
+		return false
+	}
+	parts := strings.Split(p, "/")
+	for _, seg := range parts {
+		if strings.HasPrefix(seg, ".") || seg == "__pycache__" || strings.HasPrefix(seg, "id_rsa") {
+			return true
+		}
+	}
+	base := parts[len(parts)-1]
+	switch base {
+	case "Thumbs.db", "openface.manifest.v1.json":
 		return true
 	}
-	base := normPath
-	if idx := strings.LastIndex(normPath, "/"); idx >= 0 {
-		base = normPath[idx+1:]
+	if strings.HasSuffix(base, ".pem") || strings.HasSuffix(base, ".key") ||
+		strings.HasSuffix(base, ".incomplete") || strings.HasSuffix(base, ".lock") ||
+		strings.HasSuffix(base, ".part") || strings.HasSuffix(base, ".tmp") ||
+		strings.HasSuffix(base, ".metadata") || strings.HasSuffix(base, ".openface.torrent") {
+		return true
+	}
+	return false
+}
+
+// ShouldExcludePathForProfile evaluates path exclusions for the specified packing profile.
+func ShouldExcludePathForProfile(profile, normPath string) bool {
+	if p, err := NormalizePackProfile(profile); err == nil && p == PackProfileV1_1 {
+		return ShouldExcludePathV1_1(normPath)
+	}
+	return shouldExcludePath(normPath)
+}
+
+func shouldExcludePath(normPath string) bool {
+	p := strings.Trim(strings.ReplaceAll(normPath, "\\", "/"), "/")
+	if p == "" {
+		return false
+	}
+	if p == ".git" || strings.HasPrefix(p, ".git/") ||
+		p == ".huggingface" || strings.HasPrefix(p, ".huggingface/") ||
+		p == ".no_exist" || strings.HasPrefix(p, ".no_exist/") ||
+		p == ".pad" || strings.HasPrefix(p, ".pad/") {
+		return true
+	}
+	base := p
+	if idx := strings.LastIndex(p, "/"); idx >= 0 {
+		base = p[idx+1:]
 	}
 	switch base {
 	case ".DS_Store", "Thumbs.db", "openface.manifest.v1.json":

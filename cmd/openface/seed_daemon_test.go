@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,8 +16,10 @@ import (
 	"time"
 
 	"github.com/openface-ai/openface/pkg/catalog"
+	"github.com/openface-ai/openface/pkg/crossseed"
 	"github.com/openface-ai/openface/pkg/manifest"
 	"github.com/openface-ai/openface/pkg/p2p"
+	"github.com/openface-ai/openface/pkg/seeder"
 	"github.com/openface-ai/openface/pkg/torrentpack"
 )
 
@@ -674,5 +678,594 @@ func TestUpgradeLegacyLaunchdKeepAlivePlist(t *testing.T) {
 		if perm := fi.Mode().Perm(); perm != 0o600 {
 			t.Fatalf("expected preserved mode 0600, got %04o", perm)
 		}
+	}
+}
+
+func TestSeedPolicyFlagsEnforcedAndIncludedInSettingsChanged(t *testing.T) {
+	// 1. All 5 policy fields MUST trigger settingsChanged so `openface seed on` restarts daemon.
+	base := seedConfig{ListenPort: 6883}
+	if seedSettingsChanged(base, base) {
+		t.Fatal("identical seedConfig should not report settingsChanged")
+	}
+	mutations := []struct {
+		name string
+		mod  func(*seedConfig)
+	}{
+		{"PinnedRepos", func(c *seedConfig) { c.PinnedRepos = []string{"Qwen/Qwen3-0.6B-FP8"} }},
+		{"ModelsOnly", func(c *seedConfig) { c.ModelsOnly = true }},
+		{"OnlyOrgs", func(c *seedConfig) { c.OnlyOrgs = []string{"Qwen"} }},
+		{"ExcludePatterns", func(c *seedConfig) { c.ExcludePatterns = []string{"bad/*"} }},
+		{"MinFreeDiskBytes", func(c *seedConfig) { c.MinFreeDiskBytes = 10 << 30 }},
+	}
+	for _, tc := range mutations {
+		cp := base
+		tc.mod(&cp)
+		if !seedSettingsChanged(base, cp) {
+			t.Fatalf("changing %s must set settingsChanged=true", tc.name)
+		}
+	}
+
+	// 2. filterSeedRegistryEntriesByPolicy enforces ModelsOnly, OnlyOrgs, ExcludePatterns, PinnedRepos override, and MinFreeDiskBytes.
+	cfg := seedConfig{
+		ModelsOnly:       true,
+		OnlyOrgs:         []string{"qwen"},
+		ExcludePatterns:  []string{"qwen/legacy-*", "blocked/*"},
+		PinnedRepos:      []string{"dataset/blocked/special-ds"},
+		MinFreeDiskBytes: 20 << 30,
+	}
+	entries := []seedRegistryEntry{
+		{RepoType: "model", RepoID: "Qwen/Qwen3-0.6B-FP8", InfoHashV2: strings.Repeat("1", 64)},
+		{RepoType: "dataset", RepoID: "Qwen/some-ds", InfoHashV2: strings.Repeat("2", 64)},
+		{RepoType: "model", RepoID: "OtherOrg/model-7b", InfoHashV2: strings.Repeat("3", 64)},
+		{RepoType: "model", RepoID: "Qwen/legacy-1b", InfoHashV2: strings.Repeat("4", 64)},
+		{RepoType: "dataset", RepoID: "blocked/special-ds", InfoHashV2: strings.Repeat("5", 64)}, // pinned!
+	}
+
+	okDisk := func(string) (int64, error) { return 100 << 30, nil }
+	allowed, skipped := filterSeedRegistryEntriesByPolicy(cfg, entries, t.TempDir(), okDisk)
+	if len(allowed) != 2 || len(skipped) != 3 {
+		t.Fatalf("expected 2 allowed (pinned + Qwen/Qwen3-0.6B-FP8) and 3 skipped, got allowed=%+v skipped=%+v", allowed, skipped)
+	}
+	// Pinned repo must be prioritized first!
+	if allowed[0].RepoID != "blocked/special-ds" || allowed[1].RepoID != "Qwen/Qwen3-0.6B-FP8" {
+		t.Fatalf("expected pinned repo first then allowed model, got %+v", allowed)
+	}
+
+	// Low free disk (< MinFreeDiskBytes) blocks non-pinned repos while preserving pinned repos!
+	lowDisk := func(string) (int64, error) { return 5 << 30, nil }
+	allowedLow, skippedLow := filterSeedRegistryEntriesByPolicy(cfg, entries, t.TempDir(), lowDisk)
+	if len(allowedLow) != 1 || allowedLow[0].RepoID != "blocked/special-ds" {
+		t.Fatalf("expected only pinned repo allowed under low disk, got allowed=%+v skipped=%+v", allowedLow, skippedLow)
+	}
+
+	// 3. Enforce policy in registerPulledRepoForSeeding, maybeRegisterPulledArchiveInHome, and handleFilteredPullSeed!
+	home := t.TempDir()
+	cfg.Enabled = true
+	cfg.Prompted = true
+	if err := saveSeedConfig(home, cfg); err != nil {
+		t.Fatal(err)
+	}
+	origDiskFn := seedAvailableDiskBytesFn
+	t.Cleanup(func() { seedAvailableDiskBytesFn = origDiskFn })
+	seedAvailableDiskBytesFn = okDisk
+
+	dsEntry := &catalog.Entry{
+		HasTorrentBlob: true,
+		Manifest: manifest.Manifest{
+			RepoType:   "dataset",
+			RepoID:     "Qwen/blocked-ds",
+			InfoHashV2: strings.Repeat("a", 64),
+			Files:      []manifest.FileEntry{{Path: "data.parquet", SizeBytes: 128}},
+		},
+	}
+	if err := registerPulledRepoForSeeding(context.Background(), home, "https://catalog.test", dsEntry, t.TempDir()); err == nil || !strings.Contains(err.Error(), "models-only") {
+		t.Fatalf("expected registerPulledRepoForSeeding to reject dataset under --models-only, got %v", err)
+	}
+
+	var warnBuf bytes.Buffer
+	maybeRegisterPulledArchiveInHome(context.Background(), home, "https://catalog.test", dsEntry, t.TempDir(), true, false, &warnBuf)
+	if !strings.Contains(warnBuf.String(), "models-only") {
+		t.Fatalf("expected maybeRegisterPulledArchiveInHome warning for --models-only, got %q", warnBuf.String())
+	}
+	if len(loadSeedRegistry(home)) != 0 {
+		t.Fatalf("dataset rejected by policy must NOT be registered in registry.json")
+	}
+
+	// Low disk blocks handleFilteredPullSeed even when slice coverage matches!
+	seedAvailableDiskBytesFn = lowDisk
+	modelEntry := &catalog.Entry{
+		HasTorrentBlob: true,
+		Manifest: manifest.Manifest{
+			RepoType:   "model",
+			RepoID:     "Qwen/Qwen3-0.6B-FP8",
+			InfoHashV2: strings.Repeat("b", 64),
+			Files: []manifest.FileEntry{
+				{Path: "model-Q4_K_M.gguf", SizeBytes: 128},
+				{Path: "model-Q8_0.gguf", SizeBytes: 256},
+			},
+		},
+	}
+	var sliceWarn bytes.Buffer
+	handleFilteredPullSeed(context.Background(), home, "https://catalog.test", modelEntry, t.TempDir(), []string{"model-Q4_K_M.gguf"}, true, false, &sliceWarn)
+	if !strings.Contains(sliceWarn.String(), "min-free-disk") {
+		t.Fatalf("expected handleFilteredPullSeed to enforce --min-free-disk, got %q", sliceWarn.String())
+	}
+
+	// 4. Policy MUST be evaluated BEFORE mutating cfg.Enabled = true in maybeRegisterPulledArchiveInHome!
+	homeDisabled := t.TempDir()
+	disabledCfg := seedConfig{
+		Enabled:    false,
+		Prompted:   true,
+		ModelsOnly: true,
+	}
+	if err := saveSeedConfig(homeDisabled, disabledCfg); err != nil {
+		t.Fatal(err)
+	}
+	seedAvailableDiskBytesFn = okDisk
+	var disabledWarn bytes.Buffer
+	maybeRegisterPulledArchiveInHome(context.Background(), homeDisabled, "https://catalog.test", dsEntry, t.TempDir(), true, false, &disabledWarn)
+	if !strings.Contains(disabledWarn.String(), "models-only") {
+		t.Fatalf("expected policy skip warning for disabled home + --models-only, got %q", disabledWarn.String())
+	}
+	if after := loadSeedConfig(homeDisabled); after.Enabled {
+		t.Fatalf("expected cfg.Enabled to remain false when seedPolicyAllowsEntry rejects entry, got enabled=true")
+	}
+}
+
+func TestStagePadFilesErrorPropagationAndEmptyFileExclusiveCreate(t *testing.T) {
+	root := t.TempDir()
+	srcDir := filepath.Join(root, "src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Two non-piece-aligned files ensure BEP-47 .pad entries are generated.
+	if err := os.WriteFile(filepath.Join(srcDir, "a.safetensors"), bytes.Repeat([]byte("A"), 5000), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "b.safetensors"), bytes.Repeat([]byte("B"), 7000), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	packed, err := torrentpack.PackDirectory(srcDir, torrentpack.PackOptions{
+		Name:        "org--pad-err-test@1111111111111111111111111111111111111111",
+		PieceLength: 16 << 10,
+	})
+	if err != nil {
+		t.Fatalf("PackDirectory: %v", err)
+	}
+	tName, err := p2p.TorrentName(packed.TorrentBytes)
+	if err != nil {
+		t.Fatalf("TorrentName: %v", err)
+	}
+
+	// 1. stageCrossSeedRegistryEntry must propagate StagePadFilesFromTorrent errors
+	//    (both malformed torrent bytes and symlinked .pad directory on Unix).
+	entry := seedRegistryEntry{
+		RepoID:      "org/pad-err-test",
+		RepoType:    "model",
+		InfoHashV2:  packed.InfoHashV2,
+		TorrentName: tName,
+		SizeBytes:   packed.TotalBytes,
+		FileMap: map[string]string{
+			"a.safetensors": filepath.Join(srcDir, "a.safetensors"),
+			"b.safetensors": filepath.Join(srcDir, "b.safetensors"),
+		},
+	}
+	if _, _, err := stageCrossSeedRegistryEntry(filepath.Join(root, "data-bad-torrent"), tName, entry, []byte("not-a-torrent")); err == nil || !strings.Contains(err.Error(), "stage BEP-47 pad files") {
+		t.Fatalf("expected stageCrossSeedRegistryEntry to propagate StagePadFilesFromTorrent error, got: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		symDataDir := filepath.Join(root, "data-sym-pad")
+		linkRoot := filepath.Join(symDataDir, tName)
+		outsideDir := filepath.Join(root, "outside-pad")
+		if err := os.MkdirAll(linkRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideDir, filepath.Join(linkRoot, ".pad")); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := stageCrossSeedRegistryEntry(symDataDir, tName, entry, packed.TorrentBytes); err == nil || !strings.Contains(err.Error(), "stage BEP-47 pad files") {
+			t.Fatalf("SECURITY: expected stageCrossSeedRegistryEntry to reject symlinked .pad dir, got: %v", err)
+		}
+	}
+
+	// 2. registerPartialPulledRepoForSeeding must propagate StagePadFiles errors and NOT persist registry entry.
+	homePartial := filepath.Join(root, "home-partial")
+	if err := os.MkdirAll(seedTorrentsDir(homePartial), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seedTorrentsDir(homePartial), packed.InfoHashV2+".torrent"), packed.TorrentBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badManifestEntry := &catalog.Entry{
+		HasTorrentBlob: true,
+		Manifest: manifest.Manifest{
+			RepoID:      "org/pad-err-test",
+			RepoType:    "model",
+			InfoHashV1:  packed.InfoHashV1,
+			InfoHashV2:  packed.InfoHashV2,
+			PieceLength: torrentpack.MaxPieceLength + 1, // triggers StagePadFiles validation error
+			Files: []manifest.FileEntry{
+				{Path: "a.safetensors", SizeBytes: 5000, SHA256: packed.Files[0].SHA256Hex},
+				{Path: "b.safetensors", SizeBytes: 7000, SHA256: packed.Files[1].SHA256Hex},
+			},
+		},
+	}
+	if err := registerPartialPulledRepoForSeeding(context.Background(), homePartial, "https://catalog.test", badManifestEntry, srcDir, []string{"a.safetensors"}, []string{"s00"}); err == nil || !strings.Contains(err.Error(), "stage BEP-47 pad files") {
+		t.Fatalf("expected registerPartialPulledRepoForSeeding to propagate StagePadFiles error, got: %v", err)
+	}
+	if reg := loadSeedRegistry(homePartial); len(reg) != 0 {
+		t.Fatalf("failed StagePadFiles must not register entry in registry.json, got %+v", reg)
+	}
+
+	// 3. prepareSeedLinkTree empty-file materialization uses O_CREATE|O_EXCL:
+	//    normal + repeated runs succeed, while an unremovable symlink at dst MUST NOT truncate target.
+	emptyDataDir := filepath.Join(root, "empty-data")
+	emptySrc := filepath.Join(root, "empty-src")
+	if err := os.MkdirAll(emptySrc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	zeroSet := map[string]bool{"sub/empty.txt": true}
+	for pass := 0; pass < 2; pass++ {
+		if err := prepareSeedLinkTree(emptyDataDir, "zero-tree", emptySrc, []string{"sub/empty.txt"}, zeroSet); err != nil {
+			t.Fatalf("prepareSeedLinkTree empty-file pass %d failed: %v", pass, err)
+		}
+		fi, err := os.Lstat(filepath.Join(emptyDataDir, "zero-tree", "sub", "empty.txt"))
+		if err != nil || !fi.Mode().IsRegular() || fi.Size() != 0 {
+			t.Fatalf("expected 0-byte regular file on pass %d, fi=%v err=%v", pass, fi, err)
+		}
+	}
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		victimPath := filepath.Join(root, "victim.txt")
+		const victimContent = "do-not-truncate-via-symlink"
+		if err := os.WriteFile(victimPath, []byte(victimContent), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		symTreeDir := filepath.Join(root, "sym-tree-data")
+		subDir := filepath.Join(symTreeDir, "sym-tree", "sub")
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(victimPath, filepath.Join(subDir, "empty.txt")); err != nil {
+			t.Fatal(err)
+		}
+		// Make subDir read-only so os.Remove(dst) fails while victimPath itself remains writable.
+		// With os.WriteFile this would follow the symlink and truncate victimPath; O_CREATE|O_EXCL must fail safely.
+		if err := os.Chmod(subDir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(subDir, 0o755) })
+
+		if err := prepareSeedLinkTree(symTreeDir, "sym-tree", emptySrc, []string{"sub/empty.txt"}, zeroSet); err == nil {
+			t.Fatal("SECURITY: prepareSeedLinkTree must fail when O_CREATE|O_EXCL encounters existing symlink")
+		}
+		gotVictim, err := os.ReadFile(victimPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotVictim) != victimContent {
+			t.Fatalf("SECURITY: symlink target was overwritten/truncated! got=%q want=%q", string(gotVictim), victimContent)
+		}
+	}
+
+	// 4. cross-seed --daemon must skip registering a matched repo when StagePadFiles fails
+	//    (tested 100% offline using pre-seeded local snapshot & torrent caches).
+	pub, priv, err := manifest.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	csHome := filepath.Join(root, "cs-home")
+	csOpenFaceHome := filepath.Join(root, "cs-openface-home")
+	t.Setenv("OPENFACE_HOME", csOpenFaceHome)
+
+	csManifest := manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "org/pad-err-test",
+		RepoType:       "model",
+		Revision:       strings.Repeat("a", 40),
+		TotalSizeBytes: packed.TotalBytes,
+		PieceLength:    torrentpack.MaxPieceLength + 1, // causes StagePadFiles to return an error
+		InfoHashV1:     packed.InfoHashV1,
+		InfoHashV2:     packed.InfoHashV2,
+		Files: []manifest.FileEntry{
+			{Path: "a.safetensors", SizeBytes: packed.Files[0].SizeBytes, SHA256: packed.Files[0].SHA256Hex},
+			{Path: "b.safetensors", SizeBytes: packed.Files[1].SizeBytes, SHA256: packed.Files[1].SHA256Hex},
+		},
+	}
+	if err := csManifest.Sign("test-witness", priv); err != nil {
+		t.Fatal(err)
+	}
+	snapLine, err := json.Marshal(catalog.Entry{HasTorrentBlob: true, Manifest: csManifest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheDir := filepath.Join(csOpenFaceHome, "cache")
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cacheDir, "catalog-snapshot.jsonl"), append(snapLine, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	metaBytes, _ := json.Marshal(map[string]any{
+		"fetched_at": time.Now().UTC(),
+		"source_url": "https://catalog.test",
+	})
+	if err := os.WriteFile(filepath.Join(cacheDir, "catalog-snapshot.meta.json"), metaBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(seedTorrentsDir(csHome), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seedTorrentsDir(csHome), packed.InfoHashV2+".torrent"), packed.TorrentBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	csErr := cmdCrossSeed([]string{
+		"--api", "https://catalog.test",
+		"--trusted-witnesses", hex.EncodeToString(pub),
+		"--home", csHome,
+		"--daemon",
+		"--dir", srcDir,
+	})
+	if csErr == nil || !strings.Contains(csErr.Error(), "no matched repositories could be staged") {
+		t.Fatalf("expected cmdCrossSeed --daemon to skip repo on StagePadFiles error, got: %v", csErr)
+	}
+	if reg := loadSeedRegistry(csHome); len(reg) != 0 {
+		t.Fatalf("cross-seed --daemon must not register repo whose StagePadFiles failed, got: %+v", reg)
+	}
+}
+
+type stubRateLimitSetter struct {
+	up   int64
+	down int64
+}
+
+func (s *stubRateLimitSetter) SetRateLimits(up, down int64) {
+	s.up = up
+	s.down = down
+}
+
+func TestApplySeedBandwidthSchedulePreservesDirectionalBaseCaps(t *testing.T) {
+	sched, err := seeder.ParseBandwidthSchedule("09:00-18:00=up:2MB,18:00-22:00=down:4MB,22:00-07:00=unlimited")
+	if err != nil {
+		t.Fatalf("ParseBandwidthSchedule: %v", err)
+	}
+	cfg := seedConfig{
+		MaxUploadBytesPerS:   5_000_000,
+		MaxDownloadBytesPerS: 15_000_000,
+	}
+	eng := &stubRateLimitSetter{}
+
+	// 1. Directional up: rule must preserve --max-download base cap (15 MB/s).
+	up, down, rule := applySeedBandwidthSchedule(eng, cfg, sched, time.Date(2026, 12, 15, 12, 0, 0, 0, time.Local))
+	if up != 2_000_000 || down != 15_000_000 || rule != "09:00-18:00=up:2MB" {
+		t.Fatalf("up-only rule returned (%d, %d, %q), want (2000000, 15000000, 09:00-18:00=up:2MB)", up, down, rule)
+	}
+	if eng.up != 2_000_000 || eng.down != 15_000_000 {
+		t.Fatalf("engine rate limits = (%d, %d), want (2000000, 15000000)", eng.up, eng.down)
+	}
+
+	// 2. Directional down: rule must preserve --max-upload base cap (5 MB/s).
+	up, down, rule = applySeedBandwidthSchedule(eng, cfg, sched, time.Date(2026, 12, 15, 19, 30, 0, 0, time.Local))
+	if up != 5_000_000 || down != 4_000_000 || rule != "18:00-22:00=down:4MB" {
+		t.Fatalf("down-only rule returned (%d, %d, %q), want (5000000, 4000000, 18:00-22:00=down:4MB)", up, down, rule)
+	}
+	if eng.up != 5_000_000 || eng.down != 4_000_000 {
+		t.Fatalf("engine rate limits = (%d, %d), want (5000000, 4000000)", eng.up, eng.down)
+	}
+
+	// 3. Symmetric unlimited window sets both directions to 0.
+	up, down, rule = applySeedBandwidthSchedule(eng, cfg, sched, time.Date(2026, 12, 15, 23, 0, 0, 0, time.Local))
+	if up != 0 || down != 0 || rule != "22:00-07:00=unlimited" {
+		t.Fatalf("unlimited rule returned (%d, %d, %q), want (0, 0, 22:00-07:00=unlimited)", up, down, rule)
+	}
+
+	// 4. Unmatched window falls back to base caps.
+	up, down, rule = applySeedBandwidthSchedule(eng, cfg, sched, time.Date(2026, 12, 15, 8, 0, 0, 0, time.Local))
+	if up != 5_000_000 || down != 15_000_000 || rule != "" {
+		t.Fatalf("unmatched window returned (%d, %d, %q), want (5000000, 15000000, \"\")", up, down, rule)
+	}
+}
+
+func TestRecordCrossSeedVerifiedCoverageFiltersUnverifiedSlices(t *testing.T) {
+	// Pack a 2-file torrent (two separate pieces, 16 KiB piece length).
+	// Stage ONLY a.safetensors intact while corrupting b.safetensors so tor.BytesCompleted() > 0
+	// (half verified), while b.safetensors fails piece verification.
+	root := t.TempDir()
+	srcDir := filepath.Join(root, "src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "a.safetensors"), bytes.Repeat([]byte("A"), 16<<10), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "b.safetensors"), bytes.Repeat([]byte("B"), 16<<10), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tName := "org--cs-slice-verify@111111111111"
+	packed, err := torrentpack.PackDirectory(srcDir, torrentpack.PackOptions{
+		Name:        tName,
+		PieceLength: 16 << 10,
+	})
+	if err != nil {
+		t.Fatalf("PackDirectory: %v", err)
+	}
+
+	stageDir := filepath.Join(root, "stage")
+	torDir := filepath.Join(stageDir, tName)
+	if err := os.MkdirAll(torDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(torDir, "a.safetensors"), bytes.Repeat([]byte("A"), 16<<10), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Corrupted b.safetensors -> piece verification fails for b.safetensors!
+	if err := os.WriteFile(filepath.Join(torDir, "b.safetensors"), bytes.Repeat([]byte("Z"), 16<<10), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := p2p.NewEngine(p2p.Config{
+		DataDir:         stageDir,
+		ListenPort:      0,
+		Seed:            true,
+		DisableDHT:      true,
+		DisableWebSeeds: true,
+		DisableUPnP:     true,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	tor, err := eng.SeedExistingLocal(packed.TorrentBytes)
+	if err != nil {
+		t.Fatalf("SeedExistingLocal: %v", err)
+	}
+	if tor.BytesCompleted() <= 0 || tor.BytesCompleted() >= tor.Length() {
+		t.Fatalf("expected partial verification (0 < completed < length), got %d/%d", tor.BytesCompleted(), tor.Length())
+	}
+
+	// Both a.safetensors and b.safetensors fall in slice "s00" (small archive); because b.safetensors
+	// is NOT verified complete, claimed slice "s00" MUST NOT be advertised in sliceReports!
+	fullHashes := make(map[string]bool)
+	sliceReports := make(map[string][]string)
+	m := crossseed.RepoMatch{
+		InfoHashV2:      packed.InfoHashV2,
+		FullMatch:       false,
+		CoveredSliceIDs: []string{"s00"},
+	}
+	recordCrossSeedVerifiedCoverage(tor, m, fullHashes, sliceReports)
+	if fullHashes[packed.InfoHashV2] {
+		t.Fatal("partial torrent must not be marked full")
+	}
+	if len(sliceReports[packed.InfoHashV2]) != 0 {
+		t.Fatalf("expected unverified claimed slice s00 to be filtered out, got %v", sliceReports[packed.InfoHashV2])
+	}
+
+	// Now test when full match IS intact on disk -> fullHashes recorded cleanly.
+	fullStage := filepath.Join(root, "full-stage")
+	fullTorDir := filepath.Join(fullStage, tName)
+	if err := os.MkdirAll(fullTorDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(fullTorDir, "a.safetensors"), bytes.Repeat([]byte("A"), 16<<10), 0o644)
+	_ = os.WriteFile(filepath.Join(fullTorDir, "b.safetensors"), bytes.Repeat([]byte("B"), 16<<10), 0o644)
+	eng2, err := p2p.NewEngine(p2p.Config{
+		DataDir:         fullStage,
+		ListenPort:      0,
+		Seed:            true,
+		DisableDHT:      true,
+		DisableWebSeeds: true,
+		DisableUPnP:     true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng2.Close()
+	torFull, err := eng2.SeedExistingLocal(packed.TorrentBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sliceReportsFull := make(map[string][]string)
+	recordCrossSeedVerifiedCoverage(torFull, crossseed.RepoMatch{
+		InfoHashV2:      packed.InfoHashV2,
+		FullMatch:       false,
+		CoveredSliceIDs: []string{"s00"},
+	}, fullHashes, sliceReportsFull)
+	if len(sliceReportsFull[packed.InfoHashV2]) != 1 || sliceReportsFull[packed.InfoHashV2][0] != "s00" {
+		t.Fatalf("expected verified slice s00 to be reported, got %v", sliceReportsFull[packed.InfoHashV2])
+	}
+}
+
+func TestSeedOnMinFreeDiskConfiguredPersistsAndSurvivesSeedOff(t *testing.T) {
+	// Isolate HOME/USERPROFILE/APPDATA so cmdSeedOff -> removeAutostartService never touches host user config.
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+	t.Setenv("APPDATA", filepath.Join(fakeHome, "AppData", "Roaming"))
+
+	origEnsure := ensureSeedDaemonRunningFn
+	t.Cleanup(func() { ensureSeedDaemonRunningFn = origEnsure })
+	ensureSeedDaemonRunningFn = func(home, _ string, _ bool) (int, error) {
+		return 4242, nil
+	}
+
+	readRawConfig := func(t *testing.T, home string) (seedConfig, map[string]any) {
+		t.Helper()
+		raw, err := os.ReadFile(seedConfigPath(home))
+		if err != nil {
+			t.Fatalf("read config.json: %v", err)
+		}
+		var cfg seedConfig
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			t.Fatalf("unmarshal seedConfig: %v", err)
+		}
+		var rawMap map[string]any
+		if err := json.Unmarshal(raw, &rawMap); err != nil {
+			t.Fatalf("unmarshal raw map: %v", err)
+		}
+		return cfg, rawMap
+	}
+
+	// 1. Explicit `openface seed on --min-free-disk 0` persists `"min_free_disk_configured": true` with MinFreeDiskBytes=0.
+	home := filepath.Join(t.TempDir(), "seed-home-zero")
+	if err := cmdSeedOn([]string{"--home", home, "--min-free-disk", "0"}); err != nil {
+		t.Fatalf("cmdSeedOn --min-free-disk 0 failed: %v", err)
+	}
+	cfg, rawMap := readRawConfig(t, home)
+	if !cfg.Enabled || cfg.MinFreeDiskBytes != 0 || !cfg.MinFreeDiskConfigured {
+		t.Fatalf("expected Enabled=true MinFreeDiskBytes=0 MinFreeDiskConfigured=true, got %+v", cfg)
+	}
+	if v, ok := rawMap["min_free_disk_configured"].(bool); !ok || !v {
+		t.Fatalf("expected raw JSON \"min_free_disk_configured\": true, got %v", rawMap)
+	}
+
+	// 2. `openface seed off` MUST preserve `"min_free_disk_configured": true` while setting Enabled=false.
+	if err := cmdSeedOff([]string{"--home", home}, false); err != nil {
+		t.Fatalf("cmdSeedOff failed: %v", err)
+	}
+	cfgAfterOff, rawAfterOff := readRawConfig(t, home)
+	if cfgAfterOff.Enabled || cfgAfterOff.MinFreeDiskBytes != 0 || !cfgAfterOff.MinFreeDiskConfigured {
+		t.Fatalf("expected Enabled=false MinFreeDiskBytes=0 MinFreeDiskConfigured=true after seed off, got %+v", cfgAfterOff)
+	}
+	if v, ok := rawAfterOff["min_free_disk_configured"].(bool); !ok || !v {
+		t.Fatalf("expected \"min_free_disk_configured\": true to survive seed off, got %v", rawAfterOff)
+	}
+
+	// 3. Subsequent `openface seed on` without --min-free-disk keeps MinFreeDiskConfigured=true & MinFreeDiskBytes=0.
+	if err := cmdSeedOn([]string{"--home", home}); err != nil {
+		t.Fatalf("second cmdSeedOn failed: %v", err)
+	}
+	cfgAfterReOn, _ := readRawConfig(t, home)
+	if !cfgAfterReOn.Enabled || cfgAfterReOn.MinFreeDiskBytes != 0 || !cfgAfterReOn.MinFreeDiskConfigured {
+		t.Fatalf("expected MinFreeDiskConfigured=true to persist on subsequent seed on, got %+v", cfgAfterReOn)
+	}
+
+	// 4. Legacy config with MinFreeDiskBytes > 0 (no min_free_disk_configured key) sets MinFreeDiskConfigured=true on seed on.
+	legacyHome := filepath.Join(t.TempDir(), "seed-home-legacy")
+	if err := saveSeedConfig(legacyHome, seedConfig{MinFreeDiskBytes: 20 << 30}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdSeedOn([]string{"--home", legacyHome}); err != nil {
+		t.Fatalf("cmdSeedOn on legacy home failed: %v", err)
+	}
+	legacyCfg, _ := readRawConfig(t, legacyHome)
+	if !legacyCfg.MinFreeDiskConfigured || legacyCfg.MinFreeDiskBytes != 20<<30 {
+		t.Fatalf("expected legacy MinFreeDiskBytes>0 to set MinFreeDiskConfigured=true, got %+v", legacyCfg)
+	}
+
+	// 5. Fresh `openface seed on` without --min-free-disk leaves MinFreeDiskConfigured=false (omitted in JSON).
+	freshHome := filepath.Join(t.TempDir(), "seed-home-fresh")
+	if err := cmdSeedOn([]string{"--home", freshHome}); err != nil {
+		t.Fatalf("fresh cmdSeedOn failed: %v", err)
+	}
+	freshCfg, freshMap := readRawConfig(t, freshHome)
+	if freshCfg.MinFreeDiskConfigured {
+		t.Fatalf("expected fresh seed on without --min-free-disk to leave MinFreeDiskConfigured=false, got %+v", freshCfg)
+	}
+	if _, exists := freshMap["min_free_disk_configured"]; exists {
+		t.Fatalf("expected omitempty on false min_free_disk_configured, got %v", freshMap)
 	}
 }

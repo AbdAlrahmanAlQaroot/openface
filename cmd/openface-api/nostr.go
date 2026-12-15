@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,19 +27,46 @@ import (
 )
 
 const (
-	nostrEventsFilename   = "nostr_events.json"
-	nostrDedupFilename    = "nostr_broadcast_dedup.json"
-	maxNostrPostBytes     = 4 << 20 // 4 MiB max POST payload
-	maxNostrBatchEvents   = 100
-	maxNostrSyncBytes     = 20 << 20 // 20 MiB max upstream sync response
-	maxStoredNostrEvents  = 50000
+	nostrEventsFilename            = "nostr_events.json"
+	nostrDedupFilename             = "nostr_broadcast_dedup.json"
+	maxNostrPostBytes              = 4 << 20 // 4 MiB max POST payload
+	maxNostrBatchEvents            = 100
+	maxNostrSyncBytes              = 20 << 20 // 20 MiB max upstream sync response
+	maxStoredNostrEvents           = 50000
+	maxNostrEventsQueryLimit       = 500
+	maxNostrFilteredResponseBytes  = 8 << 20 // 8 MiB hard serialized JSON byte budget for filtered queries
+	maxNostrFilteredCacheEntries   = 64      // bounded LRU cache entries keyed by (saveSeq, since, limit)
 	nostrRepublishPeriod           = 15 * time.Minute
 	nostrRepublishPace             = 750 * time.Millisecond
 	nostrRelayMaxConsecutiveErrors = 3
 )
 
 // publishEventToRelayFn allows package-local unit tests to inject deterministic relay behavior.
-var publishEventToRelayFn = syndicate.PublishEventToRelay
+// When nil (production default), republishNostrOnce opens one persistent syndicate.RelayPublisher
+// per relay and reuses its WebSocket across the sweep.
+var publishEventToRelayFn func(context.Context, string, *syndicate.NostrEvent, syndicate.RelayClientOptions) (*syndicate.PublishResult, error)
+
+type nostrFilteredCacheKey struct {
+	saveSeq uint64
+	since   int64
+	limit   int
+}
+
+type nostrFilteredCacheValue struct {
+	raw  []byte
+	gz   []byte
+	etag string
+}
+
+type nostrFilteredCacheEntry struct {
+	key nostrFilteredCacheKey
+	val nostrFilteredCacheValue
+}
+
+type nostrFilteredInflight struct {
+	done chan struct{}
+	val  nostrFilteredCacheValue
+}
 
 // nostrEventStore holds verified pre-signed NIP-35 (kind:2003) events keyed by
 // lowercase 64-char infohash_v2, persisted atomically under <DataDir>/nostr_events.json.
@@ -53,9 +82,24 @@ type nostrEventStore struct {
 	events           map[string]*syndicate.NostrEvent
 	witnessSeq       map[string]int64 // infohash_v2 -> verified Ed25519 WitnessRec.Seq
 
-	cachedJSON []byte
-	cachedETag string
-	cacheValid bool
+	cachedJSON      []byte
+	cachedGzip      []byte
+	cachedETag      string
+	cacheValid      bool
+	cacheBuildCount atomic.Int64
+
+	filteredMu            sync.Mutex
+	filteredLRU           *list.List
+	filteredItems         map[nostrFilteredCacheKey]*list.Element
+	filteredInflight      map[nostrFilteredCacheKey]*nostrFilteredInflight
+	filteredMaxSeq        uint64
+	filteredBuildCount    atomic.Int64
+	filteredMaxBytes      int          // optional override for tests; defaults to maxNostrFilteredResponseBytes
+	filteredBuildHook     func()       // optional test hook invoked once per cache build
+	filteredPostBuildHook func(uint64) // optional test hook invoked after reading actualSeq and building payload
+
+	upstreamETagMu sync.Mutex
+	upstreamETags  map[string]string
 }
 
 func newNostrEventStore(dataDir, allowedPubKey string, trustedWitnesses map[string]bool) (*nostrEventStore, error) {
@@ -262,9 +306,12 @@ func (s *nostrEventStore) UpsertBatch(events []*syndicate.NostrEvent, rejectOlde
 	)
 	if dirty {
 		s.cacheValid = false
+		s.cachedJSON = nil
+		s.cachedGzip = nil
+		s.cachedETag = ""
+		s.saveSeq++
+		saveSeq = s.saveSeq
 		if s.path != "" {
-			s.saveSeq++
-			saveSeq = s.saveSeq
 			snapshot = make(map[string]*syndicate.NostrEvent, len(s.events))
 			for k, v := range s.events {
 				snapshot[k] = v
@@ -337,9 +384,12 @@ func (s *nostrEventStore) ImportBatch(events []*syndicate.NostrEvent, requireAut
 	)
 	if dirty {
 		s.cacheValid = false
+		s.cachedJSON = nil
+		s.cachedGzip = nil
+		s.cachedETag = ""
+		s.saveSeq++
+		saveSeq = s.saveSeq
 		if s.path != "" {
-			s.saveSeq++
-			saveSeq = s.saveSeq
 			snapshot = make(map[string]*syndicate.NostrEvent, len(s.events))
 			for k, v := range s.events {
 				snapshot[k] = v
@@ -421,18 +471,26 @@ func (s *nostrEventStore) List() []*syndicate.NostrEvent {
 }
 
 func (s *nostrEventStore) SnapshotJSON() ([]byte, string) {
+	raw, _, etag := s.SnapshotJSONEncoded()
+	return raw, etag
+}
+
+// SnapshotJSONEncoded returns immutable full-catalog compact JSON bytes, pre-gzipped bytes,
+// and a strong ETag. Both representations are built once per mutation so gzip clients incur
+// zero per-request compression CPU cost.
+func (s *nostrEventStore) SnapshotJSONEncoded() (raw []byte, gz []byte, etag string) {
 	s.mu.RLock()
 	if s.cacheValid {
-		data, etag := s.cachedJSON, s.cachedETag
+		raw, gz, etag = s.cachedJSON, s.cachedGzip, s.cachedETag
 		s.mu.RUnlock()
-		return data, etag
+		return raw, gz, etag
 	}
 	s.mu.RUnlock()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.cacheValid {
-		return s.cachedJSON, s.cachedETag
+		return s.cachedJSON, s.cachedGzip, s.cachedETag
 	}
 	list := make([]*syndicate.NostrEvent, 0, len(s.events))
 	for _, ev := range s.events {
@@ -443,12 +501,225 @@ func (s *nostrEventStore) SnapshotJSON() ([]byte, string) {
 	if err != nil {
 		raw = []byte("[]")
 	}
-	sum := sha256.Sum256(raw)
-	etag := `W/"` + hex.EncodeToString(sum[:16]) + `"`
+	gz = gzipNostrPayload(raw)
+	etag = strongNostrETag(raw)
 	s.cachedJSON = raw
+	s.cachedGzip = gz
 	s.cachedETag = etag
 	s.cacheValid = true
+	s.cacheBuildCount.Add(1)
+	return raw, gz, etag
+}
+
+// SnapshotFilteredJSON returns compact JSON bytes and a strong ETag for events with
+// created_at >= since, sorted deterministically newest-first (CreatedAt desc, ID asc),
+// capped to at most maxNostrEventsQueryLimit and maxNostrFilteredResponseBytes.
+func (s *nostrEventStore) SnapshotFilteredJSON(since int64, limit int) (raw []byte, etag string) {
+	raw, _, etag = s.SnapshotFilteredJSONEncoded(since, limit)
 	return raw, etag
+}
+
+// SnapshotFilteredJSONEncoded returns cached compact JSON, pre-gzipped bytes, and a strong
+// ETag for filtered Nostr queries keyed by (saveSeq, since, limit). Uses a bounded 64-entry
+// LRU cache, singleflight deduplication with panic-safe defer cleanup, and a hard 8 MiB
+// serialized JSON byte budget so concurrent or repeated filtered queries never re-sort,
+// re-marshal, or re-gzip per request.
+func (s *nostrEventStore) SnapshotFilteredJSONEncoded(since int64, limit int) (raw, gz []byte, etag string) {
+	if limit <= 0 || limit > maxNostrEventsQueryLimit {
+		limit = maxNostrEventsQueryLimit
+	}
+	if since < 0 {
+		since = 0
+	}
+
+	s.mu.RLock()
+	seq := s.saveSeq
+	s.mu.RUnlock()
+
+	key := nostrFilteredCacheKey{saveSeq: seq, since: since, limit: limit}
+
+	s.filteredMu.Lock()
+	if s.filteredLRU == nil {
+		s.filteredLRU = list.New()
+	}
+	if s.filteredItems == nil {
+		s.filteredItems = make(map[nostrFilteredCacheKey]*list.Element, 8)
+	}
+	if s.filteredInflight == nil {
+		s.filteredInflight = make(map[nostrFilteredCacheKey]*nostrFilteredInflight)
+	}
+	if el, hit := s.filteredItems[key]; hit {
+		s.filteredLRU.MoveToFront(el)
+		val := el.Value.(*nostrFilteredCacheEntry).val
+		s.filteredMu.Unlock()
+		return val.raw, val.gz, val.etag
+	}
+	if call, ok := s.filteredInflight[key]; ok {
+		s.filteredMu.Unlock()
+		<-call.done
+		return call.val.raw, call.val.gz, call.val.etag
+	}
+	call := &nostrFilteredInflight{done: make(chan struct{})}
+	s.filteredInflight[key] = call
+	s.filteredMu.Unlock()
+
+	var (
+		val       nostrFilteredCacheValue
+		actualSeq uint64
+		completed bool
+	)
+	defer func() {
+		s.filteredMu.Lock()
+		if s.filteredInflight[key] == call {
+			delete(s.filteredInflight, key)
+		}
+		if !completed {
+			empty := []byte("[]")
+			val = nostrFilteredCacheValue{
+				raw:  empty,
+				gz:   gzipNostrPayload(empty),
+				etag: strongNostrETag(empty),
+			}
+		} else if actualSeq == seq && seq >= s.filteredMaxSeq {
+			if seq > s.filteredMaxSeq {
+				s.filteredMaxSeq = seq
+			}
+			// Evict entries from older saveSeq snapshots so stale queries do not occupy LRU slots.
+			for el := s.filteredLRU.Back(); el != nil; {
+				prev := el.Prev()
+				ent := el.Value.(*nostrFilteredCacheEntry)
+				if ent.key.saveSeq < s.filteredMaxSeq {
+					s.filteredLRU.Remove(el)
+					delete(s.filteredItems, ent.key)
+				}
+				el = prev
+			}
+			if el, ok := s.filteredItems[key]; ok {
+				el.Value.(*nostrFilteredCacheEntry).val = val
+				s.filteredLRU.MoveToFront(el)
+			} else {
+				for s.filteredLRU.Len() >= maxNostrFilteredCacheEntries {
+					back := s.filteredLRU.Back()
+					if back == nil {
+						break
+					}
+					ent := back.Value.(*nostrFilteredCacheEntry)
+					s.filteredLRU.Remove(back)
+					delete(s.filteredItems, ent.key)
+				}
+				el := s.filteredLRU.PushFront(&nostrFilteredCacheEntry{key: key, val: val})
+				s.filteredItems[key] = el
+			}
+		}
+		call.val = val
+		close(call.done)
+		s.filteredMu.Unlock()
+	}()
+
+	if s.filteredBuildHook != nil {
+		s.filteredBuildHook()
+	}
+
+	var matched []*syndicate.NostrEvent
+	func() {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		actualSeq = s.saveSeq
+		matched = make([]*syndicate.NostrEvent, 0, len(s.events))
+		for _, ev := range s.events {
+			if since > 0 && ev.CreatedAt < since {
+				continue
+			}
+			matched = append(matched, ev)
+		}
+	}()
+
+	sortNostrEvents(matched)
+	if len(matched) > limit {
+		matched = matched[:limit]
+	}
+
+	budget := s.filteredMaxBytes
+	if budget <= 0 {
+		budget = maxNostrFilteredResponseBytes
+	}
+
+	var buf bytes.Buffer
+	buf.WriteByte('[')
+	written := 0
+	for _, ev := range matched {
+		evBytes, err := marshalCompactNoEscape(ev)
+		if err != nil {
+			continue
+		}
+		sep := 0
+		if written > 0 {
+			sep = 1
+		}
+		if buf.Len()+sep+len(evBytes)+1 > budget {
+			break
+		}
+		if sep == 1 {
+			buf.WriteByte(',')
+		}
+		buf.Write(evBytes)
+		written++
+	}
+	buf.WriteByte(']')
+	builtRaw := buf.Bytes()
+	val = nostrFilteredCacheValue{
+		raw:  builtRaw,
+		gz:   gzipNostrPayload(builtRaw),
+		etag: strongNostrETag(builtRaw),
+	}
+	s.filteredBuildCount.Add(1)
+	if s.filteredPostBuildHook != nil {
+		s.filteredPostBuildHook(actualSeq)
+	}
+	completed = true
+	return val.raw, val.gz, val.etag
+}
+
+func (s *nostrEventStore) getUpstreamETag(base string) string {
+	s.upstreamETagMu.Lock()
+	defer s.upstreamETagMu.Unlock()
+	if s.upstreamETags == nil {
+		return ""
+	}
+	return s.upstreamETags[base]
+}
+
+func (s *nostrEventStore) setUpstreamETag(base, etag string) {
+	s.upstreamETagMu.Lock()
+	defer s.upstreamETagMu.Unlock()
+	if s.upstreamETags == nil {
+		s.upstreamETags = make(map[string]string)
+	}
+	if etag == "" {
+		delete(s.upstreamETags, base)
+		return
+	}
+	s.upstreamETags[base] = etag
+}
+
+func strongNostrETag(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return `"` + hex.EncodeToString(sum[:16]) + `"`
+}
+
+func gzipNostrPayload(raw []byte) []byte {
+	var buf bytes.Buffer
+	gzw, err := gzip.NewWriterLevel(&buf, gzip.DefaultCompression)
+	if err != nil {
+		return nil
+	}
+	if _, err := gzw.Write(raw); err != nil {
+		return nil
+	}
+	if err := gzw.Close(); err != nil {
+		return nil
+	}
+	return buf.Bytes()
 }
 
 type nostrService struct {
@@ -536,7 +807,44 @@ func (n *nostrService) handleEvents(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusTooManyRequests, "nostr events read rate limit exceeded; retry shortly")
 			return
 		}
-		data, etag := n.store.SnapshotJSON()
+		q := r.URL.Query()
+		var (
+			limit int
+			since int64
+		)
+		if q.Has("limit") {
+			rawLimit := strings.TrimSpace(q.Get("limit"))
+			v, err := strconv.Atoi(rawLimit)
+			if err != nil || v <= 0 || v > maxNostrEventsQueryLimit {
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid limit parameter (expected integer 1..%d)", maxNostrEventsQueryLimit))
+				return
+			}
+			limit = v
+		}
+		if q.Has("since") {
+			rawSince := strings.TrimSpace(q.Get("since"))
+			v, err := strconv.ParseInt(rawSince, 10, 64)
+			if err != nil || v < 0 {
+				writeError(w, http.StatusBadRequest, "invalid since parameter (expected non-negative Unix timestamp)")
+				return
+			}
+			since = v
+		}
+
+		var (
+			data []byte
+			gz   []byte
+			etag string
+		)
+		if limit == 0 && since == 0 {
+			data, gz, etag = n.store.SnapshotJSONEncoded()
+		} else {
+			if limit == 0 {
+				limit = maxNostrEventsQueryLimit
+			}
+			data, gz, etag = n.store.SnapshotFilteredJSONEncoded(since, limit)
+		}
+
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "public, max-age=60")
 		w.Header().Set("ETag", etag)
@@ -545,20 +853,25 @@ func (n *nostrService) handleEvents(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
-		if r.Method == http.MethodHead {
-			w.WriteHeader(http.StatusOK)
-			return
-		}
 		if acceptsGzip(r.Header.Get("Accept-Encoding")) {
-			w.Header().Set("Content-Encoding", "gzip")
-			w.WriteHeader(http.StatusOK)
-			gz := gzip.NewWriter(w)
-			_, _ = gz.Write(data)
-			_ = gz.Close()
-			return
+			if len(gz) == 0 {
+				gz = gzipNostrPayload(data)
+			}
+			if len(gz) > 0 {
+				w.Header().Set("Content-Encoding", "gzip")
+				w.Header().Set("Content-Length", strconv.Itoa(len(gz)))
+				w.WriteHeader(http.StatusOK)
+				if r.Method != http.MethodHead {
+					_, _ = w.Write(gz)
+				}
+				return
+			}
 		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(data)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(data)
+		}
 
 	case http.MethodPost:
 		if n.cfg.readOnly {
@@ -648,6 +961,8 @@ func parseNostrRelaysCSV(csv string, allowInsecure bool) ([]string, error) {
 
 // syncUpstreamNostrEventsOnce fetches pre-signed NIP-35 events from an upstream mirror's
 // /api/v1/nostr/events endpoint and ingests only events passing strict BIP-340 (+ Ed25519 witness) verification.
+// Relies on Go's default HTTP transport compression (Accept-Encoding: gzip when unset) and sends
+// conditional If-None-Match when an upstream ETag is cached so idle mirror polls return 304 in 0 bytes.
 func syncUpstreamNostrEventsOnce(ctx context.Context, client *http.Client, store *nostrEventStore, upstreamBase string) (int, error) {
 	if store == nil || strings.TrimSpace(upstreamBase) == "" {
 		return 0, nil
@@ -658,18 +973,36 @@ func syncUpstreamNostrEventsOnce(ctx context.Context, client *http.Client, store
 		return 0, err
 	}
 	req.Header.Set("Accept", "application/json")
+	if prevETag := store.getUpstreamETag(base); prevETag != "" {
+		req.Header.Set("If-None-Match", prevETag)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotModified {
+		if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
+			store.setUpstreamETag(base, etag)
+		}
+		return 0, nil
+	}
 	if resp.StatusCode == http.StatusNotFound {
 		return 0, nil
 	}
 	if resp.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("upstream /api/v1/nostr/events HTTP %d", resp.StatusCode)
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxNostrSyncBytes+1))
+	var reader io.Reader = resp.Body
+	if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
+		gzr, gerr := gzip.NewReader(io.LimitReader(resp.Body, maxNostrSyncBytes+1))
+		if gerr != nil {
+			return 0, fmt.Errorf("decompress upstream nostr events: %w", gerr)
+		}
+		defer gzr.Close()
+		reader = gzr
+	}
+	raw, err := io.ReadAll(io.LimitReader(reader, maxNostrSyncBytes+1))
 	if err != nil {
 		return 0, err
 	}
@@ -680,11 +1013,19 @@ func syncUpstreamNostrEventsOnce(ctx context.Context, client *http.Client, store
 	if err := json.Unmarshal(raw, &events); err != nil {
 		return 0, fmt.Errorf("decode upstream nostr events: %w", err)
 	}
-	return store.ImportBatch(events, true)
+	imported, err := store.ImportBatch(events, true)
+	if err != nil {
+		return imported, err
+	}
+	if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
+		store.setUpstreamETag(base, etag)
+	}
+	return imported, nil
 }
 
 // republishNostrOnce republishes all verified stored events to relays that have not yet
-// received each (repo_id, revision, infohash_v2, relay) tuple, using zero private keys.
+// received each (repo_id, revision, infohash_v2, relay) tuple, using zero private keys
+// and reusing 1 persistent WebSocket connection per relay across the sweep.
 func republishNostrOnce(
 	ctx context.Context,
 	store *nostrEventStore,
@@ -704,6 +1045,15 @@ func republishNostrOnce(
 		defer func() {
 			if ferr := deduper.Flush(); ferr != nil {
 				log.Printf("[openface-nostr] broadcast deduper flush warning: %v", ferr)
+			}
+		}()
+	}
+	var publishers map[string]*syndicate.RelayPublisher
+	if publishEventToRelayFn == nil {
+		publishers = make(map[string]*syndicate.RelayPublisher, len(relays))
+		defer func() {
+			for _, pub := range publishers {
+				_ = pub.Close()
 			}
 		}()
 	}
@@ -727,7 +1077,24 @@ func republishNostrOnce(
 				skipped++
 				continue
 			}
-			res, err := publishEventToRelayFn(ctx, relay, ev, opts)
+			var (
+				res *syndicate.PublishResult
+				err error
+			)
+			if publishEventToRelayFn != nil {
+				res, err = publishEventToRelayFn(ctx, relay, ev, opts)
+			} else {
+				pub := publishers[relay]
+				if pub == nil {
+					pub, err = syndicate.NewRelayPublisher(relay, opts)
+					if err == nil {
+						publishers[relay] = pub
+					}
+				}
+				if err == nil {
+					res, err = pub.Publish(ctx, ev)
+				}
+			}
 			if err == nil && res != nil && res.Accepted {
 				consecutiveErrs[relay] = 0
 				published++
@@ -744,11 +1111,19 @@ func republishNostrOnce(
 				failed++
 				if errors.Is(err, syndicate.ErrRelayRateLimited) {
 					rateLimitedRelay[relay] = true
+					if pub := publishers[relay]; pub != nil {
+						_ = pub.Close()
+						delete(publishers, relay)
+					}
 					log.Printf("[openface-nostr] relay %s rate-limited; backing off until next sweep", relay)
 				} else {
 					consecutiveErrs[relay]++
 					if consecutiveErrs[relay] >= nostrRelayMaxConsecutiveErrors {
 						skippedDeadRelay[relay] = true
+						if pub := publishers[relay]; pub != nil {
+							_ = pub.Close()
+							delete(publishers, relay)
+						}
 						log.Printf("[openface-nostr] relay %s failed %d consecutive times (%v); skipping for remainder of sweep",
 							relay, consecutiveErrs[relay], err)
 					}
@@ -790,6 +1165,8 @@ func runNostrRepublishLoop(
 		deduper, _ = syndicate.NewBroadcastDeduper("")
 	}
 
+	// Keep DisableCompression=false (default on NewSafeTransport) so Go automatically sends
+	// Accept-Encoding: gzip and transparently decompresses upstream /api/v1/nostr/events responses.
 	syncTransport := fastfetch.NewSafeTransport(opts.AllowInsecureRelay, 4)
 	defer syncTransport.CloseIdleConnections()
 	syncClient := &http.Client{

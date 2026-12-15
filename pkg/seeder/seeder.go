@@ -14,9 +14,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
+	"math"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -27,6 +32,7 @@ import (
 
 	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/dhtkeep"
+	"github.com/openface-ai/openface/pkg/fastfetch"
 	"github.com/openface-ai/openface/pkg/manifest"
 	"github.com/openface-ai/openface/pkg/mirror"
 	"github.com/openface-ai/openface/pkg/p2p"
@@ -37,54 +43,78 @@ const (
 	DefaultOverReplicatedThreshold = 25
 	DefaultEndangeredThreshold     = 3
 	DefaultMinHoldDuration         = 30 * time.Minute
+	DefaultMinFreeDiskBytes        = int64(10 << 30) // 10 GiB safety floor (used by CLI defaults)
 )
 
 // Config controls how a volunteer node participates in the OpenFace survival swarm.
 type Config struct {
 	PeerID                  string
 	Region                  string
-	CatalogAPI              string        // e.g. "https://openface.co" or "http://openface-api:8080"
-	Mirrors                 []string      // Optional failover mirror base URLs (defaults to official HTTPS mirrors when CatalogAPI is https://openface.co)
-	DataDir                 string        // Local storage directory for archived repos & manifests
-	WatchDir                string        // Optional BitTorrent client watch directory for .torrent auto-load
-	StorageBudget           int64         // Max bytes this volunteer node commits to seeding
-	Strategy                string        // "endangered-first" (default) or "tier0-only"
-	PollInterval            time.Duration // How often to rebalance and send swarm heartbeats
-	EnableEmbeddedP2P       bool          // Run native BitTorrent/DHT/WebSeed engine directly in-process
-	ListenPort              int           // BitTorrent listen port (0 = ephemeral)
-	MaxUploadBytesPerSec    int64         // Optional upload bandwidth cap per second (0 = unlimited)
-	LatencyPadMin           time.Duration // Optional minimum outbound P2P/DHT RTT padding (0 = off)
-	LatencyPadMax           time.Duration // Optional maximum outbound P2P/DHT RTT padding (0 = off)
-	DisableRebalance        bool          // Set true to disable automatic over-replicated -> endangered Tier-0 swaps
-	OverReplicatedThreshold int           // Eviction eligibility threshold (default 25 active seeders)
-	EndangeredThreshold     int           // Rescue trigger threshold for Tier-0 repos (default 3 active seeders)
+	CatalogAPI              string          // e.g. "https://openface.co" or "http://openface-api:8080"
+	Mirrors                 []string        // Optional failover mirror base URLs (defaults to official HTTPS mirrors when CatalogAPI is https://openface.co)
+	DataDir                 string          // Local storage directory for archived repos & manifests
+	WatchDir                string          // Optional BitTorrent client watch directory for .torrent auto-load
+	StorageBudget           int64           // Max bytes this volunteer node commits to seeding
+	Strategy                string          // "endangered-first" (default) or "tier0-only"
+	PollInterval            time.Duration   // How often to rebalance and send swarm heartbeats
+	EnableEmbeddedP2P       bool            // Run native BitTorrent/DHT/WebSeed engine directly in-process
+	ListenPort              int             // BitTorrent listen port (0 = ephemeral)
+	MaxUploadBytesPerSec    int64           // Optional upload bandwidth cap per second (0 = unlimited)
+	MaxDownloadBytesPerSec  int64           // Optional download bandwidth cap per second (0 = unlimited)
+	BandwidthSchedule       string          // Optional Quiet Hours schedule (e.g. "23:00-07:00=unlimited,07:00-23:00=5MB")
+	PinnedRepos             []string        // Repos prioritized for adoption and protected from rebalance eviction
+	ModelsOnly              bool            // When true, skip non-model archives unless explicitly pinned
+	OnlyOrgs                []string        // Optional org allowlist (skip other orgs unless explicitly pinned)
+	ExcludePatterns         []string        // Optional glob/prefix patterns excluding matching repos unless pinned
+	MinFreeDiskBytes        int64           // Disk-free safety floor in bytes (0 disables; CLI defaults to 10GB)
+	DisableUPnP             bool            // Disable automatic UPnP port forwarding in embedded P2P engine
+	LatencyPadMin           time.Duration   // Optional minimum outbound P2P/DHT RTT padding (0 = off)
+	LatencyPadMax           time.Duration   // Optional maximum outbound P2P/DHT RTT padding (0 = off)
+	DisableRebalance        bool            // Set true to disable automatic over-replicated -> endangered Tier-0 swaps
+	OverReplicatedThreshold int             // Eviction eligibility threshold (default 25 active seeders)
+	EndangeredThreshold     int             // Rescue trigger threshold for Tier-0 repos (default 3 active seeders)
 	MinHoldDuration         time.Duration   // Minimum hold time before an adopted repo can be swapped (0 = 30m default; <0 = no hold)
 	TrustedWitnesses        map[string]bool // Optional explicit Ed25519 witness public key set (hex); defaults to OpenFace pins when CatalogAPI is openface.co
 	AllowUnverified         bool            // Set true to allow adopting manifests without trusted Ed25519 witness attestation
 	MetricsAddr             string          // Optional local HTTP listen addr for / , /api/stats , /metrics (e.g. "127.0.0.1:9090"; empty = off)
+	AllowRemoteMetrics      bool            // Opt in to non-loopback Host headers on the metrics server (default false protects Docker 127.0.0.1:9090:9090 mappings from DNS rebinding)
 	DryRun                  bool
 }
 
 // Daemon runs the self-healing replication loop.
 type Daemon struct {
-	cfg              Config
-	httpClient       *http.Client
-	p2pEngine        *p2p.Engine
-	progressFn       func() []p2p.TorrentProgress // optional override for testing; defaults to p2pEngine.Progress
-	trustedWitnesses map[string]bool
-	enforceWitness   bool
-	adopted          map[string]adoptedRepo // infohash_v2 -> adopted repo (full or sliced)
-	usedBytes        int64
-	progress         map[string]*transferTracker // key (torrent name or infohash) -> progress state
-	stats            *StatsStore
-	mu               sync.RWMutex     // guards adoptedSnap & usedBytesSnap for lock-free HTTP metrics reads
-	adoptedSnap      []AdoptedSummary // read-only snapshot refreshed whenever adopted changes
-	usedBytesSnap    int64
-	lastHeartbeatSig string
-	dhtRepublishing  atomic.Bool
-	dhtWG            sync.WaitGroup
-	metricsWG        sync.WaitGroup
-	metricsCancel    context.CancelFunc
+	cfg                Config
+	httpClient         *http.Client
+	p2pEngine          *p2p.Engine
+	progressFn         func() []p2p.TorrentProgress // optional override for testing; defaults to p2pEngine.Progress
+	diskFreeFn         func(string) (int64, error)  // optional override for testing; defaults to AvailableDiskBytes
+	nowFn              func() time.Time             // optional override for testing; defaults to time.Now
+	rateLimitFn        func(upBps, downBps int64)   // optional override for testing; defaults to p2pEngine.SetRateLimits
+	schedule           *BandwidthSchedule
+	pinnedSet          map[string]bool
+	pinnedList         []string
+	onlyOrgs           map[string]bool
+	excludePatterns    []string
+	trustedWitnesses   map[string]bool
+	enforceWitness     bool
+	adopted            map[string]adoptedRepo // infohash_v2 -> adopted repo (full or sliced)
+	usedBytes          int64
+	progress           map[string]*transferTracker // key (torrent name or infohash) -> progress state
+	stats              *StatsStore
+	mu                 sync.RWMutex     // guards snapshot, active schedule/rate limits, and cached NAT status
+	adoptedSnap        []AdoptedSummary // read-only snapshot refreshed whenever adopted changes
+	usedBytesSnap      int64
+	activeScheduleRule string
+	activeMaxUpBps     int64
+	activeMaxDownBps   int64
+	scheduleApplied    bool
+	natStatusSnap      *p2p.NATStatus
+	natCheckedAt       time.Time
+	lastHeartbeatSig   string
+	dhtRepublishing    atomic.Bool
+	dhtWG              sync.WaitGroup
+	metricsWG          sync.WaitGroup
+	metricsCancel      context.CancelFunc
 }
 
 type transferTracker struct {
@@ -136,10 +166,22 @@ func ParseByteSize(raw string) (int64, error) {
 		if strings.HasSuffix(s, m.suffix) {
 			numStr := strings.TrimSpace(strings.TrimSuffix(s, m.suffix))
 			val, err := strconv.ParseFloat(numStr, 64)
-			if err != nil || val <= 0 {
+			if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val <= 0 {
 				return 0, fmt.Errorf("invalid storage budget %q", raw)
 			}
-			return int64(val * float64(m.mult)), nil
+			if val > float64(math.MaxInt64)/float64(m.mult) {
+				return 0, fmt.Errorf("storage budget %q overflows int64", raw)
+			}
+			product := val * float64(m.mult)
+			// float64(math.MaxInt64) rounds up to 2^63; reject >= 2^63 to avoid signed int64 overflow.
+			if math.IsNaN(product) || math.IsInf(product, 0) || product >= float64(math.MaxInt64) {
+				return 0, fmt.Errorf("storage budget %q overflows int64", raw)
+			}
+			result := int64(product)
+			if result <= 0 {
+				return 0, fmt.Errorf("invalid storage budget %q", raw)
+			}
+			return result, nil
 		}
 	}
 	val, err := strconv.ParseInt(s, 10, 64)
@@ -151,6 +193,10 @@ func ParseByteSize(raw string) (int64, error) {
 
 // NewDaemon initializes a self-healing OpenFace community seeder.
 func NewDaemon(cfg Config) (*Daemon, error) {
+	sched, err := ParseBandwidthSchedule(cfg.BandwidthSchedule)
+	if err != nil {
+		return nil, fmt.Errorf("invalid bandwidth schedule: %w", err)
+	}
 	if cfg.CatalogAPI == "" {
 		cfg.CatalogAPI = "https://openface.co"
 	}
@@ -167,17 +213,32 @@ func NewDaemon(cfg Config) (*Daemon, error) {
 	if cfg.MinHoldDuration == 0 {
 		cfg.MinHoldDuration = DefaultMinHoldDuration
 	}
-	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
-		return nil, err
+	if cfg.MaxUploadBytesPerSec < 0 {
+		cfg.MaxUploadBytesPerSec = 0
+	}
+	if cfg.MaxDownloadBytesPerSec < 0 {
+		cfg.MaxDownloadBytesPerSec = 0
+	}
+	if cfg.MinFreeDiskBytes < 0 {
+		cfg.MinFreeDiskBytes = 0
+	}
+	if !cfg.DryRun {
+		if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
+			return nil, err
+		}
 	}
 	if cfg.PeerID == "" {
-		cfg.PeerID = loadOrCreatePeerID(cfg.DataDir)
+		cfg.PeerID = loadOrCreatePeerID(cfg.DataDir, cfg.DryRun)
 	}
-	if cfg.WatchDir != "" {
+	if !cfg.DryRun && cfg.WatchDir != "" {
 		if err := os.MkdirAll(cfg.WatchDir, 0o755); err != nil {
 			return nil, err
 		}
 	}
+
+	pinnedSet, pinnedList := normalizePinnedRepos(cfg.PinnedRepos)
+	onlyOrgs := normalizeOrgSet(cfg.OnlyOrgs)
+	excludePatterns := normalizeExcludePatterns(cfg.ExcludePatterns)
 
 	var trusted map[string]bool
 	var enforce bool
@@ -193,29 +254,55 @@ func NewDaemon(cfg Config) (*Daemon, error) {
 		trusted, enforce = manifest.ResolveTrustedWitnessKeys(cfg.CatalogAPI, "")
 	}
 
+	allowedLocalHosts := configuredInternalAPIHosts(cfg.CatalogAPI, cfg.Mirrors)
+	safeHTTPClient := &http.Client{
+		Transport:     fastfetch.NewSafeTransport(false, 4, allowedLocalHosts...),
+		Timeout:       60 * time.Second,
+		CheckRedirect: fastfetch.SafeCheckRedirect,
+	}
+
 	d := &Daemon{
 		cfg:              cfg,
-		httpClient:       &http.Client{Timeout: 60 * time.Second},
+		httpClient:       safeHTTPClient,
+		diskFreeFn:       AvailableDiskBytes,
+		nowFn:            time.Now,
+		schedule:         sched,
+		pinnedSet:        pinnedSet,
+		pinnedList:       pinnedList,
+		onlyOrgs:         onlyOrgs,
+		excludePatterns:  excludePatterns,
 		trustedWitnesses: trusted,
 		enforceWitness:   enforce,
 		adopted:          make(map[string]adoptedRepo),
 		progress:         make(map[string]*transferTracker),
 		stats:            OpenStatsStore(cfg.DataDir),
 	}
+
+	initUp, initDown, initRule := d.evaluateBandwidthLimits(d.now())
+	d.activeMaxUpBps = initUp
+	d.activeMaxDownBps = initDown
+	d.activeScheduleRule = initRule
+	d.scheduleApplied = true
+
 	if cfg.EnableEmbeddedP2P && !cfg.DryRun {
 		eng, err := p2p.NewEngine(p2p.Config{
-			DataDir:              filepath.Join(cfg.DataDir, "swarm"),
-			ListenPort:           cfg.ListenPort,
-			Seed:                 true,
-			MaxUploadBytesPerSec: cfg.MaxUploadBytesPerSec,
-			LatencyPadMin:        cfg.LatencyPadMin,
-			LatencyPadMax:        cfg.LatencyPadMax,
+			DataDir:                filepath.Join(cfg.DataDir, "swarm"),
+			ListenPort:             cfg.ListenPort,
+			Seed:                   true,
+			DisableUPnP:            cfg.DisableUPnP,
+			MaxUploadBytesPerSec:   initUp,
+			MaxDownloadBytesPerSec: initDown,
+			LatencyPadMin:          cfg.LatencyPadMin,
+			LatencyPadMax:          cfg.LatencyPadMax,
 		})
 		if err != nil {
 			return nil, err
 		}
 		d.p2pEngine = eng
 		d.progressFn = eng.Progress
+		d.rateLimitFn = eng.SetRateLimits
+		fastNAT := eng.FastNATStatus()
+		d.natStatusSnap = &fastNAT
 	}
 	d.loadState()
 	d.refreshAdoptedSnapshot()
@@ -242,6 +329,9 @@ func (d *Daemon) Close() {
 	}
 	if d.stats != nil && !d.cfg.DryRun {
 		_ = d.stats.Flush()
+	}
+	if d.httpClient != nil {
+		d.httpClient.CloseIdleConnections()
 	}
 }
 
@@ -280,6 +370,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 			log.Printf("[openface-seeder] shutting down gracefully")
 			return nil
 		case <-progressTicker.C:
+			d.applyBandwidthSchedule(d.now())
 			d.logTransferProgress()
 		case <-dhtTicker.C:
 			d.startAsyncDHTRepublish(ctx)
@@ -478,6 +569,9 @@ func (d *Daemon) remainingBudget() int64 {
 // exceeding remaining budget (v0.2 behavior), rebalances over-replicated (>25) repos when Tier-0
 // archives drop below <3 seeders, and sends full + slice swarm heartbeats.
 func (d *Daemon) SyncOnce(ctx context.Context) error {
+	d.applyBandwidthSchedule(d.now())
+	d.refreshNATStatusIfDue(ctx)
+
 	entries, err := d.fetchEndangeredList(ctx)
 	if err != nil {
 		// Even if /api/v1/swarm/endangered fails or times out transiently, still send a heartbeat
@@ -500,6 +594,34 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 	}
 
 	stateDirty := false
+	// Pass 0: Prioritize explicitly pinned repositories before general endangered adoption
+	// (even when a pinned repo is already healthy or ranked outside /swarm/endangered).
+	if len(d.pinnedSet) > 0 {
+		seenPinned := make(map[string]bool, len(d.pinnedList))
+		for _, entry := range entries {
+			if d.isPinned(entry.Manifest.RepoType, entry.Manifest.RepoID) {
+				d.markMatchedPins(entry.Manifest.RepoType, entry.Manifest.RepoID, seenPinned)
+				if d.tryAdoptEntry(ctx, entry) {
+					stateDirty = true
+				}
+			}
+		}
+		for _, pin := range d.pinnedList {
+			if seenPinned[pin] || d.hasAdoptedPinFull(pin) {
+				continue
+			}
+			if pinnedEntry, ok := d.fetchPinnedEntry(ctx, pin); ok {
+				ih := strings.ToLower(strings.TrimSpace(pinnedEntry.Manifest.InfoHashV2))
+				if isHex64(ih) && pinnedEntry.HasTorrentBlob {
+					catalogByHash[ih] = pinnedEntry
+				}
+				if d.tryAdoptEntry(ctx, pinnedEntry) {
+					stateDirty = true
+				}
+			}
+		}
+	}
+
 	// Pass 1: Adopt endangered verified archives (whole or sliced) that fit inside remaining budget.
 	for _, entry := range entries {
 		if d.tryAdoptEntry(ctx, entry) {
@@ -513,9 +635,9 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 	}
 
 	// Pass 2: Self-healing rebalance — if a Tier-0 archive is endangered (<3 seeders) and couldn't
-	// fit in remaining budget, swap out confirmed heavily over-replicated (>25 seeders) repos!
+	// fit in remaining budget or MinFreeDiskBytes headroom, swap out confirmed heavily over-replicated (>25 seeders) repos!
 	// Sovereignty rule: repos absent/delisted from the catalog are NEVER remotely wiped.
-	if !d.cfg.DisableRebalance && d.cfg.StorageBudget > 0 {
+	if !d.cfg.DisableRebalance && (d.cfg.StorageBudget > 0 || d.cfg.MinFreeDiskBytes > 0) {
 		if d.rebalanceForEndangeredTier0(ctx, entries, catalogByHash) {
 			stateDirty = true
 		}
@@ -549,7 +671,7 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 	if len(heldMeta) > 0 {
 		addedNew := d.mergeHeldMetaIntoCatalog(heldMeta, catalogByHash)
 		postDirty := d.syncAdoptedDHTRecords(catalogByHash)
-		if addedNew && !d.cfg.DisableRebalance && d.cfg.StorageBudget > 0 {
+		if addedNew && !d.cfg.DisableRebalance && (d.cfg.StorageBudget > 0 || d.cfg.MinFreeDiskBytes > 0) {
 			if d.rebalanceForEndangeredTier0(ctx, entries, catalogByHash) {
 				postDirty = true
 				_ = d.syncAdoptedDHTRecords(catalogByHash)
@@ -724,6 +846,9 @@ func countSummaryBadges(items []AdoptedSummary) (tier0Count, endangeredCount, re
 }
 
 func (d *Daemon) isExternalWatchOnly() bool {
+	if d.cfg.DryRun && d.cfg.EnableEmbeddedP2P {
+		return false
+	}
 	return d.p2pEngine == nil && d.progressFn == nil && d.cfg.WatchDir != ""
 }
 
@@ -733,8 +858,14 @@ func (d *Daemon) tryAdoptEntry(ctx context.Context, entry catalog.Entry) bool {
 		// Skip unindexed targets or malformed infohashes (protects budget and filesystem paths).
 		return false
 	}
-	if d.cfg.Strategy == "tier0-only" && entry.Manifest.Tier != 0 {
-		return false
+	pinned := d.isPinned(entry.Manifest.RepoType, entry.Manifest.RepoID)
+	if !pinned {
+		if d.cfg.Strategy == "tier0-only" && entry.Manifest.Tier != 0 {
+			return false
+		}
+		if !d.matchesFilters(entry) {
+			return false
+		}
 	}
 
 	existing, already := d.adopted[ih]
@@ -758,33 +889,44 @@ func (d *Daemon) tryAdoptEntry(ctx context.Context, entry catalog.Entry) bool {
 	}
 	// Path A (v0.1 compatible): Whole archive fits within remaining budget -> seed whole!
 	if !already && (d.cfg.StorageBudget == 0 || sz <= rem) {
-		if d.cfg.DryRun {
+		if d.hasEnoughDiskSpace(sz, entryLabel(entry)) {
+			if d.cfg.DryRun {
+				d.usedBytes += sz
+				d.adopted[ih] = adoptedRepo{
+					RepoID:     entry.Manifest.RepoID,
+					RepoType:   entry.Manifest.RepoType,
+					Subset:     entry.Manifest.Subset,
+					InfoHashV2: ih,
+					SizeBytes:  sz,
+					Full:       true,
+					AdoptedAt:  d.now().UTC(),
+				}
+				log.Printf("[openface-seeder] [dry-run] would adopt FULL %s (%s, seeders=%d, size=%dB) -> simulated budget %d / %d bytes",
+					entryLabel(entry), entry.Health, entry.SeederCount, sz, d.usedBytes, d.cfg.StorageBudget)
+				return false
+			}
+			if err := d.adoptEntry(ctx, entry, nil); err != nil {
+				log.Printf("[openface-seeder] failed to adopt %s: %v", entryLabel(entry), err)
+				return false
+			}
+			d.adopted[ih] = adoptedRepo{
+				RepoID:      entry.Manifest.RepoID,
+				RepoType:    entry.Manifest.RepoType,
+				Subset:      entry.Manifest.Subset,
+				InfoHashV1:  strings.ToLower(entry.Manifest.InfoHashV1),
+				InfoHashV2:  ih,
+				TorrentName: torrentpack.CanonicalSubsetName(entry.Manifest.RepoID, entry.Manifest.Subset, entry.Manifest.Revision),
+				MagnetURI:   entry.Manifest.MagnetURI,
+				SizeBytes:   sz,
+				Full:        true,
+				AdoptedAt:   time.Now().UTC(),
+			}
 			d.usedBytes += sz
-			d.adopted[ih] = adoptedRepo{RepoID: entry.Manifest.RepoID, InfoHashV2: ih, SizeBytes: sz, Full: true}
-			log.Printf("[openface-seeder] [dry-run] would adopt FULL %s (%s, seeders=%d, size=%dB) -> simulated budget %d / %d bytes",
-				entryLabel(entry), entry.Health, entry.SeederCount, sz, d.usedBytes, d.cfg.StorageBudget)
-			return false
+			log.Printf("[openface-seeder] adopted FULL %s (tier=%d seeders=%d) -> budget used %d / %d bytes",
+				entryLabel(entry), entry.Manifest.Tier, entry.SeederCount, d.usedBytes, d.cfg.StorageBudget)
+			return true
 		}
-		if err := d.adoptEntry(ctx, entry, nil); err != nil {
-			log.Printf("[openface-seeder] failed to adopt %s: %v", entryLabel(entry), err)
-			return false
-		}
-		d.adopted[ih] = adoptedRepo{
-			RepoID:      entry.Manifest.RepoID,
-			RepoType:    entry.Manifest.RepoType,
-			Subset:      entry.Manifest.Subset,
-			InfoHashV1:  strings.ToLower(entry.Manifest.InfoHashV1),
-			InfoHashV2:  ih,
-			TorrentName: torrentpack.CanonicalSubsetName(entry.Manifest.RepoID, entry.Manifest.Subset, entry.Manifest.Revision),
-			MagnetURI:   entry.Manifest.MagnetURI,
-			SizeBytes:   sz,
-			Full:        true,
-			AdoptedAt:   time.Now().UTC(),
-		}
-		d.usedBytes += sz
-		log.Printf("[openface-seeder] adopted FULL %s (tier=%d seeders=%d) -> budget used %d / %d bytes",
-			entryLabel(entry), entry.Manifest.Tier, entry.SeederCount, d.usedBytes, d.cfg.StorageBudget)
-		return true
+		// Whole archive violated MinFreeDiskBytes safety floor; fall through only if slices can fit safely.
 	}
 
 	// Path B (v0.2): Verified archive exceeds remaining budget -> adopt endangered piece-aligned slices!
@@ -835,34 +977,68 @@ func (d *Daemon) tryAdoptEntry(ctx context.Context, entry catalog.Entry) bool {
 		return d.sliceTieKey(ih, candidates[i].SliceID) < d.sliceTieKey(ih, candidates[j].SliceID)
 	})
 
+	// Enforce disk-free safety floor for partial slice adoption too.
+	hasDiskCap := d.cfg.MinFreeDiskBytes > 0
+	var diskHeadroom int64
+	if hasDiskCap {
+		avail, err := d.availableDiskBytes()
+		if err != nil {
+			log.Printf("[openface-seeder] DISK SAFETY: unable to check free space on %s (%v); refusing slice adoption for %s",
+				d.diskCheckPath(), err, entryLabel(entry))
+			return false
+		}
+		effectiveAvail := effectiveAvailableDiskBytes(avail, d.pendingUnallocatedDiskBytes())
+		diskHeadroom = effectiveAvail - d.cfg.MinFreeDiskBytes
+		if diskHeadroom <= 0 {
+			log.Printf("[openface-seeder] DISK SAFETY: skipping slices for %s (effective free %s <= min-free-disk floor %s)",
+				entryLabel(entry), formatHumanBytes(effectiveAvail), formatHumanBytes(d.cfg.MinFreeDiskBytes))
+			return false
+		}
+	}
+
 	var chosen []catalog.SliceSpec
 	var addedBytes int64
+	var blockedByDisk bool
 	for _, sl := range candidates {
-		if sl.SizeBytes <= 0 {
+		if sl.SizeBytes <= 0 || addedBytes > math.MaxInt64-sl.SizeBytes {
 			continue
 		}
-		if d.cfg.StorageBudget > 0 && addedBytes+sl.SizeBytes > rem {
+		nextAdded := addInt64Sat(addedBytes, sl.SizeBytes)
+		if d.cfg.StorageBudget > 0 && nextAdded > rem {
+			continue
+		}
+		if hasDiskCap && nextAdded > diskHeadroom {
+			blockedByDisk = true
 			continue
 		}
 		chosen = append(chosen, sl)
-		addedBytes += sl.SizeBytes
+		addedBytes = nextAdded
 	}
 	// If we hold (or just chose) at least one real non-dust slice of this archive, bundle
 	// trailing metadata/tokenizer dust slices (<32 MiB) into the same torrent slot so archives can
 	// reach 100% coverage and promote cleanly to full status without stranding README/tokenizer slices.
 	if hasHeldNonDust || len(chosen) > 0 {
 		for _, sl := range dustSlices {
-			if sl.SizeBytes <= 0 {
+			if sl.SizeBytes <= 0 || addedBytes > math.MaxInt64-sl.SizeBytes {
 				continue
 			}
-			if d.cfg.StorageBudget > 0 && addedBytes+sl.SizeBytes > rem {
+			nextAdded := addInt64Sat(addedBytes, sl.SizeBytes)
+			if d.cfg.StorageBudget > 0 && nextAdded > rem {
+				continue
+			}
+			if hasDiskCap && nextAdded > diskHeadroom {
+				blockedByDisk = true
 				continue
 			}
 			chosen = append(chosen, sl)
-			addedBytes += sl.SizeBytes
+			addedBytes = nextAdded
 		}
 	}
 	if len(chosen) == 0 {
+		if blockedByDisk {
+			log.Printf("[openface-seeder] DISK SAFETY: skipping slices for %s (headroom above min-free-disk floor %s is %s)",
+				entryLabel(entry), formatHumanBytes(d.cfg.MinFreeDiskBytes), formatHumanBytes(diskHeadroom))
+		}
 		return false
 	}
 
@@ -873,10 +1049,31 @@ func (d *Daemon) tryAdoptEntry(ctx context.Context, entry catalog.Entry) bool {
 	sort.Strings(mergedSliceIDs)
 
 	promotedFull := len(mergedSliceIDs) >= len(slices)
+	if promotedFull {
+		promoAdded := sz - existing.SizeBytes
+		if promoAdded < 0 {
+			promoAdded = 0
+		}
+		promoFitsBudget := d.cfg.StorageBudget == 0 || promoAdded <= rem
+		promoFitsDisk := !hasDiskCap || promoAdded <= diskHeadroom
+		if promoFitsBudget && promoFitsDisk && d.hasEnoughDiskSpace(promoAdded, entryLabel(entry)) {
+			addedBytes = promoAdded
+		} else {
+			// Promoting to full coverage would exceed storage budget or MinFreeDiskBytes headroom;
+			// stay in sliced mode instead of exceeding limits.
+			promotedFull = false
+		}
+	}
 	var allowedPaths map[string]bool
 	var sliceFileList []string
 	if !promotedFull {
+		if !d.hasEnoughDiskSpace(addedBytes, entryLabel(entry)) {
+			return false
+		}
 		allowedPaths = catalog.SliceFilePathSet(entry.Manifest.Files, slices, mergedSliceIDs)
+		if len(allowedPaths) == 0 {
+			return false
+		}
 		sliceFileList = make([]string, 0, len(allowedPaths))
 		for p := range allowedPaths {
 			sliceFileList = append(sliceFileList, p)
@@ -884,9 +1081,26 @@ func (d *Daemon) tryAdoptEntry(ctx context.Context, entry catalog.Entry) bool {
 		sort.Strings(sliceFileList)
 	}
 
+	recSize := addInt64Sat(existing.SizeBytes, addedBytes)
+	if promotedFull && sz > recSize {
+		recSize = sz
+	}
+
 	if d.cfg.DryRun {
-		d.usedBytes += addedBytes
-		d.adopted[ih] = adoptedRepo{RepoID: entry.Manifest.RepoID, InfoHashV2: ih, SizeBytes: existing.SizeBytes + addedBytes, Full: promotedFull, Slices: mergedSliceIDs}
+		d.usedBytes = addInt64Sat(d.usedBytes, addedBytes)
+		dryRec := adoptedRepo{
+			RepoID:     entry.Manifest.RepoID,
+			RepoType:   entry.Manifest.RepoType,
+			Subset:     entry.Manifest.Subset,
+			InfoHashV2: ih,
+			SizeBytes:  recSize,
+			Full:       promotedFull,
+			AdoptedAt:  d.now().UTC(),
+		}
+		if !promotedFull {
+			dryRec.Slices = mergedSliceIDs
+		}
+		d.adopted[ih] = dryRec
 		log.Printf("[openface-seeder] [dry-run] would adopt SLICES %v of %s (added=%dB) -> simulated budget %d / %d bytes",
 			mergedSliceIDs, entryLabel(entry), addedBytes, d.usedBytes, d.cfg.StorageBudget)
 		return false
@@ -905,19 +1119,16 @@ func (d *Daemon) tryAdoptEntry(ctx context.Context, entry catalog.Entry) bool {
 		InfoHashV2:  ih,
 		TorrentName: torrentpack.CanonicalSubsetName(entry.Manifest.RepoID, entry.Manifest.Subset, entry.Manifest.Revision),
 		MagnetURI:   entry.Manifest.MagnetURI,
-		SizeBytes:   existing.SizeBytes + addedBytes,
+		SizeBytes:   recSize,
 		Full:        promotedFull,
 		AdoptedAt:   time.Now().UTC(),
 	}
 	if !promotedFull {
 		rec.Slices = mergedSliceIDs
 		rec.SliceFiles = sliceFileList
-	} else {
-		rec.SizeBytes = sz
-		addedBytes = sz - existing.SizeBytes
 	}
 	d.adopted[ih] = rec
-	d.usedBytes += addedBytes
+	d.usedBytes = addInt64Sat(d.usedBytes, addedBytes)
 	if promotedFull {
 		log.Printf("[openface-seeder] promoted %s to FULL coverage (%d/%d slices) -> budget used %d / %d bytes",
 			entryLabel(entry), len(slices), len(slices), d.usedBytes, d.cfg.StorageBudget)
@@ -933,16 +1144,31 @@ func (d *Daemon) tryAdoptEntry(ctx context.Context, entry catalog.Entry) bool {
 // Archives absent from catalogByHash (e.g. delisted) are NEVER touched, preserving local sovereignty.
 func (d *Daemon) rebalanceForEndangeredTier0(ctx context.Context, entries []catalog.Entry, catalogByHash map[string]catalog.Entry) bool {
 	changed := false
-	now := time.Now().UTC()
+	now := d.now().UTC()
+	var progress []p2p.TorrentProgress
+	var progressLoaded bool
+	getProgress := func() []p2p.TorrentProgress {
+		if !progressLoaded {
+			progress = d.snapshotProgress()
+			progressLoaded = true
+		}
+		return progress
+	}
 
 	for _, target := range entries {
 		ih := strings.ToLower(strings.TrimSpace(target.Manifest.InfoHashV2))
 		if !isHex64(ih) || !target.HasTorrentBlob {
 			continue
 		}
-		if d.cfg.Strategy == "tier0-only" && target.Manifest.Tier != 0 {
-			// Prevent evicting healthy local archives for targets tryAdoptEntry will refuse under tier0-only.
-			continue
+		if !d.isPinned(target.Manifest.RepoType, target.Manifest.RepoID) {
+			if d.cfg.Strategy == "tier0-only" && target.Manifest.Tier != 0 {
+				// Prevent evicting healthy local archives for targets tryAdoptEntry will refuse under tier0-only.
+				continue
+			}
+			if !d.matchesFilters(target) {
+				// Prevent evicting healthy local archives for targets tryAdoptEntry will refuse under filters.
+				continue
+			}
 		}
 		isRescued := catalog.IsRescuedUpstream(target.UpstreamStatus)
 		isHighPriority := target.Manifest.Tier == 0 || (isRescued && target.SeederCount < 10)
@@ -957,7 +1183,27 @@ func (d *Daemon) rebalanceForEndangeredTier0(ctx context.Context, entries []cata
 			rescueThreshold = 10
 		}
 		neededBytes := d.endangeredRescueBytesNeeded(target, rescueThreshold)
-		if neededBytes <= 0 || neededBytes <= d.remainingBudget() || neededBytes > d.cfg.StorageBudget {
+		if neededBytes <= 0 {
+			continue
+		}
+		if d.cfg.StorageBudget > 0 && neededBytes > d.cfg.StorageBudget {
+			continue
+		}
+		var availDisk int64
+		var pendingDisk int64
+		if d.cfg.MinFreeDiskBytes > 0 {
+			var dErr error
+			availDisk, dErr = d.availableDiskBytes()
+			if dErr != nil {
+				log.Printf("[openface-seeder] DISK SAFETY: unable to check free space on %s (%v); skipping rebalance for %s",
+					d.diskCheckPath(), dErr, entryLabel(target))
+				continue
+			}
+			pendingDisk = d.pendingUnallocatedDiskBytesWithProgress(getProgress())
+		}
+		budgetAlreadyOK := fitsStorageBudgetAfterFree(d.usedBytes, 0, neededBytes, d.cfg.StorageBudget)
+		diskAlreadyOK := d.cfg.MinFreeDiskBytes <= 0 || hasEnoughDiskSpaceAfterReclaim(availDisk, 0, pendingDisk, neededBytes, d.cfg.MinFreeDiskBytes)
+		if budgetAlreadyOK && diskAlreadyOK {
 			continue
 		}
 
@@ -971,6 +1217,10 @@ func (d *Daemon) rebalanceForEndangeredTier0(ctx context.Context, entries []cata
 		var evictable []evictCand
 		for heldIH, rec := range d.adopted {
 			if heldIH == ih {
+				continue
+			}
+			if d.isPinned(rec.RepoType, rec.RepoID) {
+				// Never evict an operator-pinned archive!
 				continue
 			}
 			live, inCatalog := catalogByHash[heldIH]
@@ -1001,7 +1251,7 @@ func (d *Daemon) rebalanceForEndangeredTier0(ctx context.Context, entries []cata
 			})
 		}
 		if len(evictable) == 0 {
-			break
+			continue
 		}
 
 		// Evict non-Tier-0 before Tier-0, highest seeder count first, oldest first.
@@ -1016,21 +1266,55 @@ func (d *Daemon) rebalanceForEndangeredTier0(ctx context.Context, entries []cata
 		})
 
 		var toEvict []evictCand
-		var freed int64
+		var freedBudget int64
+		var freedDisk int64
+		var canceledPending int64
 		for _, cand := range evictable {
-			toEvict = append(toEvict, cand)
-			freed += cand.rec.SizeBytes
-			if d.remainingBudget()+freed >= neededBytes {
+			budgetOK := fitsStorageBudgetAfterFree(d.usedBytes, freedBudget, neededBytes, d.cfg.StorageBudget)
+			remPending := pendingDisk - canceledPending
+			if remPending < 0 {
+				remPending = 0
+			}
+			diskOK := d.cfg.MinFreeDiskBytes <= 0 || hasEnoughDiskSpaceAfterReclaim(availDisk, freedDisk, remPending, neededBytes, d.cfg.MinFreeDiskBytes)
+			if budgetOK && diskOK {
 				break
 			}
+			var candDisk int64
+			var candPending int64
+			if d.cfg.MinFreeDiskBytes > 0 {
+				candDisk = d.reclaimableLocalDiskBytes(cand.rec)
+				candPending = d.pendingUnallocatedForRecWithProgress(cand.ih, cand.rec, getProgress())
+				if budgetOK && candDisk <= 0 && candPending <= 0 {
+					continue
+				}
+			}
+			if diskOK && cand.rec.SizeBytes <= 0 {
+				continue
+			}
+			toEvict = append(toEvict, cand)
+			freedBudget = addInt64Sat(freedBudget, cand.rec.SizeBytes)
+			freedDisk = addInt64Sat(freedDisk, candDisk)
+			canceledPending = addInt64Sat(canceledPending, candPending)
 		}
-		if d.remainingBudget()+freed < neededBytes {
+		if len(toEvict) == 0 {
+			continue
+		}
+		if !fitsStorageBudgetAfterFree(d.usedBytes, freedBudget, neededBytes, d.cfg.StorageBudget) {
+			continue
+		}
+		remPending := pendingDisk - canceledPending
+		if remPending < 0 {
+			remPending = 0
+		}
+		if d.cfg.MinFreeDiskBytes > 0 && !hasEnoughDiskSpaceAfterReclaim(availDisk, freedDisk, remPending, neededBytes, d.cfg.MinFreeDiskBytes) {
+			log.Printf("[openface-seeder] DISK SAFETY: skipping rebalance for %s (free=%s, pending=%s, reclaimable_disk=%s < needed=%s + min-free-disk=%s)",
+				entryLabel(target), formatHumanBytes(availDisk), formatHumanBytes(remPending), formatHumanBytes(freedDisk), formatHumanBytes(neededBytes), formatHumanBytes(d.cfg.MinFreeDiskBytes))
 			continue
 		}
 
 		if d.cfg.DryRun {
-			log.Printf("[openface-seeder] [dry-run] rebalance would evict %d over-replicated archive(s) (%dB) to rescue Tier-0 %s",
-				len(toEvict), freed, entryLabel(target))
+			log.Printf("[openface-seeder] [dry-run] rebalance would evict %d over-replicated archive(s) (%dB budget, %dB local disk) to rescue Tier-0 %s",
+				len(toEvict), freedBudget, freedDisk, entryLabel(target))
 			continue
 		}
 
@@ -1069,7 +1353,7 @@ func (d *Daemon) endangeredRescueBytesNeeded(target catalog.Entry, threshold int
 	ih := strings.ToLower(strings.TrimSpace(target.Manifest.InfoHashV2))
 	existing, already := d.adopted[ih]
 	if target.SeederCount < threshold && !already {
-		if target.Manifest.TotalSizeBytes <= d.cfg.StorageBudget {
+		if d.cfg.StorageBudget <= 0 || target.Manifest.TotalSizeBytes <= d.cfg.StorageBudget {
 			return target.Manifest.TotalSizeBytes
 		}
 	}
@@ -1335,20 +1619,40 @@ func (d *Daemon) adoptEntry(ctx context.Context, entry catalog.Entry, allowedPat
 	return nil
 }
 
+func matchTorrentProgress(ih string, rec adoptedRepo, progress []p2p.TorrentProgress) (p2p.TorrentProgress, bool) {
+	if len(progress) == 0 {
+		return p2p.TorrentProgress{}, false
+	}
+	wantV2 := strings.ToLower(strings.TrimSpace(ih))
+	if wantV2 == "" {
+		wantV2 = strings.ToLower(strings.TrimSpace(rec.InfoHashV2))
+	}
+	wantV1 := strings.ToLower(strings.TrimSpace(rec.InfoHashV1))
+	wantName := strings.TrimSpace(rec.TorrentName)
+	for _, tp := range progress {
+		tih := strings.ToLower(strings.TrimSpace(tp.InfoHash))
+		matched := (wantV1 != "" && tih == wantV1) ||
+			(wantV2 != "" && (tih == wantV2 || (len(tih) == 40 && strings.HasPrefix(wantV2, tih)))) ||
+			(wantName != "" && tp.Name == wantName)
+		if matched {
+			return tp, true
+		}
+	}
+	return p2p.TorrentProgress{}, false
+}
+
+func (d *Daemon) snapshotProgress() []p2p.TorrentProgress {
+	if d.progressFn == nil {
+		return nil
+	}
+	return d.progressFn()
+}
+
 func (d *Daemon) isRecordVerifiedComplete(ih string, rec adoptedRepo, progress []p2p.TorrentProgress) bool {
 	// Embedded P2P mode: only count an archive/slice as verified once 100% of assigned bytes are verified on disk.
 	if d.progressFn != nil {
-		wantV2 := strings.ToLower(strings.TrimSpace(ih))
-		wantV1 := strings.ToLower(strings.TrimSpace(rec.InfoHashV1))
-		wantName := strings.TrimSpace(rec.TorrentName)
-		for _, tp := range progress {
-			tih := strings.ToLower(strings.TrimSpace(tp.InfoHash))
-			matched := (wantV1 != "" && tih == wantV1) ||
-				(wantV2 != "" && len(tih) == 40 && strings.HasPrefix(wantV2, tih)) ||
-				(wantName != "" && tp.Name == wantName)
-			if matched {
-				return tp.Seeding
-			}
+		if tp, ok := matchTorrentProgress(ih, rec, progress); ok {
+			return tp.Seeding
 		}
 		return false
 	}
@@ -1616,6 +1920,9 @@ func (d *Daemon) refreshAdoptedSnapshot() {
 
 func (d *Daemon) saveState() {
 	d.refreshAdoptedSnapshot()
+	if d.cfg.DryRun {
+		return
+	}
 	items := make([]adoptedRepo, 0, len(d.adopted))
 	for _, it := range d.adopted {
 		items = append(items, it)
@@ -1773,23 +2080,783 @@ func safeRemoveUnder(rootDir, targetName string) {
 	_ = os.RemoveAll(candidate)
 }
 
+func (d *Daemon) now() time.Time {
+	if d.nowFn != nil {
+		return d.nowFn()
+	}
+	return time.Now()
+}
+
+func (d *Daemon) diskCheckPath() string {
+	swarmDir := filepath.Join(d.cfg.DataDir, "swarm")
+	if fi, err := os.Stat(swarmDir); err == nil && fi.IsDir() {
+		return swarmDir
+	}
+	if d.cfg.DryRun && d.cfg.DataDir != "" {
+		// In --dry-run mode DataDir is intentionally not created; walk up to the nearest
+		// existing ancestor so free-space checks evaluate the target mountpoint accurately.
+		p := filepath.Clean(d.cfg.DataDir)
+		for {
+			if _, err := os.Stat(p); err == nil {
+				return p
+			}
+			parent := filepath.Dir(p)
+			if parent == p {
+				break
+			}
+			p = parent
+		}
+	}
+	return d.cfg.DataDir
+}
+
+func (d *Daemon) availableDiskBytes() (int64, error) {
+	fn := d.diskFreeFn
+	if fn == nil {
+		fn = AvailableDiskBytes
+	}
+	return fn(d.diskCheckPath())
+}
+
+func addInt64Sat(a, b int64) int64 {
+	if a < 0 {
+		a = 0
+	}
+	if b < 0 {
+		b = 0
+	}
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+// fitsStorageBudgetAfterFree reports whether adopting neededBytes after freeing freedBudget
+// from usedBytes satisfies budget (always true when budget <= 0, i.e. unlimited).
+// Uses exact checked uint64 arithmetic instead of clamped remainingBudget(), so lowering
+// StorageBudget below usedBytes never causes destructive evictions that still cannot adopt.
+func fitsStorageBudgetAfterFree(usedBytes, freedBudget, neededBytes, budget int64) bool {
+	if budget <= 0 {
+		return true
+	}
+	if usedBytes < 0 {
+		usedBytes = 0
+	}
+	if freedBudget < 0 {
+		freedBudget = 0
+	}
+	if neededBytes < 0 {
+		neededBytes = 0
+	}
+	var remainingUsed uint64
+	if uint64(usedBytes) > uint64(freedBudget) {
+		remainingUsed = uint64(usedBytes) - uint64(freedBudget)
+	}
+	uBudget := uint64(budget)
+	uNeeded := uint64(neededBytes)
+	return uNeeded <= uBudget && remainingUsed <= uBudget-uNeeded
+}
+
+// hasEnoughSpaceAfterFree evaluates (avail + freed >= needed + minFree) using uint64 sums
+// so two large non-negative int64 values can never overflow.
+func hasEnoughSpaceAfterFree(avail, freed, needed, minFree int64) bool {
+	if avail < 0 {
+		avail = 0
+	}
+	if freed < 0 {
+		freed = 0
+	}
+	if needed < 0 {
+		needed = 0
+	}
+	if minFree < 0 {
+		minFree = 0
+	}
+	return uint64(avail)+uint64(freed) >= uint64(needed)+uint64(minFree)
+}
+
+// reclaimableLocalDiskBytes returns the conservative number of actual allocated local disk
+// bytes that evicting rec will free from DataDir/swarm/<TorrentName>. External watch-dir mode
+// always returns 0 because deleting a handoff .torrent does not reclaim external client storage.
+func (d *Daemon) reclaimableLocalDiskBytes(rec adoptedRepo) int64 {
+	if d.isExternalWatchOnly() {
+		return 0
+	}
+	targetName := strings.TrimSpace(rec.TorrentName)
+	if targetName == "" || targetName == "." || targetName == ".." ||
+		strings.Contains(targetName, "..") || strings.ContainsAny(targetName, "/\\") {
+		return 0
+	}
+	swarmRoot := filepath.Join(d.cfg.DataDir, "swarm")
+	absRoot, err := filepath.Abs(swarmRoot)
+	if err != nil {
+		return 0
+	}
+	candidate, err := filepath.Abs(filepath.Join(absRoot, targetName))
+	if err != nil || candidate == absRoot || !strings.HasPrefix(candidate, absRoot+string(filepath.Separator)) {
+		return 0
+	}
+	lfi, err := os.Lstat(candidate)
+	if err != nil || lfi.Mode()&os.ModeSymlink != 0 {
+		return 0
+	}
+	var total int64
+	if lfi.Mode().IsRegular() {
+		total = allocatedFileBytes(lfi)
+	} else if lfi.IsDir() {
+		_ = filepath.WalkDir(candidate, func(_ string, entry fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return nil
+			}
+			if entry.Type()&os.ModeSymlink != 0 || !entry.Type().IsRegular() {
+				return nil
+			}
+			if fi, infoErr := entry.Info(); infoErr == nil {
+				total = addInt64Sat(total, allocatedFileBytes(fi))
+			}
+			return nil
+		})
+	}
+	if rec.SizeBytes > 0 && total > rec.SizeBytes {
+		total = rec.SizeBytes
+	}
+	return total
+}
+
+func isInternalOrLoopbackAPIHost(rawHost string) bool {
+	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(strings.Trim(rawHost, "[]"))), ".")
+	if h == "" {
+		return false
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		// Permit explicitly configured loopback / RFC1918 / CGNAT / ULA hosts while
+		// keeping cloud metadata, link-local, unspecified, and multicast IPs unconditionally blocked.
+		return fastfetch.IsBlockedIP(ip, false) && !fastfetch.IsBlockedIP(ip, true)
+	}
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") ||
+		h == "local" || strings.HasSuffix(h, ".local") ||
+		h == "internal" || strings.HasSuffix(h, ".internal") ||
+		h == "home.arpa" || strings.HasSuffix(h, ".home.arpa") ||
+		h == "localdomain" || strings.HasSuffix(h, ".localdomain") ||
+		h == "lan" || strings.HasSuffix(h, ".lan") ||
+		!strings.Contains(h, ".") {
+		return true
+	}
+	return false
+}
+
+func configuredInternalAPIHosts(catalogAPI string, mirrors []string) []string {
+	candidates := mirror.BuildCandidateList(catalogAPI, mirrors)
+	seen := make(map[string]bool, len(candidates))
+	var out []string
+	for _, raw := range candidates {
+		u, err := url.Parse(strings.TrimSpace(raw))
+		if err != nil {
+			continue
+		}
+		h := strings.TrimRight(strings.ToLower(strings.TrimSpace(strings.Trim(u.Hostname(), "[]"))), ".")
+		if h == "" || seen[h] || !isInternalOrLoopbackAPIHost(h) {
+			continue
+		}
+		seen[h] = true
+		out = append(out, h)
+	}
+	return out
+}
+
+func (d *Daemon) pendingUnallocatedForRecWithProgress(ih string, rec adoptedRepo, progress []p2p.TorrentProgress) int64 {
+	if d.isExternalWatchOnly() || rec.SizeBytes <= 0 {
+		return 0
+	}
+	if tp, ok := matchTorrentProgress(ih, rec, progress); ok {
+		if tp.Seeding {
+			// 100% written and verified on disk: never charge phantom pending debt for
+			// ZFS/Btrfs/APFS compression, sparse weights/Parquet, hardlinked cross-seeds,
+			// or legacy records whose logical SizeBytes exceeds physical allocated blocks.
+			return 0
+		}
+		allocated := d.reclaimableLocalDiskBytes(rec)
+		fallback := rec.SizeBytes - allocated
+		if fallback <= 0 {
+			return 0
+		}
+		if tp.TargetBytes > 0 {
+			completed := tp.BytesCompleted
+			if completed < 0 {
+				completed = 0
+			}
+			remaining := tp.TargetBytes - completed
+			if remaining <= 0 {
+				return 0
+			}
+			if remaining < fallback {
+				return remaining
+			}
+		}
+		return fallback
+	}
+	allocated := d.reclaimableLocalDiskBytes(rec)
+	if allocated >= rec.SizeBytes {
+		return 0
+	}
+	return rec.SizeBytes - allocated
+}
+
+func (d *Daemon) pendingUnallocatedForRec(rec adoptedRepo) int64 {
+	return d.pendingUnallocatedForRecWithProgress(rec.InfoHashV2, rec, d.snapshotProgress())
+}
+
+func (d *Daemon) pendingUnallocatedDiskBytesWithProgress(progress []p2p.TorrentProgress) int64 {
+	if d.isExternalWatchOnly() {
+		return 0
+	}
+	var total int64
+	for ih, rec := range d.adopted {
+		total = addInt64Sat(total, d.pendingUnallocatedForRecWithProgress(ih, rec, progress))
+	}
+	return total
+}
+
+// pendingUnallocatedDiskBytes returns the conservative sum of committed bytes across locally
+// adopted archives that have not yet been allocated on disk (both real in-flight downloads
+// whose blocks aren't written yet and DryRun simulated adoptions). External watch-only mode
+// returns 0 because storage is managed by an external BitTorrent client.
+func (d *Daemon) pendingUnallocatedDiskBytes() int64 {
+	if d.isExternalWatchOnly() {
+		return 0
+	}
+	return d.pendingUnallocatedDiskBytesWithProgress(d.snapshotProgress())
+}
+
+func effectiveAvailableDiskBytes(avail, pending int64) int64 {
+	if avail <= 0 {
+		return 0
+	}
+	if pending <= 0 {
+		return avail
+	}
+	if pending >= avail {
+		return 0
+	}
+	return avail - pending
+}
+
+// hasEnoughDiskSpaceAfterReclaim checks (avail + freed) >= (pending + needed + minFree)
+// without signed or unsigned 64-bit integer overflow.
+func hasEnoughDiskSpaceAfterReclaim(avail, freed, pending, needed, minFree int64) bool {
+	if avail < 0 {
+		avail = 0
+	}
+	if freed < 0 {
+		freed = 0
+	}
+	if pending < 0 {
+		pending = 0
+	}
+	if needed < 0 {
+		needed = 0
+	}
+	if minFree < 0 {
+		minFree = 0
+	}
+	supply := uint64(avail) + uint64(freed)
+	if supply < uint64(pending) {
+		return false
+	}
+	supply -= uint64(pending)
+	if supply < uint64(needed) {
+		return false
+	}
+	supply -= uint64(needed)
+	return supply >= uint64(minFree)
+}
+
+func (d *Daemon) hasEnoughDiskSpace(neededBytes int64, label string) bool {
+	if d.cfg.MinFreeDiskBytes <= 0 {
+		return true
+	}
+	avail, err := d.availableDiskBytes()
+	if err != nil {
+		log.Printf("[openface-seeder] DISK SAFETY: unable to check free space on %s (%v); refusing adoption of %s",
+			d.diskCheckPath(), err, label)
+		return false
+	}
+	if neededBytes < 0 {
+		neededBytes = 0
+	}
+	pending := d.pendingUnallocatedDiskBytes()
+	effectiveAvail := effectiveAvailableDiskBytes(avail, pending)
+	if !hasEnoughSpaceAfterFree(effectiveAvail, 0, neededBytes, d.cfg.MinFreeDiskBytes) {
+		log.Printf("[openface-seeder] DISK SAFETY: refusing adoption of %s (needs %s, free %s, pending %s, effective free %s, min-free-disk floor %s)",
+			label, formatHumanBytes(neededBytes), formatHumanBytes(avail), formatHumanBytes(pending), formatHumanBytes(effectiveAvail), formatHumanBytes(d.cfg.MinFreeDiskBytes))
+		return false
+	}
+	return true
+}
+
+func (d *Daemon) evaluateBandwidthLimits(t time.Time) (upBps, downBps int64, activeRule string) {
+	if d.schedule != nil {
+		if up, down, rule, matched := d.schedule.EvaluateWithDefaults(t, d.cfg.MaxUploadBytesPerSec, d.cfg.MaxDownloadBytesPerSec); matched {
+			return up, down, rule
+		}
+	}
+	return d.cfg.MaxUploadBytesPerSec, d.cfg.MaxDownloadBytesPerSec, ""
+}
+
+func (d *Daemon) applyBandwidthSchedule(t time.Time) {
+	wantUp, wantDown, wantRule := d.evaluateBandwidthLimits(t)
+
+	d.mu.Lock()
+	changed := !d.scheduleApplied ||
+		wantUp != d.activeMaxUpBps ||
+		wantDown != d.activeMaxDownBps ||
+		wantRule != d.activeScheduleRule
+	d.activeMaxUpBps = wantUp
+	d.activeMaxDownBps = wantDown
+	d.activeScheduleRule = wantRule
+	d.scheduleApplied = true
+	d.mu.Unlock()
+
+	if !changed {
+		return
+	}
+	if d.rateLimitFn != nil {
+		d.rateLimitFn(wantUp, wantDown)
+	} else if d.p2pEngine != nil {
+		d.p2pEngine.SetRateLimits(wantUp, wantDown)
+	}
+	if wantRule != "" {
+		log.Printf("[openface-seeder] bandwidth schedule active rule %q (up=%s, down=%s)",
+			wantRule, formatRateLimit(wantUp), formatRateLimit(wantDown))
+	} else if d.schedule != nil {
+		log.Printf("[openface-seeder] bandwidth schedule fallback to default limits (up=%s, down=%s)",
+			formatRateLimit(wantUp), formatRateLimit(wantDown))
+	}
+}
+
+func formatRateLimit(bps int64) string {
+	if bps <= 0 {
+		return "unlimited"
+	}
+	return formatHumanBytes(bps) + "/s"
+}
+
+const natStatusRefreshInterval = 30 * time.Minute
+
+func (d *Daemon) refreshNATStatusIfDue(ctx context.Context) {
+	if d.p2pEngine == nil || d.cfg.DryRun {
+		return
+	}
+	now := d.now()
+	d.mu.RLock()
+	due := d.natCheckedAt.IsZero() || now.Sub(d.natCheckedAt) >= natStatusRefreshInterval
+	d.mu.RUnlock()
+	if !due {
+		return
+	}
+	pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	nat := d.p2pEngine.NATStatus(pctx)
+	cancel()
+
+	d.mu.Lock()
+	d.natStatusSnap = &nat
+	d.natCheckedAt = now
+	d.mu.Unlock()
+}
+
+func (d *Daemon) cachedNATStatus() *p2p.NATStatus {
+	d.mu.RLock()
+	snap := d.natStatusSnap
+	d.mu.RUnlock()
+	if snap != nil {
+		cp := *snap
+		// Refresh live listen port & inbound status without blocking.
+		if d.p2pEngine != nil {
+			fast := d.p2pEngine.FastNATStatus()
+			if fast.ListenPort > 0 {
+				cp.ListenPort = fast.ListenPort
+			}
+			if fast.ExternalReachable == p2p.NATReachableOpen {
+				cp.ExternalReachable = p2p.NATReachableOpen
+			}
+		}
+		return &cp
+	}
+	if d.p2pEngine != nil {
+		fast := d.p2pEngine.FastNATStatus()
+		return &fast
+	}
+	return &p2p.NATStatus{
+		ListenPort:        d.cfg.ListenPort,
+		UPnPEnabled:       !d.cfg.DisableUPnP,
+		ExternalReachable: p2p.NATReachableUnknown,
+		Detail:            "embedded P2P inactive",
+	}
+}
+
+func normalizeRepoType(rt string) string {
+	switch strings.ToLower(strings.TrimSpace(rt)) {
+	case "dataset", "datasets":
+		return "dataset"
+	case "space", "spaces":
+		return "space"
+	default:
+		return "model"
+	}
+}
+
+func parseStrictRepoType(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "model", "models":
+		return "model", true
+	case "dataset", "datasets":
+		return "dataset", true
+	case "space", "spaces":
+		return "space", true
+	default:
+		return "", false
+	}
+}
+
+func parsePluralRepoType(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "models":
+		return "model", true
+	case "datasets":
+		return "dataset", true
+	case "spaces":
+		return "space", true
+	default:
+		return "", false
+	}
+}
+
+func isValidPinSegment(seg string) bool {
+	return seg != "" && seg != "." && seg != ".." &&
+		!strings.Contains(seg, "..") &&
+		!strings.ContainsAny(seg, "?#\\:")
+}
+
+// parsePinToken parses a user or canonical pin specification while cleanly separating
+// explicitly typed pins from untyped <repo> / <org>/<repo> pins:
+//   - Explicitly typed:
+//     - colon syntax:   model:<x>, dataset:<x>, space:<x> (singular/plural; <x> is <repo> or <org>/<repo>)
+//     - plural 2-seg:   models/<repo>, datasets/<repo>, spaces/<repo>
+//     - 3-segment path: model/<org>/<repo>, models/<org>/<repo>, dataset/<org>/<repo>, ...
+//   - Untyped:
+//     - 1-segment:      <repo> (e.g. "gpt2")
+//     - 2-segment:      <org>/<repo> (e.g. "Qwen/Qwen3-8B", "model/custom-repo")
+//
+// Invalid 3-segment prefixes (e.g. "typo/org/repo"), invalid colon prefixes, >3 segments,
+// and path-traversal segments return ok == false.
+func parsePinToken(raw string) (repoType string, repoParts []string, explicit bool, ok bool) {
+	s := strings.ToLower(strings.Trim(strings.TrimSpace(raw), "/"))
+	if s == "" {
+		return "", nil, false, false
+	}
+	if prefix, rest, hasColon := strings.Cut(s, ":"); hasColon {
+		rt, validType := parseStrictRepoType(prefix)
+		if !validType {
+			return "", nil, false, false
+		}
+		rest = strings.Trim(strings.TrimSpace(rest), "/")
+		if rest == "" {
+			return "", nil, false, false
+		}
+		parts := strings.Split(rest, "/")
+		if len(parts) < 1 || len(parts) > 2 {
+			return "", nil, false, false
+		}
+		for _, seg := range parts {
+			if !isValidPinSegment(seg) {
+				return "", nil, false, false
+			}
+		}
+		return rt, parts, true, true
+	}
+	parts := strings.Split(s, "/")
+	if len(parts) < 1 || len(parts) > 3 {
+		return "", nil, false, false
+	}
+	for _, seg := range parts {
+		if !isValidPinSegment(seg) {
+			return "", nil, false, false
+		}
+	}
+	switch len(parts) {
+	case 3:
+		rt, validType := parseStrictRepoType(parts[0])
+		if !validType {
+			return "", nil, false, false
+		}
+		return rt, parts[1:], true, true
+	case 2:
+		if rt, isPlural := parsePluralRepoType(parts[0]); isPlural {
+			return rt, parts[1:], true, true
+		}
+		return "", parts, false, true
+	default: // len(parts) == 1
+		return "", parts, false, true
+	}
+}
+
+func normalizePinToken(raw string) string {
+	rt, parts, explicit, ok := parsePinToken(raw)
+	if !ok {
+		return ""
+	}
+	rid := strings.Join(parts, "/")
+	if explicit {
+		return rt + ":" + rid
+	}
+	return rid
+}
+
+func normalizePinnedRepos(raw []string) (map[string]bool, []string) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	set := make(map[string]bool, len(raw))
+	list := make([]string, 0, len(raw))
+	for _, item := range raw {
+		norm := normalizePinToken(item)
+		if norm == "" || set[norm] {
+			continue
+		}
+		set[norm] = true
+		list = append(list, norm)
+	}
+	sort.Strings(list)
+	if len(list) == 0 {
+		return nil, nil
+	}
+	return set, list
+}
+
+func normalizeOrgSet(raw []string) map[string]bool {
+	if len(raw) == 0 {
+		return nil
+	}
+	set := make(map[string]bool, len(raw))
+	for _, item := range raw {
+		org := strings.ToLower(strings.Trim(strings.TrimSpace(item), "/"))
+		if org != "" {
+			set[org] = true
+		}
+	}
+	if len(set) == 0 {
+		return nil
+	}
+	return set
+}
+
+func normalizeExcludePatterns(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		pat := strings.ToLower(strings.TrimSpace(item))
+		pat = strings.TrimPrefix(pat, "/")
+		if pat == "" || seen[pat] {
+			continue
+		}
+		seen[pat] = true
+		out = append(out, pat)
+	}
+	return out
+}
+
+func (d *Daemon) isPinned(repoType, repoID string) bool {
+	if len(d.pinnedSet) == 0 {
+		return false
+	}
+	rid := strings.ToLower(strings.Trim(strings.TrimSpace(repoID), "/"))
+	if rid == "" || strings.Contains(rid, ":") {
+		return false
+	}
+	if d.pinnedSet[rid] {
+		return true
+	}
+	typed := normalizeRepoType(repoType) + ":" + rid
+	return d.pinnedSet[typed]
+}
+
+func (d *Daemon) markMatchedPins(repoType, repoID string, seen map[string]bool) {
+	rid := strings.ToLower(strings.Trim(strings.TrimSpace(repoID), "/"))
+	if rid == "" || strings.Contains(rid, ":") {
+		return
+	}
+	if d.pinnedSet[rid] {
+		seen[rid] = true
+	}
+	typed := normalizeRepoType(repoType) + ":" + rid
+	if d.pinnedSet[typed] {
+		seen[typed] = true
+	}
+}
+
+func (d *Daemon) hasAdoptedPinFull(pin string) bool {
+	norm := normalizePinToken(pin)
+	if norm == "" {
+		return false
+	}
+	for _, rec := range d.adopted {
+		if !rec.Full {
+			continue
+		}
+		rid := strings.ToLower(strings.Trim(strings.TrimSpace(rec.RepoID), "/"))
+		if rid == "" || strings.Contains(rid, ":") {
+			continue
+		}
+		typed := normalizeRepoType(rec.RepoType) + ":" + rid
+		if norm == rid || norm == typed {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *Daemon) fetchPinnedEntry(ctx context.Context, pin string) (catalog.Entry, bool) {
+	rt, parts, explicit, ok := parsePinToken(pin)
+	if !ok {
+		return catalog.Entry{}, false
+	}
+	escapedParts := make([]string, len(parts))
+	for i, seg := range parts {
+		escapedParts[i] = url.PathEscape(seg)
+	}
+	escapedRepo := strings.Join(escapedParts, "/")
+
+	type pinTarget struct {
+		rt          string
+		escapedRepo string
+	}
+	var targets []pinTarget
+	if explicit {
+		targets = append(targets, pinTarget{
+			rt:          rt,
+			escapedRepo: escapedRepo,
+		})
+	} else {
+		targets = append(targets,
+			pinTarget{rt: "model", escapedRepo: escapedRepo},
+			pinTarget{rt: "dataset", escapedRepo: escapedRepo},
+		)
+	}
+
+	for _, t := range targets {
+		reqPath := fmt.Sprintf("/api/v1/repos/%s/%s?default_subset=1", url.PathEscape(t.rt), t.escapedRepo)
+		resp, _, err := mirror.GetWithFailover(ctx, d.httpClient, d.apiCandidates(), reqPath)
+		if err != nil {
+			continue
+		}
+		var entry catalog.Entry
+		var ok bool
+		if resp.StatusCode == http.StatusOK {
+			if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&entry); err == nil {
+				ih := strings.ToLower(strings.TrimSpace(entry.Manifest.InfoHashV2))
+				if isHex64(ih) && entry.HasTorrentBlob && (!explicit || normalizeRepoType(entry.Manifest.RepoType) == rt) {
+					ok = true
+				}
+			}
+		}
+		_ = resp.Body.Close()
+		if ok {
+			return entry, true
+		}
+	}
+	return catalog.Entry{}, false
+}
+
+func orgOfRepoID(repoID string) string {
+	rid := strings.ToLower(strings.Trim(strings.TrimSpace(repoID), "/"))
+	if idx := strings.IndexByte(rid, '/'); idx >= 0 {
+		return rid[:idx]
+	}
+	return rid
+}
+
+func matchesAnyExcludePattern(repoType, repoID string, patterns []string) bool {
+	if len(patterns) == 0 {
+		return false
+	}
+	rid := strings.ToLower(strings.Trim(strings.TrimSpace(repoID), "/"))
+	if rid == "" {
+		return false
+	}
+	typed := normalizeRepoType(repoType) + "/" + rid
+	for _, pat := range patterns {
+		if pat == "" {
+			continue
+		}
+		if rid == pat || typed == pat {
+			return true
+		}
+		if strings.HasSuffix(pat, "/") {
+			if strings.HasPrefix(rid, pat) || strings.HasPrefix(typed, pat) {
+				return true
+			}
+		}
+		if !strings.Contains(pat, "/") && !strings.ContainsAny(pat, "*?[") {
+			if strings.HasPrefix(rid, pat+"/") {
+				return true
+			}
+		}
+		if ok, _ := path.Match(pat, rid); ok {
+			return true
+		}
+		if ok, _ := path.Match(pat, typed); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *Daemon) matchesFilters(entry catalog.Entry) bool {
+	if d.isPinned(entry.Manifest.RepoType, entry.Manifest.RepoID) {
+		return true
+	}
+	if d.cfg.ModelsOnly && normalizeRepoType(entry.Manifest.RepoType) != "model" {
+		return false
+	}
+	if len(d.onlyOrgs) > 0 {
+		if !d.onlyOrgs[orgOfRepoID(entry.Manifest.RepoID)] {
+			return false
+		}
+	}
+	if len(d.excludePatterns) > 0 && matchesAnyExcludePattern(entry.Manifest.RepoType, entry.Manifest.RepoID, d.excludePatterns) {
+		return false
+	}
+	return true
+}
+
 // loadOrCreatePeerID persists a stable node identity inside DataDir so container upgrades
 // or restarts never temporarily double-count the same machine in swarm heartbeats.
-func loadOrCreatePeerID(dataDir string) string {
+// When dryRun is true, an existing peer_id is read if present, otherwise an ephemeral
+// in-memory ID is returned without touching the filesystem.
+func loadOrCreatePeerID(dataDir string, dryRun bool) string {
 	idPath := filepath.Join(dataDir, "peer_id")
-	if raw, err := os.ReadFile(idPath); err == nil {
-		if id := strings.TrimSpace(string(raw)); id != "" && len(id) <= 128 {
-			return id
+	if dataDir != "" {
+		if raw, err := os.ReadFile(idPath); err == nil {
+			if id := strings.TrimSpace(string(raw)); id != "" && len(id) <= 128 {
+				return id
+			}
 		}
 	}
 	var b [6]byte
 	if _, err := rand.Read(b[:]); err == nil {
 		id := "openface-node-" + hex.EncodeToString(b[:])
-		_ = os.WriteFile(idPath, []byte(id+"\n"), 0o644)
+		if !dryRun && dataDir != "" {
+			_ = os.WriteFile(idPath, []byte(id+"\n"), 0o644)
+		}
 		return id
 	}
 	host, _ := os.Hostname()
 	id := fmt.Sprintf("openface-node-%s", host)
-	_ = os.WriteFile(idPath, []byte(id+"\n"), 0o644)
+	if !dryRun && dataDir != "" {
+		_ = os.WriteFile(idPath, []byte(id+"\n"), 0o644)
+	}
 	return id
 }

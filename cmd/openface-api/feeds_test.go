@@ -3,12 +3,14 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -350,9 +352,11 @@ func TestFeedsLimitCappingAndFallbackV2InfoHash(t *testing.T) {
 			t.Fatal(err)
 		}
 		ih1 := pack.InfoHashV1
+		magURI := pack.MagnetURI
 		if i == 0 {
 			// Exercise v2-only fallback (infohash attr falls back to v2[:40]).
 			ih1 = ""
+			magURI = "magnet:?xt=urn:btmh:1220" + pack.InfoHashV2
 		}
 		_, err = store.UpsertManifest(manifest.Manifest{
 			SchemaVersion:  manifest.SchemaVersion,
@@ -363,7 +367,7 @@ func TestFeedsLimitCappingAndFallbackV2InfoHash(t *testing.T) {
 			PieceLength:    pack.PieceLength,
 			InfoHashV1:     ih1,
 			InfoHashV2:     pack.InfoHashV2,
-			MagnetURI:      pack.MagnetURI,
+			MagnetURI:      magURI,
 		}, pack.TorrentBytes)
 		if err != nil {
 			t.Fatal(err)
@@ -645,5 +649,254 @@ func TestFeedCache30sHeartbeatRefreshAndImmediateContentRebuild(t *testing.T) {
 	etagMutated, _ := fetchRSS()
 	if etagMutated == etagRefreshed {
 		t.Fatalf("expected content CatalogVersion mutation to rebuild feed immediately")
+	}
+}
+
+func TestMultiOrgFilterAndJSONFeed11Compliance(t *testing.T) {
+	store, err := catalog.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eQwen := addFeedTestRepo(t, store, "model", "Qwen/Qwen3-32B-FP8", "", 0, "Official Qwen model", []manifest.FileEntry{
+		{Path: "model.safetensors", SizeBytes: 32_000_000_000},
+	}, true)
+	store.UpdateTrackerScrape(eQwen.Manifest.InfoHashV1, 22)
+
+	eDeepSeek := addFeedTestRepo(t, store, "model", "deepseek-ai/DeepSeek-R1", "", 0, "Rescued DeepSeek model", []manifest.FileEntry{
+		{Path: "model.safetensors", SizeBytes: 60_000_000_000},
+	}, true)
+	t0 := time.Now().UTC().Add(-8 * time.Hour)
+	store.RecordUpstreamCheck("model", "deepseek-ai/DeepSeek-R1", catalog.UpstreamDeleted, "", t0)
+	store.RecordUpstreamCheck("model", "deepseek-ai/DeepSeek-R1", catalog.UpstreamDeleted, "", t0.Add(3*time.Hour))
+	store.RecordUpstreamCheck("model", "deepseek-ai/DeepSeek-R1", catalog.UpstreamDeleted, "", t0.Add(7*time.Hour))
+
+	_ = addFeedTestRepo(t, store, "model", "mistralai/Mistral-Small-24B", "", 1, "Mistral model", []manifest.FileEntry{
+		{Path: "model.safetensors", SizeBytes: 24_000_000_000},
+	}, true)
+
+	// Unverified entry in Qwen -> MUST NOT appear in JSON Feed!
+	_ = addFeedTestRepo(t, store, "model", "Qwen/Unverified-JSONFeed", "", 0, "Unverified", []manifest.FileEntry{
+		{Path: "model.safetensors", SizeBytes: 1024},
+	}, false)
+
+	h := buildRouter(store, "", apiConfig{upstreamHF: "https://huggingface.co"})
+
+	// 1. Multi-org ?org=deepseek-ai,Qwen across RSS, Torznab, and JSON Feed 1.1!
+	for _, xmlPath := range []string{
+		"/feed.xml?org=deepseek-ai,Qwen",
+		"/api/v1/rss?org=QWEN,deepseek-ai",
+		"/api/v1/torznab?t=search&org=deepseek-ai,qwen",
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, xmlPath, nil)
+		req.Host = "openface.co"
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status=%d body=%s", xmlPath, rec.Code, rec.Body.String())
+		}
+		var doc parsedRSSDoc
+		if err := xml.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+			t.Fatalf("%s xml.Unmarshal: %v", xmlPath, err)
+		}
+		if len(doc.Channel.Items) != 2 {
+			t.Fatalf("%s expected 2 items (deepseek-ai + Qwen), got %d", xmlPath, len(doc.Channel.Items))
+		}
+		for _, it := range doc.Channel.Items {
+			if strings.HasPrefix(it.Title, "mistralai/") || strings.Contains(it.Title, "Unverified") {
+				t.Fatalf("%s leaked unexpected item %q", xmlPath, it.Title)
+			}
+		}
+	}
+
+	// 2. Cap at 25 orgs: 26th org ("mistralai") is excluded when preceded by 25 dummy orgs.
+	var manyOrgs []string
+	for i := 0; i < 25; i++ {
+		manyOrgs = append(manyOrgs, fmt.Sprintf("org-%02d", i))
+	}
+	manyOrgs = append(manyOrgs, "mistralai")
+	recCapOrg := httptest.NewRecorder()
+	reqCapOrg := httptest.NewRequest(http.MethodGet, "/feed.json?org="+strings.Join(manyOrgs, ","), nil)
+	reqCapOrg.Host = "openface.co"
+	h.ServeHTTP(recCapOrg, reqCapOrg)
+	if recCapOrg.Code != http.StatusOK {
+		t.Fatalf("capped org feed.json status=%d", recCapOrg.Code)
+	}
+	var cappedFeed jsonFeedDocument
+	if err := json.Unmarshal(recCapOrg.Body.Bytes(), &cappedFeed); err != nil {
+		t.Fatalf("unmarshal capped feed.json: %v", err)
+	}
+	if len(cappedFeed.Items) != 0 {
+		t.Fatalf("expected 26th org to be capped out (max 25), got %d items", len(cappedFeed.Items))
+	}
+
+	// 3. JSON Feed 1.1 on both /feed.json and /api/v1/feed.json!
+	for _, jsonPath := range []string{"/feed.json?org=deepseek-ai,Qwen", "/api/v1/feed.json?org=QWEN,deepseek-ai"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, jsonPath, nil)
+		req.Host = "openface.co"
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status=%d body=%s", jsonPath, rec.Code, rec.Body.String())
+		}
+		if ct := rec.Header().Get("Content-Type"); ct != "application/feed+json; charset=utf-8" {
+			t.Fatalf("%s Content-Type=%q, want application/feed+json; charset=utf-8", jsonPath, ct)
+		}
+		etag := rec.Header().Get("ETag")
+		if etag == "" {
+			t.Fatalf("%s missing ETag", jsonPath)
+		}
+
+		var doc jsonFeedDocument
+		if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+			t.Fatalf("%s json.Unmarshal failed: %v", jsonPath, err)
+		}
+		if doc.Version != "https://jsonfeed.org/version/1.1" {
+			t.Fatalf("%s version=%q, want JSON Feed 1.1", jsonPath, doc.Version)
+		}
+		if len(doc.Items) != 2 {
+			t.Fatalf("%s expected 2 items, got %d", jsonPath, len(doc.Items))
+		}
+		foundQwen, foundDS := false, false
+		for _, it := range doc.Items {
+			if it.OpenFace == nil {
+				t.Fatalf("missing _openface extension on item %s", it.Title)
+			}
+			if !strings.HasPrefix(it.ExternalURL, "magnet:?") || !strings.HasPrefix(it.OpenFace.MagnetURI, "magnet:?") {
+				t.Fatalf("missing magnet URI on %s", it.Title)
+			}
+			if len(it.OpenFace.InfoHashV2) != 64 || it.OpenFace.SHA256 != it.OpenFace.InfoHashV2 {
+				t.Fatalf("missing/invalid SHA-256 / infohash_v2 on %s: %+v", it.Title, it.OpenFace)
+			}
+			if len(it.Attachments) != 1 || it.Attachments[0].MimeType != "application/x-bittorrent" || !strings.HasSuffix(it.Attachments[0].URL, "/torrent") {
+				t.Fatalf("missing .torrent attachment on %s: %+v", it.Title, it.Attachments)
+			}
+			hasTag := func(want string) bool {
+				for _, tg := range it.Tags {
+					if tg == want {
+						return true
+					}
+				}
+				return false
+			}
+			if !hasTag("official") {
+				t.Fatalf("expected official tag on %s, got tags=%v", it.Title, it.Tags)
+			}
+			if it.Title == "Qwen/Qwen3-32B-FP8" {
+				foundQwen = true
+				if it.OpenFace.SeederCount != 22 || it.OpenFace.Format != "FP8" {
+					t.Fatalf("unexpected Qwen _openface metadata: %+v", it.OpenFace)
+				}
+			}
+			if it.Title == "deepseek-ai/DeepSeek-R1" {
+				foundDS = true
+				if !hasTag("RESCUED") || it.OpenFace.InfoHashV2 != eDeepSeek.Manifest.InfoHashV2 {
+					t.Fatalf("expected RESCUED tag on DeepSeek-R1, got tags=%v", it.Tags)
+				}
+			}
+		}
+		if !foundQwen || !foundDS {
+			t.Fatalf("%s missing expected items: qwen=%v ds=%v", jsonPath, foundQwen, foundDS)
+		}
+
+		// Conditional 304 Not Modified
+		rec304 := httptest.NewRecorder()
+		req304 := httptest.NewRequest(http.MethodGet, jsonPath, nil)
+		req304.Host = "openface.co"
+		req304.Header.Set("If-None-Match", etag)
+		h.ServeHTTP(rec304, req304)
+		if rec304.Code != http.StatusNotModified || rec304.Body.Len() != 0 {
+			t.Fatalf("%s expected 304 Not Modified, got %d len=%d", jsonPath, rec304.Code, rec304.Body.Len())
+		}
+
+		// HEAD support
+		recHead := httptest.NewRecorder()
+		reqHead := httptest.NewRequest(http.MethodHead, jsonPath, nil)
+		reqHead.Host = "openface.co"
+		h.ServeHTTP(recHead, reqHead)
+		if recHead.Code != http.StatusOK || recHead.Body.Len() != 0 || recHead.Header().Get("ETag") != etag {
+			t.Fatalf("HEAD %s failed: code=%d len=%d", jsonPath, recHead.Code, recHead.Body.Len())
+		}
+	}
+
+	// 4. Concurrent singleflight race check on /feed.json
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/feed.json?limit=999", nil)
+			req.Host = "openface.co"
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Errorf("concurrent /feed.json status=%d", rec.Code)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestFeedsOriginPinnedWhenPublicURLOrAPDomainConfigured(t *testing.T) {
+	store, err := catalog.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = addFeedTestRepo(t, store, "model", "Qwen/Qwen3-Pinned", "", 0, "Pinned feed test", []manifest.FileEntry{
+		{Path: "model.safetensors", SizeBytes: 1024},
+	}, true)
+
+	for _, tc := range []struct {
+		name      string
+		cfg       apiConfig
+		wantBase  string
+	}{
+		{
+			name:     "publicURL configured",
+			cfg:      apiConfig{publicURL: "https://openface.co", upstreamHF: "https://huggingface.co"},
+			wantBase: "https://openface.co",
+		},
+		{
+			name:     "apDomain configured",
+			cfg:      apiConfig{apDomain: "mirror.openface.co", upstreamHF: "https://huggingface.co"},
+			wantBase: "https://mirror.openface.co",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := newFeedService(store, tc.cfg)
+			for _, ep := range []struct {
+				path    string
+				handler http.HandlerFunc
+			}{
+				{"/api/v1/rss", svc.handleRSS},
+				{"/api/v1/torznab", svc.handleTorznab},
+				{"/api/v1/torznab?t=caps", svc.handleTorznab},
+				{"/api/v1/feed.json", svc.handleJSONFeed},
+			} {
+				for i := 0; i < 10; i++ {
+					rec := httptest.NewRecorder()
+					req := httptest.NewRequest(http.MethodGet, ep.path, nil)
+					req.Host = "poison-" + string(rune('a'+i)) + ".evil.example"
+					ep.handler(rec, req)
+					if rec.Code != http.StatusOK {
+						t.Fatalf("%s status=%d", ep.path, rec.Code)
+					}
+					body := rec.Body.String()
+					if strings.Contains(body, "evil.example") {
+						t.Fatalf("SECURITY: %s leaked spoofed Host into response when origin is pinned", ep.path)
+					}
+					if !strings.Contains(body, tc.wantBase) {
+						t.Fatalf("%s missing pinned base %q in body:\n%s", ep.path, tc.wantBase, body)
+					}
+				}
+			}
+			// 4 distinct endpoint kinds * 10 distinct spoofed Host headers MUST produce ONLY 4 cache entries!
+			svc.cache.mu.Lock()
+			gotEntries := len(svc.cache.items)
+			svc.cache.mu.Unlock()
+			if gotEntries != 4 {
+				t.Fatalf("SECURITY: pinned feed cache thrashed to %d entries across spoofed Host headers (expected 4)", gotEntries)
+			}
+		})
 	}
 }

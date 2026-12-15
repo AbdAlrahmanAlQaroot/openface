@@ -49,8 +49,9 @@ const state = {
   repoPullSeed: true,
   repoPullHFCache: false,
   repoPullQuant: "",
-  repoPullOllama: false,
+  repoPullTarget: "", // "", "ollama", "lmstudio", "comfyui"
   repoQuantUserPicked: false,
+  vramGB: 0, // 0 = Any, or 8/16/24/32/64/128
   repoFileShowAll: false,
   fullEntryCache: new Map(),
   budget: "500GB",
@@ -80,6 +81,23 @@ const state = {
 const DEFAULT_ONION_URL = "http://khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion";
 const BECOME_WITNESS_URL = "https://github.com/openface-ai/openface/blob/main/docs/become-a-witness.md";
 const MAX_PREVIEW_BYTES = 512 * 1024;
+const VRAM_BUCKETS = [0, 8, 16, 24, 32, 64, 128];
+const GIB_BYTES = 1024 * 1024 * 1024;
+const MIB_BYTES = 1024 * 1024;
+const KNOWN_GGUF_QUANTS = [
+  ["UD-Q8_K_XL", 92], ["UD-Q6_K_XL", 82], ["UD-Q5_K_XL", 74], ["UD-Q4_K_XL", 56],
+  ["UD-Q3_K_XL", 36], ["UD-Q2_K_XL", 22], ["UD-IQ4_XS", 45], ["UD-IQ3_XXS", 24],
+  ["UD-IQ2_XXS", 12], ["UD-IQ1_M", 10], ["UD-IQ1_S", 8], ["MXFP4_MOE", 44],
+  ["MXFP4", 44], ["Q8_K_XL", 92], ["Q6_K_XL", 82], ["Q6_K_L", 82], ["Q5_K_XL", 74],
+  ["Q5_K_L", 74], ["Q5_K_M", 70], ["Q5_K_S", 66], ["Q4_K_XL", 56], ["Q4_K_L", 56],
+  ["Q4_K_M", 52], ["Q4_K_S", 49], ["Q3_K_XL", 36], ["Q3_K_L", 36], ["Q3_K_M", 34],
+  ["Q3_K_S", 31], ["Q2_K_XL", 22], ["Q2_K_L", 22], ["Q2_K_S", 19], ["IQ4_NL", 47],
+  ["IQ4_XS", 45], ["IQ3_XXS", 24], ["IQ3_XS", 26], ["IQ3_M", 30], ["IQ3_S", 28],
+  ["IQ2_XXS", 12], ["IQ2_XS", 14], ["IQ2_M", 18], ["IQ2_S", 16], ["IQ1_M", 10],
+  ["IQ1_S", 8], ["BF16", 105], ["FP16", 100], ["F32", 110], ["F16", 100],
+  ["Q8_0", 90], ["Q6_K", 80], ["Q5_K", 68], ["Q5_1", 64], ["Q5_0", 62],
+  ["Q4_K", 50], ["Q4_1", 42], ["Q4_0", 40], ["Q3_K", 32], ["Q2_K", 20],
+];
 const PREVIEW_EXTENSIONS = new Set([
   ".md", ".txt", ".json", ".py", ".yaml", ".yml", ".jinja",
   ".cfg", ".toml", ".ini", ".sh", ".rst", ".csv",
@@ -138,14 +156,324 @@ function encodeRepoPath(repoID) {
     .join("/");
 }
 
+function isValidCleanRepoSegment(seg) {
+  const s = String(seg || "");
+  return s.length > 0 && s.length <= 120 && !s.startsWith(".") && !s.includes("..") && /^[A-Za-z0-9._-]+$/.test(s);
+}
+
+function supportsCleanPaths() {
+  const p = String(window.location?.pathname || "/");
+  return p === "/" || p.startsWith("/models/") || p.startsWith("/datasets/");
+}
+
+function parseCleanRepoPathname(pathname) {
+  const p = String(pathname || "");
+  const m = p.match(/^\/(models|datasets)\/([^/?#]+)(?:\/([^/?#]+))?\/?$/);
+  if (!m) return null;
+  let seg1 = "";
+  let seg2 = "";
+  try {
+    seg1 = decodeURIComponent(m[2]);
+    if (m[3] !== undefined) seg2 = decodeURIComponent(m[3]);
+  } catch {
+    return null;
+  }
+  if (m[3] === undefined) {
+    if (!isValidCleanRepoSegment(seg1)) return null;
+    return {
+      type: m[1] === "datasets" ? "dataset" : "model",
+      repoID: seg1,
+    };
+  }
+  if (!isValidCleanRepoSegment(seg1) || !isValidCleanRepoSegment(seg2)) return null;
+  return {
+    type: m[1] === "datasets" ? "dataset" : "model",
+    repoID: `${seg1}/${seg2}`,
+  };
+}
+
+function buildCleanRepoPath(repoType, repoID, subset = "") {
+  const rType = repoType === "dataset" ? "dataset" : "model";
+  const raw = String(repoID || "");
+  if (!raw || raw.startsWith("/") || raw.endsWith("/") || raw.includes("//")) return "";
+  const segs = raw.split("/");
+  if ((segs.length === 1 || segs.length === 2) && segs.every((seg) => isValidCleanRepoSegment(seg))) {
+    const plural = rType === "dataset" ? "datasets" : "models";
+    const base = `/${plural}/${segs.map((seg) => encodeURIComponent(seg)).join("/")}`;
+    return subset ? `${base}?subset=${encodeURIComponent(String(subset))}` : base;
+  }
+  return "";
+}
+
 function buildRepoHref(m) {
   const rType = m?.repo_type === "dataset" ? "dataset" : "model";
   const rID = String(m?.repo_id || "");
   if (!rID) return "#models";
+  if (supportsCleanPaths()) {
+    const clean = buildCleanRepoPath(rType, rID, m?.subset || "");
+    if (clean) return clean;
+  }
   const params = new URLSearchParams();
   params.set("repo", `${rType}/${rID}`);
   if (m?.subset) params.set("subset", String(m.subset));
-  return `${window.location.pathname}?${params.toString()}`;
+  const basePath = supportsCleanPaths() ? "/" : String(window.location?.pathname || "/");
+  return `${basePath}?${params.toString()}`;
+}
+
+function buildBadgePath(m) {
+  const rType = m?.repo_type === "dataset" ? "dataset" : "model";
+  const raw = String(m?.repo_id || "");
+  if (!raw || raw.startsWith("/") || raw.endsWith("/") || raw.includes("//")) return "";
+  const segs = raw.split("/");
+  if ((segs.length !== 1 && segs.length !== 2) || !segs.every((seg) => isValidCleanRepoSegment(seg))) return "";
+  const base = `/api/v1/badge/${rType}/${segs.map((seg) => encodeURIComponent(seg)).join("/")}.svg`;
+  return m?.subset ? `${base}?subset=${encodeURIComponent(String(m.subset))}` : base;
+}
+
+/* ==================== HARDWARE VRAM FIT & AUTO-MMPROJ ==================== */
+function loadSavedVRAM() {
+  try {
+    const raw = parseInt(localStorage.getItem("openface-vram-gb") || "0", 10);
+    if (VRAM_BUCKETS.includes(raw)) return raw;
+  } catch {}
+  return 0;
+}
+
+function setVRAM(gb) {
+  const next = VRAM_BUCKETS.includes(Number(gb)) ? Number(gb) : 0;
+  state.vramGB = next;
+  try {
+    if (typeof localStorage !== "undefined" && typeof localStorage.setItem === "function") {
+      localStorage.setItem("openface-vram-gb", String(next));
+    }
+  } catch {}
+  syncVRAMBars();
+  renderHomeShelves();
+  if (state.catalogLoaded && !state.catalogError) renderCatalog();
+  if (state.view === "repo" && state.selectedEntry) {
+    if (!state.repoQuantUserPicked) {
+      state.repoPullQuant = "";
+      initRepoPullState(state.selectedEntry, true);
+    }
+    renderRepoDetail($("#repo-file-filter")?.value || "");
+  }
+}
+
+function syncVRAMBars() {
+  const cur = String(state.vramGB || 0);
+  $$("[data-vram]").forEach((btn) => {
+    const active = btn.dataset.vram === cur;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", String(active));
+  });
+  const exploreBar = $("#explore-vram-bar");
+  if (exploreBar) {
+    exploreBar.classList.toggle("hidden", state.type === "dataset");
+  }
+}
+
+function estimateMemoryBytes(weightBytes) {
+  const w = Number(weightBytes) || 0;
+  if (w <= 0) return 0;
+  const overhead = Math.max(512 * MIB_BYTES, Math.floor((w * 18) / 100));
+  return w + overhead;
+}
+
+function classifyHardwareFit(estMemoryBytes, vramGB) {
+  const v = Number(vramGB) || 0;
+  if (v <= 0) return "";
+  const est = Number(estMemoryBytes) || 0;
+  if (est <= 0) return "comfortable";
+  const vramBytes = v * GIB_BYTES;
+  if (est <= vramBytes * 0.82) return "comfortable";
+  if (est <= vramBytes * 0.98) return "tight";
+  return "wont_fit";
+}
+
+function isMMProjPath(p) {
+  const s = String(p || "").replace(/\\/g, "/");
+  const low = s.toLowerCase();
+  if (!low.endsWith(".gguf")) return false;
+  const base = low.split("/").pop() || "";
+  return base.includes("mmproj");
+}
+
+function isTokenDelim(ch) {
+  return ch === "-" || ch === "_" || ch === "." || ch === "/" || ch === " " || ch === "(" || ch === ")";
+}
+
+function hasBoundaryToken(upper, token) {
+  if (!upper || !token) return false;
+  let start = 0;
+  while (true) {
+    const idx = upper.indexOf(token, start);
+    if (idx < 0) return false;
+    const end = idx + token.length;
+    const leftOK = idx === 0 || isTokenDelim(upper[idx - 1]);
+    const rightOK = end === upper.length || isTokenDelim(upper[end]);
+    if (leftOK && rightOK) return true;
+    start = idx + 1;
+  }
+}
+
+function mmprojQualityRank(p) {
+  const norm = String(p || "").replace(/\\/g, "/");
+  const baseName = norm.split("/").pop() || "";
+  const dotIdx = baseName.lastIndexOf(".");
+  const stem = (dotIdx > 0 ? baseName.slice(0, dotIdx) : baseName).toUpperCase();
+  if (hasBoundaryToken(stem, "F16") || hasBoundaryToken(stem, "FP16")) return 100;
+  if (hasBoundaryToken(stem, "BF16")) return 95;
+  if (hasBoundaryToken(stem, "Q8_0")) return 85;
+  if (hasBoundaryToken(stem, "F32") || hasBoundaryToken(stem, "FP32")) return 70;
+  if (hasBoundaryToken(stem, "Q6_K")) return 60;
+  if (hasBoundaryToken(stem, "Q5_K_M") || hasBoundaryToken(stem, "Q5_K")) return 50;
+  if (hasBoundaryToken(stem, "Q4_K_M") || hasBoundaryToken(stem, "Q4_K") || hasBoundaryToken(stem, "Q4_0")) return 40;
+  return 75;
+}
+
+function findMMProjFiles(files) {
+  const seen = new Set();
+  const out = [];
+  for (const f of Array.isArray(files) ? files : []) {
+    const p = String(f?.path || "");
+    if (!isMMProjPath(p)) continue;
+    const key = p.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const dir = p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "";
+    out.push({
+      path: p,
+      base: p.split("/").pop() || p,
+      dir,
+      size_bytes: Math.max(0, Number(f.size_bytes) || 0),
+      rank: mmprojQualityRank(p),
+    });
+  }
+  out.sort((a, b) => (b.rank - a.rank) || (a.size_bytes - b.size_bytes) || a.path.localeCompare(b.path));
+  return out;
+}
+
+function selectBestMMProj(mmprojs, preferredDir, quantBytes, vramGB) {
+  if (!Array.isArray(mmprojs) || !mmprojs.length) return null;
+  const hasPreferredDir = preferredDir !== null && preferredDir !== undefined;
+  const sameDir = hasPreferredDir ? mmprojs.filter((c) => c.dir === preferredDir) : [];
+  const pool = sameDir.length ? sameDir : mmprojs;
+  if (vramGB > 0) {
+    for (const c of pool) {
+      const fit = classifyHardwareFit(estimateMemoryBytes((Number(quantBytes) || 0) + c.size_bytes), vramGB);
+      if (fit === "comfortable") return c;
+    }
+    for (const c of pool) {
+      const fit = classifyHardwareFit(estimateMemoryBytes((Number(quantBytes) || 0) + c.size_bytes), vramGB);
+      if (fit === "tight") return c;
+    }
+    // When every mmproj exceeds the VRAM budget (wont_fit), fall back to the smallest
+    // projector to minimize memory pressure (parity with pkg/hwfit.selectBestMMProj).
+    let smallest = pool[0];
+    for (let i = 1; i < pool.length; i++) {
+      const c = pool[i];
+      if (
+        c.size_bytes < smallest.size_bytes ||
+        (c.size_bytes === smallest.size_bytes && c.rank > smallest.rank) ||
+        (c.size_bytes === smallest.size_bytes && c.rank === smallest.rank && c.path.localeCompare(smallest.path) < 0)
+      ) {
+        smallest = c;
+      }
+    }
+    return smallest;
+  }
+  return pool[0];
+}
+
+function extractGGUFQuantRank(str) {
+  const up = String(str || "").toUpperCase();
+  for (const [tok, rank] of KNOWN_GGUF_QUANTS) {
+    const idx = up.indexOf(tok);
+    if (idx === -1) continue;
+    const before = idx > 0 ? up[idx - 1] : "";
+    const after = idx + tok.length < up.length ? up[idx + tok.length] : "";
+    const bOk = !before || !/[A-Z0-9]/.test(before);
+    const aOk = !after || !/[A-Z0-9]/.test(after);
+    if (bOk && aOk) return rank;
+  }
+  return 45;
+}
+
+function fitChipLabel(fit) {
+  if (fit === "comfortable") return t("hw.fitsComfortably");
+  if (fit === "tight") return t("hw.tightFit");
+  if (fit === "wont_fit") return t("hw.tooLarge");
+  return "";
+}
+
+function fitChipClass(fit) {
+  if (fit === "comfortable") return "chip-fit-ok";
+  if (fit === "tight") return "chip-fit-tight";
+  return "chip-fit-large";
+}
+
+function renderFitChip(weightBytes, vramGB = state.vramGB) {
+  if (!vramGB || vramGB <= 0 || !weightBytes || weightBytes <= 0) return "";
+  const est = estimateMemoryBytes(weightBytes);
+  const fit = classifyHardwareFit(est, vramGB);
+  if (!fit) return "";
+  const tip = t("hw.fitTip", { est: formatBytes(est), vram: vramGB });
+  return `<span class="chip ${fitChipClass(fit)}" title="${escapeHTML(tip)}">${escapeHTML(fitChipLabel(fit))}</span>`;
+}
+
+function cardFitWeightBytes(entry, vramGB = state.vramGB) {
+  const minQuant = Number(entry?.min_quant_bytes) || 0;
+  if (minQuant > 0) return minQuant;
+  const m = entry?.manifest || {};
+  const files = Array.isArray(m.files) ? m.files : [];
+  if (files.length > 0) {
+    const quants = getGGUFQuantOptions(files, vramGB);
+    if (quants.length > 0) {
+      const rec = quants.find((q) => q.recommended) || quants[quants.length - 1];
+      if (rec && rec.totalWeightBytes > 0) return rec.totalWeightBytes;
+    }
+  }
+  return Number(m.total_size_bytes) || Number(entry?.total_size_bytes) || 0;
+}
+
+function renderCardFitChip(entry) {
+  if (!state.vramGB || state.vramGB <= 0) return "";
+  const m = entry?.manifest;
+  if (!m || m.repo_type === "dataset") return "";
+  return renderFitChip(cardFitWeightBytes(entry, state.vramGB), state.vramGB);
+}
+
+function detectEntryFormat(entry) {
+  const m = entry?.manifest || {};
+  if (m.repo_type === "dataset") return "Dataset";
+  const repoID = String(m.repo_id || "");
+  const lowID = repoID.toLowerCase();
+  const orgLow = lowID.includes("/") ? lowID.split("/")[0] : "";
+  const tags = new Set((m.tags || []).map((tg) => String(tg || "").toLowerCase().trim()));
+  const files = Array.isArray(m.files) ? m.files : [];
+  let hasGGUF = false;
+  let hasST = false;
+  let hasPickle = false;
+  let hasMLX = false;
+  for (const f of files) {
+    const p = String(f.path || "").toLowerCase();
+    if (p.endsWith(".gguf")) hasGGUF = true;
+    else if (p.endsWith(".safetensors")) hasST = true;
+    else if (/\.(bin|pt|pth|pkl|pickle|ckpt)$/.test(p)) hasPickle = true;
+    else if (p.endsWith("weights.npz") || p.includes("mlx")) hasMLX = true;
+  }
+  const hasTok = (...toks) => toks.some((tok) => new RegExp(`(^|[^a-z0-9])${tok}([^a-z0-9]|$)`).test(lowID));
+  if (hasGGUF || tags.has("gguf") || hasTok("gguf")) return "GGUF";
+  if (orgLow === "mlx-community" || tags.has("mlx") || tags.has("apple-mlx") || hasMLX || hasTok("mlx")) return "MLX";
+  if (tags.has("nvfp4") || tags.has("fp4") || tags.has("mxfp4") || hasTok("nvfp4", "fp4", "mxfp4")) return "NVFP4";
+  if (tags.has("exl2") || tags.has("exllamav2") || hasTok("exl2", "exllamav2")) return "EXL2";
+  if (tags.has("awq") || hasTok("awq")) return "AWQ";
+  if (tags.has("gptq") || hasTok("gptq")) return "GPTQ";
+  if (tags.has("fp8") || tags.has("f8_e4m3") || tags.has("fp8_e4m3") || hasTok("fp8")) return "FP8";
+  if (tags.has("bf16") || tags.has("bfloat16") || hasTok("bf16", "bfloat16")) return "BF16";
+  if (hasST || tags.has("safetensors")) return "Safetensors";
+  if (hasPickle) return "PyTorch";
+  return "Safetensors";
 }
 
 function formatBytes(bytes) {
@@ -287,8 +615,21 @@ function updateDocumentTitle() {
 }
 
 function writeURLState(push = false) {
+  const cleanPaths = supportsCleanPaths();
+  const basePath = cleanPaths ? "/" : String(window.location?.pathname || "/");
   const params = new URLSearchParams();
   if (state.view === "repo" && state.openRepo) {
+    const slash = state.openRepo.indexOf("/");
+    const rType = slash > 0 && state.openRepo.slice(0, slash) === "dataset" ? "dataset" : "model";
+    const rID = slash > 0 ? state.openRepo.slice(slash + 1) : state.openRepo;
+    if (cleanPaths) {
+      const cleanPath = buildCleanRepoPath(rType, rID, state.openSubset);
+      if (cleanPath) {
+        safeUpdateHistoryURL(cleanPath, push);
+        updateDocumentTitle();
+        return;
+      }
+    }
     params.set("repo", state.openRepo);
     if (state.openSubset) params.set("subset", state.openSubset);
   } else if (isExploreView(state.view)) {
@@ -312,12 +653,12 @@ function writeURLState(push = false) {
   const hash = (state.view === "home" || state.view === "repo")
     ? ""
     : (state.view === "guides" && state.openGuide ? `#guides/${state.openGuide}` : `#${state.view}`);
-  safeUpdateHistoryURL(window.location.pathname + (qs ? `?${qs}` : "") + hash, push);
+  safeUpdateHistoryURL(basePath + (qs ? `?${qs}` : "") + hash, push);
   updateDocumentTitle();
 }
 
 function readInitialURLState() {
-  const params = new URLSearchParams(window.location.search);
+  const params = new URLSearchParams(window.location?.search || "");
   state.q = (params.get("q") || "").trim();
   const st = (params.get("status") || "").toLowerCase();
   state.status = st === "verified" || st === "target" ? st : "";
@@ -338,6 +679,13 @@ function readInitialURLState() {
   state.size = ["lt10g", "10g-50g", "50g-250g", "gt250g"].includes(sz) ? sz : "";
   state.openRepo = (params.get("repo") || "").trim();
   state.openSubset = (params.get("subset") || "").trim();
+  if (!state.openRepo) {
+    const clean = parseCleanRepoPathname(window.location?.pathname || "");
+    if (clean) {
+      state.openRepo = `${clean.type}/${clean.repoID}`;
+      state.type = clean.type;
+    }
+  }
   const so = (params.get("sort") || "").toLowerCase();
   const validSorts = new Set(["endangered", "relevance", "size_desc", "size_asc", "seeders_desc", "recent", "name_asc"]);
   if (validSorts.has(so)) {
@@ -352,8 +700,8 @@ function readInitialURLState() {
   const lm = parseInt(params.get("limit") || "25", 10);
   state.limit = [25, 50, 100].includes(lm) ? lm : 25;
 
-  // Decide initial view cleanly (backward-compatible with #explore, #contribute, ?repo=, ?q=)
-  const rawHash = (window.location.hash || "").replace(/^#/, "").toLowerCase();
+  // Decide initial view cleanly (supports /models/{org}/{repo}, /datasets/{org}/{repo}, ?repo=, ?q=, #...)
+  const rawHash = (window.location?.hash || "").replace(/^#/, "").toLowerCase();
   if (state.openRepo) {
     state.view = "repo";
   } else if (rawHash === "models") {
@@ -381,7 +729,7 @@ function readInitialURLState() {
 }
 
 function hasExploreParams(params) {
-  for (const k of ["q", "status", "type", "tier", "license", "health", "tag", "org", "format", "size", "page", "sort"]) {
+  for (const k of ["q", "status", "official", "type", "tier", "license", "health", "tag", "org", "format", "size", "page", "sort"]) {
     if (params.get(k)) return true;
   }
   return false;
@@ -504,19 +852,30 @@ function renderOpenProtocols() {
     ? `<span class="chip chip-safe">${escapeHTML(witnesses === 1 ? t("stats.witnessOne", { count: witnesses }) : t("stats.witnesses", { count: witnesses }))}</span>`
     : "";
 
-  const snapshotURL = `${origin}/api/v1/snapshot/catalog.jsonl`;
-  const dhtCmd = "openface resolve --dht <org/repo>";
-  const rssURL = `${origin}/feed.xml?tier=0&official=1`;
+  const snapshotSlimURL = `${origin}/api/v1/snapshot/catalog.jsonl?slim=1`;
+  const snapshotFullURL = `${origin}/api/v1/snapshot/catalog.jsonl`;
+  const dhtSyncCmd = "openface sync --dht";
+  const dhtResolveCmd = "openface resolve --dht <org/repo>";
+  const rssURL = `${origin}/feed.xml?tier=0&official=1&org=Qwen`;
+  const jsonFeedURL = `${origin}/feed.json?tier=0&official=1`;
   const torznabURL = `${origin}/api/v1/torznab`;
   const nostrWellKnown = `${origin}/.well-known/nostr.json`;
   const nostrEventsURL = `${origin}/api/v1/nostr/events`;
+  const apHandle = "@archive@openface.co";
+  const apWebFingerURL = `${origin}/.well-known/webfinger?resource=acct:archive@openface.co`;
+  const didURL = `${origin}/.well-known/did.json`;
+  const gitMirrorCmd = "openface syndicate git-mirror --out ./openface-catalog-mirror";
+  const dnsCmd = "openface resolve --dns openface.co --doh https://cloudflare-dns.com/dns-query --require-dnssec";
+  const ipnsCmd = "openface resolve --ipns openface.co";
+  const webhookEnv = "OPENFACE_WEBHOOK_URLS=https://your-hook.example/openface OPENFACE_WEBHOOK_SECRET=<hex>";
 
   const protocols = [
     {
       title: t("protocols.httpsSnapshot"),
       desc: t("protocols.httpsSnapshotDesc"),
-      value: snapshotURL,
-      copy: snapshotURL,
+      value: snapshotSlimURL,
+      copy: snapshotSlimURL,
+      extraCopy: { label: t("protocols.copyFull"), value: snapshotFullURL },
     },
     {
       title: t("protocols.torOnion"),
@@ -527,14 +886,21 @@ function renderOpenProtocols() {
     {
       title: t("protocols.dht"),
       desc: t("protocols.dhtDesc"),
-      value: dhtCmd,
-      copy: dhtCmd,
+      value: dhtSyncCmd,
+      copy: dhtSyncCmd,
+      extraCopy: { label: t("protocols.copyResolve"), value: dhtResolveCmd },
     },
     {
       title: t("protocols.rss"),
       desc: t("protocols.rssDesc"),
       value: rssURL,
       copy: rssURL,
+    },
+    {
+      title: t("protocols.jsonFeed"),
+      desc: t("protocols.jsonFeedDesc"),
+      value: jsonFeedURL,
+      copy: jsonFeedURL,
     },
     {
       title: t("protocols.torznab"),
@@ -548,6 +914,43 @@ function renderOpenProtocols() {
       value: `${nostrWellKnown} · /api/v1/nostr/events`,
       copy: nostrWellKnown,
       extraCopy: { label: t("protocols.copyEvents"), value: nostrEventsURL },
+    },
+    {
+      title: t("protocols.activitypub"),
+      desc: t("protocols.activitypubDesc"),
+      value: apHandle,
+      copy: apHandle,
+      extraCopy: { label: "WebFinger", value: apWebFingerURL },
+    },
+    {
+      title: t("protocols.atproto"),
+      desc: t("protocols.atprotoDesc"),
+      value: didURL,
+      copy: didURL,
+    },
+    {
+      title: t("protocols.gitMirror"),
+      desc: t("protocols.gitMirrorDesc"),
+      value: gitMirrorCmd,
+      copy: gitMirrorCmd,
+    },
+    {
+      title: t("protocols.dnssec"),
+      desc: t("protocols.dnssecDesc"),
+      value: dnsCmd,
+      copy: dnsCmd,
+    },
+    {
+      title: t("protocols.ipns"),
+      desc: t("protocols.ipnsDesc"),
+      value: ipnsCmd,
+      copy: ipnsCmd,
+    },
+    {
+      title: t("protocols.webhooks"),
+      desc: t("protocols.webhooksDesc"),
+      value: "X-OpenFace-Signature-256: sha256=<hmac>",
+      copy: webhookEnv,
     },
   ];
 
@@ -914,34 +1317,91 @@ function defaultRepoPullP2P(entry) {
   return Boolean(entry.has_torrent_blob && (Number(entry.seeder_count) || 0) > 0);
 }
 
-function getGGUFQuantOptions(files) {
-  const ggufs = (Array.isArray(files) ? files : []).filter((f) => String(f.path || "").toLowerCase().endsWith(".gguf"));
+function getGGUFQuantOptions(files, vramGB = state.vramGB) {
+  const allGGUFs = (Array.isArray(files) ? files : []).filter((f) => String(f.path || "").toLowerCase().endsWith(".gguf"));
+  if (!allGGUFs.length) return [];
+  const mmprojs = findMMProjFiles(allGGUFs);
+  const ggufs = allGGUFs.filter((f) => !isMMProjPath(f.path));
   if (!ggufs.length) return [];
+
   const splitGroups = new Map();
   const singles = [];
   for (const f of ggufs) {
     const p = String(f.path || "");
-    const match = p.match(/^(.+)-(\d{5})-of-(\d{5})\.gguf$/i);
+    const match = p.match(/^(.+)-(\d{4,5})-of-(\d{4,5})\.gguf$/i);
     if (match) {
       const prefix = match[1];
       const key = prefix.toLowerCase();
-      if (!splitGroups.has(key)) splitGroups.set(key, { prefix, count: 0, totalSize: 0 });
+      if (!splitGroups.has(key)) splitGroups.set(key, { prefix, count: 0, totalSize: 0, paths: [] });
       const g = splitGroups.get(key);
       g.count += 1;
-      g.totalSize += Number(f.size_bytes) || 0;
+      g.totalSize += Math.max(0, Number(f.size_bytes) || 0);
+      g.paths.push(p);
     } else {
       singles.push(f);
     }
   }
   const opts = [];
   for (const f of singles) {
-    const base = String(f.path).split("/").pop();
-    opts.push({ value: "exact:" + f.path, label: `${base} (${formatBytes(f.size_bytes)})`, testStr: f.path });
+    const p = String(f.path || "");
+    const base = p.split("/").pop() || p;
+    const dir = p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "";
+    const sizeBytes = Math.max(0, Number(f.size_bytes) || 0);
+    const mmproj = selectBestMMProj(mmprojs, dir, sizeBytes, vramGB);
+    const totalWeightBytes = sizeBytes + (mmproj ? mmproj.size_bytes : 0);
+    const estMemoryBytes = estimateMemoryBytes(totalWeightBytes);
+    const fit = classifyHardwareFit(estMemoryBytes, vramGB);
+    opts.push({
+      value: "exact:" + p,
+      shortName: base,
+      baseLabel: `${base} (${formatBytes(sizeBytes)})`,
+      label: `${base} (${formatBytes(sizeBytes)})`,
+      testStr: p,
+      sizeBytes,
+      mmproj,
+      totalWeightBytes,
+      estMemoryBytes,
+      fit,
+      qualityRank: extractGGUFQuantRank(base),
+      recommended: false,
+      filePaths: [p],
+    });
   }
   for (const g of splitGroups.values()) {
-    const base = g.prefix.split("/").pop();
+    const base = g.prefix.split("/").pop() || g.prefix;
+    const dir = g.prefix.includes("/") ? g.prefix.slice(0, g.prefix.lastIndexOf("/")) : "";
     const glob = g.prefix + "-*-of-*.gguf";
-    opts.push({ value: "glob:" + glob, label: `${base} (${g.count} shards, ${formatBytes(g.totalSize)})`, testStr: g.prefix });
+    const sizeBytes = g.totalSize;
+    const mmproj = selectBestMMProj(mmprojs, dir, sizeBytes, vramGB);
+    const totalWeightBytes = sizeBytes + (mmproj ? mmproj.size_bytes : 0);
+    const estMemoryBytes = estimateMemoryBytes(totalWeightBytes);
+    const fit = classifyHardwareFit(estMemoryBytes, vramGB);
+    opts.push({
+      value: "glob:" + glob,
+      shortName: base,
+      baseLabel: `${base} (${g.count} shards, ${formatBytes(sizeBytes)})`,
+      label: `${base} (${g.count} shards, ${formatBytes(sizeBytes)})`,
+      testStr: g.prefix,
+      sizeBytes,
+      mmproj,
+      totalWeightBytes,
+      estMemoryBytes,
+      fit,
+      qualityRank: extractGGUFQuantRank(base),
+      recommended: false,
+      filePaths: g.paths,
+    });
+  }
+
+  opts.sort((a, b) => (b.qualityRank - a.qualityRank) || (b.sizeBytes - a.sizeBytes) || a.shortName.localeCompare(b.shortName));
+
+  if (vramGB > 0) {
+    const best = opts.find((o) => o.fit === "comfortable") || opts.find((o) => o.fit === "tight") || null;
+    if (best) best.recommended = true;
+    for (const o of opts) {
+      const fLbl = fitChipLabel(o.fit);
+      o.label = `${o.recommended ? "★ " : ""}${o.baseLabel}${fLbl ? ` · ${fLbl}` : ""}`;
+    }
   }
   return opts;
 }
@@ -957,19 +1417,71 @@ function buildPullCommand(m, origin, seedOrOpts = true, withHFCache = false) {
   const subFlag = m?.subset ? ` --subset ${shellQuote(m.subset)}` : "";
   let fileFlag = "";
   const quant = String(opts.quant || "");
+  const mmprojPath = String(opts.mmproj || "");
   if (opts.exactFile) {
     fileFlag = ` --file ${shellQuote(opts.exactFile)}`;
   } else if (opts.include) {
     fileFlag = ` --include ${shellQuote(opts.include)}`;
   } else if (quant.startsWith("exact:")) {
     fileFlag = ` --file ${shellQuote(quant.slice(6))}`;
+    if (mmprojPath) fileFlag += ` --file ${shellQuote(mmprojPath)}`;
   } else if (quant.startsWith("glob:")) {
     fileFlag = ` --include ${shellQuote(quant.slice(5))}`;
+    if (mmprojPath) fileFlag += ` --include ${shellQuote(mmprojPath)}`;
   }
-  const ollamaFlag = opts.ollama ? " --ollama" : "";
+  const target = opts.target || (opts.ollama ? "ollama" : "");
+  const targetFlag = target === "ollama"
+    ? " --ollama"
+    : target === "lmstudio"
+    ? " --lmstudio"
+    : target === "comfyui"
+    ? " --comfyui"
+    : "";
   const seedFlag = opts.seed ? " --seed" : "";
   const catFlag = origin && origin !== "https://openface.co" ? ` --catalog ${shellQuote(origin)}` : "";
-  return `openface pull ${p2pFlag}${hfFlag}${typeFlag}${shellQuote(m?.repo_id || "")}${subFlag}${fileFlag}${ollamaFlag}${seedFlag}${catFlag}`;
+  return `openface pull ${p2pFlag}${hfFlag}${typeFlag}${shellQuote(m?.repo_id || "")}${subFlag}${fileFlag}${targetFlag}${seedFlag}${catFlag}`;
+}
+
+function extractGGUFQuantLabel(str) {
+  const up = String(str || "").toUpperCase();
+  for (const [tok] of KNOWN_GGUF_QUANTS) {
+    const idx = up.indexOf(tok);
+    if (idx === -1) continue;
+    const before = idx > 0 ? up[idx - 1] : "";
+    const after = idx + tok.length < up.length ? up[idx + tok.length] : "";
+    const bOk = !before || !/[A-Z0-9]/.test(before);
+    const aOk = !after || !/[A-Z0-9]/.test(after);
+    if (bOk && aOk) return tok;
+  }
+  return "";
+}
+
+function buildRunCommand(m, origin, opts = {}) {
+  const subFlag = m?.subset ? ` --subset ${shellQuote(m.subset)}` : "";
+  const vramFlag = opts.vramGB > 0 ? ` --vram ${Number(opts.vramGB)}` : "";
+  let fileFlag = "";
+  const quant = String(opts.quant || "");
+  const mmprojPath = String(opts.mmproj || "");
+  if (quant.startsWith("exact:")) {
+    fileFlag = ` --file ${shellQuote(quant.slice(6))}`;
+    if (mmprojPath) fileFlag += ` --file ${shellQuote(mmprojPath)}`;
+  } else if (quant.startsWith("glob:")) {
+    const qTok = extractGGUFQuantLabel(quant.slice(5));
+    if (qTok) {
+      // `openface run --quant` auto-attaches VLM mmproj; --file and --quant are mutually exclusive.
+      fileFlag = ` --quant ${shellQuote(qTok)}`;
+    } else {
+      const shards = Array.isArray(opts.filePaths) ? opts.filePaths.filter(Boolean) : [];
+      if (shards.length > 0) {
+        fileFlag = shards.map((p) => ` --file ${shellQuote(p)}`).join("");
+        if (mmprojPath && !shards.includes(mmprojPath)) {
+          fileFlag += ` --file ${shellQuote(mmprojPath)}`;
+        }
+      }
+    }
+  }
+  const catFlag = origin && origin !== "https://openface.co" ? ` --catalog ${shellQuote(origin)}` : "";
+  return `openface run ${shellQuote(m?.repo_id || "")}${subFlag}${vramFlag}${fileFlag}${catFlag}`;
 }
 
 function buildCLIIndexCommand(m, origin) {
@@ -1045,15 +1557,22 @@ function formatEntrySummary(entry) {
   return parts.join(" · ");
 }
 
-function renderOutlierChips(entry) {
+function renderOutlierChips(entry, includeFit = true) {
   const m = entry.manifest;
   const out = [];
   if (entry.upstream_status === "deleted") {
     out.push(`<span class="chip chip-rescued" title="${ht("card.rescuedDeletedTip")}">${ht("card.rescuedDeleted")}</span>`);
   } else if (entry.upstream_status === "gated") {
     out.push(`<span class="chip chip-rescued" title="${ht("card.rescuedGatedTip")}">${ht("card.rescuedGated")}</span>`);
+  } else if (entry.upstream_ahead === true) {
+    const latest = String(entry.upstream_commit_sha || entry.upstream_latest_rev || "").slice(0, 12);
+    out.push(`<span class="chip chip-update" title="${ht("card.updateAvailableTip", { latest: latest || "HEAD", rev: (m.revision || "").slice(0, 12) })}">${ht("card.updateAvailable")}</span>`);
   } else if (entry.upstream_status === "modified") {
     out.push(`<span class="chip chip-modified" title="${ht("card.modifiedTip", { rev: (m.revision || "").slice(0, 12) })}">${ht("card.modified")}</span>`);
+  }
+  if (includeFit) {
+    const fitChip = renderCardFitChip(entry);
+    if (fitChip) out.push(fitChip);
   }
   if (m.tier === 0) out.push(`<span class="chip chip-tier0">Tier 0</span>`);
   const subCount = Number(entry.subset_count) || 0;
@@ -1190,6 +1709,7 @@ function syncExploreUI() {
   });
   $$("#filter-size .fpill").forEach((b) => b.classList.toggle("active", b.dataset.size === state.size));
   $$("#layout-toggle .seg").forEach((b) => b.classList.toggle("active", b.dataset.layout === state.layout));
+  syncVRAMBars();
 }
 
 function renderFacets() {
@@ -1324,14 +1844,16 @@ function initRepoPullState(entry, preserveUserChoice = false) {
   if (!preserveUserChoice) {
     state.repoPullP2P = defaultRepoPullP2P(entry);
     state.repoPullQuant = "";
-    state.repoPullOllama = false;
+    state.repoPullTarget = "";
     state.repoQuantUserPicked = false;
   }
   const files = Array.isArray(entry?.manifest?.files) ? entry.manifest.files : [];
-  const quants = getGGUFQuantOptions(files);
+  const quants = getGGUFQuantOptions(files, state.vramGB);
   if (!state.repoQuantUserPicked && quants.length > 0 && !state.repoPullQuant) {
+    const rec = state.vramGB > 0 ? quants.find((q) => q.recommended) : null;
     const q4 = quants.find((q) => /q4_k_m/i.test(q.testStr));
-    if (q4) state.repoPullQuant = q4.value;
+    if (rec) state.repoPullQuant = rec.value;
+    else if (q4) state.repoPullQuant = q4.value;
     else if (quants.length === 1) state.repoPullQuant = quants[0].value;
   }
 }
@@ -1343,7 +1865,7 @@ function openEntryDetail(entry, syncURL = true) {
   }
   state.repoFetchSeq++;
   const key = entryCacheKey(entry.manifest);
-  if ((!Array.isArray(entry.manifest.files) || entry.manifest.files.length === 0) && state.fullEntryCache.has(key)) {
+  if (!entry.__hydrated && state.fullEntryCache.has(key)) {
     entry = state.fullEntryCache.get(key);
   }
   state.selectedEntry = entry;
@@ -1360,19 +1882,8 @@ function openEntryDetail(entry, syncURL = true) {
   initRepoPullState(entry, false);
   navigate("repo", { skipURL: !syncURL });
 
-  // Lazily hydrate full files[] + slice_health.slices[] + subsets[] when opened from a slim list entry
-  const files = Array.isArray(entry.manifest.files) ? entry.manifest.files : [];
-  const fCount = Math.max(files.length, Number(entry.file_count || 0));
-  const needsSlices = Boolean(
-    entry.slice_health &&
-    entry.slice_health.total_slices > 1 &&
-    (!Array.isArray(entry.slice_health.slices) || entry.slice_health.slices.length === 0)
-  );
-  const needsSubsets = Boolean(
-    Number(entry.subset_count || 0) > 1 &&
-    (!Array.isArray(entry.subsets) || entry.subsets.length <= 1)
-  );
-  if ((entry.has_torrent_blob && ((files.length === 0 && fCount > 0) || needsSlices)) || needsSubsets) {
+  // Lazily hydrate full files[], variants[], slice_health.slices[], and subsets[] when opened from a slim list entry
+  if (!entry.__hydrated) {
     const m = entry.manifest;
     const subQS = m.subset ? `?subset=${encodeURIComponent(m.subset)}` : "";
     const wantRepo = state.openRepo;
@@ -1381,6 +1892,7 @@ function openEntryDetail(entry, syncURL = true) {
       .then((r) => (r.ok ? r.json() : null))
       .then((full) => {
         if (!full || !full.manifest) return;
+        full.__hydrated = true;
         state.fullEntryCache.set(key, full);
         if (state.view === "repo" && state.openRepo === wantRepo && state.openSubset === wantSub) {
           state.selectedEntry = full;
@@ -1448,6 +1960,7 @@ async function openRepoFromURL() {
     if (!entry?.manifest?.repo_id) {
       state.repoMessage = () => t("repo.notFound");
     } else {
+      entry.__hydrated = true;
       const resolvedSub = entry.manifest.subset || "";
       state.repoMessage = null;
       state.fullEntryCache.set(entryCacheKey(entry.manifest), entry);
@@ -2292,15 +2805,37 @@ function renderRepoFilesTable(m, files, query, showAll, upstreamStatus = "") {
   const hideUpstreamDL = upstreamStatus === "deleted";
   const origin = window.location.origin;
   const repoSafe = isCrossShellSafePath(m?.repo_id) && (!m?.subset || isCrossShellSafePath(m.subset));
+
+  // Map every GGUF file path to its quant fit metadata when VRAM picker is active.
+  const ggufFitByPath = new Map();
+  if (m?.repo_type !== "dataset") {
+    for (const qOpt of getGGUFQuantOptions(files, state.vramGB)) {
+      for (const fp of qOpt.filePaths || []) {
+        ggufFitByPath.set(fp, qOpt);
+      }
+    }
+  }
+
   const rows = slice.map((f) => {
     const sha = String(f.sha256 || "");
     const dl = hideUpstreamDL ? "" : buildFileDownloadURL(m, f.path);
     const canCopyPull = repoSafe && isCrossShellSafePath(f.path);
     const pullFileCmd = canCopyPull ? buildPullCommand(m, origin, { p2p: true, seed: false, hfCache: false, exactFile: f.path }) : "";
     const canPreview = isPreviewableFile(f);
+    const qMeta = ggufFitByPath.get(f.path);
+    const isMMProj = isMMProjPath(f.path);
+    const rowCls = qMeta && qMeta.recommended && state.vramGB > 0 ? ' class="file-row-rec"' : "";
+    let fitBadges = "";
+    if (isMMProj) {
+      fitBadges = `<span class="file-fit-meta"><span class="chip chip-mmproj">mmproj</span></span>`;
+    } else if (qMeta && state.vramGB > 0 && qMeta.fit) {
+      const tip = t("hw.fitTip", { est: formatBytes(qMeta.estMemoryBytes), vram: state.vramGB });
+      const recChip = qMeta.recommended ? `<span class="chip chip-fit-rec">★ ${ht("hw.recommended")}</span>` : "";
+      fitBadges = `<span class="file-fit-meta">${recChip}<span class="chip ${fitChipClass(qMeta.fit)}" title="${escapeHTML(tip)}">${escapeHTML(fitChipLabel(qMeta.fit))}</span></span>`;
+    }
     return `
-      <tr>
-        <td class="mono-sm">${escapeHTML(f.path)}</td>
+      <tr${rowCls}>
+        <td class="mono-sm">${escapeHTML(f.path)}${fitBadges}</td>
         <td class="mono-sm muted sha-col">${sha ? escapeHTML(sha.slice(0, 16)) + "…" : "—"}</td>
         <td class="mono-sm">${formatBytes(f.size_bytes)}</td>
         <td style="white-space:nowrap;">
@@ -2326,46 +2861,72 @@ function moreFilesLabel(n) {
   return t("repo.moreFiles", { count: n });
 }
 
+function selectedQuantAndMMProj(e) {
+  const files = Array.isArray(e?.manifest?.files) ? e.manifest.files : [];
+  const quants = getGGUFQuantOptions(files, state.vramGB);
+  const mmprojs = findMMProjFiles(files);
+  const selectedQuant = quants.find((q) => q.value === state.repoPullQuant) || null;
+  const activeMMProj = selectedQuant?.mmproj || (mmprojs.length > 0 ? mmprojs[0] : null);
+  return { quants, mmprojs, selectedQuant, activeMMProj };
+}
+
 function currentRepoPullCommand(e) {
   if (!e?.manifest) return "";
-  const files = Array.isArray(e.manifest.files) ? e.manifest.files : [];
-  const quants = getGGUFQuantOptions(files);
+  const { quants, selectedQuant, activeMMProj } = selectedQuantAndMMProj(e);
   const multiGGUF = quants.length > 1;
   const ollamaAllowed = quants.length > 0 && !(multiGGUF && !state.repoPullQuant);
+  let target = state.repoPullTarget;
+  if (e.manifest.repo_type === "dataset") target = "";
+  if (target === "ollama" && !ollamaAllowed) target = "";
   return buildPullCommand(e.manifest, window.location.origin, {
     p2p: state.repoPullP2P,
     hfCache: state.repoPullHFCache,
     seed: state.repoPullSeed,
     quant: state.repoPullQuant,
-    ollama: ollamaAllowed && state.repoPullOllama,
+    mmproj: selectedQuant && activeMMProj ? activeMMProj.path : "",
+    target,
+  });
+}
+
+function currentRepoRunCommand(e) {
+  if (!e?.manifest) return "";
+  const { selectedQuant, activeMMProj } = selectedQuantAndMMProj(e);
+  return buildRunCommand(e.manifest, window.location.origin, {
+    vramGB: state.vramGB,
+    quant: state.repoPullQuant,
+    mmproj: selectedQuant && activeMMProj ? activeMMProj.path : "",
+    filePaths: selectedQuant && Array.isArray(selectedQuant.filePaths) ? selectedQuant.filePaths : [],
   });
 }
 
 function updateRepoPullCommandDOM() {
   const e = state.selectedEntry;
   if (!e?.manifest) return;
-  const files = Array.isArray(e.manifest.files) ? e.manifest.files : [];
-  const quants = getGGUFQuantOptions(files);
+  const { quants } = selectedQuantAndMMProj(e);
   const multiGGUF = quants.length > 1;
   const ollamaDisabled = multiGGUF && !state.repoPullQuant;
-  const ollamaCb = $("#repo-ollama-cb");
-  const ollamaLbl = $("#repo-ollama-lbl");
-  if (ollamaCb) {
-    ollamaCb.disabled = ollamaDisabled;
-    if (ollamaDisabled) {
-      ollamaCb.checked = false;
-      state.repoPullOllama = false;
-    }
+  if (ollamaDisabled && state.repoPullTarget === "ollama") {
+    state.repoPullTarget = "";
   }
-  if (ollamaLbl) {
-    ollamaLbl.classList.toggle("disabled", ollamaDisabled);
-    ollamaLbl.title = ollamaDisabled ? t("repo.ollamaNeedSingle") : "";
+  const ollamaBtn = $("#repo-target-ollama");
+  if (ollamaBtn) {
+    ollamaBtn.disabled = ollamaDisabled;
+    ollamaBtn.title = ollamaDisabled ? t("repo.ollamaNeedSingle") : "";
   }
-  const cmd = currentRepoPullCommand(e);
+  $$("[data-pull-target]").forEach((btn) => {
+    btn.classList.toggle("active", (btn.dataset.pullTarget || "") === state.repoPullTarget);
+  });
+  const pullCmd = currentRepoPullCommand(e);
   const pre = $("#repo-pull-cmd");
   const copyBtn = $("#repo-pull-copy");
-  if (pre) pre.textContent = cmd;
-  if (copyBtn) copyBtn.dataset.copy = cmd;
+  if (pre) pre.textContent = pullCmd;
+  if (copyBtn) copyBtn.dataset.copy = pullCmd;
+
+  const runCmd = currentRepoRunCommand(e);
+  const runPre = $("#repo-run-cmd");
+  const runCopy = $("#repo-run-copy");
+  if (runPre) runPre.textContent = runCmd;
+  if (runCopy) runCopy.dataset.copy = runCmd;
 }
 
 function renderRepoDetail(fileFilter = "") {
@@ -2379,28 +2940,45 @@ function renderRepoDetail(fileFilter = "") {
   const e = state.selectedEntry;
   if (!e) return;
   const m = e.manifest;
-  const origin = window.location.origin;
+  const origin = window.location.origin || "https://openface.co";
+  const isModel = m.repo_type !== "dataset";
 
   const files = Array.isArray(m.files) ? m.files : [];
   const fCount = Math.max(files.length, Number(e.file_count || 0));
   const modelCardFile = findModelCardFile(files);
   const previewablePyFiles = findPreviewablePythonFiles(files);
-  const quants = getGGUFQuantOptions(files);
+  const { quants, selectedQuant, activeMMProj } = selectedQuantAndMMProj(e);
   const hasGGUF = quants.length > 0;
   const multiGGUF = quants.length > 1;
+  const recQuant = state.vramGB > 0 ? quants.find((q) => q.recommended) : null;
   const ollamaDisabled = multiGGUF && !state.repoPullQuant;
-  if (ollamaDisabled && state.repoPullOllama) state.repoPullOllama = false;
+  if (ollamaDisabled && state.repoPullTarget === "ollama") state.repoPullTarget = "";
+  if (!isModel && state.repoPullSubtab === "run") state.repoPullSubtab = "pull";
 
   const pullCmd = currentRepoPullCommand(e);
+  const runCmd = currentRepoRunCommand(e);
   const dhtCmd = `openface pull --dht ${m.repo_type === "dataset" ? "--type dataset " : ""}${shellQuote(m.repo_id || "")}${m.subset ? " --subset " + shellQuote(m.subset) : ""}`;
   const hfCmd = `# 1. Start local P2P + WebSeed proxy\nopenface serve --p2p --addr 127.0.0.1:8081 --catalog ${shellQuote(origin)}\n# 2. Point transformers / vllm / diffusers at your proxy\nexport HF_ENDPOINT=http://127.0.0.1:8081`;
   const indexCmd = buildCLIIndexCommand(m, origin);
-  const shareURL = `${origin}${window.location.pathname}?repo=${encodeURIComponent((m.repo_type || "model") + "/" + m.repo_id)}${m.subset ? "&subset=" + encodeURIComponent(m.subset) : ""}`;
+  const repoHref = buildRepoHref(m);
+  const shareURL = repoHref.startsWith("/") ? `${origin}${repoHref}` : `${origin}/${repoHref}`;
+  const badgePath = buildBadgePath(m);
+  const badgeFullURL = badgePath ? `${origin}${badgePath}` : "";
+  const badgeMarkdown = badgeFullURL ? `[![OpenFace Verified](${badgeFullURL})](${shareURL})` : "";
 
   const alerts = [];
   if (e.upstream_status === "deleted" || e.upstream_status === "gated") {
     const reason = e.upstream_status === "deleted" ? t("repo.removedUpstream") : t("repo.gatedUpstream");
     alerts.push(`<div class="alert-box alert-rescued">${richText("repo.rescuedAlert", { reason, rev: (m.revision || "").slice(0, 12) })}</div>`);
+  } else if (e.upstream_ahead === true) {
+    const upSHA = String(e.upstream_commit_sha || e.upstream_latest_rev || "").trim();
+    const shortUp = upSHA ? upSHA.slice(0, 12) : "HEAD";
+    const pinnedShort = String(m.revision || "").slice(0, 12);
+    const validSHA = /^[0-9a-f]{7,40}$/i.test(upSHA);
+    const commitLink = validSHA && encodeRepoPath(m.repo_id)
+      ? `<a href="https://huggingface.co/${m.repo_type === "dataset" ? "datasets/" : ""}${encodeRepoPath(m.repo_id)}/commit/${encodeURIComponent(upSHA)}" target="_blank" rel="noopener noreferrer"><code>${escapeHTML(shortUp)}</code></a>`
+      : `<code>${escapeHTML(shortUp)}</code>`;
+    alerts.push(`<div class="alert-box alert-update"><strong>${ht("repo.updateAvailableTitle")}</strong> ${ht("repo.updateAvailableLead")} ${commitLink} ${richText("repo.updateAvailableTail", { rev: pinnedShort })}</div>`);
   } else if (e.upstream_status === "modified" && e.upstream_latest_rev) {
     alerts.push(`<div class="alert-box alert-info">${richText("repo.modifiedAlert", { latest: String(e.upstream_latest_rev).slice(0, 12), rev: (m.revision || "").slice(0, 12) })}</div>`);
   }
@@ -2426,8 +3004,41 @@ function renderRepoDetail(fileFilter = "") {
   if (state.repoTab === "overview") {
     let downloadCard = "";
     if (e.has_torrent_blob) {
+      const quantSelectHTML = hasGGUF ? `
+        <div class="repo-quant-row">
+          <label for="repo-quant-select">${ht("repo.quantLabel")}</label>
+          <select id="repo-quant-select" class="select-input repo-quant-select">
+            <option value=""${state.repoPullQuant === "" ? " selected" : ""}>${escapeHTML(t("repo.quantFull", { count: fCount, size: formatBytes(m.total_size_bytes) }))}</option>
+            ${quants.map((q) => `<option value="${escapeHTML(q.value)}"${state.repoPullQuant === q.value ? " selected" : ""}>${escapeHTML(q.label)}</option>`).join("")}
+          </select>
+        </div>
+      ` : "";
+      const mmprojBarHTML = activeMMProj ? `
+        <div class="repo-mmproj-bar">
+          <span class="chip chip-mmproj">${ht("hw.mmprojAuto")}</span>
+          <code class="mono-sm" title="${escapeHTML(activeMMProj.path)}">${escapeHTML(activeMMProj.base)} (${formatBytes(activeMMProj.size_bytes)})</code>
+        </div>
+      ` : "";
+
       let boxHTML = "";
-      if (state.repoPullSubtab === "hf") {
+      if (state.repoPullSubtab === "run" && isModel) {
+        const unsafeHint = (entryHasPickle(e) || entryHasPythonCode(e))
+          ? `<p class="muted" style="font-size:0.78rem;margin:8px 0 0;">${richText("repo.runUnsafeNote")}</p>`
+          : "";
+        boxHTML = `
+          <div class="code-box">
+            <div class="code-box-head">
+              <span>${ht("repo.runHeading")}</span>
+              <button type="button" class="copy-btn" id="repo-run-copy" data-copy="${escapeHTML(runCmd)}">${ht("start.copy")}</button>
+            </div>
+            ${quantSelectHTML}
+            ${mmprojBarHTML}
+            <pre id="repo-run-cmd">${escapeHTML(runCmd)}</pre>
+          </div>
+          <p class="muted" style="font-size:0.78rem;margin:10px 0 0;">${richText("repo.runDesc")}</p>
+          ${unsafeHint}
+        `;
+      } else if (state.repoPullSubtab === "hf") {
         boxHTML = `<div class="code-box"><div class="code-box-head"><span>${ht("repo.proxy")}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(hfCmd)}">${ht("start.copy")}</button></div><pre>${escapeHTML(hfCmd)}</pre></div>`;
       } else if (state.repoPullSubtab === "bt") {
         boxHTML = `
@@ -2441,13 +3052,15 @@ function renderRepoDetail(fileFilter = "") {
           <p class="muted" style="font-size:0.78rem;margin:10px 0 0;">${richText("repo.recommend")}</p>
         `;
       } else {
-        const quantSelectHTML = hasGGUF ? `
-          <div class="repo-quant-row">
-            <label for="repo-quant-select">${ht("repo.quantLabel")}</label>
-            <select id="repo-quant-select" class="select-input repo-quant-select">
-              <option value=""${state.repoPullQuant === "" ? " selected" : ""}>${escapeHTML(t("repo.quantFull", { count: fCount, size: formatBytes(m.total_size_bytes) }))}</option>
-              ${quants.map((q) => `<option value="${escapeHTML(q.value)}"${state.repoPullQuant === q.value ? " selected" : ""}>${escapeHTML(q.label)}</option>`).join("")}
-            </select>
+        const runnerRowHTML = isModel ? `
+          <div class="repo-runner-row">
+            <span class="repo-runner-lbl">${ht("repo.targetLabel")}</span>
+            <div class="segmented">
+              <button type="button" class="seg${state.repoPullTarget === "" ? " active" : ""}" data-pull-target="">${ht("repo.targetDefault")}</button>
+              ${hasGGUF ? `<button type="button" id="repo-target-ollama" class="seg${state.repoPullTarget === "ollama" ? " active" : ""}" data-pull-target="ollama"${ollamaDisabled ? " disabled" : ""} title="${ollamaDisabled ? ht("repo.ollamaNeedSingle") : ""}">${ht("repo.ollamaFlag")}<code>--ollama</code>)</button>` : ""}
+              <button type="button" class="seg${state.repoPullTarget === "lmstudio" ? " active" : ""}" data-pull-target="lmstudio">${ht("repo.lmstudioFlag")}<code>--lmstudio</code>)</button>
+              <button type="button" class="seg${state.repoPullTarget === "comfyui" ? " active" : ""}" data-pull-target="comfyui">${ht("repo.comfyuiFlag")}<code>--comfyui</code>)</button>
+            </div>
           </div>
         ` : "";
         boxHTML = `
@@ -2458,11 +3071,12 @@ function renderRepoDetail(fileFilter = "") {
                 <label class="repo-flag-lbl"><input type="checkbox" id="repo-p2p-cb" ${state.repoPullP2P ? "checked" : ""}/>${ht("repo.p2pFlag")}<code>--p2p</code>)</label>
                 <label class="repo-flag-lbl"><input type="checkbox" id="repo-hfcache-cb" ${state.repoPullHFCache ? "checked" : ""}/>${ht("repo.hfCache")}<code>--hf-cache</code>)</label>
                 <label class="repo-flag-lbl"><input type="checkbox" id="repo-seed-cb" ${state.repoPullSeed ? "checked" : ""}/>${ht("repo.autoSeed")}<code>--seed</code>)</label>
-                ${hasGGUF ? `<label class="repo-flag-lbl${ollamaDisabled ? " disabled" : ""}" id="repo-ollama-lbl" title="${ollamaDisabled ? ht("repo.ollamaNeedSingle") : ""}"><input type="checkbox" id="repo-ollama-cb" ${state.repoPullOllama ? "checked" : ""}${ollamaDisabled ? " disabled" : ""}/>${ht("repo.ollamaFlag")}<code>--ollama</code>)</label>` : ""}
                 <button type="button" class="copy-btn" id="repo-pull-copy" data-copy="${escapeHTML(pullCmd)}">${ht("start.copy")}</button>
               </div>
             </div>
             ${quantSelectHTML}
+            ${mmprojBarHTML}
+            ${runnerRowHTML}
             <pre id="repo-pull-cmd">${escapeHTML(pullCmd)}</pre>
           </div>
           ${e.dht_record ? `<p class="muted" style="font-size:0.78rem;margin:10px 0 0;">${ht("repo.fallback")}<code>${escapeHTML(dhtCmd)}</code>${ht("repo.resolve")}</p>` : ""}
@@ -2474,6 +3088,7 @@ function renderRepoDetail(fileFilter = "") {
             <h2 style="margin:0;">${ht("repo.use")}</h2>
             <div class="segmented" id="repo-pull-subtabs">
               <button type="button" class="seg${state.repoPullSubtab === "pull" ? " active" : ""}" data-sub="pull">${ht("repo.pull")}</button>
+              ${isModel ? `<button type="button" class="seg${state.repoPullSubtab === "run" ? " active" : ""}" data-sub="run">${ht("repo.runTab")}</button>` : ""}
               <button type="button" class="seg${state.repoPullSubtab === "hf" ? " active" : ""}" data-sub="hf">HF_ENDPOINT</button>
               <button type="button" class="seg${state.repoPullSubtab === "bt" ? " active" : ""}" data-sub="bt">BitTorrent</button>
             </div>
@@ -2500,6 +3115,21 @@ function renderRepoDetail(fileFilter = "") {
     }
 
     const revFull = m.revision || "main";
+    const badgeBoxHTML = badgePath ? `
+      <div class="readme-badge-box">
+        <div class="readme-badge-head">
+          <strong>${ht("repo.readmeBadge")}</strong>
+          <button type="button" class="copy-btn" data-copy="${escapeHTML(badgeMarkdown)}" data-copy-toast="${ht("toast.badge")}">${ht("repo.copyMarkdown")}</button>
+        </div>
+        <div class="readme-badge-preview">
+          <img class="readme-badge-img" src="${escapeHTML(badgePath)}" alt="${ht("repo.readmeBadgeAlt")}" height="20" loading="lazy" />
+        </div>
+        <div class="readme-badge-code">
+          <code title="${escapeHTML(badgeMarkdown)}">${escapeHTML(badgeMarkdown)}</code>
+        </div>
+      </div>
+    ` : "";
+
     tabBody = `
       <div class="repo-overview-grid">
         <div>
@@ -2529,6 +3159,7 @@ function renderRepoDetail(fileFilter = "") {
             ${m.infohash_v2 ? `<tr><td>InfoHash v2</td><td><span class="kv-copy-cell"><span title="${escapeHTML(m.infohash_v2)}">${escapeHTML(m.infohash_v2.slice(0, 16))}…</span><button type="button" class="copy-inline" data-copy="${escapeHTML(m.infohash_v2)}">${ht("start.copy")}</button></span></td></tr>` : ""}
             ${m.infohash_v1 ? `<tr><td>InfoHash v1</td><td><span class="kv-copy-cell"><span title="${escapeHTML(m.infohash_v1)}">${escapeHTML(m.infohash_v1.slice(0, 16))}…</span><button type="button" class="copy-inline" data-copy="${escapeHTML(m.infohash_v1)}">${ht("start.copy")}</button></span></td></tr>` : ""}
           </table>
+          ${badgeBoxHTML}
         </div>
       </div>
     `;
@@ -2614,6 +3245,33 @@ function renderRepoDetail(fileFilter = "") {
     `;
   }
 
+  // Format & Quantization Switcher (consumes entry.variants from GET /api/v1/repos/{type}/{id})
+  let variantSwitcherHTML = "";
+  if (Array.isArray(e.variants) && e.variants.length > 0) {
+    const curFmt = detectEntryFormat(e);
+    const curCheck = e.verified_org ? verifiedIcon(t("card.official")) : "";
+    const curSeedTxt = (Number(e.seeder_count) || 0) > 0 ? seederLabel(Number(e.seeder_count)) : "WebSeed";
+    const curPill = `<span class="variant-pill active" aria-current="page" title="${escapeHTML(m.repo_id)}">${curCheck}<span class="variant-fmt">${escapeHTML(curFmt)}</span><span class="variant-meta">${formatBytes(m.total_size_bytes)} · ${escapeHTML(curSeedTxt)}</span></span>`;
+    const sibPills = e.variants.map((v) => {
+      const vType = v.repo_type === "dataset" ? "dataset" : "model";
+      const vID = String(v.repo_id || "");
+      const vSub = String(v.subset || "");
+      const vHref = buildRepoHref({ repo_type: vType, repo_id: vID, subset: vSub });
+      const vCheck = v.verified_org ? verifiedIcon(t("card.official")) : "";
+      const vDot = !v.has_torrent_blob ? "dot-warn" : v.health === "immortal" ? "dot-safe" : v.health === "vulnerable" ? "dot-warn" : "dot-danger";
+      const vOrg = vID.includes("/") ? vID.split("/")[0] : "";
+      const vSeed = (Number(v.seeder_count) || 0) > 0 ? seederLabel(Number(v.seeder_count)) : "WebSeed";
+      const tip = `${vID} (${v.format || "Model"}) · ${formatBytes(v.total_size_bytes)} · ${vSeed}`;
+      return `<a class="variant-pill" href="${escapeHTML(vHref)}" data-switch-variant-type="${escapeHTML(vType)}" data-switch-variant-id="${escapeHTML(vID)}" data-switch-variant-subset="${escapeHTML(vSub)}" title="${escapeHTML(tip)}"><span class="dot ${vDot}"></span>${vCheck}<span class="variant-fmt">${escapeHTML(v.format || "Model")}</span>${vOrg ? `<span class="variant-meta">${escapeHTML(vOrg)}</span>` : ""}<span class="variant-meta">${formatBytes(v.total_size_bytes)} · ${escapeHTML(vSeed)}</span></a>`;
+    }).join("");
+    variantSwitcherHTML = `
+      <div class="variant-switcher">
+        <span class="subset-switcher-lbl">${ht("repo.variantsLabel", { count: e.variants.length + 1 })}</span>
+        <div class="variant-pill-row">${curPill}${sibPills}</div>
+      </div>
+    `;
+  }
+
   let subsetSwitcherHTML = "";
   if (Array.isArray(e.subsets) && e.subsets.length > 1) {
     const curSub = String(m.subset || "");
@@ -2635,6 +3293,31 @@ function renderRepoDetail(fileFilter = "") {
     `;
   }
 
+  // Hardware VRAM Picker inside Repo Detail (models only)
+  let repoVRAMBarHTML = "";
+  if (isModel) {
+    const activeBytes = selectedQuant ? selectedQuant.totalWeightBytes : m.total_size_bytes;
+    const activeFitChip = state.vramGB > 0 ? renderFitChip(activeBytes, state.vramGB) : "";
+    const recBtnHTML = recQuant
+      ? `<button type="button" class="chip chip-fit-rec" data-pick-rec-quant="${escapeHTML(recQuant.value)}" title="${escapeHTML(recQuant.label)}">★ ${ht("hw.recommended")}: ${escapeHTML(recQuant.shortName)}</button>`
+      : "";
+    const mmprojChipHTML = activeMMProj
+      ? `<span class="chip chip-mmproj" title="${escapeHTML(activeMMProj.path)}">${ht("hw.mmprojAuto")}</span>`
+      : "";
+    const vramBtns = VRAM_BUCKETS.map((gb) => {
+      const lbl = gb === 0 ? ht("hw.any") : `${gb} GB`;
+      const active = state.vramGB === gb;
+      return `<button type="button" class="fpill${active ? " active" : ""}" data-vram="${gb}" aria-pressed="${active}">${lbl}</button>`;
+    }).join("");
+    repoVRAMBarHTML = `
+      <div class="hw-vram-bar repo-vram-bar" role="group" aria-label="${ht("hw.vramAria")}">
+        <span class="hw-vram-lbl">${ht("hw.myHardware")}</span>
+        <div class="hw-vram-pills">${vramBtns}</div>
+        ${activeFitChip}${recBtnHTML}${mmprojChipHTML}
+      </div>
+    `;
+  }
+
   $("#repo-detail-root").innerHTML = `
     <div class="repo-head">
       <div>
@@ -2642,7 +3325,7 @@ function renderRepoDetail(fileFilter = "") {
         <div class="repo-outliers">
           ${e.has_torrent_blob ? `<span class="chip chip-safe">${ht("repo.verified")}</span>` : ""}
           ${e.dht_record ? `<span class="chip chip-safe" title="${ht("repo.dhtTip")}">BEP-44 DHT</span>` : ""}
-          ${renderOutlierChips(e)}
+          ${renderOutlierChips(e, false)}
         </div>
       </div>
       <div class="repo-head-actions">
@@ -2652,7 +3335,9 @@ function renderRepoDetail(fileFilter = "") {
       </div>
     </div>
 
+    ${variantSwitcherHTML}
     ${subsetSwitcherHTML}
+    ${repoVRAMBarHTML}
 
     <div class="repo-tabs" id="repo-tabs">
       <button type="button" class="rtab${state.repoTab === "overview" ? " active" : ""}" data-rtab="overview">${ht("repo.overview")}</button>
@@ -2892,18 +3577,18 @@ function renderNodeRole() {
     let cmd = `# macOS / Linux (Homebrew):\nbrew install openface-ai/tap/openface\n# Python / uvx (includes huggingface_hub P2P hook):\npip install openface-ai\nuvx openface-ai pull Qwen/Qwen3-0.6B-FP8 --hf-cache\n# Windows (Scoop):\nscoop bucket add openface https://github.com/openface-ai/scoop-bucket\nscoop install openface`;
     let lbl = t("node.installPkgLbl");
     let auditLbl = t("node.installAuditUnix");
-    let auditCmd = `VER=v0.4.3\nBASE=https://github.com/${ghRepo}/releases/download/$VER\ncurl -fsSLO $BASE/openface-linux-amd64\ncurl -fsSLO $BASE/SHA256SUMS.txt && curl -fsSLO $BASE/SHA256SUMS.txt.sig\nsha256sum -c --ignore-missing SHA256SUMS.txt`;
+    let auditCmd = `VER=v0.4.4\nBASE=https://github.com/${ghRepo}/releases/download/$VER\ncurl -fsSLO $BASE/openface-linux-amd64\ncurl -fsSLO $BASE/SHA256SUMS.txt && curl -fsSLO $BASE/SHA256SUMS.txt.sig\nsha256sum -c --ignore-missing SHA256SUMS.txt`;
 
     if (state.installMode === "cli") {
       lbl = t("node.installQuickUnix");
       cmd = `curl -fsSL ${origin}/install.sh | sh`;
       auditLbl = t("node.installAuditUnix");
-      auditCmd = `curl -fsSL https://raw.githubusercontent.com/${ghRepo}/v0.4.3/web/install.sh -o install.sh\nless install.sh   # review before running (verifies Ed25519 SHA256SUMS.txt.sig)\nOPENFACE_VERSION=v0.4.3 sh install.sh`;
+      auditCmd = `curl -fsSL https://raw.githubusercontent.com/${ghRepo}/v0.4.4/web/install.sh -o install.sh\nless install.sh   # review before running (verifies Ed25519 SHA256SUMS.txt.sig)\nOPENFACE_VERSION=v0.4.4 sh install.sh`;
     } else if (state.installMode === "windows") {
       lbl = t("node.installQuickWin");
       cmd = `# Scoop (verifiable package manager):\nscoop bucket add openface https://github.com/openface-ai/scoop-bucket\nscoop install openface\n# Or PowerShell quick installer (verifies SHA256SUMS.txt + .sig):\nirm ${origin}/install.ps1 | iex`;
       auditLbl = t("node.installAuditWin");
-      auditCmd = `irm https://raw.githubusercontent.com/${ghRepo}/v0.4.3/web/install.ps1 -OutFile install.ps1\nnotepad install.ps1   # review before running (verifies Ed25519 SHA256SUMS.txt.sig)\n$env:OPENFACE_VERSION="v0.4.3"; .\\install.ps1`;
+      auditCmd = `irm https://raw.githubusercontent.com/${ghRepo}/v0.4.4/web/install.ps1 -OutFile install.ps1\nnotepad install.ps1   # review before running (verifies Ed25519 SHA256SUMS.txt.sig)\n$env:OPENFACE_VERSION="v0.4.4"; .\\install.ps1`;
     } else if (state.installMode === "python") {
       lbl = t("node.installPythonLbl");
       cmd = `pip install openface-ai\n# Or run without installing:\nuvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8`;
@@ -2913,7 +3598,7 @@ function renderNodeRole() {
       lbl = t("node.installQuickAll");
       cmd = `curl -fsSL ${origin}/install.sh | OPENFACE_INSTALL_ALL=1 sh`;
       auditLbl = t("node.installAuditAll");
-      auditCmd = `curl -fsSL https://raw.githubusercontent.com/${ghRepo}/v0.4.3/web/install.sh -o install.sh\nless install.sh   # review before running (verifies Ed25519 SHA256SUMS.txt.sig)\nOPENFACE_VERSION=v0.4.3 OPENFACE_INSTALL_ALL=1 sh install.sh`;
+      auditCmd = `curl -fsSL https://raw.githubusercontent.com/${ghRepo}/v0.4.4/web/install.sh -o install.sh\nless install.sh   # review before running (verifies Ed25519 SHA256SUMS.txt.sig)\nOPENFACE_VERSION=v0.4.4 OPENFACE_INSTALL_ALL=1 sh install.sh`;
     }
     const auditBox = auditCmd
       ? `<div class="code-box" style="margin-top:12px;"><div class="code-box-head"><span>${escapeHTML(auditLbl)}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(auditCmd)}">${ht("start.copy")}</button></div><pre>${escapeHTML(auditCmd)}</pre></div>`
@@ -3278,7 +3963,50 @@ function wireEvents() {
     const copyEl = e.target.closest("[data-copy]");
     if (copyEl) {
       e.stopPropagation();
-      copyText(copyEl.dataset.copy);
+      copyText(copyEl.dataset.copy, copyEl.dataset.copyToast || undefined);
+      return;
+    }
+    const vramBtn = e.target.closest("button[data-vram]");
+    if (vramBtn) {
+      e.stopPropagation();
+      setVRAM(Number(vramBtn.dataset.vram));
+      return;
+    }
+    const pickRecBtn = e.target.closest("button[data-pick-rec-quant]");
+    if (pickRecBtn && state.selectedEntry) {
+      e.stopPropagation();
+      state.repoPullQuant = pickRecBtn.dataset.pickRecQuant || "";
+      state.repoQuantUserPicked = true;
+      renderRepoDetail($("#repo-file-filter")?.value || "");
+      return;
+    }
+    const pullTargetBtn = e.target.closest("button[data-pull-target]");
+    if (pullTargetBtn && !pullTargetBtn.disabled) {
+      e.stopPropagation();
+      state.repoPullTarget = pullTargetBtn.dataset.pullTarget || "";
+      updateRepoPullCommandDOM();
+      return;
+    }
+    const variantLink = e.target.closest("a[data-switch-variant-id]");
+    if (variantLink) {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+        e.stopPropagation();
+        return;
+      }
+      e.preventDefault();
+      const vType = variantLink.dataset.switchVariantType === "dataset" ? "dataset" : "model";
+      const vID = variantLink.dataset.switchVariantId || "";
+      const vSub = variantLink.dataset.switchVariantSubset || "";
+      if (vID) {
+        state.openRepo = `${vType}/${vID}`;
+        state.openSubset = vSub;
+        state.type = vType;
+        state.repoTab = "overview";
+        state.repoFileShowAll = false;
+        writeURLState(true);
+        openRepoFromURL();
+        window.scrollTo({ top: 0, behavior: "instant" });
+      }
       return;
     }
     const previewBtn = e.target.closest("[data-preview-path]");
@@ -3434,13 +4162,10 @@ function wireEvents() {
     } else if (e.target.id === "repo-hfcache-cb") {
       state.repoPullHFCache = e.target.checked;
       updateRepoPullCommandDOM();
-    } else if (e.target.id === "repo-ollama-cb") {
-      state.repoPullOllama = e.target.checked;
-      updateRepoPullCommandDOM();
     } else if (e.target.id === "repo-quant-select") {
       state.repoPullQuant = e.target.value || "";
       state.repoQuantUserPicked = true;
-      updateRepoPullCommandDOM();
+      renderRepoDetail($("#repo-file-filter")?.value || "");
     }
   });
 
@@ -3502,6 +4227,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
   requestAnimationFrame(() => document.documentElement.classList.add("theme-ready"));
 
+  state.vramGB = loadSavedVRAM();
+  syncVRAMBars();
   readInitialURLState();
   wireEvents();
 

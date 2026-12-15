@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -156,34 +157,46 @@ func (svc *endangeredService) getOrBuild(key endangeredCacheKey) (*endangeredCac
 	svc.inflight[key] = call
 	svc.mu.Unlock()
 
-	val, err := svc.build(key)
-
-	svc.mu.Lock()
-	delete(svc.inflight, key)
-	if err == nil && val != nil {
-		if len(svc.cache) >= endangeredCacheMaxEntries {
-			// Evict oldest entry deterministically.
-			var oldestKey endangeredCacheKey
-			var oldestTime time.Time
-			first := true
-			for k, v := range svc.cache {
-				if first || v.builtAt.Before(oldestTime) {
-					oldestKey = k
-					oldestTime = v.builtAt
-					first = false
+	var (
+		val       *endangeredCacheEntry
+		err       error
+		completed bool
+	)
+	defer func() {
+		svc.mu.Lock()
+		if svc.inflight[key] == call {
+			delete(svc.inflight, key)
+		}
+		if !completed && err == nil {
+			err = errors.New("endangered build aborted")
+		}
+		if completed && err == nil && val != nil {
+			if len(svc.cache) >= endangeredCacheMaxEntries {
+				// Evict oldest entry deterministically.
+				var oldestKey endangeredCacheKey
+				var oldestTime time.Time
+				first := true
+				for k, v := range svc.cache {
+					if first || v.builtAt.Before(oldestTime) {
+						oldestKey = k
+						oldestTime = v.builtAt
+						first = false
+					}
+				}
+				if !first {
+					delete(svc.cache, oldestKey)
 				}
 			}
-			if !first {
-				delete(svc.cache, oldestKey)
-			}
+			svc.cache[key] = val
 		}
-		svc.cache[key] = val
-	}
-	call.val = val
-	call.err = err
-	close(call.done)
-	svc.mu.Unlock()
+		call.val = val
+		call.err = err
+		close(call.done)
+		svc.mu.Unlock()
+	}()
 
+	val, err = svc.build(key)
+	completed = true
 	return val, err
 }
 

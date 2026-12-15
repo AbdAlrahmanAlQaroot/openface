@@ -302,8 +302,8 @@ func TestSeedRemoveAndDedupeEndpoints(t *testing.T) {
 		return rec
 	}
 
-	// 1. /api/seed/rm accepts valid repo_id and 64-char hex infohash, passing --home
-	for _, repo := range []string{"Qwen/Qwen3-0.6B-FP8", strings.Repeat("a1", 32)} {
+	// 1. /api/seed/rm accepts valid 1- and 2-segment repo_id and 64-char hex infohash, passing --home
+	for _, repo := range []string{"gpt2", "Qwen/Qwen3-0.6B-FP8", strings.Repeat("a1", 32)} {
 		rec := postJSON("/api/seed/rm", `{"repo":"`+repo+`"}`)
 		if rec.Code != http.StatusAccepted {
 			t.Fatalf("seed/rm %q: expected 202, got %d (%s)", repo, rec.Code, rec.Body.String())
@@ -319,7 +319,7 @@ func TestSeedRemoveAndDedupeEndpoints(t *testing.T) {
 	}
 
 	// Reject invalid/injection repo arguments on /api/seed/rm
-	for _, bad := range []string{`{"repo":""}`, `{"repo":"--help"}`, `{"repo":"../etc/passwd"}`, `{"repo":"Qwen/foo;id"}`, `{"repo":"not-a-repo"}`} {
+	for _, bad := range []string{`{"repo":""}`, `{"repo":"--help"}`, `{"repo":"../etc/passwd"}`, `{"repo":"Qwen/foo;id"}`, `{"repo":"foo..bar"}`, `{"repo":"foo..bar/baz"}`, `{"repo":"a/b/c"}`, `{"repo":".hidden"}`} {
 		rec := postJSON("/api/seed/rm", bad)
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("seed/rm bad %s: expected 400, got %d", bad, rec.Code)

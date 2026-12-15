@@ -43,6 +43,41 @@ func TestAuditSecurityPickleAndPythonDetection(t *testing.T) {
 	}
 }
 
+func TestAuditSecurityTrailingWhitespaceDotsAndExtraExtensions(t *testing.T) {
+	// Trailing whitespace, trailing dots, and interleaved trailing dot/space must never bypass detection.
+	bypassCode := AuditSecurity([]FileEntry{
+		{Path: "modeling_evil.py "},
+		{Path: "modeling_evil.py."},
+		{Path: "modeling_evil.py . \t"},
+		{Path: "helper.pyw"},
+		{Path: "native_ext.pyd"},
+		{Path: "custom_ops.so"},
+		{Path: "custom_ops.so. "},
+	})
+	if bypassCode.Status != "caution_python_code" || !bypassCode.HasPythonCode || bypassCode.HasPickleFiles || len(bypassCode.PythonFiles) != 7 {
+		t.Fatalf("expected all 7 obfuscated/extended code files flagged, got %+v", bypassCode)
+	}
+
+	bypassPickle := AuditSecurity([]FileEntry{
+		{Path: "pytorch_model.bin "},
+		{Path: "weights.pt."},
+		{Path: "state.dill"},
+		{Path: "state.dill ."},
+	})
+	if bypassPickle.Status != "caution_pickle" || !bypassPickle.HasPickleFiles || bypassPickle.HasPythonCode || len(bypassPickle.PickleFiles) != 4 {
+		t.Fatalf("expected all 4 obfuscated/dill pickle files flagged, got %+v", bypassPickle)
+	}
+
+	// MLX .npz weights remain safe (not falsely flagged as pickle or code).
+	mlxSafe := AuditSecurity([]FileEntry{
+		{Path: "config.json"},
+		{Path: "weights.npz"},
+	})
+	if mlxSafe.Status != "safe" || mlxSafe.HasPickleFiles || mlxSafe.HasPythonCode {
+		t.Fatalf("expected MLX .npz weights to remain safe, got %+v", mlxSafe)
+	}
+}
+
 func TestWitnessPinningAndTamperRejection(t *testing.T) {
 	trustedPub, trustedPriv, err := GenerateKeypair()
 	if err != nil {
@@ -369,5 +404,80 @@ func TestPreparseTrustedKeysAndVerifyTrustedWitnessParsed(t *testing.T) {
 	}
 	if _, ok := untrusted.VerifyTrustedWitnessParsed(parsed); ok {
 		t.Fatal("disabled key must fail VerifyTrustedWitnessParsed")
+	}
+}
+
+func TestAuditSecurityNewExtensionsNTFSADSAndEffectiveSecurityUnionNotes(t *testing.T) {
+	// 1. New executable/native extensions (.dylib, .dll) and ML pickle/Keras extensions (.keras, .h5, .hdf5, .mar)
+	//    plus NTFS ADS (::$DATA, :stream:$DATA) and trailing slash/backslash obfuscations MUST be detected!
+	audit := AuditSecurity([]FileEntry{
+		{Path: "model.keras"},
+		{Path: "weights.h5"},
+		{Path: "checkpoint.hdf5"},
+		{Path: "archive.mar"},
+		{Path: "evil.pkl::$DATA"},
+		{Path: "tricky.pt:zone.identifier:$DATA"},
+		{Path: "slash.bin/"},
+		{Path: `backslash.pth\`},
+		{Path: "native.dylib"},
+		{Path: "ops.dll"},
+		{Path: "hook.py::$DATA"},
+		{Path: "lib.so/"},
+		{Path: `plugin.dll\`},
+		{Path: "safe.safetensors"},
+	})
+	if audit.Status != "caution_pickle_and_code" || !audit.HasPickleFiles || !audit.HasPythonCode {
+		t.Fatalf("expected caution_pickle_and_code, got %+v", audit)
+	}
+	if len(audit.PickleFiles) != 8 {
+		t.Fatalf("expected 8 flagged pickle/Keras/H5/MAR/ADS files, got %d: %v", len(audit.PickleFiles), audit.PickleFiles)
+	}
+	if len(audit.PythonFiles) != 5 {
+		t.Fatalf("expected 5 flagged Python/dylib/dll/so/ADS files, got %d: %v", len(audit.PythonFiles), audit.PythonFiles)
+	}
+
+	// 2. EffectiveSecurity unions stored PickleFiles/PythonFiles with newly scanned files AND regenerates Notes on upgrade!
+	oldManifest := Manifest{
+		SchemaVersion: SchemaVersion,
+		RepoID:        "org/upgrade-notes",
+		Files: []FileEntry{
+			{Path: "legacy.bin"},
+			{Path: "new_model.keras"},
+			{Path: "helper.dylib"},
+		},
+		Security: SecurityAudit{
+			Status:         "caution_pickle",
+			HasPickleFiles: true,
+			PickleFiles:    []string{"historical.pkl"},
+			Notes:          "Contains legacy PyTorch/pickle files (.bin/.pt/.pkl) which can execute arbitrary code when loaded.",
+		},
+	}
+	eff := EffectiveSecurity(oldManifest)
+	if eff.Status != "caution_pickle_and_code" {
+		t.Fatalf("expected upgraded status caution_pickle_and_code, got %+v", eff)
+	}
+	if len(eff.PickleFiles) != 3 || eff.PickleFiles[0] != "historical.pkl" || eff.PickleFiles[1] != "legacy.bin" || eff.PickleFiles[2] != "new_model.keras" {
+		t.Fatalf("expected unioned sorted PickleFiles, got %v", eff.PickleFiles)
+	}
+	if len(eff.PythonFiles) != 1 || eff.PythonFiles[0] != "helper.dylib" {
+		t.Fatalf("expected PythonFiles=[helper.dylib], got %v", eff.PythonFiles)
+	}
+	if !strings.Contains(eff.Notes, "custom/native code") {
+		t.Fatalf("expected Notes to be regenerated on status upgrade, got %q", eff.Notes)
+	}
+
+	// Safe -> caution_pickle upgrade must NOT keep stale "No pickle-based" safe notes!
+	staleSafe := Manifest{
+		SchemaVersion: SchemaVersion,
+		RepoID:        "org/stale-safe",
+		Files:         []FileEntry{{Path: "model.h5"}},
+		Security: SecurityAudit{
+			Status: "safe",
+			Notes:  "No pickle-based executable weights or custom Python code detected.",
+		},
+	}
+	effSafe := EffectiveSecurity(staleSafe)
+	if effSafe.Status != "caution_pickle" || strings.Contains(effSafe.Notes, "No pickle-based") {
+		t.Fatalf("expected safe->caution_pickle upgrade to replace stale safe Notes, got %+v", effSafe)
 	}
 }

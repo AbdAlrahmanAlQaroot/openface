@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const SchemaVersion = "openface.manifest.v1"
@@ -20,6 +21,7 @@ const SchemaVersion = "openface.manifest.v1"
 // Manifest is the immutable cryptographic descriptor for an archived open-source AI snapshot.
 type Manifest struct {
 	SchemaVersion   string        `json:"schema_version"`
+	PackingVersion  string        `json:"packing_version,omitempty"` // "" or "1.0" = OpenFace v1 legacy; "1.1" = Packing Standard v1.1
 	RepoID          string        `json:"repo_id"`
 	RepoType        string        `json:"repo_type"` // "model" or "dataset"
 	Revision        string        `json:"revision"`
@@ -76,32 +78,177 @@ type Attestation struct {
 }
 
 var pickleExtensions = map[string]bool{
-	".pkl":    true,
-	".pickle": true,
-	".bin":    true,
-	".pt":     true,
-	".pth":    true,
-	".ckpt":   true,
-	".joblib": true,
+	".pkl":         true,
+	".pickle":      true,
+	".cloudpickle": true,
+	".bin":         true,
+	".pt":          true,
+	".pth":         true,
+	".ckpt":        true,
+	".joblib":      true,
+	".dill":        true,
+	".keras":       true,
+	".h5":          true,
+	".hdf5":        true,
+	".mar":         true,
 }
 
 var pythonCodeExtensions = map[string]bool{
-	".py":  true,
-	".pyc": true,
-	".pyo": true,
+	".py":    true,
+	".pyw":   true,
+	".pyz":   true,
+	".pyzw":  true,
+	".pyc":   true,
+	".pyo":   true,
+	".pyd":   true,
+	".so":    true,
+	".dylib": true,
+	".dll":   true,
+}
+
+var compressedWrapperExtensions = map[string]bool{
+	".gz":   true,
+	".bz2":  true,
+	".xz":   true,
+	".lzma": true,
+	".zst":  true,
+	".z":    true,
+	".tar":  true,
+	".tgz":  true,
+	".tbz2": true,
+	".txz":  true,
+	".zip":  true,
+}
+
+func normalizeAuditPath(raw string) string {
+	s := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	s = strings.TrimRightFunc(s, func(r rune) bool {
+		return r == '/' || r == '\\' || r == '.' || unicode.IsSpace(r)
+	})
+	baseStart := strings.LastIndexByte(s, '/') + 1
+	if colon := strings.IndexByte(s[baseStart:], ':'); colon >= 0 {
+		s = s[:baseStart+colon]
+	}
+	return strings.TrimRightFunc(s, func(r rune) bool {
+		return r == '/' || r == '\\' || r == '.' || unicode.IsSpace(r)
+	})
+}
+
+func isVersionedSharedLib(path string) bool {
+	base := strings.ToLower(strings.ReplaceAll(path, "\\", "/"))
+	if slash := strings.LastIndexByte(base, '/'); slash >= 0 {
+		base = base[slash+1:]
+	}
+	idx := strings.LastIndex(base, ".so.")
+	if idx < 0 {
+		return false
+	}
+	ver := base[idx+4:]
+	if ver == "" {
+		return false
+	}
+	for _, part := range strings.Split(ver, ".") {
+		if part == "" {
+			return false
+		}
+		for i := 0; i < len(part); i++ {
+			if part[i] < '0' || part[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func classifyAuditCandidate(cand string) (isPickle, isCode bool) {
+	rawExt := strings.ToLower(filepath.Ext(cand))
+	norm := normalizeAuditPath(cand)
+	normExt := strings.ToLower(filepath.Ext(norm))
+	isPickle = pickleExtensions[rawExt] || pickleExtensions[normExt]
+	isCode = pythonCodeExtensions[rawExt] || pythonCodeExtensions[normExt] ||
+		isVersionedSharedLib(cand) || isVersionedSharedLib(norm)
+	if (!isPickle || !isCode) && compressedWrapperExtensions[normExt] {
+		cur := norm
+		curExt := normExt
+		for depth := 0; depth < 5 && compressedWrapperExtensions[curExt] && len(cur) > len(curExt); depth++ {
+			cur = normalizeAuditPath(cur[:len(cur)-len(curExt)])
+			curExt = strings.ToLower(filepath.Ext(cur))
+			if pickleExtensions[curExt] {
+				isPickle = true
+			}
+			if pythonCodeExtensions[curExt] || isVersionedSharedLib(cur) {
+				isCode = true
+			}
+			if isPickle && isCode {
+				break
+			}
+		}
+	}
+	return isPickle, isCode
+}
+
+func securityAuditNotes(status string) string {
+	switch status {
+	case "caution_pickle_and_code":
+		return "Contains both legacy pickle/executable weights (.bin/.pt/.pkl/.keras/.h5) and custom/native code (.py/.so/.dylib/.dll). Inspect all code and prefer .safetensors or .gguf."
+	case "caution_pickle":
+		return "Contains legacy PyTorch/pickle/Keras files (.bin/.pt/.pkl/.keras/.h5) which can execute arbitrary code when loaded. Prefer .safetensors or .gguf."
+	case "caution_python_code":
+		return "Contains custom Python or native library files (.py/.so/.dylib/.dll) executed when trust_remote_code=True. Audit every code file before running."
+	case "safe":
+		return "No pickle-based executable weights or custom Python code detected."
+	default:
+		return "Security audit status is unknown."
+	}
+}
+
+func unionSortedStrings(a, b []string) []string {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	for _, s := range a {
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	for _, s := range b {
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // AuditSecurity inspects all file entries for pickle-based executable serialization formats
-// and custom Python code files (.py) invoked when trust_remote_code=True.
+// and custom Python/native code files (.py/.so/.dylib/.dll) invoked when trust_remote_code=True.
 func AuditSecurity(files []FileEntry) SecurityAudit {
 	var riskyPickle []string
 	var riskyPython []string
 	for _, f := range files {
-		ext := strings.ToLower(filepath.Ext(f.Path))
-		if pickleExtensions[ext] {
+		// Normalize trailing slashes, backslashes, whitespace, dots, and NTFS Alternate Data
+		// Stream (::$DATA / :stream) suffixes, detect Linux versioned shared libraries
+		// (*.so.<digits>[.<digits>...]), and inspect all NUL-separated segments so embedded
+		// NUL bytes never hide risky extensions on either side of '\x00'.
+		isPickle, isCode := classifyAuditCandidate(f.Path)
+		if strings.IndexByte(f.Path, 0) >= 0 {
+			for _, seg := range strings.Split(f.Path, "\x00") {
+				if seg == "" {
+					continue
+				}
+				sp, sc := classifyAuditCandidate(seg)
+				isPickle = isPickle || sp
+				isCode = isCode || sc
+			}
+		}
+		if isPickle {
 			riskyPickle = append(riskyPickle, f.Path)
 		}
-		if pythonCodeExtensions[ext] {
+		if isCode {
 			riskyPython = append(riskyPython, f.Path)
 		}
 	}
@@ -118,27 +265,27 @@ func AuditSecurity(files []FileEntry) SecurityAudit {
 			PickleFiles:    riskyPickle,
 			HasPythonCode:  true,
 			PythonFiles:    riskyPython,
-			Notes:          "Contains both legacy pickle weights (.bin/.pt/.pkl) and custom Python code (.py / trust_remote_code). Inspect all code and prefer .safetensors or .gguf.",
+			Notes:          securityAuditNotes("caution_pickle_and_code"),
 		}
 	case hasPickle:
 		return SecurityAudit{
 			Status:         "caution_pickle",
 			HasPickleFiles: true,
 			PickleFiles:    riskyPickle,
-			Notes:          "Contains legacy PyTorch/pickle files (.bin/.pt/.pkl) which can execute arbitrary code when loaded. Prefer .safetensors or .gguf.",
+			Notes:          securityAuditNotes("caution_pickle"),
 		}
 	case hasPython:
 		return SecurityAudit{
 			Status:        "caution_python_code",
 			HasPythonCode: true,
 			PythonFiles:   riskyPython,
-			Notes:         "Contains custom Python files (.py) executed when trust_remote_code=True. Audit every .py file before running.",
+			Notes:         securityAuditNotes("caution_python_code"),
 		}
 	default:
 		return SecurityAudit{
 			Status:         "safe",
 			HasPickleFiles: false,
-			Notes:          "No pickle-based executable weights or custom Python code detected.",
+			Notes:          securityAuditNotes("safe"),
 		}
 	}
 }
@@ -147,22 +294,26 @@ func AuditSecurity(files []FileEntry) SecurityAudit {
 // without mutating m (preserving Ed25519 signatures on older v0.2 manifests that lacked has_python_code).
 func EffectiveSecurity(m Manifest) SecurityAudit {
 	sec := m.Security
-	if len(m.Files) == 0 {
-		return sec
-	}
-	scanned := AuditSecurity(m.Files)
-	if scanned.HasPickleFiles && !sec.HasPickleFiles {
+	origStatus := sec.Status
+	origHasPickle := sec.HasPickleFiles
+	origHasPython := sec.HasPythonCode
+	switch sec.Status {
+	case "caution_pickle":
 		sec.HasPickleFiles = true
-		sec.PickleFiles = scanned.PickleFiles
-	} else if len(sec.PickleFiles) == 0 && len(scanned.PickleFiles) > 0 {
-		sec.PickleFiles = scanned.PickleFiles
-	}
-	if scanned.HasPythonCode && !sec.HasPythonCode {
+	case "caution_python_code":
 		sec.HasPythonCode = true
-		sec.PythonFiles = scanned.PythonFiles
-	} else if len(sec.PythonFiles) == 0 && len(scanned.PythonFiles) > 0 {
-		sec.PythonFiles = scanned.PythonFiles
+	case "caution_pickle_and_code":
+		sec.HasPickleFiles = true
+		sec.HasPythonCode = true
 	}
+	var scanned SecurityAudit
+	if len(m.Files) > 0 {
+		scanned = AuditSecurity(m.Files)
+	}
+	sec.PickleFiles = unionSortedStrings(sec.PickleFiles, scanned.PickleFiles)
+	sec.PythonFiles = unionSortedStrings(sec.PythonFiles, scanned.PythonFiles)
+	sec.HasPickleFiles = sec.HasPickleFiles || scanned.HasPickleFiles || len(sec.PickleFiles) > 0
+	sec.HasPythonCode = sec.HasPythonCode || scanned.HasPythonCode || len(sec.PythonFiles) > 0
 	switch {
 	case sec.HasPickleFiles && sec.HasPythonCode:
 		sec.Status = "caution_pickle_and_code"
@@ -170,8 +321,18 @@ func EffectiveSecurity(m Manifest) SecurityAudit {
 		sec.Status = "caution_pickle"
 	case sec.HasPythonCode:
 		sec.Status = "caution_python_code"
-	case sec.Status == "":
-		sec.Status = "safe"
+	case sec.Status == "safe" || sec.Status == "unknown":
+		// Preserve valid non-caution status values.
+	default:
+		// Normalize empty or unrecognized status values outside the 5 canonical enum values.
+		if len(m.Files) > 0 {
+			sec.Status = "safe"
+		} else {
+			sec.Status = "unknown"
+		}
+	}
+	if sec.Status != origStatus || sec.HasPickleFiles != origHasPickle || sec.HasPythonCode != origHasPython || strings.TrimSpace(sec.Notes) == "" {
+		sec.Notes = securityAuditNotes(sec.Status)
 	}
 	return sec
 }

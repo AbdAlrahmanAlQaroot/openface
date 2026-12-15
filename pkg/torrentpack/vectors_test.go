@@ -15,13 +15,17 @@ import (
 )
 
 type vectorFileSpec struct {
-	Path          string `json:"path"`
+	Path          string  `json:"path"`
 	ContentUTF8   *string `json:"content_utf8,omitempty"`
 	ContentBase64 *string `json:"content_base64,omitempty"`
 	Pattern       *struct {
 		Length int `json:"length"`
 		Seed   int `json:"seed"`
 	} `json:"pattern,omitempty"`
+	Repeat *struct {
+		UTF8  string `json:"utf8"`
+		Count int    `json:"count"`
+	} `json:"repeat,omitempty"`
 }
 
 type vectorExpectedFile struct {
@@ -35,12 +39,14 @@ type testVectorsDoc struct {
 	SpecVersion string `json:"spec_version"`
 	Vectors     []struct {
 		ID          string           `json:"id"`
+		Profile     string           `json:"profile,omitempty"`
 		Description string           `json:"description"`
 		Name        string           `json:"name"`
 		PieceLength int64            `json:"piece_length,omitempty"`
 		Files       []vectorFileSpec `json:"files"`
 		Expected    struct {
 			PieceLength       int64                `json:"piece_length"`
+			InfoDictLen       int                  `json:"info_dict_len,omitempty"`
 			InfoHashV1        string               `json:"infohash_v1"`
 			InfoHashV2        string               `json:"infohash_v2"`
 			PieceLayersSHA256 string               `json:"piece_layers_sha256"`
@@ -67,6 +73,9 @@ func expandVectorBytes(t *testing.T, f vectorFileSpec) []byte {
 			buf[i] = byte((i*31 + f.Pattern.Seed) & 0xff)
 		}
 		return buf
+	}
+	if f.Repeat != nil {
+		return bytes.Repeat([]byte(f.Repeat.UTF8), f.Repeat.Count)
 	}
 	t.Fatalf("vector file %s has no content", f.Path)
 	return nil
@@ -100,6 +109,7 @@ func TestSpecNormativeTestVectors(t *testing.T) {
 			}
 			res, err := PackStream(specs, PackOptions{
 				Name:        vec.Name,
+				Profile:     vec.Profile,
 				PieceLength: vec.PieceLength,
 			})
 			if err != nil {
@@ -107,6 +117,15 @@ func TestSpecNormativeTestVectors(t *testing.T) {
 			}
 			if res.PieceLength != vec.Expected.PieceLength {
 				t.Fatalf("piece_length=%d want %d", res.PieceLength, vec.Expected.PieceLength)
+			}
+			if vec.Expected.InfoDictLen > 0 {
+				infoRaw, err := bencode.ExtractInfoRaw(res.TorrentBytes)
+				if err != nil {
+					t.Fatalf("ExtractInfoRaw(%s): %v", vec.ID, err)
+				}
+				if len(infoRaw) != vec.Expected.InfoDictLen {
+					t.Fatalf("info_dict_len=%d want %d", len(infoRaw), vec.Expected.InfoDictLen)
+				}
 			}
 			if res.InfoHashV1 != vec.Expected.InfoHashV1 {
 				t.Fatalf("infohash_v1=%s want %s", res.InfoHashV1, vec.Expected.InfoHashV1)

@@ -56,7 +56,7 @@ PATH A: DOCKER AUTO-HEALING SEEDER
      mkdir -p /path/to/openface-seeder
      chown -R 10001:10001 /path/to/openface-seeder   # Linux host bind mount
 
-2. Start the container (pin a release tag like `v0.4.3` or build from source):
+2. Start the container (pin a release tag like `v0.4.4` or build from source):
      docker run -d \
        --name openface-seeder \
        --restart unless-stopped \
@@ -71,24 +71,33 @@ PATH A: DOCKER AUTO-HEALING SEEDER
        -e OPENFACE_REGION=global \
        -e ENABLE_P2P=true \
        -e ENABLE_REBALANCE=true \
+       -e MIN_FREE_DISK=10GB \
        -e OPENFACE_METRICS_ADDR=:9090 \
-       ghcr.io/openface-ai/openface-seeder:v0.4.3
+       ghcr.io/openface-ai/openface-seeder:v0.4.4
 
-   Optional environment variables:
+   Optional environment variables & seeder controls (v0.4.4):
    - STORAGE_BUDGET: 50GB, 100GB, 250GB, 500GB, 2TB, 20TB
    - STRATEGY: endangered-first (default) or tier0-only
    - OPENFACE_REGION: us-east, us-west, eu-central, eu-north, ap-southeast, global
    - OPENFACE_PEER_ID: optional custom node name
-   - MAX_UPLOAD_RATE: optional upload cap (e.g. 10MB)
+   - MAX_UPLOAD_RATE: optional upload cap (e.g. 10MB; CLI: --max-upload)
+   - MAX_DOWNLOAD_RATE: optional download cap (e.g. 25MB; CLI: --max-download)
+   - BANDWIDTH_SCHEDULE: Quiet Hours time-of-day caps (e.g. 23:00-07:00=unlimited,07:00-23:00=5MB or 09:00-18:00=up:2MB/down:10MB; CLI: --schedule)
+   - PIN_REPOS: comma-separated repos to prioritize and never evict (CLI: --pin)
+   - MODELS_ONLY: true to skip datasets unless pinned (CLI: --models-only)
+   - ONLY_ORGS: comma-separated org allowlist (e.g. Qwen,meta-llama; CLI: --only-org)
+   - EXCLUDE_REPOS: comma-separated glob/prefix exclusion patterns (CLI: --exclude)
+   - MIN_FREE_DISK: free-disk safety floor before adopting new archives (default 10GB; 0 disables; CLI: --min-free-disk)
+   - ENABLE_UPNP: true (default) for automatic UPnP port mapping on TORRENT_PORT (CLI: --upnp)
    - LATENCY_PAD_MS: optional P2P/DHT RTT padding range behind a VPN (e.g. 50-200)
    - ENABLE_REBALANCE: true (default) or false
-   - OPENFACE_METRICS_ADDR: optional local HTML/JSON/Prometheus dashboard (empty = off)
-   - TORRENT_PORT: default 6881 (TCP + UDP)
+   - OPENFACE_METRICS_ADDR: optional local HTML/JSON/Prometheus dashboard + NAT status (empty = off)
+   - TORRENT_PORT: default 6881 (TCP + UDP) for openface-seeder Docker/NAS (CLI `openface seed` background daemon defaults to port 6883; verify reachability via `openface doctor` or NAT status on :9090)
 
    Build from tagged source instead of pulling a prebuilt image:
-     git clone --branch v0.4.3 --depth 1 https://github.com/openface-ai/openface.git
+     git clone --branch v0.4.4 --depth 1 https://github.com/openface-ai/openface.git
      cd openface
-     docker build -f deploy/Dockerfile.seeder -t openface-seeder:v0.4.3 .
+     docker build -f deploy/Dockerfile.seeder -t openface-seeder:v0.4.4 .
 
    Homelab / NAS templates (Docker Compose, Unraid XML, CasaOS): deploy/nas/
 
@@ -96,16 +105,16 @@ PATH A: DOCKER AUTO-HEALING SEEDER
 PATH B: NATIVE STATIC BINARY (NO DOCKER)
 ===============================================================================
 Option 1 — Build from tagged source (Go 1.27+, pure Go, zero CGO):
-  git clone --branch v0.4.3 --depth 1 https://github.com/openface-ai/openface.git
+  git clone --branch v0.4.4 --depth 1 https://github.com/openface-ai/openface.git
   cd openface
   CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/openface ./cmd/openface
   CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/openface-seeder ./cmd/openface-seeder
 
 Option 2 — Download, inspect, and run pinned SHA-256 verified installer:
   # macOS / Linux:
-  curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.3/web/install.sh -o install.sh
+  curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.4/web/install.sh -o install.sh
   less install.sh
-  OPENFACE_VERSION=v0.4.3 OPENFACE_BINS="openface openface-seeder" sh install.sh
+  OPENFACE_VERSION=v0.4.4 OPENFACE_BINS="openface openface-seeder" sh install.sh
   openface version
   # Windows PowerShell:
   irm https://openface.co/install.ps1 | iex
@@ -161,13 +170,19 @@ PATH C: CROSS-SEEDING, HUGGING FACE CACHE & PULL SEEDING (0 EXTRA DISK)
      openface seed-hf-cache --dry-run
      openface seed-hf-cache --api https://openface.co --out ~/openface-cache-torrents --seed
 
-3. Pull directly into ~/.cache/huggingface/hub, Ollama, selective quants, or deduplicate cache:
+3. Pull directly into ~/.cache/huggingface/hub, Ollama, LM Studio, ComfyUI, run locally, or manage inventory:
      openface seed on --max-upload 5MB
      openface pull --hf-cache Qwen/Qwen3-0.6B-FP8 --seed
      openface pull --p2p --include "*Q4_K_M*.gguf" --ollama bartowski/Qwen3-32B-GGUF
-     openface pull --verify-hf Qwen/Qwen3-0.6B-FP8   # cross-check live against HF
-     openface pull --dht Qwen/Qwen3-0.6B-FP8         # serverless BEP-44 DHT fallback
-     openface dedupe                                  # preview duplicate blobs in HF cache (--apply to hardlink)
+     openface pull --include "*Q4_K_M*.gguf" --lmstudio bartowski/Qwen3-32B-GGUF
+     openface pull black-forest-labs/FLUX.1-schnell --comfyui
+     openface run bartowski/Qwen3-32B-GGUF --vram 24     # auto-picks quant + VLM mmproj, SHA-256 verifies, launches loopback server
+     openface verify ./Qwen3-32B-Q4_K_M.gguf             # zero-config SHA-256 verification against signed catalog
+     openface list                                       # inspect local OpenFace-managed models & caches
+     openface rm bartowski/Qwen3-32B-GGUF                # reclaim disk cleanly (never deletes active seeded files unless confirmed)
+     openface pull --verify-hf Qwen/Qwen3-0.6B-FP8       # cross-check live against HF
+     openface pull --dht Qwen/Qwen3-0.6B-FP8             # serverless BEP-44 DHT fallback
+     openface dedupe                                      # preview duplicate blobs in HF cache (--apply to hardlink)
      openface seed off   # stop anytime
 
 ===============================================================================
@@ -183,7 +198,7 @@ For hosts already running qBittorrent, Transmission, Deluge, or aria2c:
     -e OPENFACE_API=https://openface.co \
     -e STORAGE_BUDGET=500GB \
     -e ENABLE_P2P=false \
-    ghcr.io/openface-ai/openface-seeder:v0.4.3
+    ghcr.io/openface-ai/openface-seeder:v0.4.4
 
 In watch-dir mode, only whole-archive .torrent files fitting within
 STORAGE_BUDGET are written to /data/watch, and heartbeats report syncing until
@@ -216,12 +231,31 @@ PATH E: ZERO-DISK INDEXING, LOCAL HF_ENDPOINT, AND MIRRORING
       -p 8080:8080 -v openface-mirror:/data \
       -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
       -e OPENFACE_DHT_REPUBLISH=true \
-      ghcr.io/openface-ai/openface-api:v0.4.3
+      ghcr.io/openface-ai/openface-api:v0.4.4
+
+- Protocol-Agnostic Discovery & Wave-2 Syndication:
+    # Sync full catalog snapshot strictly over Mainline DHT + Catalog Torrent (zero DNS/HTTP):
+    openface sync --dht
+    # Resolve signed catalog snapshot from IPFS / IPNS:
+    openface resolve --ipns openface.co
+    # Deterministic Git / Codeberg / Radicle catalog mirror export (+ SHA256SUMS.txt):
+    openface syndicate git-mirror --api https://openface.co --out ./openface-catalog-mirror
+    # DNSSEC TXT bootstrap record:
+    openface resolve --dns openface.co --doh https://cloudflare-dns.com/dns-query --require-dnssec
+    # Feeds & federation endpoints:
+    #   JSON Feed 1.1: https://openface.co/feed.json?tier=0&official=1&org=Qwen
+    #   RSS 2.0:       https://openface.co/feed.xml?tier=0&official=1&org=Qwen
+    #   Catalog DHT:   https://openface.co/api/v1/dht/catalog  &  /api/v1/snapshot/catalog.torrent
+    #   ActivityPub:   @archive@openface.co (/.well-known/webfinger, /ap/actor, /ap/outbox)
+    #   ATProto:       /.well-known/did.json (did:web:openface.co)
+    #   Webhooks:      OPENFACE_WEBHOOK_URLS + OPENFACE_WEBHOOK_SECRET (X-OpenFace-Signature-256 HMAC-SHA256)
 
 ===============================================================================
 POST-SETUP HEALTH CHECKS & MANAGEMENT
 ===============================================================================
+- Diagnostics:   openface doctor   (checks UPnP/NAT reachability — default port 6883 for openface seed, 6881 for openface-seeder — sparse FS, pinned witnesses)
 - Local impact:  openface status   (or --markdown / --json; optional http://127.0.0.1:9090/ dashboard)
+- Local models:  openface list     (and `openface verify <path>` / `openface rm <repo>`)
 - Logs:          docker logs --tail 30 openface-seeder
 - Live stats:    curl -fsSL https://openface.co/api/v1/stats
 - Disk check:    df -h
