@@ -428,7 +428,7 @@ func doctorCheckNATReachability(ctx context.Context, opts doctorOptions) doctorC
 	}
 
 	detail := st.Detail
-	if st.IPv6Available {
+	if st.IPv6Available && !strings.Contains(strings.ToLower(detail), "ipv6") {
 		if detail != "" {
 			detail += " · "
 		}

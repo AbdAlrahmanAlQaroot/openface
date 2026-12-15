@@ -2,11 +2,11 @@
 
 [English](../../README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [हिन्दी](README.hi.md) | [العربية](README.ar.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Bahasa Indonesia](README.id.md) | Tiếng Việt | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
 
-> Bản dịch đồng bộ với [bản tiếng Anh `v0.4.1`](../../README.md). Nếu có bất kỳ khác biệt nào, [bản gốc tiếng Anh](../../README.md) là tài liệu chuẩn.
+> Bản dịch đồng bộ với [bản tiếng Anh `v0.4.5`](../../README.md). Nếu có bất kỳ khác biệt nào, [bản gốc tiếng Anh](../../README.md) là tài liệu chuẩn.
 
 **Lớp lưu trữ vĩnh viễn và chống kiểm duyệt cho AI mã nguồn mở.**
 
-Danh mục trực tiếp & cổng truy cập: **[https://openface.co](https://openface.co)** · Lịch sử phát hành đầy đủ: **[CHANGELOG.md](../../CHANGELOG.md)** · Hướng dẫn vận hành node: **[docs/node-setup.md](../node-setup.md)** · Đặc tả giao thức: **[spec/CANONICAL_PACKING.md](../../spec/CANONICAL_PACKING.md)**
+Danh mục trực tiếp & cổng truy cập: **[https://openface.co](https://openface.co)** · Lịch sử phát hành đầy đủ: **[CHANGELOG.md](../../CHANGELOG.md)** · Hướng dẫn vận hành node: **[docs/node-setup.md](../node-setup.md)** · Khám phá & Phân phối đa kênh: **[docs/syndication.md](../syndication.md)** · Đặc tả giao thức: **[spec/CANONICAL_PACKING.md](../../spec/CANONICAL_PACKING.md)**
 
 OpenFace là một giao thức lưu trữ theo giấy phép MIT, công cụ dòng lệnh (CLI), mạng lưới seeder BitTorrent v2 tự phục hồi và proxy `HF_ENDPOINT` thay thế trực tiếp — được xây dựng nhằm đảm bảo các mô hình trọng số mở và bộ dữ liệu luôn có thể xác minh và tải xuống vĩnh viễn, ngay cả khi các nền tảng tập trung ngừng hoạt động, gỡ bỏ kho lưu trữ hoặc đối mặt với yêu cầu gỡ nội dung.
 
@@ -15,15 +15,15 @@ OpenFace là một giao thức lưu trữ theo giấy phép MIT, công cụ dòn
 ## Kiến trúc cốt lõi & Tính năng
 
 - **Không lưu trữ trọng số tập trung:** `openface.co` chỉ lưu các bản kê JSON gọn nhẹ, chỉ mục tìm kiếm và các tệp siêu dữ liệu `.torrent` rất nhỏ. Hàng terabyte trọng số được phân tán trên các seeder cộng đồng và WebSeed nguồn gốc — không bao giờ nằm trên một máy chủ trả phí đơn lẻ.
-- **BitTorrent v1+v2 lai tất định (BEP-52) + HTTP WebSeed (BEP-19):** Mỗi commit của kho lưu trữ được đóng gói chuẩn hóa với tệp căn chỉnh theo ranh giới mảnh (BEP-47) và cây Merkle SHA-256 cho từng tệp. Tải xuống đạt tốc độ tối đa ngay từ Ngày 1 thông qua HTTP WebSeed (kể cả khi chưa có seeder P2P nào) và chuyển mượt mà sang Mainline DHT + các peer cộng đồng khi mạng swarm lớn mạnh.
+- **BitTorrent v1+v2 lai tất định (BEP-52) + Chuẩn đóng gói v1.1 + HTTP WebSeed (BEP-19):** Các kho lưu trữ mới được lập chỉ mục và đóng gói tuân thủ **Packing Standard v1.1** (đường cong kích thước mảnh lên tới `256 MiB`, căn chỉnh BEP-47 `.pad/<n>-<len>` có đánh chỉ số, quy tắc loại trừ tệp ẩn/bí mật thống nhất và tương đồng tuyệt đối về infohash xuyên hệ sinh thái với các công cụ tương thích v1.1) đồng thời giữ **tương thích ngược 100%** với mọi mạng swarm OpenFace v1.0 hiện có (tùy chọn ghi đè `--packing-version 1.0` và `openface co-sign` tự động hai cấu hình). Tải xuống đạt tốc độ tối đa ngay từ Ngày 1 thông qua HTTP WebSeed (kể cả khi chưa có seeder P2P nào) và chuyển mượt mà sang Mainline DHT + các peer cộng đồng khi mạng swarm lớn mạnh.
 - **Tính tất định không cần điều phối viên:** Hai người bất kỳ chạy `openface pack` độc lập trên cùng một commit kho lưu trữ sẽ thu được **chính xác cùng một `infohash_v2`** và tham gia vào đúng cùng một mạng swarm DHT — ngay cả khi `openface.co` biến mất.
 - **Bảo tồn bộ dữ liệu nhiều TB (`v0.2`):** Các bộ dữ liệu khổng lồ (như `HuggingFaceFW/fineweb-2`) không bao giờ đòi hỏi một node tình nguyện đơn lẻ có dung lượng 20 TB. Trình lập chỉ mục phân vùng kho lưu trữ gọn gàng qua `--include-prefix` / `--subset` / `--max-archive-size`, và các seeder tự động đảm nhận các phân mảnh căn chỉnh theo mảnh (piece-aligned slices) khi bản lưu trữ vượt quá hạn mức `STORAGE_BUDGET` còn lại.
 - **Cross-Seed không sao chép toàn diện (`v0.3.6`):** Bên cạnh việc seed bộ nhớ đệm Hugging Face (`openface seed-hf-cache`), `openface cross-seed` khớp các trọng số sẵn có từ **PirateFace, ModelScope, LM Studio, Ollama, llama.cpp, ComfyUI, bộ nhớ đệm Hugging Face hoặc bất kỳ NAS nào** theo chính xác mã SHA-256 và seed chúng với **0 dung lượng đĩa bổ sung**.
 - **Tải thẳng vào bộ nhớ đệm HF gốc & chọn lọc bản lượng tử hóa (`v0.3.6`):** `openface pull --hf-cache` ghi trọng số đã xác minh SHA-256 trực tiếp vào `~/.cache/huggingface/hub` để `transformers`, `vllm` và `diffusers` nạp ngoại tuyến mà không cần proxy. `--include "*Q4_K_M*.gguf"` chỉ tải đúng tệp bạn cần từ các kho lượng tử hóa nặng hàng trăm GB.
 - **Dự phòng DHT ký số BEP-44 không máy chủ (`v0.3.6`):** Các con trỏ khả biến BEP-44 đã ký sẵn bằng Ed25519 được làm mới trên Mainline BitTorrent DHT bởi các mirror không giữ khóa và các seeder, giúp `openface pull` và `openface resolve --dht` phân giải được bản lưu trữ đã xác minh ngay cả khi mọi tên miền, mirror và `.onion` đều ngoại tuyến.
 - **Bảo mật Zero-Trust gia cố (`v0.3.0`–`v0.4.1`):** Tích hợp ghim khóa công khai nhân chứng Ed25519 (đóng an toàn / fail-closed), chứng thực v2 tách biệt miền kèm từ chối khóa không chuẩn/bậc nhỏ, đồng ký độc lập đa nhân chứng (`openface co-sign`), kiểm tra tự động `trust_remote_code` (`.py`) & trọng số Pickle, huy hiệu danh sách cho phép Tổ chức chính thức, chặn tên tổ chức giả mạo (typosquatting), nguồn gốc bản dựng SLSA và kiểm tra chéo trực tiếp tùy chọn `--verify-hf`.
-- **Cảnh báo xóa nguồn gốc (`RESCUED`), ứng dụng máy tính cục bộ (`openface ui`) & thống kê cục bộ (`v0.4.0`–`v0.4.1`):** Trình giám sát trạng thái nguồn gốc có cơ chế trễ (hysteresis) tự nâng các kho bị xóa/giới hạn lên mức ưu tiên giải cứu, bảo vệ chúng khỏi bị loại bỏ và tự chuyển `openface pull` sang BitTorrent P2P; `openface ui` khởi chạy ứng dụng máy tính tích hợp chỉ chạy trên localhost (`127.0.0.1:8787`) để tải GGUF/Ollama bằng 1 cú nhấp, quét bộ nhớ đệm PC và điều khiển seeder; `openface status` cùng tùy chọn `--metrics-addr` cung cấp số liệu truyền tải 100% cục bộ theo ngày/7 ngày/30 ngày/trọn đời mà không theo dõi tập trung.
-- **Mạng đa mirror có thể fork 100%:** Tích hợp chuyển dự phòng mirror HTTPS tự động (`openface.co`, `us`, `nl`, `se` — bao gồm chuyển dự phòng khi gặp chặn pháp lý/địa lý HTTP `451`/`403`), mirror Tor v3 `.onion` tại EU không cần DNS, UDP tracker BEP-15 độc lập và bản chụp danh mục nén gzip có đệm ETag tại [`/api/v1/snapshot/catalog.jsonl`](https://openface.co/api/v1/snapshot/catalog.jsonl).
+- **Cảnh báo xóa nguồn gốc (`RESCUED`), ứng dụng máy tính cục bộ (`openface ui`), tương thích phần cứng & trình chạy cục bộ đã xác minh (`v0.4.0`–`v0.4.5`):** Trình giám sát trạng thái nguồn gốc có cơ chế trễ (hysteresis) tự nâng các kho bị xóa/giới hạn lên mức ưu tiên giải cứu, gắn cờ khi nguồn gốc có cập nhật mới (`Update Available`) và bảo vệ bản lưu trữ đã giải cứu khỏi bị loại bỏ; `openface run` xác minh Ed25519 + SHA-256, tự động loại trừ các tệp GGUF phụ trợ MTP/draft/imatrix, tự ghép cặp tệp chiếu `mmproj` cho mô hình thị giác-ngôn ngữ (VLM), chọn bản lượng tử hóa tối ưu cho VRAM của bạn (`8`–`128 GB`) và khởi chạy `llama-server`, `llama-cli`, `mlx_lm.server`, `ollama` hoặc `vllm` nghiêm ngặt trên `127.0.0.1`; `openface ui` khởi chạy ứng dụng máy tính tích hợp chỉ chạy trên localhost (`127.0.0.1:8787`); `openface list`/`rm`, `openface archive` và `openface verify <path>` không cần cấu hình giúp quản lý các trọng số cục bộ đã xác minh.
+- **Mạng lưới khám phá đa giao thức có thể fork 100% (`13` kênh mở):** Tích hợp chuyển dự phòng mirror HTTPS tự động (`openface.co`, `us`, `nl`, `se`), mirror Tor v3 `.onion` không cần DNS, BEP-44 DHT + Torrent danh mục (`openface sync --dht`), RSS 2.0 (`/feed.xml?org=`), JSON Feed 1.1 (`/feed.json`), Torznab (`/api/v1/torznab`), Nostr NIP-35 (`kind:2003`), ActivityPub (`@archive@openface.co`), ATProto (`did:web`), các mirror Git/Codeberg/Radicle tất định (`openface syndicate git-mirror`), DNSSEC `TXT` (`_openface.openface.co`), IPNS (`openface resolve --ipns`) và webhook HMAC-SHA256. Xem **[docs/syndication.md](../syndication.md)** và **[docs/ecosystem-activation.md](../ecosystem-activation.md)**.
 
 ---
 
@@ -56,9 +56,9 @@ uvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8
 Muốn kiểm tra trước hoặc ghim một phiên bản cụ thể?
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.3/web/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.5/web/install.sh -o install.sh
 less install.sh
-OPENFACE_VERSION=v0.4.3 sh install.sh
+OPENFACE_VERSION=v0.4.5 sh install.sh
 ```
 
 Hoặc tải trực tiếp các tệp nhị phân tĩnh dựng sẵn (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`, `windows/amd64`, `windows/arm64`) kèm `SHA256SUMS.txt` và nguồn gốc SLSA từ [GitHub Releases](https://github.com/openface-ai/openface/releases). Truyền `OPENFACE_INSTALL_ALL=1` để cài đặt đồng thời `openface`, `openface-seeder` và `openface-api`.
@@ -76,8 +76,21 @@ openface ui
 # Tải thẳng vào ~/.cache/huggingface/hub để transformers / vllm / diffusers nạp ngoại tuyến (không cần proxy)
 openface pull --hf-cache Qwen/Qwen3-0.6B-FP8 --seed
 
-# CHỈ tải một bản lượng tử hóa GGUF qua BitTorrent v2 P2P và tự động nhập vào Ollama cục bộ
-openface pull --p2p --include "*Q4_K_M*.gguf" --ollama bartowski/Qwen3-32B-GGUF
+# CHỈ tải một bản lượng tử hóa GGUF qua BitTorrent v2 P2P và tự động nhập thẳng vào Ollama, LM Studio hoặc ComfyUI cục bộ
+openface pull --p2p --include "*Q4_K_M*.gguf" --ollama Qwen/Qwen3-32B-GGUF
+openface pull --include "*Q4_K_M*.gguf" --lmstudio Qwen/Qwen3-32B-GGUF
+openface pull black-forest-labs/FLUX.2-klein-4B --comfyui
+
+# Suy luận cục bộ đã xác minh chỉ với 1 lệnh (tự chọn bản lượng tử hóa theo VRAM + ghép cặp VLM mmproj; chỉ chạy trên 127.0.0.1)
+openface run Qwen/Qwen3-32B-GGUF --vram 24
+openface run bartowski/Qwen4-35B-A3B-GGUF
+openface run mlx-community/Qwen2.5-0.5B-Instruct-4bit   # Apple Silicon mlx_lm.server
+
+# Xác minh tệp/thư mục cục bộ không cần cấu hình, gửi yêu cầu lưu trữ & quản lý danh mục mô hình cục bộ
+openface verify ./Qwen3-32B-Q4_K_M.gguf
+openface list
+openface rm Qwen/Qwen3-32B-GGUF
+openface archive Qwen/Qwen3-0.6B-FP8
 
 # Tìm & tạo hardlink an toàn cho các blob trùng lặp giống hệt nhau trong ~/.cache/huggingface/hub (mặc định chạy thử)
 openface dedupe
@@ -125,9 +138,12 @@ openface search --type dataset wikipedia
 openface find ./my-model.gguf
 openface find 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
 
-# Phân giải con trỏ kho lưu trữ qua mirror HTTPS hoặc thuần túy qua BEP-44 Mainline DHT không máy chủ
+# Phân giải con trỏ kho lưu trữ qua mirror HTTPS, BEP-44 DHT không máy chủ, Nostr NIP-35 hoặc IPNS
 openface resolve Qwen/Qwen3-0.6B-FP8
 openface resolve --dht Qwen/Qwen3-0.6B-FP8
+openface resolve --nostr Qwen/Qwen4-35B-A3B
+openface resolve --ipns openface.co
+openface sync --dht   # đồng bộ toàn bộ torrent danh mục đã xác minh thuần túy qua Mainline DHT
 ```
 
 ### 3. Proxy `HF_ENDPOINT` thay thế trực tiếp (`transformers`, `vllm`, `diffusers`)
@@ -190,8 +206,11 @@ docker run -d --name openface-seeder --restart unless-stopped \
   -e STRATEGY=endangered-first \
   -e ENABLE_P2P=true \
   -e ENABLE_REBALANCE=true \
-  ghcr.io/openface-ai/openface-seeder:v0.4.3
+  -e MIN_FREE_DISK=10GB \
+  ghcr.io/openface-ai/openface-seeder:v0.4.5
 ```
+
+Kiểm soát homelab chi tiết (`v0.4.4`–`v0.4.5`): giới hạn băng thông vào/ra với `--max-upload` / `--max-download` (`MAX_UPLOAD_RATE` / `MAX_DOWNLOAD_RATE`), thiết lập Giờ yên tĩnh (Quiet Hours) qua `--schedule "23:00-07:00=unlimited,07:00-23:00=5MB"` (`BANDWIDTH_SCHEDULE`), ghim kho yêu thích bằng `--pin` (`PIN_REPOS`), lọc theo `--models-only` / `--only-org` / `--exclude`, áp dụng ngưỡng dung lượng đĩa trống tối thiểu `--min-free-disk` (`MIN_FREE_DISK`, mặc định `10GB`), và kiểm tra khả năng mở cổng UPnP/NAT qua `openface doctor` (cổng mặc định `6883` cho `openface seed`; `6881` cho `openface-seeder`).
 
 Bạn đang chạy trên **Unraid, TrueNAS, Synology, CasaOS hoặc Docker Compose**? Lấy mẫu cấu hình đã gia cố bảo mật sẵn dùng tại [`deploy/nas/`](../../deploy/nas/). Bật `-e OPENFACE_METRICS_ADDR=:9090` (ánh xạ sang `127.0.0.1:9090`, hoặc `--metrics-addr 127.0.0.1:9090` trên bản gốc) để có bảng điều khiển trạng thái 100% cục bộ với biểu đồ tải lên 14 ngày, các cột mốc khởi đầu lưu cục bộ, `/api/stats` và Prometheus `/metrics` — hoặc chạy `openface status` bất cứ lúc nào trong terminal.
 
@@ -265,7 +284,7 @@ docker run -d --name openface-mirror --restart unless-stopped \
   -p 8080:8080 -v openface-mirror:/data \
   -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
   -e OPENFACE_DHT_REPUBLISH=true \
-  ghcr.io/openface-ai/openface-api:v0.4.3
+  ghcr.io/openface-ai/openface-api:v0.4.5
 ```
 
 Tự động nhân bản và đồng bộ liên tục cả `catalog.jsonl` lẫn các tệp `.torrent` đã xác minh Ed25519 mỗi 5 phút, đồng thời làm mới nhẹ nhàng các con trỏ BEP-44 DHT đã ký sẵn trên Mainline DHT mà không cần bất kỳ khóa riêng tư nào trên máy chủ.
@@ -332,21 +351,27 @@ Chạy `openface <command> -h` để xem tài liệu cờ đầy đủ, hoặc t
 
 | Lệnh | Mục đích |
 | :--- | :--- |
-| `openface ui` | Khởi chạy bảng điều khiển trình duyệt cục bộ tích hợp chỉ trên localhost (`127.0.0.1:8787`) để tải 1 cú nhấp, quét bộ nhớ đệm PC và điều khiển seeder |
-| `openface pull` | Tải mô hình/bộ dữ liệu đã xác minh qua WebSeed hoặc `--p2p` (`--hf-cache`, `--include`, `--file`, `--ollama`, `--dht`, `--verify-hf`, `--seed`, magnet/infohash thô) |
+| `openface ui` | Khởi chạy bảng điều khiển trình duyệt cục bộ tích hợp chỉ trên localhost (`127.0.0.1:8787`) để tải 1 cú nhấp, chọn bản phù hợp VRAM, quét bộ nhớ đệm PC và điều khiển seeder |
+| `openface run` | Tự tải (nếu cần), xác minh Ed25519 + SHA-256, tự ghép cặp VLM `mmproj` và khởi chạy `llama-server` / `mlx_lm.server` / `ollama` / `vllm` nghiêm ngặt trên `127.0.0.1` |
+| `openface pull` | Tải mô hình/bộ dữ liệu đã xác minh qua WebSeed hoặc `--p2p` (`--hf-cache`, `--include`, `--file`, `--ollama`, `--lmstudio`, `--comfyui`, `--dht`, `--nostr`, `--verify-hf`, `--seed`, magnet/infohash thô) |
+| `openface list` / `openface rm` | Kiểm tra các mô hình OpenFace đã lưu đệm/tải về cục bộ trên các kho đệm và giải phóng dung lượng đĩa gọn gàng |
+| `openface archive` | Gửi bất kỳ kho mô hình hoặc bộ dữ liệu Hugging Face công khai nào vào hàng đợi lưu trữ nhân chứng ngay từ terminal (`--type`, `--wait`) |
 | `openface cross-seed` | Khớp trọng số từ PirateFace, ModelScope, LM Studio, Ollama, ComfyUI, bộ nhớ đệm HF hoặc NAS theo SHA-256 & seed với 0 dung lượng thêm (`--auto`, `--seed`, `--daemon`, `--qbt-url`, `--transmission-url`) |
 | `openface dedupe` | Quét an toàn và tạo hardlink cho các blob trọng số trùng lặp từng byte trong `~/.cache/huggingface/hub` hoặc thư mục tùy chỉnh (mặc định chạy thử; `--apply` để giải phóng hàng GB) |
 | `openface status` | Xem tác động bảo tồn cục bộ, lịch sử truyền tải 14 ngày, 9 cột mốc cục bộ & tổng lưu lượng trượt (`--json`, `--markdown`; 100% cục bộ) |
+| `openface doctor` | Chẩn đoán mức độ sẵn sàng của máy cục bộ: khả năng kết nối cổng/mirror, khóa nhân chứng Ed25519 đã ghim, dung lượng đĩa trống của bộ nhớ đệm HF & thư mục seed, trạng thái daemon seed nền, khả năng mở cổng UPnP/NAT `6883`, CLI `ollama` tùy chọn và hỗ trợ symlink/hardlink |
 | `openface co-sign` | Tự xác minh lại độc lập một commit trong danh mục (`--from-hf` hoặc `--dir`) và bổ sung chữ ký đồng xác nhận nhân chứng Ed25519 v2 |
 | `openface search` | Tìm kiếm hỗ trợ ngoại tuyến trên bản chụp danh mục OpenFace đã xác minh Ed25519 |
 | `openface find` | Truy nguồn ngược hàng loạt các tệp `.safetensors`/`.gguf` cục bộ, toàn bộ thư mục hoặc chuỗi hex SHA-256 |
-| `openface resolve` | Phân giải Magnet/infohash đã xác minh của một kho qua mirror HTTPS hoặc thuần túy qua BEP-44 DHT không máy chủ (`--dht`) |
+| `openface resolve` | Phân giải Magnet/infohash đã xác minh của một kho qua mirror HTTPS, BEP-44 DHT (`--dht`), Nostr (`--nostr`), DNSSEC TXT (`--dns`) hoặc IPNS (`--ipns`) |
+| `openface sync --dht` | Đồng bộ toàn bộ torrent bản chụp `catalog.jsonl.gz` đã ký thuần túy qua Mainline BitTorrent DHT với 0 yêu cầu DNS/HTTP |
+| `openface syndicate` | Phân phối đa kênh độc lập giao thức (`nostr`, `catalog-torrent`, `git-mirror`, `dns-txt`, `ipns-bundle`, `bluesky`) với 0 khóa riêng tư trên các cổng công khai |
 | `openface seed` (`daemon`) | Quản lý daemon seeder chạy nền không sao chép (`on`, `off`, `status`, `rm`, `--max-upload`, `--autostart`, `--latency-pad`) |
 | `openface serve` | Chạy proxy HTTP `HF_ENDPOINT` thay thế trực tiếp cục bộ dựa trên bản kê đã xác minh của OpenFace (đóng an toàn, xác minh SHA-256) |
 | `openface seed-hf-cache` | Quét `~/.cache/huggingface/hub`, cross-seed các mô hình đã xác minh và tùy chọn gửi các kho HF chưa lập chỉ mục |
 | `openface index-hf` | Trình lập chỉ mục luồng Hugging Face không ghi đĩa (`--hashing-threads`, `--checkpoint-dir`, `--include-prefix`, `--subset`, `--max-archive-size`, `--sign-key`) |
 | `openface pack` | Đóng gói tất định một thư mục cục bộ thành `.torrent` BEP-52 lai + bản kê đã ký |
-| `openface verify` | Xác minh mật mã ngoại tuyến đối với `.torrent`, bản kê, chứng thực nhân chứng Ed25519 và mã SHA-256 từng tệp |
+| `openface verify` | Xác minh mật mã không cần cấu hình (`openface verify <path>`) hoặc ngoại tuyến tường minh (`--torrent`/`--manifest`) đối với chứng thực Ed25519 và mã SHA-256 |
 | `openface worker` | Chạy worker lập chỉ mục nhân chứng phân tán không ghi đĩa nhận việc từ `/api/v1/archive/jobs/claim` |
 | `openface mirror-sync` | Nhân bản/đồng bộ `/api/v1/snapshot/catalog.jsonl` và các tệp `.torrent` đã xác minh về cục bộ |
 | `openface keygen` | Tạo cặp khóa nhân chứng Ed25519 |
@@ -365,9 +390,13 @@ Mọi điểm cuối đọc đều công khai, không yêu cầu xác thực và
 | `GET /api/v1/stats` | Thống kê danh mục trực tiếp, dung lượng byte đã xác minh, độ phủ Cấp 0, số node seed đang hoạt động và số lượng seeder/leecher trong swarm |
 | `GET /api/v1/metrics` | Chỉ số dạng văn bản Prometheus phục vụ giám sát & Grafana |
 | `GET /api/v1/repos` | Tìm kiếm phía máy chủ, lọc đa chiều (`type`, `format`, `tier`, `health`, `org`, `license`, `tag`, `min_bytes`, `max_bytes`, `verified`, `official`, `slim`) và phân trang |
-| `GET /api/v1/repos/{type}/{org}/{repo}` | Bản kê xác minh đầy đủ, danh sách SHA-256 từng tệp, báo cáo kiểm toán bảo mật, chứng thực nhân chứng, sức khỏe phân mảnh và bản ghi BEP-44 `dht_record` |
+| `GET /api/v1/repos/{type}/{org}/{repo}` | Bản kê xác minh đầy đủ, danh sách SHA-256 từng tệp, báo cáo kiểm toán bảo mật, danh sách biến thể cùng họ `variants[]`, chứng thực nhân chứng, sức khỏe phân mảnh, `upstream_ahead` và bản ghi BEP-44 `dht_record` |
+| `GET /api/v1/repos/{type}/{org}/{repo}/variants` | Bộ chuyển đổi định dạng & mức lượng tử hóa liệt kê các bản lưu trữ cùng họ BF16, FP8, GGUF, MLX và NVFP4 xếp hạng theo Tổ chức chính thức & độ an toàn |
+| `GET /api/v1/badge/{type}/{org}/{repo}.svg` | Huy hiệu trạng thái SVG trực tiếp kiểu Shields (`Verified · N seeders`, `Verified · WebSeed`, `RESCUED`) dùng cho README |
+| `GET /models/{org}/{repo}` · `/datasets/{org}/{repo}` | Các trang kho lưu trữ gọn sạch cho phép lập chỉ mục kèm siêu dữ liệu SEO `<head>` dựng phía máy chủ, JSON-LD & `/sitemap.xml` |
+| `GET /feed.xml` · `/feed.json` · `/api/v1/torznab` | Nguồn cấp RSS 2.0, JSON Feed 1.1 & Torznab chỉ gồm bản lưu trữ đã xác minh, hỗ trợ lọc `?org=`, `tier`, `format`, `official`, `rescued` và `safe` |
 | `GET /api/v1/torrents/{infohash_v2}.torrent` | Tệp `.torrent` chuẩn hóa BEP-52 lai (đã chèn tracker độc lập & mirror WebSeed) |
-| `GET /api/v1/snapshot/catalog.jsonl` | Toàn bộ bản chụp danh mục NDJSON có thể fork (`Content-Encoding: gzip`, `ETag` yếu, `If-None-Match` → `304`) |
+| `GET /api/v1/snapshot/catalog.jsonl` | Bản chụp danh mục NDJSON đầy đủ hoặc gọn nhẹ (`?slim=1`) có thể fork (nén gzip sẵn, `ETag` yếu, `If-None-Match` → `304`) |
 | `GET /api/v1/swarm/endangered` | Danh sách bản lưu trữ nguy cấp đã xác minh xếp hạng theo mức ưu tiên, dùng cho `openface-seeder` |
 | `GET /api/v1/mirrors` | Danh sách mirror dự phòng chính thức trên clearnet + Tor v3 `.onion` |
 | `GET /api/v1/witnesses` | Các nhân chứng Ed25519 đang hoạt động đã xác minh & số lượng chứng thực |
@@ -382,7 +411,7 @@ Mọi điểm cuối đọc đều công khai, không yêu cầu xác thực và
 ```text
 openface/
 ├── spec/                  # Đặc tả đóng gói chuẩn v1+v2, JSON Schema của bản kê, mục tiêu Cấp 0 Con tàu Noah
-├── docs/                  # Tài liệu thiết lập & tham khảo (local-ui.md, cli-cookbook.md, node-setup.md)
+├── docs/                  # Tài liệu thiết lập, phân phối & kích hoạt hệ sinh thái (node-setup.md, syndication.md, ecosystem-activation.md, become-a-witness.md, local-ui.md, cli-cookbook.md)
 ├── SECURITY.md            # Khóa ký bản phát hành, xác minh SLSA, mô hình mối đe dọa & chính sách báo lỗi riêng tư
 ├── CONTRIBUTING.md        # Quy trình phát triển/kiểm thử, thêm ngôn ngữ và danh sách kiểm tra PR
 ├── pkg/
@@ -394,6 +423,10 @@ openface/
 │   ├── crossseed/         # Trình cross-seed SHA-256 không sao chép toàn diện (HF, PirateFace, ModelScope, LM Studio, Ollama, NAS)
 │   ├── btclient/          # Trình khách giao tiếp trực tiếp qBittorrent Web UI & Transmission RPC cho cross-seed không sao chép
 │   ├── localui/           # Bảng điều khiển trình duyệt tích hợp chỉ loopback (`openface ui`) kèm cách ly CSRF & Origin
+│   ├── hwfit/             # Phát hiện RAM/VRAM gốc, xếp hạng lượng tử hóa GGUF (loại trừ tệp phụ trợ MTP/draft/imatrix) & tự ghép cặp mmproj
+│   ├── localrun/          # Trình chạy suy luận cục bộ đã xác minh (`openface run`) cho llama-server, llama-cli, mlx_lm.server, ollama & vllm
+│   ├── localmodels/       # Danh mục mô hình cục bộ hợp nhất (`openface list` / `openface rm`) kèm khóa chống xóa khi đang seed
+│   ├── syndicate/         # Phân phối đa kênh độc lập giao thức (Nostr NIP-35, ActivityPub, ATProto, RSS/Torznab/JSON Feed, IPNS, Git, DNS, Webhooks)
 │   ├── hfclient/          # Trình lập chỉ mục luồng HF không ghi đĩa (băm song song, checkpoint), trình quét & ghi bộ đệm gốc
 │   ├── fastfetch/         # Trình tải HTTP/WebSeed đa dải song song với SafeDialContext & kiểm tra SHA-256 bắt buộc
 │   ├── p2p/               # Nhân BitTorrent/DHT/WebSeed thuần Go (seed phân mảnh, bộ lọc --include, giới hạn tải lên, đệm RTT)

@@ -116,26 +116,28 @@ func TestWave2RunLocallySecurityVerificationLifecycleAndClose(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Also build an unsafe model directory containing custom Python code (.py).
+	// Also build an unsafe safetensors model directory containing custom Python code (.py).
 	unsafeDir := t.TempDir()
+	stData := []byte("SAFETENSORS-test-payload-v045")
+	stSum := sha256.Sum256(stData)
 	pyData := []byte("print('custom code')\n")
 	pySum := sha256.Sum256(pyData)
-	if err := os.WriteFile(filepath.Join(unsafeDir, "qwen3-Q4_K_M.gguf"), ggufData, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(unsafeDir, "model.safetensors"), stData, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(unsafeDir, "modeling_custom.py"), pyData, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	unsafeFiles := []manifest.FileEntry{
-		{Path: "qwen3-Q4_K_M.gguf", SizeBytes: int64(len(ggufData)), SHA256: hex.EncodeToString(ggufSum[:])},
+		{Path: "model.safetensors", SizeBytes: int64(len(stData)), SHA256: hex.EncodeToString(stSum[:])},
 		{Path: "modeling_custom.py", SizeBytes: int64(len(pyData)), SHA256: hex.EncodeToString(pySum[:])},
 	}
 	unsafeManifest := manifest.Manifest{
 		SchemaVersion:  manifest.SchemaVersion,
-		RepoID:         "org/Unsafe-CustomPy-GGUF",
+		RepoID:         "org/Unsafe-CustomPy",
 		RepoType:       "model",
 		Revision:       strings.Repeat("b", 40),
-		TotalSizeBytes: int64(len(ggufData) + len(pyData)),
+		TotalSizeBytes: int64(len(stData) + len(pyData)),
 		InfoHashV2:     strings.Repeat("22", 32),
 		Files:          unsafeFiles,
 		Security:       manifest.AuditSecurity(unsafeFiles),
@@ -175,7 +177,7 @@ func TestWave2RunLocallySecurityVerificationLifecycleAndClose(t *testing.T) {
 	}
 
 	// 3. Unsafe custom Python repo must be refused (403 + requires_unsafe_opt_in) unless allow_unsafe_code=true.
-	recUnsafe := postWithCSRF(h, srv.CSRFToken(), "/api/run/start", `{"repo_id":"org/Unsafe-CustomPy-GGUF","local_dir":"`+unsafeDir+`","runner":"llama-server","allow_unsafe_code":false}`)
+	recUnsafe := postWithCSRF(h, srv.CSRFToken(), "/api/run/start", `{"repo_id":"org/Unsafe-CustomPy","local_dir":"`+unsafeDir+`","runner":"mlx_lm","allow_unsafe_code":false}`)
 	if recUnsafe.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for unsafe custom .py model without opt-in, got %d (%s)", recUnsafe.Code, recUnsafe.Body.String())
 	}
@@ -243,7 +245,7 @@ func TestWave2RunLocallySecurityVerificationLifecycleAndClose(t *testing.T) {
 	}
 
 	// 6. Start unsafe model WITH explicit allow_unsafe_code=true, then verify Server.Close() terminates it!
-	recStart2 := postWithCSRF(h, srv.CSRFToken(), "/api/run/start", `{"repo_id":"org/Unsafe-CustomPy-GGUF","local_dir":"`+unsafeDir+`","runner":"llama-server","allow_unsafe_code":true}`)
+	recStart2 := postWithCSRF(h, srv.CSRFToken(), "/api/run/start", `{"repo_id":"org/Unsafe-CustomPy","local_dir":"`+unsafeDir+`","runner":"mlx_lm","allow_unsafe_code":true}`)
 	if recStart2.Code != http.StatusCreated {
 		t.Fatalf("expected 201 with explicit allow_unsafe_code=true, got %d (%s)", recStart2.Code, recStart2.Body.String())
 	}
@@ -842,10 +844,10 @@ func TestWave2RunStartGPULayersBoundsAndManifestV1JSONAndNoMMProj(t *testing.T) 
 	srv.runBinOverride = fakeRunner
 	h := srv.Handler()
 
-	// Default server version bumped to 0.4.4.
+	// Default server version bumped to 0.4.5.
 	recStatus := getLoopback(h, "/api/local/status")
-	if recStatus.Code != http.StatusOK || !strings.Contains(recStatus.Body.String(), `"version":"0.4.4"`) {
-		t.Fatalf("expected default version 0.4.4 in /api/local/status, got %d (%s)", recStatus.Code, recStatus.Body.String())
+	if recStatus.Code != http.StatusOK || !strings.Contains(recStatus.Body.String(), `"version":"0.4.5"`) {
+		t.Fatalf("expected default version 0.4.5 in /api/local/status, got %d (%s)", recStatus.Code, recStatus.Body.String())
 	}
 
 	// 1. Out-of-range gpu_layers must return 400 Bad Request.

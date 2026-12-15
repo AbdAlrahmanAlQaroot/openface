@@ -1166,3 +1166,37 @@ func TestStartInteractiveModeNoSetpgidUnbufferedAndSafeStop(t *testing.T) {
 			srvProc.cmd.SysProcAttr, srvProc.inOwnProcessGroup)
 	}
 }
+
+func TestSecurityCheckForSelectionAllowsGGUFOnlyNativeAndBlocksPythonRunners(t *testing.T) {
+	m := &manifest.Manifest{
+		RepoID: "unsloth/Qwen4-35B-A3B-GGUF",
+		Files: []manifest.FileEntry{
+			{Path: "UD-Q4_K_M/model-Q4_K_M.gguf", SizeBytes: 1024, SHA256: strings.Repeat("a", 64)},
+			{Path: "mmproj-F16.gguf", SizeBytes: 512, SHA256: strings.Repeat("b", 64)},
+			{Path: "MTP/graft_mtp.py", SizeBytes: 128, SHA256: strings.Repeat("c", 64)},
+		},
+	}
+
+	// Native GGUF-only selection passes without --allow-unsafe-code.
+	if err := SecurityCheckForSelection(m, []string{"UD-Q4_K_M/model-Q4_K_M.gguf", "mmproj-F16.gguf"}, RunnerLlamaServer, false); err != nil {
+		t.Fatalf("expected GGUF-only native llama-server selection to pass, got %v", err)
+	}
+	if err := SecurityCheckForSelection(m, []string{"UD-Q4_K_M/model-Q4_K_M.gguf"}, RunnerAuto, false); err != nil {
+		t.Fatalf("expected GGUF-only auto runner selection to pass, got %v", err)
+	}
+
+	// Whole-directory Python runners MUST still fail closed.
+	for _, r := range []RunnerKind{RunnerMLXLM, RunnerVLLM} {
+		if err := SecurityCheckForSelection(m, []string{"UD-Q4_K_M/model-Q4_K_M.gguf"}, r, false); !errors.Is(err, ErrUnsafeModel) {
+			t.Fatalf("SECURITY: runner %s must fail closed on repo with .py, got %v", r, err)
+		}
+	}
+
+	// Empty selection (full-repo) and selecting the .py file MUST fail closed.
+	if err := SecurityCheckForSelection(m, nil, RunnerLlamaServer, false); !errors.Is(err, ErrUnsafeModel) {
+		t.Fatalf("SECURITY: empty selection must fail closed on repo with .py, got %v", err)
+	}
+	if err := SecurityCheckForSelection(m, []string{"UD-Q4_K_M/model-Q4_K_M.gguf", "MTP/graft_mtp.py"}, RunnerLlamaServer, false); !errors.Is(err, ErrUnsafeModel) {
+		t.Fatalf("SECURITY: selecting .py file must fail closed, got %v", err)
+	}
+}

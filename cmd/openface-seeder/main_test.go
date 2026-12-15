@@ -71,7 +71,7 @@ func TestCLIHelpers(t *testing.T) {
 		t.Error("expected fallback false for unset env var")
 	}
 
-	if version != "0.4.4" {
-		t.Errorf("expected default version 0.4.4, got %q", version)
+	if version != "0.4.5" {
+		t.Errorf("expected default version 0.4.5, got %q", version)
 	}
 }

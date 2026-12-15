@@ -139,6 +139,39 @@ func IsMMProjPath(p string) bool {
 	return strings.Contains(base, "mmproj")
 }
 
+// IsAuxiliaryGGUFPath reports whether a GGUF file path is a non-standalone sidecar
+// (such as an MTP/dflash speculative-decoding head, draft adapter, imatrix table,
+// control vector, or vocab-only helper) that must not be recommended or selected as
+// the primary base LLM weight file.
+func IsAuxiliaryGGUFPath(p string) bool {
+	norm := normalizeSlashPath(p)
+	lower := strings.ToLower(norm)
+	if !strings.HasSuffix(lower, ".gguf") {
+		return false
+	}
+	parts := strings.Split(lower, "/")
+	for _, seg := range parts[:len(parts)-1] {
+		switch seg {
+		case "mtp", "draft", "imatrix", "control_vector", "control-vector", "control_vectors", "control-vectors":
+			return true
+		}
+	}
+	base := parts[len(parts)-1]
+	for _, pref := range []string{
+		"imatrix",
+		"mtp-", "mtp_",
+		"dflash-", "dflash_",
+		"draft-", "draft_",
+		"control-vector", "control_vector",
+		"vocab-", "vocab_",
+	} {
+		if strings.HasPrefix(base, pref) {
+			return true
+		}
+	}
+	return false
+}
+
 var splitGGUFRe = regexp.MustCompile(`(?i)^(.+?)-(\d{4,5})-of-(\d{4,5})\.gguf$`)
 
 type quantSpec struct {
@@ -508,7 +541,7 @@ func groupGGUFFiles(files []manifest.FileEntry) []*ggufGroup {
 	for _, f := range files {
 		norm := normalizeSlashPath(f.Path)
 		lower := strings.ToLower(norm)
-		if !strings.HasSuffix(lower, ".gguf") || IsMMProjPath(norm) {
+		if !strings.HasSuffix(lower, ".gguf") || IsMMProjPath(norm) || IsAuxiliaryGGUFPath(norm) {
 			continue
 		}
 		dir := path.Dir(norm)

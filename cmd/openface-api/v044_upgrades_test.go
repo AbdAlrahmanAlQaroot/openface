@@ -657,12 +657,12 @@ func TestRound1CanaryMultiSubsetBypassRestartCooldownAndLowercaseSHA(t *testing.
 		t.Fatalf("expected restart cooldown via ListArchiveJobs to suppress duplicate enqueue: drifted=%v enqueued=%v err=%v", drifted, enqueued, err)
 	}
 
-	// Verify /healthz reports version 0.4.4!
+	// Verify /healthz reports version 0.4.5!
 	h := buildRouter(store, "", apiConfig{upstreamHF: "https://huggingface.co"})
 	recHealth := httptest.NewRecorder()
 	h.ServeHTTP(recHealth, httptest.NewRequest(http.MethodGet, "/healthz", nil))
-	if recHealth.Code != http.StatusOK || !strings.Contains(recHealth.Body.String(), `"version":"0.4.4"`) {
-		t.Fatalf("expected /healthz version 0.4.4, got code=%d body=%s", recHealth.Code, recHealth.Body.String())
+	if recHealth.Code != http.StatusOK || !strings.Contains(recHealth.Body.String(), `"version":"0.4.5"`) {
+		t.Fatalf("expected /healthz version 0.4.5, got code=%d body=%s", recHealth.Code, recHealth.Body.String())
 	}
 }
 

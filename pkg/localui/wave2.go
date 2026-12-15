@@ -232,21 +232,6 @@ func (s *Server) handleRunStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Explicit supply-chain safety gate before hashing/launching: refuse pickle or custom Python code
-	// unless user explicitly confirmed allow_unsafe_code=true.
-	if err := localrun.SecurityCheck(m, req.AllowUnsafeCode); err != nil {
-		sec := manifest.EffectiveSecurity(*m)
-		writeJSON(w, http.StatusForbidden, map[string]any{
-			"error":                  err.Error(),
-			"requires_unsafe_opt_in": true,
-			"has_pickle_files":       sec.HasPickleFiles,
-			"has_python_code":        sec.HasPythonCode,
-			"pickle_files":           sec.PickleFiles,
-			"python_files":           sec.PythonFiles,
-		})
-		return
-	}
-
 	// Auto-select present on-disk GGUF quant set for partial/single-quant GGUF directories
 	// when SelectedPaths was omitted for a non-whole-dir launch, and handle VLM mmproj
 	// companions without mutating m.Files (so whole-dir runners never reject manifested mmproj files).
@@ -268,6 +253,22 @@ func (s *Server) handleRunStart(w http.ResponseWriter, r *http.Request) {
 			filteredSel = append(filteredSel, p)
 		}
 		selectedPaths = filteredSel
+	}
+
+	// Explicit supply-chain safety gate before hashing/launching: refuse pickle or custom Python code
+	// unless user explicitly confirmed allow_unsafe_code=true (or launch is strictly GGUF-only on a
+	// native GGUF runner with no unsafe files present in localDir).
+	if err := localrun.SecurityCheckForSelection(m, selectedPaths, runnerKind, req.AllowUnsafeCode); err != nil {
+		sec := manifest.EffectiveSecurity(*m)
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"error":                  err.Error(),
+			"requires_unsafe_opt_in": true,
+			"has_pickle_files":       sec.HasPickleFiles,
+			"has_python_code":        sec.HasPythonCode,
+			"pickle_files":           sec.PickleFiles,
+			"python_files":           sec.PythonFiles,
+		})
+		return
 	}
 
 	// s.runMgr.Start owns the single authoritative parallel SHA-256 verification + launch pass,

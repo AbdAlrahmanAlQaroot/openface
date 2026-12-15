@@ -65,7 +65,7 @@ jobs:
           go build -trimpath -ldflags="-s -w" -o dist-win/openface-windows-amd64.exe ./cmd/openface
           go build -trimpath -ldflags="-s -w" -o dist-win/openface-seeder-windows-amd64.exe ./cmd/openface-seeder
           go build -trimpath -ldflags="-s -w" -o dist-win/openface-api-windows-amd64.exe ./cmd/openface-api
-          python python/scripts/build_wheels.py --version v0.4.4 --dist-dir dist-win --out-dir wheels-win
+          python python/scripts/build_wheels.py --version v0.4.5 --dist-dir dist-win --out-dir wheels-win
           python -m venv .win-venv
           & .\.win-venv\Scripts\pip.exe install (Get-ChildItem wheels-win\*.whl)[0].FullName huggingface_hub
           & .\.win-venv\Scripts\openface.exe version
@@ -332,7 +332,7 @@ jobs:
           if [ "$IS_TAG" = "true" ]; then
             VER="${GITHUB_REF_NAME#v}"
           else
-            VER="0.4.4-dev"
+            VER="0.4.5-dev"
           fi
           printf 'version=%s\n' "$VER" >> "$GITHUB_OUTPUT"
       - name: Build & Push openface-api image

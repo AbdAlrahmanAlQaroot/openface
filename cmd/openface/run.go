@@ -382,12 +382,7 @@ func runVerifiedLocalModel(ctx context.Context, opts runCommandOptions) error {
 		fmt.Fprintf(errOut, "[PROVENANCE NOTICE] %s is from a community (non-allowlisted) organization. Verify publisher identity before loading weights.\n", m.RepoID)
 	}
 
-	// 2. Fail-closed supply-chain security check BEFORE pulling or executing.
-	if err := localrun.SecurityCheck(m, opts.AllowUnsafeCode); err != nil {
-		return err
-	}
-
-	// 3. Hardware memory detection & optimal file/quantization selection.
+	// 2. Hardware memory detection & optimal file/quantization selection.
 	detectedMemGB := hwfit.DetectSystemMemoryGB()
 	effectiveVRAM := opts.VRAMGB
 	vramSource := "flag"
@@ -406,6 +401,20 @@ func runVerifiedLocalModel(ctx context.Context, opts runCommandOptions) error {
 	selectedFiles, chosenOpt, err := selectRunFiles(m, rec, opts.Files, opts.Quant, effectiveVRAM, opts.NoMMProj)
 	if err != nil {
 		return err
+	}
+
+	// 3. Fail-closed supply-chain security check BEFORE pulling or executing.
+	// Native GGUF-only launches (llama.cpp / Ollama) never download or execute unpulled
+	// helper .py / pickle files elsewhere in the repository; Python whole-dir runners
+	// (mlx_lm / vllm) and non-GGUF selections enforce full-manifest SecurityCheck.
+	if err := localrun.SecurityCheckForSelection(m, selectedFiles, runnerKind, opts.AllowUnsafeCode); err != nil {
+		return err
+	}
+	if !opts.AllowUnsafeCode {
+		sec := manifest.EffectiveSecurity(*m)
+		if sec.HasPythonCode || sec.HasPickleFiles {
+			fmt.Fprintf(errOut, "[SECURITY NOTICE] %s contains unpulled non-GGUF scripts/pickle files; skipped because only verified .gguf files will be downloaded and loaded.\n", m.RepoID)
+		}
 	}
 
 	// Compute selected size & memory fit summary.

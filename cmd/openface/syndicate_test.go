@@ -368,11 +368,16 @@ func TestPullAndResolveNostrFailClosedFlagsAndCompletions(t *testing.T) {
 		t.Fatalf("expected --nostr + --http conflict error, got: %v", err)
 	}
 
-	// cmdResolve --nostr without --nostr-pubkey must fail closed.
+	// Default pinned official OpenFace Nostr public key must parse cleanly.
+	if pk, err := syndicate.ParsePublicKey(syndicate.DefaultOfficialNostrPubKeyHex); err != nil || pk != syndicate.DefaultOfficialNostrPubKeyHex {
+		t.Fatalf("DefaultOfficialNostrPubKeyHex invalid: pk=%q err=%v", pk, err)
+	}
+
+	// cmdResolve --nostr with explicit empty --nostr-pubkey MUST still fail closed.
 	t.Setenv("OPENFACE_NOSTR_PUBKEY", "")
 	t.Setenv("OPENFACE_NOSTR_RELAYS", "")
-	if err := cmdResolve([]string{"Qwen/Qwen3-0.6B-FP8", "--nostr"}); err == nil || !strings.Contains(err.Error(), "--nostr-pubkey") {
-		t.Fatalf("expected fail-closed --nostr-pubkey error from cmdResolve --nostr, got: %v", err)
+	if err := cmdResolve([]string{"Qwen/Qwen3-0.6B-FP8", "--nostr", "--nostr-pubkey", ""}); err == nil || !strings.Contains(err.Error(), "--nostr-pubkey") {
+		t.Fatalf("expected fail-closed --nostr-pubkey error from cmdResolve --nostr --nostr-pubkey='', got: %v", err)
 	}
 
 	// Shell completions include syndicate and --nostr flags.

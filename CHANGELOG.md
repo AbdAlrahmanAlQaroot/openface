@@ -4,6 +4,22 @@ All notable releases and features shipped in **OpenFace** (`https://openface.co`
 
 ---
 
+## [v0.4.5] — Real-Runner & Live-Catalog Fixes (`openface run`, `hwfit`, `openface verify`, 1-Command Nostr & Updated Docs/Guides)
+
+- **Auxiliary GGUF Sidecar Exclusion Across CLI, Catalog API, Web UI & `openface ui` (`pkg/hwfit`, `pkg/catalog`, `pkg/localrun`, `web/app.js`, `pkg/localui`):**
+  - Added canonical `hwfit.IsAuxiliaryGGUFPath` (and matching JS filter in `web/app.js` & `pkg/localui/app.js`) so non-standalone sidecar GGUFs (`MTP/mtp-*.gguf`, `MTP/dflash-*.gguf`, `mtp-*`, `dflash-*`, `draft-*`, `imatrix*`, `control_vector*`, `vocab-*`) never hijack base-model quant recommendations or `min_quant_bytes` VRAM filtering on flagship quant repos like `unsloth/Qwen4-35B-A3B-GGUF` and `ggml-org/Qwen4-35B-A3B-GGUF`.
+- **Safe GGUF-Only Scoping for `openface run` Security Gate (`pkg/localrun`, `cmd/openface/run.go`, `pkg/localui`):**
+  - Added `localrun.SecurityCheckForSelection`: native GGUF-only launches (`llama-server`, `llama-cli`, `ollama`) that only download and load verified `.gguf` weights/mmproj files are no longer falsely blocked by unpulled helper scripts elsewhere in the repo (such as `MTP/graft_mtp.py` / `engram/set_split.py` in `unsloth/Qwen4-35B-A3B-GGUF`), while printing an informational `[SECURITY NOTICE]`. Whole-directory Python runners (`mlx_lm`, `vllm`), full-repo runs, and any selection containing `.py` or Pickle files continue to fail closed unless `--allow-unsafe-code` is explicitly passed.
+- **Noise-Free Zero-Config Directory Verification (`openface verify <dir>`):**
+  - Fixed `verifyLocalTargetAgainstCatalog` so shared boilerplate files (`.gitattributes`, `LICENSE`, `vocab.json`, `tokenizer*`) no longer flood terminal output with hundreds of partial matches when a complete directory or primary weight match is already verified (capping terminal partial listings cleanly while preserving complete data in `--json`).
+- **1-Command Pinned Official Nostr Resolution & Doctor Polish (`pkg/syndicate`, `cmd/openface`):**
+  - Exported `syndicate.DefaultOfficialNostrPubKeyHex` and `syndicate.DefaultOfficialNostrRelaysCSV` so `openface resolve --nostr <repo>` and `openface pull --nostr <repo>` work out of the box against OpenFace's pinned official Nostr key (still fail-closed when `--nostr-pubkey ""` is passed explicitly, and zero unsolicited Nostr traffic unless `--nostr` is passed).
+  - Deduplicated repeated `"IPv6 global unicast available"` detail strings in `openface doctor`.
+- **Verified Docs, Visual Guides & 18-Language README Parity:**
+  - Verified every example repository ID across `README.md`, `web/guides.js`, `docs/cli-cookbook.md`, and all 17 translated READMEs (`docs/i18n/README.*.md`) against the live catalog (`Qwen/Qwen3-32B-GGUF`, `bartowski/Qwen4-35B-A3B-GGUF`, `unsloth/Qwen4-35B-A3B-GGUF`, `black-forest-labs/FLUX.2-klein-4B`, `mlx-community/Qwen2.5-0.5B-Instruct-4bit`), added `openface archive` and `openface resolve --nostr` walkthroughs, and synced all 17 translated READMEs to full `v0.4.5` feature parity.
+
+---
+
 ## [v0.4.4] — 1-Command Verified Local Runner, Hardware-Fit Quant & Auto-`mmproj` Picker, Polite Seeder Controls, Clean URLs/Badges, Multi-Protocol Federation & Packing Standard v1.1
 
 - **Track A — 1-Command Verified Local Runner, Hardware-Fit Picker, Auto-`mmproj` & `My Models`:**

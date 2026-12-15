@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -731,5 +733,103 @@ func TestVerifyPadFileZeroByteCheckRejectsNonZeroPayload(t *testing.T) {
 		if isAllZeroRegularFile(dirtyPath, dfi) {
 			t.Fatalf("SECURITY: isAllZeroRegularFile must reject %d-byte file with non-zero byte at final offset %d", sz, sz-1)
 		}
+	}
+}
+
+type verifyStubRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f verifyStubRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestVerifyDirSuppressesBoilerplateSharedFileSpam(t *testing.T) {
+	gitattr := []byte("*.safetensors filter=lfs diff=lfs merge=lfs -text\n")
+	weights := []byte("unique-verified-mlx-safetensors-weights-payload")
+	gaSum := sha256.Sum256(gitattr)
+	wSum := sha256.Sum256(weights)
+	otherW := []byte("different-model-weights-other-repo")
+	owSum := sha256.Sum256(otherW)
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubHex := hex.EncodeToString(pub)
+
+	makeEntry := func(repoID string, ih string, files []manifest.FileEntry) catalog.Entry {
+		var tot int64
+		for _, f := range files {
+			tot += f.SizeBytes
+		}
+		m := manifest.Manifest{
+			SchemaVersion:  manifest.SchemaVersion,
+			RepoID:         repoID,
+			RepoType:       "model",
+			Revision:       strings.Repeat("a", 40),
+			TotalSizeBytes: tot,
+			InfoHashV2:     ih,
+			Files:          files,
+			Security:       manifest.AuditSecurity(files),
+		}
+		if err := m.Sign("test-witness", priv); err != nil {
+			t.Fatal(err)
+		}
+		return catalog.Entry{Manifest: m, HasTorrentBlob: true}
+	}
+
+	eTarget := makeEntry("mlx-community/Target-0.5B-4bit", strings.Repeat("11", 32), []manifest.FileEntry{
+		{Path: ".gitattributes", SizeBytes: int64(len(gitattr)), SHA256: hex.EncodeToString(gaSum[:])},
+		{Path: "model.safetensors", SizeBytes: int64(len(weights)), SHA256: hex.EncodeToString(wSum[:])},
+	})
+	var lines []string
+	raw1, _ := json.Marshal(eTarget)
+	lines = append(lines, string(raw1))
+	for i := 0; i < 25; i++ {
+		eOther := makeEntry(fmt.Sprintf("org/Unrelated-Repo-%02d", i), fmt.Sprintf("%064x", i+2), []manifest.FileEntry{
+			{Path: ".gitattributes", SizeBytes: int64(len(gitattr)), SHA256: hex.EncodeToString(gaSum[:])},
+			{Path: "model.safetensors", SizeBytes: int64(len(otherW)), SHA256: hex.EncodeToString(owSum[:])},
+		})
+		raw, _ := json.Marshal(eOther)
+		lines = append(lines, string(raw))
+	}
+	snapBody := strings.Join(lines, "\n") + "\n"
+
+	client := &http.Client{
+		Transport: verifyStubRoundTripper(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/x-ndjson"}},
+				Body:       io.NopCloser(strings.NewReader(snapBody)),
+				Request:    req,
+			}, nil
+		}),
+	}
+
+	targetDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(targetDir, ".gitattributes"), gitattr, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(targetDir, "model.safetensors"), weights, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	rep, err := verifyLocalTargetAgainstCatalog(context.Background(), zeroConfigVerifyOptions{
+		TargetPath:          targetDir,
+		APIURL:              "https://catalog.test",
+		CacheDir:            t.TempDir(),
+		TrustedWitnessesCSV: pubHex,
+		HTTPClient:          client,
+		Out:                 &out,
+	})
+	if err != nil {
+		t.Fatalf("verifyLocalTargetAgainstCatalog failed: %v\noutput:\n%s", err, out.String())
+	}
+	if len(rep.Matches) != 1 || rep.Matches[0].RepoID != "mlx-community/Target-0.5B-4bit" {
+		t.Fatalf("expected exactly 1 complete match (omitting 25 .gitattributes-only partial matches), got %d: %+v", len(rep.Matches), rep.Matches)
+	}
+	if strings.Contains(out.String(), "Unrelated-Repo-") {
+		t.Fatalf("expected boilerplate .gitattributes spam omitted from output, got:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "Omitted 25 partial shared-file match(es)") {
+		t.Fatalf("expected clean omitted-count info line, got:\n%s", out.String())
 	}
 }

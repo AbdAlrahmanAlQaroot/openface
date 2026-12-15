@@ -2,11 +2,11 @@
 
 [English](../../README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [हिन्दी](README.hi.md) | [العربية](README.ar.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | 日本語 | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Bahasa Indonesia](README.id.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
 
-> 本ドキュメントは [English v0.4.3](../../README.md) を正本（正規版）とする日本語訳です。差異がある場合は英語版を参照してください。
+> 本ドキュメントは [English v0.4.5](../../README.md) を正本（正規版）とする日本語訳です。差異がある場合は英語版を参照してください。
 
 **オープンソース AI のための、検閲耐性を備えた永久アーカイブ基盤。**
 
-ライブカタログ & ゲートウェイ：**[https://openface.co](https://openface.co)** · 全リリース履歴：**[CHANGELOG.md](../../CHANGELOG.md)** · ノード運用ガイド：**[docs/node-setup.md](../node-setup.md)** · プロトコル仕様書：**[spec/CANONICAL_PACKING.md](../../spec/CANONICAL_PACKING.md)**
+ライブカタログ & ゲートウェイ：**[https://openface.co](https://openface.co)** · 全リリース履歴：**[CHANGELOG.md](../../CHANGELOG.md)** · ノード運用ガイド：**[docs/node-setup.md](../node-setup.md)** · ディスカバリ & シンジケーション：**[docs/syndication.md](../syndication.md)** · プロトコル仕様書：**[spec/CANONICAL_PACKING.md](../../spec/CANONICAL_PACKING.md)**
 
 OpenFace は MIT ライセンスで提供されるアーカイブプロトコル、CLI、自己修復型の BitTorrent v2 シーダーネットワーク、およびドロップインで置き換えられる `HF_ENDPOINT` プロキシです。中央集権型のハブがオフラインになったり、リポジトリが非公開化・削除要請を受けたりしても、オープンウェイトモデルやデータセットを永久に検証・ダウンロードできることを保証するために設計されています。
 
@@ -15,15 +15,15 @@ OpenFace は MIT ライセンスで提供されるアーカイブプロトコル
 ## コアアーキテクチャと主な機能
 
 - **中央サーバーでの重み保存ゼロ:** `openface.co` が保存するのは軽量な JSON マニフェスト、検索インデックス、およびごく小さな `.torrent` メタデータファイルのみです。数 TB におよぶモデル重みはコミュニティシーダーとアップストリーム WebSeed 全体に分散され、単一の課金サーバーに置かれることはありません。
-- **決定論的ハイブリッド BitTorrent v1+v2（BEP-52）＋ HTTP WebSeed（BEP-19）:** すべてのリポジトリコミットはピース境界に整列したファイル配置（BEP-47）とファイルごとの SHA-256 Merkle ツリーによって正規にパッキングされます。P2P シーダーが 0 台の初日から HTTP WebSeed 経由でフルスピードダウンロードが可能で、スウォームの拡大に合わせて Mainline DHT とコミュニティピアへシームレスに移行します。
+- **決定論的ハイブリッド BitTorrent v1+v2（BEP-52）＋ パッキング標準 v1.1 ＋ HTTP WebSeed（BEP-19）:** 新規にインデックス作成・パッキングされたリポジトリは **Packing Standard v1.1**（最大 `256 MiB` までのピース長カーブ、連番付き BEP-47 `.pad/<n>-<len>` 整列、統一されたドットファイル／機密ファイル除外、互換 v1.1 ツール群とのクロスエコシステムなインフォハッシュ完全一致）に準拠しつつ、既存の全 OpenFace v1.0 スウォームとの **100% 後方互換性**（`--packing-version 1.0` 上書き指定および自動デュアルプロファイル `openface co-sign`）を維持します。P2P シーダーが 0 台の初日から HTTP WebSeed 経由でフルスピードダウンロードが可能で、スウォームの拡大に合わせて Mainline DHT とコミュニティピアへシームレスに移行します。
 - **中央調整不要の決定論的再現性:** 同じリポジトリコミットに対して別々の 2 人が `openface pack` を実行しても、独立して**完全に同一の `infohash_v2`** を導出し、まったく同じ DHT スウォームに参加できます — たとえ `openface.co` が消滅しても機能します。
 - **数 TB 級データセットの生存保証（`v0.2`）:** `HuggingFaceFW/fineweb-2` のような巨大データセットでも、1 台のボランティアノードが 20 TB を丸ごと抱える必要はありません。インデクサーが `--include-prefix` / `--subset` / `--max-archive-size` でリポジトリをきれいに分割し、アーカイブが残りの `STORAGE_BUDGET` を超える場合はシーダーがピース整合スライスを自動採用します。
 - **ユニバーサル・ゼロコピー・クロスシード（`v0.3.6`）:** 既存の Hugging Face キャッシュシード（`openface seed-hf-cache`）に加え、`openface cross-seed` は **PirateFace、ModelScope、LM Studio、Ollama、llama.cpp、ComfyUI、Hugging Face キャッシュ、任意の NAS** 上にある重みファイルを正確な SHA-256 で照合し、**追加ディスク容量 0 バイト**のままシードできます。
 - **HF ネイティブキャッシュへの直接取得と単一量子化版の抽出（`v0.3.6`）:** `openface pull --hf-cache` は SHA-256 検証済みの重みを `~/.cache/huggingface/hub` に直接書き込むため、`transformers`、`vllm`、`diffusers` がプロキシ不要でオフライン読み込みできます。`--include "*Q4_K_M*.gguf"` を使えば、数百 GB の量子化リポジトリから必要なファイルだけを取得できます。
 - **サーバーレス BEP-44 署名付き DHT フォールバック（`v0.3.6`）:** 秘密鍵を持たないミラーやシーダーが、事前署名済みの Ed25519 BEP-44 可変ポインタを Mainline BitTorrent DHT 上で更新し続けるため、すべてのドメイン・ミラー・`.onion` が停止しても、`openface pull` と `openface resolve --dht` で検証済みアーカイブを解決できます。
 - **強化されたゼロトラスト・セキュリティ（`v0.3.0`–`v0.4.1`）:** 組み込みの Ed25519 ウィットネス公開鍵ピン留め（フェイルクローズド）、非正規エンコードや小位数鍵を拒否するドメイン分離 v2 証明、独立したマルチウィットネス共同署名（`openface co-sign`）、`trust_remote_code`（`.py`）および Pickle 重みの自動監査、公式組織（Official Org）許可リストバッジ、タイポスクワッティング拒否、SLSA ビルドプロベナンス、さらに任意のライブ `--verify-hf` クロスチェックを備えています。
-- **アップストリーム削除カナリア（`RESCUED`）、ローカルデスクトップアプリ（`openface ui`）、ローカル統計（`v0.4.0`–`v0.4.1`）:** ヒステリシス保護付きのアップストリーム生存監視が、削除または制限されたリポジトリを救出最優先へ引き上げ、容量再配分による退避から保護し、`openface pull` を自動的に BitTorrent P2P へ切り替えます。`openface ui` はワンクリック GGUF/Ollama ダウンロード、PC キャッシュスキャン、シーダー操作を備えた内蔵ローカルホスト専用（`127.0.0.1:8787`）デスクトップアプリを起動します。`openface status` とオプションの `--metrics-addr` は、中央トラッキング一切なしの 100% ローカルな日次／7 日／30 日／累計転送統計を提供します。
-- **100% フォーク可能なマルチミラーネットワーク:** 自動 HTTPS ミラーフェイルオーバー（`openface.co`、`us`、`nl`、`se` — HTTP `451`/`403` の法的・地域ブロック時のフェイルオーバーを含む）、ゼロ DNS の EU Tor v3 `.onion` ミラー、独立した BEP-15 UDP トラッカー、さらに gzip 圧縮・ETag キャッシュ対応のカタログスナップショット [`/api/v1/snapshot/catalog.jsonl`](https://openface.co/api/v1/snapshot/catalog.jsonl) を提供しています。
+- **アップストリーム削除カナリア（`RESCUED`）、ローカルデスクトップアプリ（`openface ui`）、ハードウェア適合判定 & 検証済みローカルランナー（`v0.4.0`–`v0.4.5`）:** ヒステリシス保護付きのアップストリーム生存監視が、削除または制限されたリポジトリを救出最優先へ引き上げ、アップストリームの更新差分（`Update Available`）を検知し、救出済みアーカイブを容量再配分による退避から保護します。`openface run` は Ed25519 署名と SHA-256 を検証し、補助的な MTP／draft／imatrix サイドカー GGUF を自動除外したうえで VLM の `mmproj` プロジェクターを自動ペアリングし、手元の VRAM（`8`–`128 GB`）に最適な量子化版を選択して、`llama-server`、`llama-cli`、`mlx_lm.server`、`ollama`、または `vllm` を厳格に `127.0.0.1` 上で起動します。`openface ui` は内蔵のローカルホスト専用（`127.0.0.1:8787`）デスクトップアプリを実行し、`openface list`/`rm`、`openface archive`、設定不要の `openface verify <path>` でローカルの検証済み重みを管理できます。
+- **100% フォーク可能なマルチプロトコル・ディスカバリネットワーク（`13` のオープンチャネル）:** 自動 HTTPS ミラーフェイルオーバー（`openface.co`、`us`、`nl`、`se`）、ゼロ DNS の Tor v3 `.onion` ミラー、BEP-44 DHT ＋ カタログトレント（`openface sync --dht`）、RSS 2.0（`/feed.xml?org=`）、JSON Feed 1.1（`/feed.json`）、Torznab（`/api/v1/torznab`）、Nostr NIP-35（`kind:2003`）、ActivityPub（`@archive@openface.co`）、ATProto（`did:web`）、決定論的 Git／Codeberg／Radicle ミラー（`openface syndicate git-mirror`）、DNSSEC `TXT`（`_openface.openface.co`）、IPNS（`openface resolve --ipns`）、および HMAC-SHA256 Webhook を内蔵しています。詳細は **[docs/syndication.md](../syndication.md)** と **[docs/ecosystem-activation.md](../ecosystem-activation.md)** を参照してください。
 
 ---
 
@@ -56,9 +56,9 @@ uvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8
 スクリプトを事前に確認したい場合や、バージョンを固定してインストールしたい場合：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.3/web/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.5/web/install.sh -o install.sh
 less install.sh
-OPENFACE_VERSION=v0.4.3 sh install.sh
+OPENFACE_VERSION=v0.4.5 sh install.sh
 ```
 
 または [GitHub Releases](https://github.com/openface-ai/openface/releases) から、ビルド済み静的バイナリ（`linux/amd64`、`linux/arm64`、`darwin/arm64`、`darwin/amd64`、`windows/amd64`、`windows/arm64`）を `SHA256SUMS.txt` および SLSA プロベナンスとともに直接ダウンロードできます。`OPENFACE_INSTALL_ALL=1` を指定すると、`openface`、`openface-seeder`、`openface-api` をまとめてインストールします。
@@ -76,8 +76,21 @@ openface ui
 # ~/.cache/huggingface/hub へ直接取得（transformers / vllm / diffusers がプロキシ不要でオフライン読込可能）
 openface pull --hf-cache Qwen/Qwen3-0.6B-FP8 --seed
 
-# BitTorrent v2 P2P で単一の GGUF 量子化版のみを取得し、ローカル Ollama へ自動インポート
-openface pull --p2p --include "*Q4_K_M*.gguf" --ollama bartowski/Qwen3-32B-GGUF
+# BitTorrent v2 P2P で単一の GGUF 量子化版のみを取得し、ローカル Ollama・LM Studio・ComfyUI へ自動インポート
+openface pull --p2p --include "*Q4_K_M*.gguf" --ollama Qwen/Qwen3-32B-GGUF
+openface pull --include "*Q4_K_M*.gguf" --lmstudio Qwen/Qwen3-32B-GGUF
+openface pull black-forest-labs/FLUX.2-klein-4B --comfyui
+
+# 1 コマンドで検証済みローカル推論を起動（VRAM に応じて量子化版を自動選択 ＋ VLM mmproj を自動ペアリング、127.0.0.1 限定）
+openface run Qwen/Qwen3-32B-GGUF --vram 24
+openface run bartowski/Qwen4-35B-A3B-GGUF
+openface run mlx-community/Qwen2.5-0.5B-Instruct-4bit   # Apple Silicon mlx_lm.server
+
+# 設定不要のローカルファイル／ディレクトリ検証、アーカイブ申請、ローカルモデル一覧管理
+openface verify ./Qwen3-32B-Q4_K_M.gguf
+openface list
+openface rm Qwen/Qwen3-32B-GGUF
+openface archive Qwen/Qwen3-0.6B-FP8
 
 # ~/.cache/huggingface/hub 内の同一重複 Blob を検出して安全にハードリンク化（デフォルトはドライラン）
 openface dedupe
@@ -125,9 +138,12 @@ openface search --type dataset wikipedia
 openface find ./my-model.gguf
 openface find 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
 
-# HTTPS ミラー経由、または純粋なサーバーレス BEP-44 Mainline DHT 経由でリポジトリポインタを解決
+# HTTPS ミラー、サーバーレス BEP-44 DHT、Nostr NIP-35、または IPNS 経由でリポジトリポインタを解決
 openface resolve Qwen/Qwen3-0.6B-FP8
 openface resolve --dht Qwen/Qwen3-0.6B-FP8
+openface resolve --nostr Qwen/Qwen4-35B-A3B
+openface resolve --ipns openface.co
+openface sync --dht   # Mainline DHT のみで完全な検証済みカタログトレントを同期
 ```
 
 ### 3. ドロップイン `HF_ENDPOINT` プロキシ（`transformers`、`vllm`、`diffusers`）
@@ -190,8 +206,11 @@ docker run -d --name openface-seeder --restart unless-stopped \
   -e STRATEGY=endangered-first \
   -e ENABLE_P2P=true \
   -e ENABLE_REBALANCE=true \
-  ghcr.io/openface-ai/openface-seeder:v0.4.3
+  -e MIN_FREE_DISK=10GB \
+  ghcr.io/openface-ai/openface-seeder:v0.4.5
 ```
+
+きめ細かなホームラボ制御（`v0.4.4`–`v0.4.5`）：`--max-upload` / `--max-download`（`MAX_UPLOAD_RATE` / `MAX_DOWNLOAD_RATE`）による上下帯域の上限設定、`--schedule "23:00-07:00=unlimited,07:00-23:00=5MB"`（`BANDWIDTH_SCHEDULE`）による時間帯別クワイエットアワー制御、`--pin`（`PIN_REPOS`）によるお気に入りリポジトリのピン留め保護、`--models-only` / `--only-org` / `--exclude` による絞り込み、`--min-free-disk`（`MIN_FREE_DISK`、デフォルト `10GB`）による空き容量下限の確保、さらに `openface doctor` での UPnP／NAT ポート到達性診断（`openface seed` のデフォルトポートは `6883`、`openface-seeder` は `6881`）に対応しています。
 
 **Unraid、TrueNAS、Synology、CasaOS、Docker Compose** で運用していますか？[`deploy/nas/`](../../deploy/nas/) にセキュリティ強化済みの既製テンプレートを用意しています。`-e OPENFACE_METRICS_ADDR=:9090`（`127.0.0.1:9090` にマップ、ネイティブ版では `--metrics-addr 127.0.0.1:9090`）を有効にすると、14 日間の日次アップロードグラフ、永続ローカル初期マイルストーン、`/api/stats`、Prometheus `/metrics` を備えた 100% ローカルステータスダッシュボードを利用できます。ターミナルからはいつでも `openface status` で確認可能です。
 
@@ -265,7 +284,7 @@ docker run -d --name openface-mirror --restart unless-stopped \
   -p 8080:8080 -v openface-mirror:/data \
   -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
   -e OPENFACE_DHT_REPUBLISH=true \
-  ghcr.io/openface-ai/openface-api:v0.4.3
+  ghcr.io/openface-ai/openface-api:v0.4.5
 ```
 
 `catalog.jsonl` と Ed25519 検証済み `.torrent` データの両方を 5 分ごとに自動クローン・継続同期し、ホスト上に秘密鍵を一切持たずに事前署名済み BEP-44 DHT ポインタを Mainline DHT 上で穏やかに更新し続けます。
@@ -332,21 +351,27 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # または環境変�
 
 | コマンド | 用途 |
 | :--- | :--- |
-| `openface ui` | 内蔵のローカルホスト専用（`127.0.0.1:8787`）ブラウザダッシュボードを起動（ワンクリック取得・PC キャッシュスキャン・シーダー操作） |
-| `openface pull` | WebSeed または `--p2p` 経由で検証済みモデル／データセットを取得（`--hf-cache`、`--include`、`--file`、`--ollama`、`--dht`、`--verify-hf`、`--seed`、生マグネット／インフォハッシュ対応） |
+| `openface ui` | 内蔵のローカルホスト専用（`127.0.0.1:8787`）ブラウザダッシュボードを起動（ワンクリック取得・VRAM 適合ピッカー・PC キャッシュスキャン・シーダー操作） |
+| `openface run` | 必要に応じた取得、Ed25519 ＋ SHA-256 検証、VLM `mmproj` の自動ペアリングを行い、`llama-server` / `mlx_lm.server` / `ollama` / `vllm` を厳格に `127.0.0.1` で起動 |
+| `openface pull` | WebSeed または `--p2p` 経由で検証済みモデル／データセットを取得（`--hf-cache`、`--include`、`--file`、`--ollama`、`--lmstudio`、`--comfyui`、`--dht`、`--nostr`、`--verify-hf`、`--seed`、生マグネット／インフォハッシュ対応） |
+| `openface list` / `openface rm` | 各種キャッシュ上のローカル保存・ダウンロード済み OpenFace モデルを一覧表示し、安全にディスク容量を解放 |
+| `openface archive` | 公開されている任意の Hugging Face モデル／データセットリポジトリをターミナルからウィットネスアーカイブキューへ申請（`--type`、`--wait`） |
 | `openface cross-seed` | PirateFace・ModelScope・LM Studio・Ollama・ComfyUI・HF キャッシュ・NAS の重みを SHA-256 照合し、追加ディスク 0 でシード（`--auto`、`--seed`、`--daemon`、`--qbt-url`、`--transmission-url`） |
 | `openface dedupe` | `~/.cache/huggingface/hub` やカスタムフォルダ内のバイト一致重複 Blob を安全にスキャンしてハードリンク化（デフォルトはドライラン、`--apply` で数 GB を節約） |
 | `openface status` | ローカルの保全貢献度、14 日間の配信履歴、9 つのローカルマイルストーン、累計転送量を確認（`--json`、`--markdown`、100% ローカル） |
+| `openface doctor` | ローカル環境の準備状況を診断：ゲートウェイ／ミラー到達性、ピン留め済み Ed25519 ウィットネス鍵、HF キャッシュおよびシード領域の空き容量、バックグラウンドシードデーモン状態、UPnP／NAT ポート `6883` 到達性、任意 `ollama` CLI、シンボリックリンク／ハードリンク対応 |
 | `openface co-sign` | カタログ上のコミットを独立再検証（`--from-hf` または `--dir`）し、Ed25519 v2 ウィットネス共同署名を追加 |
 | `openface search` | Ed25519 検証済みの OpenFace カタログスナップショットに対するオフライン対応検索 |
 | `openface find` | ローカルの `.safetensors`/`.gguf` ファイル、ディレクトリ全体、または SHA-256 16 進ダイジェストから元リポジトリを一括逆引き特定 |
-| `openface resolve` | HTTPS ミラーまたは純粋なサーバーレス BEP-44 DHT（`--dht`）経由でリポジトリの検証済みマグネット／インフォハッシュを解決 |
+| `openface resolve` | HTTPS ミラー、BEP-44 DHT（`--dht`）、Nostr（`--nostr`）、DNSSEC TXT（`--dns`）、または IPNS（`--ipns`）経由でリポジトリの検証済みマグネット／インフォハッシュを解決 |
+| `openface sync --dht` | DNS／HTTP を一切使わず、Mainline BitTorrent DHT のみで署名済み `catalog.jsonl.gz` スナップショットトレント全体を同期 |
+| `openface syndicate` | プロトコル非依存のシンジケーション（`nostr`、`catalog-torrent`、`git-mirror`、`dns-txt`、`ipns-bundle`、`bluesky`）— 公開ゲートウェイに秘密鍵は不要 |
 | `openface seed` (`daemon`) | ゼロコピー・バックグラウンドシーダーデーモンを管理（`on`、`off`、`status`、`rm`、`--max-upload`、`--autostart`、`--latency-pad`） |
 | `openface serve` | OpenFace 検証済みマニフェストをバックエンドとするローカルドロップイン `HF_ENDPOINT` HTTP プロキシを起動（フェイルクローズ、SHA-256 検証付き） |
 | `openface seed-hf-cache` | `~/.cache/huggingface/hub` をスキャンして検証済みモデルをクロスシードし、任意で未索引 HF リポジトリを送信 |
 | `openface index-hf` | ゼロディスク・ストリーミング Hugging Face インデクサー（`--hashing-threads`、`--checkpoint-dir`、`--include-prefix`、`--subset`、`--max-archive-size`、`--sign-key`） |
 | `openface pack` | ローカルディレクトリをハイブリッド BEP-52 `.torrent` ＋ 署名済みマニフェストへ決定論的にパッキング |
-| `openface verify` | `.torrent`、マニフェスト、Ed25519 ウィットネス証明、ファイル SHA-256 のオフライン暗号検証 |
+| `openface verify` | 設定不要（`openface verify <path>`）または明示的オフライン（`--torrent`/`--manifest`）による Ed25519 ウィットネス証明とファイル SHA-256 の暗号検証 |
 | `openface worker` | `/api/v1/archive/jobs/claim` をポーリングする分散ゼロディスク・ウィットネスインデクサーワーカーを起動 |
 | `openface mirror-sync` | `/api/v1/snapshot/catalog.jsonl` と検証済み `.torrent` データをローカルへクローン／同期 |
 | `openface keygen` | Ed25519 ウィットネス鍵ペアを生成 |
@@ -365,9 +390,13 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # または環境変�
 | `GET /api/v1/stats` | ライブカタログ、検証済みバイト数、Tier-0 カバー率、稼働シードノード数、スウォームシーダー／リーチャー数 |
 | `GET /api/v1/metrics` | 監視および Grafana 向けの Prometheus テキスト形式メトリクス |
 | `GET /api/v1/repos` | サーバーサイド検索、ファセット絞り込み（`type`、`format`、`tier`、`health`、`org`、`license`、`tag`、`min_bytes`、`max_bytes`、`verified`、`official`、`slim`）、ページネーション |
-| `GET /api/v1/repos/{type}/{org}/{repo}` | 完全な検証済みマニフェスト、ファイル別 SHA-256 一覧、セキュリティ監査、ウィットネス証明、スライス健全性、BEP-44 `dht_record` |
+| `GET /api/v1/repos/{type}/{org}/{repo}` | 完全な検証済みマニフェスト、ファイル別 SHA-256 一覧、セキュリティ監査、姉妹バリアント `variants[]`、ウィットネス証明、スライス健全性、`upstream_ahead`、BEP-44 `dht_record` |
+| `GET /api/v1/repos/{type}/{org}/{repo}/variants` | 同一系統の BF16・FP8・GGUF・MLX・NVFP4 アーカイブを公式組織と安全性順で一覧表示する形式・量子化スイッチャー |
+| `GET /api/v1/badge/{type}/{org}/{repo}.svg` | README に埋め込める Shields 風ライブ SVG ステータスバッジ（`Verified · N seeders`、`Verified · WebSeed`、`RESCUED`） |
+| `GET /models/{org}/{repo}` · `/datasets/{org}/{repo}` | サーバーレンダリングされた SEO `<head>` メタデータ・JSON-LD・`/sitemap.xml` を備えたクリーンでクロール可能なリポジトリページ |
+| `GET /feed.xml` · `/feed.json` · `/api/v1/torznab` | `?org=`、`tier`、`format`、`official`、`rescued`、`safe` に対応した検証済みアーカイブ限定の RSS 2.0・JSON Feed 1.1・Torznab フィード |
 | `GET /api/v1/torrents/{infohash_v2}.torrent` | 正規ハイブリッド BEP-52 `.torrent` データ（独立トラッカーおよびミラー WebSeed 注入済み） |
-| `GET /api/v1/snapshot/catalog.jsonl` | 完全フォーク可能な NDJSON カタログスナップショット（`Content-Encoding: gzip`、weak `ETag`、`If-None-Match` → `304`） |
+| `GET /api/v1/snapshot/catalog.jsonl` | 完全版または軽量版（`?slim=1`）のフォーク可能な NDJSON カタログスナップショット（事前 gzip 圧縮、weak `ETag`、`If-None-Match` → `304`） |
 | `GET /api/v1/swarm/endangered` | `openface-seeder` が参照する、優先順位付けされた絶滅危惧検証済みアーカイブ一覧 |
 | `GET /api/v1/mirrors` | 公式クリアネット ＋ Tor v3 `.onion` フェイルオーバーミラー一覧 |
 | `GET /api/v1/witnesses` | 稼働中の検証済み Ed25519 ウィットネスと証明件数 |
@@ -382,7 +411,9 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # または環境変�
 ```text
 openface/
 ├── spec/                  # 正規パッキング仕様 v1+v2、マニフェスト JSON Schema、Tier-0 ノアの箱舟対象リスト
-├── docs/                  # Git 監査可能なコントリビューター・運用者向け導入ドキュメント (node-setup.md)
+├── docs/                  # 導入・シンジケーション・エコシステム有効化ドキュメント (node-setup.md, syndication.md, ecosystem-activation.md, become-a-witness.md, local-ui.md, cli-cookbook.md)
+├── SECURITY.md            # リリース署名鍵、SLSA 検証、脅威モデル & 脆弱性非公開報告ポリシー
+├── CONTRIBUTING.md        # 開発／テストフロー、多言語追加方法、PR チェックリスト
 ├── pkg/
 │   ├── bencode/           # 深さ・メモリ上限付きの決定論的 Bencode エンコーダー／デコーダー
 │   ├── torrentpack/       # ストリーミング O(numPieces) BEP-52 SHA-256 Merkle ツリー + ハイブリッド v1+v2 + BEP-47 パディング
@@ -390,11 +421,17 @@ openface/
 │   ├── dhtkeep/           # サーバーレス BEP-44 Ed25519 可変 DHT ポインタの署名・検証・キーレス更新
 │   ├── snapshotcache/     # 厳格な Ed25519 検証とローカルオフラインキャッシュを備えた Gzip/ETag スナップショットクライアント
 │   ├── crossseed/         # ユニバーサル・ゼロコピー SHA-256 クロスシーダー (HF, PirateFace, ModelScope, LM Studio, Ollama, NAS)
-│   ├── hfclient/          # ゼロディスク・ストリーミング HF インデクサー (prefix/subset/分割)、HF キャッシュスキャナー & ネイティブ書き込み
-│   ├── fastfetch/         # 必須 SHA-256 検証付きの並列マルチレンジ HTTP/WebSeed フェッチャー
+│   ├── btclient/          # ゼロコピー・クロスシード向けの qBittorrent Web UI & Transmission RPC 直接クライアント
+│   ├── localui/           # CSRF & Origin 隔離を備えた内蔵ループバック限定ブラウザダッシュボード (`openface ui`)
+│   ├── hwfit/             # ネイティブ RAM/VRAM 検出、GGUF 量子化ランキング (補助 MTP/draft/imatrix 除外) & 自動 mmproj ペアリング
+│   ├── localrun/          # llama-server、llama-cli、mlx_lm.server、ollama、vllm 対応の検証済みローカル推論ランチャー (`openface run`)
+│   ├── localmodels/       # アクティブシード削除ロック付きの統合ローカルモデル一覧管理 (`openface list` / `openface rm`)
+│   ├── syndicate/         # プロトコル非依存シンジケーション (Nostr NIP-35, ActivityPub, ATProto, RSS/Torznab/JSON Feed, IPNS, Git, DNS, Webhooks)
+│   ├── hfclient/          # ゼロディスク・ストリーミング HF インデクサー (並列ハッシュ、チェックポイント)、キャッシュスキャナー & ネイティブ書き込み
+│   ├── fastfetch/         # SafeDialContext & 必須 SHA-256 検証付きの並列マルチレンジ HTTP/WebSeed フェッチャー
 │   ├── p2p/               # Pure-Go BitTorrent/DHT/WebSeed エンジン (スライスシード、--include フィルター、アップロード上限、RTT パディング)
 │   ├── mirror/            # 公式ゲートウェイ既定値付きのマルチミラー HTTPS フェイルオーバークライアント
-│   ├── updater/           # 24 時間キャッシュのリリース検知 & SHA-256 検証付きアトミックバイナリ自己アップデーター
+│   ├── updater/           # 24 時間キャッシュのリリース検知 & Ed25519 署名 + SHA-256 検証付きアトミックバイナリ自己アップデーター
 │   ├── catalog/           # 永続カタログ、全体・スライス単位のスウォーム健全性、ジョブキュー、gzip 圧縮 JSONL スナップショット
 │   ├── hfproxy/           # ドロップイン HF_ENDPOINT ローカル HTTP プロキシ
 │   ├── tracker/           # ネイティブ BEP-15 UDP トラッカースクレイパー
@@ -425,6 +462,6 @@ make build
 
 ## コントリビューションとライセンス
 
-オープンソース AI は人類共通の公共財です。シーダーノードの運用、手元ディスクにある重みのクロスシード、カタログスナップショットのミラーリング、モデルハッシュのウィットネス検証、[GitHub](https://github.com/openface-ai/openface) でのプルリクエストなど、あらゆる貢献を歓迎します。
+オープンソース AI は人類共通の公共財です。貢献を歓迎します — [`CONTRIBUTING.md`](../../CONTRIBUTING.md) および [`SECURITY.md`](../../SECURITY.md) を参照のうえ、シーダーノードの運用、手元ディスクにある重みのクロスシード、カタログスナップショットのミラーリング、モデルハッシュのウィットネス検証、[GitHub](https://github.com/openface-ai/openface) でのプルリクエストなど、ぜひご参加ください。
 
 [MIT ライセンス](../../LICENSE) の下で公開されています。

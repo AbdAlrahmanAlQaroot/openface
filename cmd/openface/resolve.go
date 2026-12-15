@@ -58,8 +58,8 @@ func cmdResolve(args []string) error {
 	requireDNSSEC := fs.Bool("require-dnssec", false, "Require DNSSEC AD=true when using --dns with --doh")
 	ipnsName := fs.String("ipns", "", "Fetch & Ed25519-verify catalog snapshot from an IPFS/IPNS name, CID, or DNSLink domain")
 	ipfsGateway := fs.String("ipfs-gateway", "https://ipfs.io", "HTTPS IPFS/IPNS gateway base URL for --ipns")
-	nostrRelays := fs.String("nostr-relays", os.Getenv("OPENFACE_NOSTR_RELAYS"), "Comma-separated wss:// Nostr relay URLs for --nostr or automatic fallback")
-	nostrPubKey := fs.String("nostr-pubkey", os.Getenv("OPENFACE_NOSTR_PUBKEY"), "Trusted 64-char hex or npub1... Nostr public key (required for Nostr resolution; fail-closed)")
+	nostrRelays := fs.String("nostr-relays", os.Getenv("OPENFACE_NOSTR_RELAYS"), "Comma-separated wss:// Nostr relay URLs (defaults to OpenFace official relays when --nostr is set)")
+	nostrPubKey := fs.String("nostr-pubkey", os.Getenv("OPENFACE_NOSTR_PUBKEY"), "Trusted 64-char hex or npub1... Nostr public key (defaults to pinned OpenFace official pubkey when --nostr is set)")
 	allowNostrWebSeeds := fs.Bool("allow-nostr-webseeds", false, "Allow un-witnessed third-party WebSeed URLs advertised in Nostr tags (disabled by default)")
 	allowInsecureRelay := fs.Bool("allow-insecure-relay", false, "Allow ws:// or loopback relays/gateways (local dev/testing only)")
 	timeout := fs.Duration("timeout", 20*time.Second, "Timeout for DHT/Nostr/DNS/IPNS/HTTP resolution")
@@ -68,6 +68,24 @@ func cmdResolve(args []string) error {
 	allowUnverified := fs.Bool("allow-unverified", false, "Allow resolving catalog manifests without a trusted Ed25519 witness signature (unsafe)")
 	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
+	}
+	nostrPubKeySet := false
+	nostrRelaysSet := false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "nostr-pubkey":
+			nostrPubKeySet = true
+		case "nostr-relays":
+			nostrRelaysSet = true
+		}
+	})
+	if *nostrOnly {
+		if !nostrPubKeySet && strings.TrimSpace(*nostrPubKey) == "" {
+			*nostrPubKey = syndicate.DefaultOfficialNostrPubKeyHex
+		}
+		if !nostrRelaysSet && strings.TrimSpace(*nostrRelays) == "" {
+			*nostrRelays = syndicate.DefaultOfficialNostrRelaysCSV
+		}
 	}
 	validType, typeErr := validateRepoType(*repoType)
 	if typeErr != nil {

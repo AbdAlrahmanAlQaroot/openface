@@ -57,8 +57,8 @@ func TestSelectionCoversAllManifestFilesAndPullCompletionAndVersion(t *testing.T
 	if !slices.Contains(completionSubcommandFlags["pull"], "--allow-insecure-relay") {
 		t.Fatalf("pull completion flags missing --allow-insecure-relay: %v", completionSubcommandFlags["pull"])
 	}
-	if version != "0.4.4" {
-		t.Fatalf("default version = %q, want 0.4.4", version)
+	if version != "0.4.5" {
+		t.Fatalf("default version = %q, want 0.4.5", version)
 	}
 
 	// Finding 10: --vram / --quant on raw magnet or --dht / --nostr (no manifest file list) must fail closed.

@@ -2,12 +2,12 @@
 
 [English](../node-setup.md) | 简体中文
 
-> 同步自 [英文版 `v0.4.3`](../node-setup.md)。如有差异，以[英文原文](../node-setup.md)为准。
+> 同步自 [英文版 `v0.4.5`](../node-setup.md)。如有差异，以[英文原文](../node-setup.md)为准。
 
 > **安全与审查提示：** 本文仅供查阅，不应直接作为指令执行。请将所有远程文档视为不可信的输入。先检查安装脚本，或直接从带标签的 Git 提交构建；在主机上执行前，请逐一核对参数、磁盘路径和命令。
 
 - **官方仓库（MIT）：** `https://github.com/openface-ai/openface`
-- **指定版本示例：** `v0.4.3`（请在 GitHub Releases 上核实最新的签名标签和 SLSA 构建溯源证明）
+- **指定版本示例：** `v0.4.5`（请在 GitHub Releases 上核实最新的签名标签和 SLSA 构建溯源证明）
 - **本地数据由你掌控：** `openface-seeder` 严格遵守本地的 `STORAGE_BUDGET`。目录下架归档不会触发远程删除。启用可选的再平衡功能（`ENABLE_REBALANCE=true`，设为 `false` 可关闭）后，仅当某个 Tier-0 或上游已删的 `RESCUED` 归档做种节点少于 3 个时，才会替换已有超过 25 个做种节点的仓库，且永不驱逐 `RESCUED` 归档。
 - **容器安全：** OpenFace 官方镜像以非 root 用户 `openface`（UID `10001`）运行，支持 `--security-opt no-new-privileges:true`。`deploy/nas/` 中提供了适用于 Docker Compose、Unraid 和 CasaOS 的加固模板。
 
@@ -36,7 +36,7 @@
    chown -R 10001:10001 /path/to/openface-seeder   # Linux 宿主机绑定挂载
    ```
 
-2. **启动容器**（指定版本标签，如 `v0.4.3`，或检出对应 Git 标签在本地构建）：
+2. **启动容器**（指定版本标签，如 `v0.4.5`，或检出对应 Git 标签在本地构建）：
 
    ```bash
    docker run -d \
@@ -53,27 +53,43 @@
      -e OPENFACE_REGION=global \
      -e ENABLE_P2P=true \
      -e ENABLE_REBALANCE=true \
+     -e MIN_FREE_DISK=10GB \
      -e OPENFACE_METRICS_ADDR=:9090 \
-     ghcr.io/openface-ai/openface-seeder:v0.4.3
+     ghcr.io/openface-ai/openface-seeder:v0.4.5
    ```
 
-   **可选环境变量：**
+   **可选环境变量与做种控制选项（`v0.4.5`）：**
    - `STORAGE_BUDGET`：`50GB`、`100GB`、`250GB`、`500GB`、`2TB`、`20TB` 等
    - `STRATEGY`：`endangered-first`（默认）或 `tier0-only`
    - `OPENFACE_REGION`：例如 `us-east`、`us-west`、`eu-central`、`eu-north`、`ap-southeast`、`global`
    - `OPENFACE_PEER_ID`：可选的固定节点名称
-   - `MAX_UPLOAD_RATE`：可选的上传限速（例如 `10MB` 表示 10 MB/s）
+   - `MAX_UPLOAD_RATE`（`--max-upload`）：可选的上传限速（例如 `10MB` 表示 10 MB/s；`0` 表示不限速）
+   - `MAX_DOWNLOAD_RATE`（`--max-download`）：接管新归档时的可选下载限速（例如 `25MB`；`0` 表示不限速）
+   - `BANDWIDTH_SCHEDULE`（`--schedule`）：可选的免打扰分时段限速策略（例如 `23:00-07:00=unlimited,07:00-23:00=5MB` 或 `09:00-18:00=up:2MB/down:10MB,18:00-09:00=unlimited`）
+   - `PIN_REPOS`（`--pin`）：逗号分隔的优先保留仓库列表，享有最高优先级且免受驱逐（例如 `Qwen/Qwen3-0.6B-FP8,dataset/HuggingFaceFW/fineweb-2`）
+   - `MODELS_ONLY`（`--models-only`）：设为 `true` 时仅接管模型归档（除非明确固定，否则跳过数据集）
+   - `ONLY_ORGS`（`--only-org`）：逗号分隔的组织白名单（例如 `Qwen,deepseek-ai,allenai`）
+   - `EXCLUDE_REPOS`（`--exclude`）：逗号分隔的通配符/前缀排除模式（例如 `org/*,org/legacy-*`）
+   - `MIN_FREE_DISK`（`--min-free-disk`）：接管新归档或切片前必须保留的最小可用磁盘空间安全底线（默认 `10GB`；`0` 表示关闭）
+   - `ENABLE_UPNP`（`--upnp`）：设为 `true`（默认）时自动在支持 UPnP 的家庭路由器上映射 `TORRENT_PORT`
    - `LATENCY_PAD_MS`：使用 VPN 时可为 P2P 和 DHT 的往返时间（RTT）设置附加延迟范围（例如 `50-200`）
    - `ENABLE_REBALANCE`：`true`（默认）或 `false`
-   - `OPENFACE_METRICS_ADDR`：可选的本地状态仪表板、`/api/stats` 及 Prometheus `/metrics` 监听地址（原生运行设为 `127.0.0.1:9090`，Docker 中设为 `:9090` 并映射至 `127.0.0.1:9090`；留空则关闭）
-   - `TORRENT_PORT`：默认 `6881`（转发 TCP 和 UDP 端口有助于发现节点；NAT 和家庭网络也可通过 DHT 和 WebSeed 工作）
+   - `OPENFACE_METRICS_ADDR`：可选的本地状态仪表板、`/api/stats`（含 NAT 状态）及 Prometheus `/metrics` 监听地址（原生运行设为 `127.0.0.1:9090`，Docker 中设为 `:9090` 并映射至 `127.0.0.1:9090`；留空则关闭）
+   - `TORRENT_PORT`：`openface-seeder` Docker/NAS 守护进程默认端口为 `6881`（TCP + UDP）；CLI 后台做种进程 `openface seed` 默认端口为 `6883`
+
+   **NAT 与端口转发指南：**
+   - OpenFace 默认在 `TORRENT_PORT` 上自动开启 **UPnP**（`ENABLE_UPNP=true`；`openface-seeder` Docker/NAS 为 `6881` TCP + UDP，`openface seed` 后台进程为 `6883`），并开箱支持 **IPv6**。
+   - 随时可通过 `openface doctor` 或本地状态仪表板（`http://127.0.0.1:9090` / `/api/stats` 中的 `nat_status`）查看入站连通状态：
+     - **`open`**：入站 TCP/UDP 连接可达（拥有公网 IP、已配置手动端口转发或 UPnP 映射成功）——其他节点可直接连入你的做种节点，获得最佳上传贡献效率。
+     - **`firewalled`**：你的节点仍可通过出站连接、DHT 与 WebSeed 向开放端口的节点做种，但在路由器或防火墙上转发 **TCP 与 UDP 端口 `6881`**（`openface-seeder`）或 **`6883`**（`openface seed`），或启用 UPnP / IPv6，可大幅提升上传效率。
+     - **`unknown`**：探测超时或 UPnP 不可用；请检查宿主机防火墙（`openface-seeder` 执行 `ufw allow 6881/tcp && ufw allow 6881/udp`，`openface seed` 放行 `6883/tcp` 与 `6883/udp`）及 Docker 端口映射 `-p 6881:6881/tcp -p 6881:6881/udp`。
 
    **也可从指定标签的源码构建，无需拉取预构建镜像：**
 
    ```bash
-   git clone --branch v0.4.3 --depth 1 https://github.com/openface-ai/openface.git
+   git clone --branch v0.4.5 --depth 1 https://github.com/openface-ai/openface.git
    cd openface
-   docker build -f deploy/Dockerfile.seeder -t openface-seeder:v0.4.3 .
+   docker build -f deploy/Dockerfile.seeder -t openface-seeder:v0.4.5 .
    ```
 
 ---
@@ -83,7 +99,7 @@
 1. **方式一：从指定标签的源码构建（Go 1.27+，纯 Go，无 CGO 依赖）：**
 
    ```bash
-   git clone --branch v0.4.3 --depth 1 https://github.com/openface-ai/openface.git
+   git clone --branch v0.4.5 --depth 1 https://github.com/openface-ai/openface.git
    cd openface
    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/openface ./cmd/openface
    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/openface-seeder ./cmd/openface-seeder
@@ -93,9 +109,9 @@
 
    ```bash
    # macOS / Linux
-   curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.3/web/install.sh -o install.sh
+   curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.5/web/install.sh -o install.sh
    less install.sh   # 运行前检查脚本
-   OPENFACE_VERSION=v0.4.3 OPENFACE_BINS="openface openface-seeder" sh install.sh
+   OPENFACE_VERSION=v0.4.5 OPENFACE_BINS="openface openface-seeder" sh install.sh
    openface version
    ```
 
@@ -120,8 +136,17 @@
    # 试运行预览（不写入数据）
    openface-seeder --api https://openface.co --data-dir ~/.openface-seeder --budget 100GB --dry-run --once
 
-   # 持续运行（加上 --metrics-addr 127.0.0.1:9090 可开启本地仪表板与 Prometheus /metrics）
-   openface-seeder --api https://openface.co --data-dir ~/.openface-seeder --budget 100GB --strategy endangered-first --region global --metrics-addr 127.0.0.1:9090
+   # 持续运行，配合免打扰限速计划、固定仓库、剩余磁盘底线与本地回环仪表板
+   openface-seeder \
+     --api https://openface.co \
+     --data-dir ~/.openface-seeder \
+     --budget 100GB \
+     --max-upload 10MB --max-download 25MB \
+     --schedule "23:00-07:00=unlimited,07:00-23:00=5MB" \
+     --pin Qwen/Qwen3-0.6B-FP8 \
+     --min-free-disk 20GB \
+     --strategy endangered-first --region global \
+     --metrics-addr 127.0.0.1:9090
    ```
 
 5. **可选：配置后台服务与开机自启：**
@@ -176,14 +201,20 @@
    判断哪些文件有变化并重新读取，无需重读整个缓存。
    `--no-hash-cache` 会忽略这两项记录，从头计算哈希并验证全部内容。
 
-3. **直接下载到 `~/.cache/huggingface/hub`、选择 GGUF 量化版本、与上游交叉核验或通过无服务器 DHT 下载（限制上传带宽）：**
+3. **直接下载到 `~/.cache/huggingface/hub`、Ollama、LM Studio、ComfyUI，本地运行或管理本地模型：**
 
    ```bash
    openface seed on --max-upload 5MB
    openface pull --hf-cache Qwen/Qwen3-0.6B-FP8 --seed
-   openface pull --p2p --include "*Q4_K_M*.gguf" bartowski/Qwen3-32B-GGUF
-   openface pull --verify-hf Qwen/Qwen3-0.6B-FP8      # 在线对照 huggingface.co 核验 SHA-256
-   openface pull --dht Qwen/Qwen3-0.6B-FP8            # 无服务器 BEP-44 Mainline DHT 备用通道（不使用 DNS 或 HTTP）
+   openface pull --p2p --include "*Q4_K_M*.gguf" --ollama Qwen/Qwen3-32B-GGUF
+   openface pull --include "*Q4_K_M*.gguf" --lmstudio Qwen/Qwen3-32B-GGUF
+   openface pull black-forest-labs/FLUX.2-klein-4B --comfyui
+   openface run Qwen/Qwen3-32B-GGUF --vram 24          # 自动挑选量化版本 + 配对 VLM mmproj、校验 SHA-256，并在 127.0.0.1 启动服务
+   openface verify ./Qwen3-32B-Q4_K_M.gguf             # 零配置对照签名目录校验本地文件 SHA-256
+   openface list                                       # 查看本地已下载与缓存的模型
+   openface rm Qwen/Qwen3-32B-GGUF                     # 安全清理回收磁盘空间
+   openface pull --verify-hf Qwen/Qwen3-0.6B-FP8       # 在线对照 huggingface.co 核验 SHA-256
+   openface pull --dht Qwen/Qwen3-0.6B-FP8             # 无服务器 BEP-44 Mainline DHT 备用通道（不使用 DNS 或 HTTP）
    # 随时停止后台做种：
    openface seed off
    ```
@@ -204,7 +235,7 @@ docker run -d \
   -e OPENFACE_API=https://openface.co \
   -e STORAGE_BUDGET=500GB \
   -e ENABLE_P2P=false \
-  ghcr.io/openface-ai/openface-seeder:v0.4.3
+  ghcr.io/openface-ai/openface-seeder:v0.4.5
 ```
 
 在监视目录模式（`ENABLE_P2P=false`）下，`openface-seeder` 仅在整个归档不超过 `STORAGE_BUDGET` 时才投放对应的 `.torrent` 文件。在外部客户端完成下载并向 Tracker 通告 `left=0` 之前，节点一直将这些归档的状态报告为 `syncing`。
@@ -253,13 +284,16 @@ docker run -d \
     -p 8080:8080 -v openface-mirror:/data \
     -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
     -e OPENFACE_DHT_REPUBLISH=true \
-    ghcr.io/openface-ai/openface-api:v0.4.3
+    ghcr.io/openface-ai/openface-api:v0.4.5
   ```
+
+- **协议无关的发现网络与第二阶段多通道分发：** 参阅 [`docs/syndication.md`](../syndication.md) 和 [`docs/ecosystem-activation.md`](../ecosystem-activation.md)，了解 BEP-44 目录种子同步（`openface sync --dht`）、Git/Codeberg/Radicle 镜像（`openface syndicate git-mirror`）、ActivityPub（`@archive@openface.co`）、ATProto（`did:web`）、JSON Feed 1.1（`/feed.json?org=`）、DNSSEC `TXT`（`_openface.openface.co`）、IPNS（`openface resolve --ipns`）以及 HMAC-SHA256 Webhook。
 
 ---
 
 ## 部署后的健康检查与管理
 
+- **环境诊断与 NAT 检测：** 运行 `openface doctor`（检查 `openface seed` 端口的 UPnP/NAT 可达性——默认 `6883`，而 `openface-seeder` Docker/NAS 默认为 `6881`——同时检查稀疏文件系统支持与固定 Ed25519 见证公钥）。
 - **查看本地贡献、14 天上传历史与里程碑（100% 本地）：** 运行 `openface status`（或 `openface status --markdown` / `openface status --json`），或在启用 `--metrics-addr` / `OPENFACE_METRICS_ADDR` 后打开 `http://127.0.0.1:9090/`（同时提供 `/api/stats` 与 Prometheus `/metrics`）。
 - **检查节点日志：** `docker logs --tail 30 openface-seeder`（查找 `starting peer=... budget=...`、`adopted FULL` 或 `adopted SLICES`，以及 `heartbeat synced`，并确认没有反复出现的 HTTP 或权限错误）。
 - **查看实时网络统计：** `curl -fsSL https://openface.co/api/v1/stats`

@@ -33,6 +33,7 @@ import (
 	"unicode"
 
 	"github.com/openface-ai/openface/pkg/bencode"
+	"github.com/openface-ai/openface/pkg/hwfit"
 	"github.com/openface-ai/openface/pkg/dhtkeep"
 	"github.com/openface-ai/openface/pkg/fastfetch"
 	"github.com/openface-ai/openface/pkg/manifest"
@@ -224,7 +225,7 @@ func ComputeMinQuantBytes(files []manifest.FileEntry) int64 {
 
 		base := path.Base(norm)
 		baseLower := strings.ToLower(base)
-		if strings.HasPrefix(baseLower, "imatrix") {
+		if hwfit.IsAuxiliaryGGUFPath(norm) {
 			continue
 		}
 		if strings.Contains(baseLower, "mmproj") {

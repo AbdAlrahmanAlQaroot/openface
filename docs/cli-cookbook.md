@@ -1,4 +1,4 @@
-# OpenFace CLI Cookbook (`v0.4.4`)
+# OpenFace CLI Cookbook (`v0.4.5`)
 
 Copy-paste recipes for every OpenFace CLI command and workflow. Run `openface <command> -h` anytime for complete flag help.
 
@@ -14,10 +14,10 @@ openface pull Qwen/Qwen4-35B-A3B --p2p --hf-cache
 ### Hardware-Fit Quant Selection (`--vram` / `--quant`) & VLM `mmproj` Pairing
 ```bash
 # Auto-pick the highest-quality GGUF quant that fits in 24 GB VRAM (auto-includes VLM mmproj unless --no-mmproj)
-openface pull bartowski/Qwen3-32B-GGUF --vram 24
+openface pull Qwen/Qwen3-32B-GGUF --vram 24
 
 # Pick an exact quantization label cleanly without glob syntax
-openface pull bartowski/Qwen3-32B-GGUF --quant Q4_K_M --out ./qwen3-q4
+openface pull Qwen/Qwen3-32B-GGUF --quant Q4_K_M --out ./qwen3-q4
 ```
 
 ### Single GGUF Quant (Skip 90%+ Unused Quants)
@@ -32,8 +32,8 @@ openface pull unsloth/Qwen4-35B-A3B-GGUF --p2p --include "*Q4_K_M*.gguf" --ollam
 ollama run qwen4-openface
 
 # LM Studio & ComfyUI
-openface pull bartowski/Qwen3-32B-GGUF --quant Q4_K_M --lmstudio
-openface pull black-forest-labs/FLUX.1-schnell --comfyui
+openface pull Qwen/Qwen3-32B-GGUF --quant Q4_K_M --lmstudio
+openface pull black-forest-labs/FLUX.2-klein-4B --comfyui
 ```
 
 ### Pull Any Raw BitTorrent Magnet URI or Bare InfoHash (Zero Catalog Lookup)
@@ -66,11 +66,16 @@ openface pull Qwen/Qwen3-0.6B-FP8 --p2p --hf-cache --seed
 ### 1-Command Verified Local Inference (`openface run`)
 Pulls (if needed), verifies Ed25519 + SHA-256, pairs VLM `mmproj` projectors automatically, refuses custom `.py` / Pickle weights unless `--allow-unsafe-code` is passed, and binds strictly to loopback (`127.0.0.1` / `[::1]`):
 ```bash
-# Auto-pick best quant for 24 GB VRAM and launch the best installed runner (llama-server, mlx_lm, ollama, or vllm)
-openface run bartowski/Qwen3-32B-GGUF --vram 24
+# Auto-pick best quant for 24 GB VRAM and launch the best installed runner (llama-server, llama-cli, mlx_lm, ollama, or vllm)
+openface run Qwen/Qwen3-32B-GGUF --vram 24
+openface run bartowski/Qwen4-35B-A3B-GGUF
+openface run mlx-community/Qwen2.5-0.5B-Instruct-4bit   # Apple Silicon MLX
 
 # Preview quant selection and launch command without downloading or spawning
-openface run bartowski/Qwen3-32B-GGUF --quant Q4_K_M --runner llama-server --dry-run
+openface run Qwen/Qwen3-32B-GGUF --quant Q4_K_M --runner llama-server --dry-run
+
+# Queue any public Hugging Face repo for witness archival directly from the CLI
+openface archive Qwen/Qwen3-0.6B-FP8 --wait
 ```
 
 ### Inspect & Safely Remove Local Models (`openface list`, `openface rm`)
@@ -80,8 +85,8 @@ openface list
 openface list --source hf-cache --json
 
 # Safe removal (refuses deleting actively seeded models unless --force is passed)
-openface rm bartowski/Qwen3-32B-GGUF --dry-run
-openface rm bartowski/Qwen3-32B-GGUF
+openface rm Qwen/Qwen3-32B-GGUF --dry-run
+openface rm Qwen/Qwen3-32B-GGUF
 ```
 
 ---
@@ -215,6 +220,10 @@ openface co-sign Qwen/Qwen3-0.6B-FP8 --dir ./Qwen--Qwen3-0.6B-FP8 --sign-key ./w
 ```bash
 # Sync the full signed catalog.jsonl.gz torrent strictly over Mainline BitTorrent DHT
 openface sync --dht
+
+# Resolve via Nostr NIP-35 (uses pinned official OpenFace pubkey & relays by default)
+openface resolve --nostr Qwen/Qwen4-35B-A3B
+openface pull --nostr Qwen/Qwen4-35B-A3B
 
 # Broadcast & export verified catalog mirrors across open protocols (zero private keys on servers)
 openface syndicate nostr --api https://openface.co --sign-key ~/.openface/nostr.key --relays wss://relay.damus.io

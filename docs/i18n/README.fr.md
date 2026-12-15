@@ -2,11 +2,11 @@
 
 [English](../../README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [हिन्दी](README.hi.md) | [العربية](README.ar.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | Français | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Bahasa Indonesia](README.id.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
 
-> Traduction synchronisée avec [English v0.4.3](../../README.md), qui fait foi en cas de divergence.
+> Traduction synchronisée avec [English v0.4.5](../../README.md), qui fait foi en cas de divergence.
 
 **La couche d'archivage permanente et résistante à la censure pour l'IA open-source.**
 
-Catalogue en direct et passerelle : **[https://openface.co](https://openface.co)** · Historique complet des versions : **[CHANGELOG.md](../../CHANGELOG.md)** · Guide opérateur : **[docs/node-setup.md](../node-setup.md)** · Spécification du protocole : **[spec/CANONICAL_PACKING.md](../../spec/CANONICAL_PACKING.md)**
+Catalogue en direct et passerelle : **[https://openface.co](https://openface.co)** · Historique complet des versions : **[CHANGELOG.md](../../CHANGELOG.md)** · Guide opérateur : **[docs/node-setup.md](../node-setup.md)** · Découverte et syndication : **[docs/syndication.md](../syndication.md)** · Spécification du protocole : **[spec/CANONICAL_PACKING.md](../../spec/CANONICAL_PACKING.md)**
 
 OpenFace est un protocole d'archivage sous licence MIT, accompagné d'une CLI, d'un réseau de seeders BitTorrent v2 auto-réparateur et d'un proxy `HF_ENDPOINT` prêt à l'emploi, conçus pour garantir que les modèles open-weight et les jeux de données restent vérifiables et téléchargeables durablement — même si les plateformes centralisées tombent hors ligne, retirent des dépôts ou subissent des demandes de suppression.
 
@@ -15,15 +15,15 @@ OpenFace est un protocole d'archivage sous licence MIT, accompagné d'une CLI, d
 ## Architecture et fonctionnalités clés
 
 - **Zéro stockage central des poids :** `openface.co` ne conserve que des manifestes JSON légers, des index de recherche et de minuscules fichiers de métadonnées `.torrent`. Les poids de plusieurs téraoctets résident chez les seeders communautaires et les WebSeeds en amont — jamais sur un serveur centralisé facturable.
-- **BitTorrent hybride déterministe v1+v2 (BEP-52) + HTTP WebSeeds (BEP-19) :** Chaque commit d'un dépôt est empaqueté de manière canonique avec des fichiers alignés sur les pièces (BEP-47) et des arbres de Merkle SHA-256 par fichier. Les téléchargements fonctionnent à pleine vitesse dès le 1er jour via les HTTP WebSeeds (même avec 0 seeder P2P), puis basculent naturellement vers Mainline DHT et les pairs de la communauté à mesure que l'essaim grandit.
+- **BitTorrent hybride déterministe v1+v2 (BEP-52) + Standard d'empaquetage v1.1 + HTTP WebSeeds (BEP-19) :** Les dépôts nouvellement indexés et empaquetés respectent le **Standard d'empaquetage v1.1** (courbe de taille de pièce jusqu'à `256 MiB`, alignement indexé BEP-47 `.pad/<n>-<len>`, exclusions unifiées des fichiers cachés/secrets et parité d'infohash inter-écosystèmes avec les outils compatibles v1.1), tout en préservant **100 % de rétrocompatibilité** avec tous les essaims OpenFace v1.0 existants (option `--packing-version 1.0` et `openface co-sign` automatique à double profil). Les téléchargements fonctionnent à pleine vitesse dès le 1er jour via les HTTP WebSeeds (même avec 0 seeder P2P), puis basculent naturellement vers Mainline DHT et les pairs de la communauté à mesure que l'essaim grandit.
 - **Déterminisme sans coordinateur :** Deux personnes exécutant séparément `openface pack` sur le même commit d'un dépôt obtiennent indépendamment **exactement le même `infohash_v2`** et rejoignent exactement le même essaim DHT — même si `openface.co` disparaît.
 - **Survie des jeux de données multi-To (`v0.2`) :** Les jeux de données massifs (comme `HuggingFaceFW/fineweb-2`) n'exigent jamais un seul nœud bénévole de 20 To. Les indexeurs partitionnent proprement les dépôts via `--include-prefix` / `--subset` / `--max-archive-size`, et les seeders adoptent automatiquement des tranches alignées sur les pièces lorsqu'une archive dépasse leur `STORAGE_BUDGET` restant.
 - **Cross-seeding universel sans copie (`v0.3.6`) :** En plus du partage du cache Hugging Face (`openface seed-hf-cache`), `openface cross-seed` identifie les poids issus de **PirateFace, ModelScope, LM Studio, Ollama, llama.cpp, ComfyUI, du cache Hugging Face ou de tout NAS** par SHA-256 exact et les partage avec **0 espace disque supplémentaire**.
 - **Téléchargements directs dans le cache HF natif et quants sélectifs (`v0.3.6`) :** `openface pull --hf-cache` écrit les poids vérifiés par SHA-256 directement dans `~/.cache/huggingface/hub` afin que `transformers`, `vllm` et `diffusers` les chargent hors ligne sans aucun proxy. `--include "*Q4_K_M*.gguf"` ne télécharge que le ou les fichiers exacts souhaités depuis des dépôts de quantifications de plusieurs centaines de Go.
 - **Secours DHT signé BEP-44 sans serveur (`v0.3.6`) :** Des pointeurs mutables BEP-44 présignés avec Ed25519 et rafraîchis sur la Mainline DHT BitTorrent par des miroirs et seeders sans clé privée permettent à `openface pull` et `openface resolve --dht` de résoudre des archives vérifiées même si tous les domaines, miroirs et services `.onion` sont hors ligne.
 - **Sécurité Zero-Trust durcie (`v0.3.0`–`v0.4.1`) :** Épinglage intégré des clés publiques témoins Ed25519 (rejet par défaut / fail-closed), attestations v2 à séparation de domaine avec rejet des clés non canoniques ou de petit ordre, co-signature multi-témoins indépendante (`openface co-sign`), audit automatisé de `trust_remote_code` (`.py`) et des poids Pickle, badges de liste blanche d'organisations officielles, rejet du typosquattage, provenance de build SLSA et vérification croisée en direct optionnelle avec `--verify-hf`.
-- **Canari de suppression en amont (`RESCUED`), application locale (`openface ui`) et statistiques locales (`v0.4.0`–`v0.4.1`) :** Un moniteur de disponibilité en amont protégé par hystérésis promeut les dépôts supprimés ou restreints en priorité de sauvetage, les protège contre l'éviction et bascule automatiquement `openface pull` sur BitTorrent P2P ; `openface ui` lance une application de bureau embarquée strictement locale (`127.0.0.1:8787`) pour télécharger en 1 clic vers GGUF/Ollama, scanner les caches du PC et piloter le seeder ; `openface status` et l'option `--metrics-addr` exposent une télémétrie de transfert 100 % locale (jour/7j/30j/total) sans aucun suivi central.
-- **Réseau multi-miroirs 100 % forkable :** Bascule automatique intégrée entre miroirs HTTPS (`openface.co`, `us`, `nl`, `se` — incluant la bascule sur blocage juridique/géographique HTTP `451`/`403`), miroir européen Tor v3 `.onion` sans DNS, tracker UDP BEP-15 dédié et instantané complet du catalogue compressé en gzip avec cache ETag sur [`/api/v1/snapshot/catalog.jsonl`](https://openface.co/api/v1/snapshot/catalog.jsonl).
+- **Canari de suppression en amont (`RESCUED`), application locale (`openface ui`), adaptation matérielle et lanceur local vérifié (`v0.4.0`–`v0.4.5`) :** Un moniteur de disponibilité en amont protégé par hystérésis promeut les dépôts supprimés ou restreints en priorité de sauvetage, signale les mises à jour en amont (`Update Available`) et protège les archives secourues contre l'éviction ; `openface run` vérifie Ed25519 + SHA-256, exclut automatiquement les GGUF auxiliaires MTP/draft/imatrix, associe les projecteurs VLM `mmproj`, choisit les quantifications optimales pour votre VRAM (`8`–`128 GB`) et lance `llama-server`, `llama-cli`, `mlx_lm.server`, `ollama` ou `vllm` strictement sur `127.0.0.1` ; `openface ui` exécute une application de bureau embarquée strictement locale (`127.0.0.1:8787`) ; `openface list`/`rm`, `openface archive` et `openface verify <path>` zéro config gèrent vos poids vérifiés localement.
+- **Réseau de découverte multiprotocole 100 % forkable (`13` canaux ouverts) :** Bascule automatique intégrée entre miroirs HTTPS (`openface.co`, `us`, `nl`, `se`), miroir Tor v3 `.onion` sans DNS, BEP-44 DHT + torrent de catalogue (`openface sync --dht`), RSS 2.0 (`/feed.xml?org=`), JSON Feed 1.1 (`/feed.json`), Torznab (`/api/v1/torznab`), Nostr NIP-35 (`kind:2003`), ActivityPub (`@archive@openface.co`), ATProto (`did:web`), miroirs déterministes Git/Codeberg/Radicle (`openface syndicate git-mirror`), DNSSEC `TXT` (`_openface.openface.co`), IPNS (`openface resolve --ipns`) et webhooks HMAC-SHA256. Voir **[docs/syndication.md](../syndication.md)** et **[docs/ecosystem-activation.md](../ecosystem-activation.md)**.
 
 ---
 
@@ -56,9 +56,9 @@ uvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8
 Vous préférez inspecter le script ou épingler une version précise ?
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.3/web/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.5/web/install.sh -o install.sh
 less install.sh
-OPENFACE_VERSION=v0.4.3 sh install.sh
+OPENFACE_VERSION=v0.4.5 sh install.sh
 ```
 
 Vous pouvez aussi télécharger les binaires statiques précompilés (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`, `windows/amd64`, `windows/arm64`) accompagnés de `SHA256SUMS.txt` et de la provenance SLSA depuis [GitHub Releases](https://github.com/openface-ai/openface/releases). Passez `OPENFACE_INSTALL_ALL=1` pour installer `openface`, `openface-seeder` et `openface-api` ensemble.
@@ -76,8 +76,21 @@ openface ui
 # Télécharger directement dans ~/.cache/huggingface/hub pour un chargement hors ligne dans transformers / vllm / diffusers (sans proxy)
 openface pull --hf-cache Qwen/Qwen3-0.6B-FP8 --seed
 
-# Télécharger UNIQUEMENT un seul quant GGUF via BitTorrent v2 P2P et l'importer automatiquement dans Ollama local
-openface pull --p2p --include "*Q4_K_M*.gguf" --ollama bartowski/Qwen3-32B-GGUF
+# Télécharger UNIQUEMENT un seul quant GGUF via BitTorrent v2 P2P et l'importer automatiquement dans Ollama, LM Studio ou ComfyUI local
+openface pull --p2p --include "*Q4_K_M*.gguf" --ollama Qwen/Qwen3-32B-GGUF
+openface pull --include "*Q4_K_M*.gguf" --lmstudio Qwen/Qwen3-32B-GGUF
+openface pull black-forest-labs/FLUX.2-klein-4B --comfyui
+
+# Inférence locale vérifiée en 1 commande (sélection auto du quant selon la VRAM + association VLM mmproj ; 127.0.0.1 uniquement)
+openface run Qwen/Qwen3-32B-GGUF --vram 24
+openface run bartowski/Qwen4-35B-A3B-GGUF
+openface run mlx-community/Qwen2.5-0.5B-Instruct-4bit   # mlx_lm.server sur Apple Silicon
+
+# Vérification locale zéro config de fichiers/répertoires, soumission d'archivage et gestion de l'inventaire local
+openface verify ./Qwen3-32B-Q4_K_M.gguf
+openface list
+openface rm Qwen/Qwen3-32B-GGUF
+openface archive Qwen/Qwen3-0.6B-FP8
 
 # Trouver et dédupliquer par liens physiques sûrs les blobs identiques dans ~/.cache/huggingface/hub (simulation par défaut)
 openface dedupe
@@ -125,9 +138,12 @@ openface search --type dataset wikipedia
 openface find ./my-model.gguf
 openface find 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
 
-# Résoudre un pointeur de dépôt via les miroirs HTTPS ou strictement via Mainline DHT BEP-44 sans serveur
+# Résoudre un pointeur de dépôt via les miroirs HTTPS, Mainline DHT BEP-44 sans serveur, Nostr NIP-35 ou IPNS
 openface resolve Qwen/Qwen3-0.6B-FP8
 openface resolve --dht Qwen/Qwen3-0.6B-FP8
+openface resolve --nostr Qwen/Qwen4-35B-A3B
+openface resolve --ipns openface.co
+openface sync --dht   # synchroniser le torrent complet du catalogue vérifié strictement via Mainline DHT
 ```
 
 ### 3. Proxy `HF_ENDPOINT` prêt à l'emploi (`transformers`, `vllm`, `diffusers`)
@@ -190,8 +206,11 @@ docker run -d --name openface-seeder --restart unless-stopped \
   -e STRATEGY=endangered-first \
   -e ENABLE_P2P=true \
   -e ENABLE_REBALANCE=true \
-  ghcr.io/openface-ai/openface-seeder:v0.4.3
+  -e MIN_FREE_DISK=10GB \
+  ghcr.io/openface-ai/openface-seeder:v0.4.5
 ```
+
+Contrôles fins pour homelab (`v0.4.4`–`v0.4.5`) : plafonnez les débits entrants/sortants avec `--max-upload` / `--max-download` (`MAX_UPLOAD_RATE` / `MAX_DOWNLOAD_RATE`), définissez des plages horaires calmes (Quiet Hours) via `--schedule "23:00-07:00=unlimited,07:00-23:00=5MB"` (`BANDWIDTH_SCHEDULE`), épinglez vos favoris avec `--pin` (`PIN_REPOS`), filtrez avec `--models-only` / `--only-org` / `--exclude`, imposez un seuil d'espace libre avec `--min-free-disk` (`MIN_FREE_DISK`, `10GB` par défaut) et vérifiez l'accessibilité des ports UPnP/NAT via `openface doctor` (port par défaut `6883` pour `openface seed` ; `6881` pour `openface-seeder`).
 
 Vous utilisez **Unraid, TrueNAS, Synology, CasaOS ou Docker Compose** ? Récupérez un modèle durci prêt à l'emploi dans [`deploy/nas/`](../../deploy/nas/). Activez `-e OPENFACE_METRICS_ADDR=:9090` (mappé sur `127.0.0.1:9090`, ou `--metrics-addr 127.0.0.1:9090` en natif) pour disposer d'un tableau de bord d'état 100 % local avec graphique d'envoi quotidien sur 14 jours, jalons locaux persistants, `/api/stats` et Prometheus `/metrics` — ou exécutez `openface status` à tout moment dans votre terminal.
 
@@ -265,7 +284,7 @@ docker run -d --name openface-mirror --restart unless-stopped \
   -p 8080:8080 -v openface-mirror:/data \
   -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
   -e OPENFACE_DHT_REPUBLISH=true \
-  ghcr.io/openface-ai/openface-api:v0.4.3
+  ghcr.io/openface-ai/openface-api:v0.4.5
 ```
 
 Clone automatiquement et synchronise en continu `catalog.jsonl` ainsi que les blobs `.torrent` vérifiés par Ed25519 toutes les 5 minutes, et rafraîchit en douceur les pointeurs DHT BEP-44 présignés sur la Mainline DHT sans aucune clé privée sur l'hôte.
@@ -332,26 +351,32 @@ Exécutez `openface <command> -h` pour la documentation complète des options, o
 
 | Commande | Rôle |
 | :--- | :--- |
-| `openface ui` | Lancer le tableau de bord embarqué strictement local (`127.0.0.1:8787`) dans le navigateur pour les téléchargements en 1 clic, le scan du cache PC et le pilotage du seeder |
-| `openface pull` | Télécharger des modèles/jeux de données vérifiés via WebSeeds ou `--p2p` (`--hf-cache`, `--include`, `--file`, `--ollama`, `--dht`, `--verify-hf`, `--seed`, magnets/infohashes bruts) |
+| `openface ui` | Lancer le tableau de bord embarqué strictement local (`127.0.0.1:8787`) dans le navigateur pour les téléchargements en 1 clic, le sélecteur d'adéquation VRAM, le scan du cache PC et le pilotage du seeder |
+| `openface run` | Télécharger (si besoin), vérifier Ed25519 + SHA-256, associer automatiquement VLM `mmproj` et lancer `llama-server` / `mlx_lm.server` / `ollama` / `vllm` strictement sur `127.0.0.1` |
+| `openface pull` | Télécharger des modèles/jeux de données vérifiés via WebSeeds ou `--p2p` (`--hf-cache`, `--include`, `--file`, `--ollama`, `--lmstudio`, `--comfyui`, `--dht`, `--nostr`, `--verify-hf`, `--seed`, magnets/infohashes bruts) |
+| `openface list` / `openface rm` | Inspecter les modèles OpenFace en cache ou téléchargés localement dans tous vos caches et libérer proprement l'espace disque |
+| `openface archive` | Soumettre n'importe quel dépôt public Hugging Face (modèle ou jeu de données) à la file d'archivage des témoins depuis votre terminal (`--type`, `--wait`) |
 | `openface cross-seed` | Associer par SHA-256 des poids PirateFace, ModelScope, LM Studio, Ollama, ComfyUI, Cache HF ou NAS et les partager avec 0 disque en plus (`--auto`, `--seed`, `--daemon`, `--qbt-url`, `--transmission-url`) |
 | `openface dedupe` | Analyser et lier en dur en toute sécurité les blobs de poids identiques en double dans `~/.cache/huggingface/hub` ou des dossiers personnalisés (simulation par défaut ; `--apply` pour libérer des Go) |
 | `openface status` | Consulter l'impact local de préservation, l'historique d'envoi sur 14 jours, 9 jalons locaux et les totaux de transfert glissants (`--json`, `--markdown` ; 100 % local) |
+| `openface doctor` | Diagnostiquer l'état de l'hôte local : accessibilité des passerelles/miroirs, clés témoins Ed25519 épinglées, espace disque libre dans le cache HF et le dossier de partage, état du démon de partage, accessibilité du port UPnP/NAT `6883`, CLI optionnelle `ollama` et prise en charge des liens symboliques/physiques |
 | `openface co-sign` | Revérifier indépendamment un commit du catalogue (`--from-hf` ou `--dir`) et ajouter une co-signature témoin Ed25519 v2 |
 | `openface search` | Recherche utilisable hors ligne dans l'instantané du catalogue OpenFace vérifié par Ed25519 |
 | `openface find` | Identifier par lots et provenance inversée des fichiers locaux `.safetensors`/`.gguf`, des répertoires entiers ou des empreintes hexadécimales SHA-256 |
-| `openface resolve` | Résoudre le Magnet/infohash vérifié d'un dépôt via les miroirs HTTPS ou strictement via DHT BEP-44 sans serveur (`--dht`) |
+| `openface resolve` | Résoudre le Magnet/infohash vérifié d'un dépôt via les miroirs HTTPS, DHT BEP-44 (`--dht`), Nostr (`--nostr`), DNSSEC TXT (`--dns`) ou IPNS (`--ipns`) |
+| `openface sync --dht` | Synchroniser le torrent complet signé de l'instantané `catalog.jsonl.gz` strictement sur Mainline BitTorrent DHT avec zéro DNS/HTTP |
+| `openface syndicate` | Syndication indépendante du protocole (`nostr`, `catalog-torrent`, `git-mirror`, `dns-txt`, `ipns-bundle`, `bluesky`) avec zéro clé privée sur les passerelles publiques |
 | `openface seed` (`daemon`) | Gérer le démon de partage en arrière-plan sans copie (`on`, `off`, `status`, `rm`, `--max-upload`, `--autostart`, `--latency-pad`) |
 | `openface serve` | Exécuter un proxy HTTP local `HF_ENDPOINT` prêt à l'emploi adossé aux manifestes vérifiés d'OpenFace (rejet par défaut / fail-closed, vérifié par SHA-256) |
 | `openface seed-hf-cache` | Analyser `~/.cache/huggingface/hub`, faire du cross-seeding sur les modèles vérifiés et soumettre optionnellement les dépôts HF non indexés |
 | `openface index-hf` | Indexeur Hugging Face en flux zéro disque (`--hashing-threads`, `--checkpoint-dir`, `--include-prefix`, `--subset`, `--max-archive-size`, `--sign-key`) |
 | `openface pack` | Empaqueter de manière déterministe un répertoire local en `.torrent` hybride BEP-52 + manifeste signé |
-| `openface verify` | Vérification cryptographique hors ligne de `.torrent`, du manifeste, des attestations témoins Ed25519 et des SHA-256 des fichiers |
+| `openface verify` | Vérification cryptographique zéro config (`openface verify <path>`) ou hors ligne explicite (`--torrent`/`--manifest`) des attestations Ed25519 et des SHA-256 |
 | `openface worker` | Exécuter un worker indexeur témoin distribué zéro disque interrogeant `/api/v1/archive/jobs/claim` |
 | `openface mirror-sync` | Cloner/synchroniser localement `/api/v1/snapshot/catalog.jsonl` et les blobs `.torrent` vérifiés |
 | `openface keygen` | Générer une paire de clés témoins Ed25519 |
 | `openface dht-backfill` | Utilitaire opérateur pour signer par lots et publier des enveloppes DHT BEP-44 présignées depuis une clé témoin locale |
-| `openface update` (`upgrade` dès `v0.4.2`) | Vérifier les mises à jour et se mettre à niveau atomiquement via GitHub Releases signé par Ed25519 (`SHA256SUMS.txt.sig`) et vérifié par SHA-256 |
+| `openface update` (`upgrade` dès `v0.4.2`+) | Vérifier les mises à jour et se mettre à niveau atomiquement via GitHub Releases signé par Ed25519 (`SHA256SUMS.txt.sig`) et vérifié par SHA-256 |
 
 ---
 
@@ -365,9 +390,13 @@ Tous les points d'accès en lecture sont publics, sans authentification et répl
 | `GET /api/v1/stats` | Catalogue en direct, octets vérifiés, couverture Tier-0, nœuds seeders actifs et compteurs seeders/leechers d'essaim |
 | `GET /api/v1/metrics` | Métriques Prometheus au format texte pour la supervision et Grafana |
 | `GET /api/v1/repos` | Recherche côté serveur, filtrage par facettes (`type`, `format`, `tier`, `health`, `org`, `license`, `tag`, `min_bytes`, `max_bytes`, `verified`, `official`, `slim`) et pagination |
-| `GET /api/v1/repos/{type}/{org}/{repo}` | Manifeste vérifié complet, liste SHA-256 par fichier, audit de sécurité, attestations témoins, santé des tranches et `dht_record` BEP-44 |
+| `GET /api/v1/repos/{type}/{org}/{repo}` | Manifeste vérifié complet, liste SHA-256 par fichier, audit de sécurité, variantes sœurs `variants[]`, attestations témoins, santé des tranches, `upstream_ahead` et `dht_record` BEP-44 |
+| `GET /api/v1/repos/{type}/{org}/{repo}/variants` | Sélecteur de format et de quantification listant les archives sœurs BF16, FP8, GGUF, MLX et NVFP4 classées par Official Org et sécurité |
+| `GET /api/v1/badge/{type}/{org}/{repo}.svg` | Badge SVG d'état en direct façon Shields (`Verified · N seeders`, `Verified · WebSeed`, `RESCUED`) pour vos README |
+| `GET /models/{org}/{repo}` · `/datasets/{org}/{repo}` | Pages propres et indexables de dépôts avec métadonnées SEO `<head>` rendues côté serveur, JSON-LD et `/sitemap.xml` |
+| `GET /feed.xml` · `/feed.json` · `/api/v1/torznab` | Flux RSS 2.0, JSON Feed 1.1 et Torznab uniquement vérifiés prenant en charge `?org=`, `tier`, `format`, `official`, `rescued` et `safe` |
 | `GET /api/v1/torrents/{infohash_v2}.torrent` | Blob `.torrent` hybride canonique BEP-52 (avec injection du tracker souverain et des miroirs WebSeed) |
-| `GET /api/v1/snapshot/catalog.jsonl` | Instantané NDJSON complet et forkable du catalogue (`Content-Encoding: gzip`, `ETag` faible, `If-None-Match` → `304`) |
+| `GET /api/v1/snapshot/catalog.jsonl` | Instantané NDJSON complet ou compact (`?slim=1`) et forkable du catalogue (précompressé en gzip, `ETag` faible, `If-None-Match` → `304`) |
 | `GET /api/v1/swarm/endangered` | Archives vérifiées en danger classées par priorité, consommées par `openface-seeder` |
 | `GET /api/v1/mirrors` | Liste officielle des miroirs de secours clearnet + Tor v3 `.onion` |
 | `GET /api/v1/witnesses` | Témoins Ed25519 vérifiés actifs et nombre d'attestations |
@@ -382,7 +411,9 @@ Tous les points d'accès en lecture sont publics, sans authentification et répl
 ```text
 openface/
 ├── spec/                  # Spécification d'empaquetage canonique v1+v2, schéma JSON de manifeste, cibles Tier-0 Arche de Noé
-├── docs/                  # Documentation d'installation vérifiable sous Git pour contributeurs et opérateurs (node-setup.md)
+├── docs/                  # Documentation d'installation, syndication et activation (node-setup.md, syndication.md, ecosystem-activation.md, become-a-witness.md, local-ui.md, cli-cookbook.md)
+├── SECURITY.md            # Clé de signature des releases, vérification SLSA, modèle de menace et politique de divulgation privée
+├── CONTRIBUTING.md        # Flux de développement/test, ajout de langues et liste de contrôle PR
 ├── pkg/
 │   ├── bencode/           # Encodeur/décodeur Bencode déterministe avec bornes de profondeur et de mémoire
 │   ├── torrentpack/       # Arbre de Merkle SHA-256 BEP-52 en flux O(numPieces) + Hybride v1+v2 + remplissage BEP-47
@@ -390,11 +421,17 @@ openface/
 │   ├── dhtkeep/           # Signature, vérification et rafraîchissement sans clé des pointeurs DHT mutables Ed25519 BEP-44
 │   ├── snapshotcache/     # Client d'instantané gzip/ETag avec vérification Ed25519 stricte et cache local hors ligne
 │   ├── crossseed/         # Cross-seeder SHA-256 universel sans copie (HF, PirateFace, ModelScope, LM Studio, Ollama, NAS)
-│   ├── hfclient/          # Indexeur HF en flux zéro disque (préfixe/sous-ensemble/découpage), scanner de cache HF et écriture cache natif
-│   ├── fastfetch/         # Téléchargeur HTTP/WebSeed parallèle multi-plages avec vérification SHA-256 obligatoire
+│   ├── btclient/          # Clients RPC directs qBittorrent Web UI et Transmission pour le cross-seeding sans copie
+│   ├── localui/           # Tableau de bord navigateur embarqué strictement loopback (`openface ui`) avec isolation CSRF et Origin
+│   ├── hwfit/             # Détection native RAM/VRAM, classement des quants GGUF (excluant MTP/draft/imatrix auxiliaires) et association auto mmproj
+│   ├── localrun/          # Lanceur d'inférence locale vérifiée (`openface run`) pour llama-server, llama-cli, mlx_lm.server, ollama et vllm
+│   ├── localmodels/       # Inventaire unifié de modèles locaux (`openface list` / `openface rm`) avec verrous contre la suppression de seeds actifs
+│   ├── syndicate/         # Syndication indépendante du protocole (Nostr NIP-35, ActivityPub, ATProto, RSS/Torznab/JSON Feed, IPNS, Git, DNS, Webhooks)
+│   ├── hfclient/          # Indexeur HF en flux zéro disque (hachage parallèle, points de reprise), scanner de cache et écriture native
+│   ├── fastfetch/         # Téléchargeur HTTP/WebSeed parallèle multi-plages avec SafeDialContext et vérifications SHA-256 obligatoires
 │   ├── p2p/               # Moteur BitTorrent/DHT/WebSeed 100 % Go (partage par tranches, filtres --include, plafond d'envoi, padding RTT)
 │   ├── mirror/            # Client HTTPS à bascule multi-miroirs avec passerelles officielles par défaut
-│   ├── updater/           # Détection de mises à jour en cache 24h et auto-mise à jour atomique vérifiée par SHA-256
+│   ├── updater/           # Détection de mises à jour en cache 24h et auto-mise à jour atomique signée Ed25519 + vérifiée SHA-256
 │   ├── catalog/           # Catalogue persistant, santé d'essaim complète et par tranches, file de tâches, instantané JSONL gzip
 │   ├── hfproxy/           # Proxy HTTP local HF_ENDPOINT prêt à l'emploi
 │   ├── tracker/           # Scrapeur natif de tracker UDP BEP-15
@@ -425,6 +462,6 @@ make build
 
 ## Contribuer et licence
 
-L'IA open-source est un bien public commun. Les contributions sont les bienvenues — exploitez un nœud seeder, faites du cross-seeding avec les poids déjà présents sur disque, répliquez l'instantané du catalogue, attestez les empreintes de modèles ou ouvrez une pull request sur [GitHub](https://github.com/openface-ai/openface).
+L'IA open-source est un bien public commun. Les contributions sont les bienvenues — consultez [`CONTRIBUTING.md`](../../CONTRIBUTING.md) et [`SECURITY.md`](../../SECURITY.md), exploitez un nœud seeder, faites du cross-seeding avec les poids déjà présents sur disque, répliquez l'instantané du catalogue, attestez les empreintes de modèles ou ouvrez une pull request sur [GitHub](https://github.com/openface-ai/openface).
 
 Publié sous [licence MIT](../../LICENSE).

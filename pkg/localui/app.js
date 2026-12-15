@@ -241,7 +241,7 @@
     if (files.length > 0) {
       const ggufs = files.filter((f) => {
         const p = String(f.path || "").toLowerCase();
-        return p.endsWith(".gguf") && !isMMProjPath(p);
+        return p.endsWith(".gguf") && !isMMProjPath(p) && !isAuxiliaryGGUFPath(p);
       });
       if (ggufs.length > 0) {
         const mmprojs = findMMProjFiles(files);
@@ -286,6 +286,32 @@
     if (!s.endsWith(".gguf")) return false;
     const base = s.split("/").pop() || "";
     return base.includes("mmproj");
+  }
+
+  function isAuxiliaryGGUFPath(p) {
+    const s = String(p || "").replace(/\\/g, "/").replace(/^\/+/, "").toLowerCase();
+    if (!s.endsWith(".gguf")) return false;
+    const parts = s.split("/");
+    for (let i = 0; i < parts.length - 1; i++) {
+      const seg = parts[i];
+      if (seg === "mtp" || seg === "draft" || seg === "imatrix" || seg === "control_vector" || seg === "control-vector" || seg === "control_vectors" || seg === "control-vectors") {
+        return true;
+      }
+    }
+    const base = parts[parts.length - 1] || "";
+    return (
+      base.startsWith("imatrix") ||
+      base.startsWith("mtp-") ||
+      base.startsWith("mtp_") ||
+      base.startsWith("dflash-") ||
+      base.startsWith("dflash_") ||
+      base.startsWith("draft-") ||
+      base.startsWith("draft_") ||
+      base.startsWith("control-vector") ||
+      base.startsWith("control_vector") ||
+      base.startsWith("vocab-") ||
+      base.startsWith("vocab_")
+    );
   }
 
   function isTokenDelim(ch) {
@@ -621,7 +647,7 @@
 
     const ggufs = files.filter((f) => {
       const p = String(f.path || "").toLowerCase();
-      return p.endsWith(".gguf") && !isMMProjPath(p);
+      return p.endsWith(".gguf") && !isMMProjPath(p) && !isAuxiliaryGGUFPath(p);
     });
 
     clearEl(sel);

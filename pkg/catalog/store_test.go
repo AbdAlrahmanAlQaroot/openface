@@ -741,3 +741,20 @@ func TestUpsertManifestPreventsUnverifiedDowngradeAndInfoHashV1Desync(t *testing
 		t.Fatalf("expected superseded pack1 blob garbage-collected after verified replacement, stat err=%v", err)
 	}
 }
+
+func TestComputeMinQuantBytesExcludesAuxiliaryMTPDraftGGUFs(t *testing.T) {
+	files := []manifest.FileEntry{
+		{Path: "MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf", SizeBytes: 230 << 20},
+		{Path: "MTP/mtp-Qwen4-35B-A3B-BF16.gguf", SizeBytes: 3 << 30},
+		{Path: "mtp-Qwen4-35B-A3B-Q8_0.gguf", SizeBytes: 2 << 30},
+		{Path: "imatrix.gguf", SizeBytes: 4 << 20},
+		{Path: "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", SizeBytes: 22 << 30},
+		{Path: "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf", SizeBytes: 11 << 30},
+		{Path: "mmproj-F16.gguf", SizeBytes: 850 << 20},
+	}
+	got := ComputeMinQuantBytes(files)
+	want := int64(33<<30) + int64(850<<20)
+	if got != want {
+		t.Fatalf("ComputeMinQuantBytes = %d, want %d (must exclude MTP/dflash/imatrix sidecars)", got, want)
+	}
+}

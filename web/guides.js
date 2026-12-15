@@ -188,7 +188,7 @@
       <figure class="guide-visual guide-visual-photo">
         <div class="guide-browser-bar">
           <span class="gb-dots"><i></i><i></i><i></i></span>
-          <span class="gb-url">http://127.0.0.1:8787 · openface.local · v0.4.4 (100% local · zero accounts)</span>
+          <span class="gb-url">http://127.0.0.1:8787 · openface.local · v0.4.5 (100% local · zero accounts)</span>
         </div>
         <img src="/assets/guide-openface-ui.png" alt="${_ht("guides.ui.figAria")}" loading="lazy" />
         <figcaption>${_rt("guides.ui.figCap")}</figcaption>
@@ -297,7 +297,7 @@
                 id: "verify",
                 label: _t("guides.qs.s1VerifyTab"),
                 html: renderCmdBlock(
-                  "VER=v0.4.4\nBASE=https://github.com/openface-ai/openface/releases/download/$VER\ncurl -fsSLO $BASE/openface-linux-amd64\ncurl -fsSLO $BASE/SHA256SUMS.txt && curl -fsSLO $BASE/SHA256SUMS.txt.sig\nsha256sum -c --ignore-missing SHA256SUMS.txt\n# Or audit the pinned installer before running:\ncurl -fsSL https://raw.githubusercontent.com/openface-ai/openface/$VER/web/install.sh -o install.sh\nless install.sh && OPENFACE_VERSION=$VER sh install.sh",
+                  "VER=v0.4.5\nBASE=https://github.com/openface-ai/openface/releases/download/$VER\ncurl -fsSLO $BASE/openface-linux-amd64\ncurl -fsSLO $BASE/SHA256SUMS.txt && curl -fsSLO $BASE/SHA256SUMS.txt.sig\nsha256sum -c --ignore-missing SHA256SUMS.txt\n# Or audit the pinned installer before running:\ncurl -fsSL https://raw.githubusercontent.com/openface-ai/openface/$VER/web/install.sh -o install.sh\nless install.sh && OPENFACE_VERSION=$VER sh install.sh",
                   _t("guides.qs.s1VerifyNote")
                 ),
               },
@@ -339,11 +339,15 @@
             <p class="muted">${_rt("guides.qs.s3Body")}</p>
             ${renderCmdBlock(
 `# 1-command verified pull + local launch (auto-picks quant for your VRAM & pairs VLM mmproj):
-openface run bartowski/Qwen3-32B-GGUF --vram 24
+openface run Qwen/Qwen3-32B-GGUF --vram 24
+openface run bartowski/Qwen4-35B-A3B-GGUF
+openface run mlx-community/Qwen2.5-0.5B-Instruct-4bit   # Apple Silicon MLX
 # List & manage downloaded models or open the embedded localhost app:
 openface list
-openface rm bartowski/Qwen3-32B-GGUF
+openface rm Qwen/Qwen3-32B-GGUF
 openface ui
+# Queue any unindexed public Hugging Face repo for witness archival:
+openface archive Qwen/Qwen3-0.6B-FP8
 # Or pull any direct magnet / bare infohash:
 openface pull "magnet:?xt=urn:btmh:1220..."`,
               _t("guides.qs.s3Note")
@@ -600,7 +604,9 @@ cd openface/deploy/nas && docker compose -f docker-compose.seeder.yml up -d`
                 label: _t("guides.ol.tabRun"),
                 html: renderCmdBlock(
 `# Verifies SHA-256 + Ed25519, auto-includes VLM mmproj, and launches 127.0.0.1 server:
-openface run bartowski/Qwen3-32B-GGUF --vram 24
+openface run Qwen/Qwen3-32B-GGUF --vram 24
+openface run bartowski/Qwen4-35B-A3B-GGUF          # GGUF + auto-paired vision mmproj
+openface run mlx-community/Qwen2.5-0.5B-Instruct-4bit   # Apple Silicon mlx_lm.server
 openface list   # inspect local verified models (use 'openface rm <repo>' to clean up)`,
                   _t("guides.ol.tabRunNote")
                 ),
@@ -618,9 +624,9 @@ ollama run qwen4-openface`
                 label: _t("guides.ol.tabDesktopApps"),
                 html: renderCmdBlock(
 `# Link verified GGUF/MLX weights straight into LM Studio (~/.lmstudio/models):
-openface pull bartowski/Qwen3-32B-GGUF --include "*Q4_K_M*.gguf" --lmstudio
+openface pull Qwen/Qwen3-32B-GGUF --include "*Q4_K_M*.gguf" --lmstudio
 # Link verified diffusion/safetensors weights straight into ComfyUI:
-openface pull black-forest-labs/FLUX.1-schnell --comfyui`,
+openface pull black-forest-labs/FLUX.2-klein-4B --comfyui`,
                   _t("guides.ol.tabDesktopNote")
                 ),
               },
@@ -666,7 +672,8 @@ llama-server -m ./qwen4-q4/Qwen4-35B-A3B-Q4_K_M.gguf --port 8080 -ngl 99`
 `# Sync full catalog over BEP-44 DHT + Catalog Torrent (zero HTTP/DNS):
 openface sync --dht
 openface pull Qwen/Qwen3-0.6B-FP8 --dht --p2p
-# Or resolve via IPNS snapshot / DNSSEC TXT bootstrap:
+# Or resolve via Nostr NIP-35 (pinned official pubkey), IPNS snapshot, or DNSSEC TXT:
+openface resolve --nostr Qwen/Qwen4-35B-A3B
 openface resolve --ipns openface.co
 openface resolve --dns openface.co --doh https://cloudflare-dns.com/dns-query --require-dnssec`,
               "✓ Resolved signed BEP-44 DHT / IPNS catalog (pinned Ed25519 witness) · zero central gateway required"

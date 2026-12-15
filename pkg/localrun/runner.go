@@ -144,6 +144,45 @@ func SecurityCheck(m *manifest.Manifest, allowUnsafeCode bool) error {
 	)
 }
 
+// isStrictlyGGUFSelection reports whether selectedPaths is non-empty, every path resolves
+// cleanly to a manifest entry, and every resolved entry is strictly a .gguf file (no .py
+// scripts, pickle weights, or arbitrary sidecar files).
+func isStrictlyGGUFSelection(m *manifest.Manifest, selectedPaths []string) bool {
+	if m == nil || len(selectedPaths) == 0 {
+		return false
+	}
+	entries, err := resolveRequiredEntries(m, selectedPaths)
+	if err != nil || len(entries) == 0 {
+		return false
+	}
+	for _, fe := range entries {
+		if !strings.HasSuffix(strings.ToLower(strings.TrimSpace(fe.Path)), ".gguf") {
+			return false
+		}
+	}
+	sec := manifest.AuditSecurity(entries)
+	return !sec.HasPickleFiles && !sec.HasPythonCode
+}
+
+// SecurityCheckForSelection enforces SecurityCheck with safe scoping for native GGUF-only
+// launches: when runner is not a whole-directory Python engine (vllm / mlx_lm) and every
+// selected file is strictly a verified .gguf weight/mmproj file, unpulled helper .py or
+// pickle files elsewhere in the repository cannot be loaded or executed by llama.cpp / Ollama.
+// Whole-directory runners, full-repo launches (empty selectedPaths), and any selection
+// containing non-GGUF files still fail closed via full-manifest SecurityCheck.
+func SecurityCheckForSelection(m *manifest.Manifest, selectedPaths []string, runner RunnerKind, allowUnsafeCode bool) error {
+	if m == nil {
+		return fmt.Errorf("%w: manifest is required for launch security verification", ErrUnsafeModel)
+	}
+	if allowUnsafeCode {
+		return nil
+	}
+	if !isWholeDirRunner(runner) && isStrictlyGGUFSelection(m, selectedPaths) {
+		return nil
+	}
+	return SecurityCheck(m, false)
+}
+
 func summarizeFileList(files []string, limit int) string {
 	if len(files) == 0 {
 		return "detected in manifest security audit"
@@ -369,7 +408,7 @@ func (p *LaunchPlan) Cleanup() {
 // sha256-simd, validates loopback binding and port allocation, detects or selects a runner,
 // auto-wires --mmproj for VLMs, and constructs a direct exec.Cmd with zero shell interpolation.
 func BuildCommand(ctx context.Context, opts LaunchOptions) (*LaunchPlan, *exec.Cmd, error) {
-	if err := SecurityCheck(opts.Manifest, opts.AllowUnsafeCode); err != nil {
+	if err := SecurityCheckForSelection(opts.Manifest, opts.SelectedPaths, opts.Runner, opts.AllowUnsafeCode); err != nil {
 		return nil, nil, err
 	}
 	if len(opts.Manifest.Files) == 0 {
@@ -411,6 +450,9 @@ func BuildCommand(ctx context.Context, opts LaunchOptions) (*LaunchPlan, *exec.C
 
 	var verifyPaths []string
 	if isWholeDirRunner(runnerKind) {
+		if err := SecurityCheck(opts.Manifest, opts.AllowUnsafeCode); err != nil {
+			return nil, nil, err
+		}
 		if err := requireFullManifestSelection(opts.Manifest, opts.SelectedPaths, runnerKind); err != nil {
 			return nil, nil, err
 		}
@@ -421,6 +463,9 @@ func BuildCommand(ctx context.Context, opts LaunchOptions) (*LaunchPlan, *exec.C
 	} else {
 		verifyPaths, err = resolveLaunchVerifyPaths(opts.Manifest, realRoot, opts.SelectedPaths, opts.NoMMProj)
 		if err != nil {
+			return nil, nil, err
+		}
+		if err := SecurityCheckForSelection(opts.Manifest, verifyPaths, runnerKind, opts.AllowUnsafeCode); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -1599,6 +1644,7 @@ func resolveLaunchVerifyPaths(m *manifest.Manifest, realRoot string, selectedPat
 
 func pickLaunchGGUFAndMMProj(m *manifest.Manifest, relPaths []string) (ggufRel, mmprojRel string, hasGGUF bool) {
 	var mainGGUFs []string
+	var auxGGUFs []string
 	var mmprojFiles []manifest.FileEntry
 
 	fileByNorm := make(map[string]manifest.FileEntry, len(m.Files))
@@ -1624,7 +1670,14 @@ func pickLaunchGGUFAndMMProj(m *manifest.Manifest, relPaths []string) (ggufRel, 
 			}
 			continue
 		}
+		if hwfit.IsAuxiliaryGGUFPath(norm) {
+			auxGGUFs = append(auxGGUFs, norm)
+			continue
+		}
 		mainGGUFs = append(mainGGUFs, norm)
+	}
+	if len(mainGGUFs) == 0 && len(auxGGUFs) > 0 {
+		mainGGUFs = auxGGUFs
 	}
 
 	if len(mainGGUFs) > 0 {

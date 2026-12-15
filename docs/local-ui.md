@@ -13,7 +13,7 @@ Your default browser opens automatically to `http://127.0.0.1:8787` (if port `87
 ## What's Inside the 4 Tabs
 
 ### 1. Discover & Download
-- Search the live Ed25519-verified OpenFace catalog (`1,500+` models & datasets).
+- Search the live Ed25519-verified OpenFace catalog (`2,000+` models & datasets).
 - One-click filters for **Models**, **Datasets**, **Official Orgs Only**, **GGUF Quants**, **Tier-0 Flagships**, **Rescued**, and **Fits My Hardware**.
 - **VRAM Picker:** Auto-detects system memory (`Auto`) or lets you pick a target VRAM tier (`8`, `16`, `24`, `32`, `64`, `128 GB`) to show live hardware-fit badges (*Fits comfortably*, *Tight fit*, *Too large*) and automatically recommend the highest-quality GGUF quant that fits.
 - Switch between sibling formats (`BF16`, `FP8`, `GGUF`, `MLX`, `NVFP4`), auto-include VLM vision projectors (`mmproj*.gguf`, with opt-out), and download into your Hugging Face cache (`~/.cache/huggingface/hub`), a custom folder (`--out`), or export directly into **Ollama** (`--ollama`), **LM Studio** (`--lmstudio`), or **ComfyUI** (`--comfyui`) with live P2P vs. WebSeed speed-split progress and per-file SHA-256 + Ed25519 witness verification.

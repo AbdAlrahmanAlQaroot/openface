@@ -52,7 +52,7 @@ import (
 	"github.com/openface-ai/openface/pkg/worker"
 )
 
-var version = "0.4.4"
+var version = "0.4.5"
 
 const exitCodeCatalogNotFound = 44
 
@@ -384,8 +384,8 @@ func cmdPull(args []string) error {
 	forceDHT := fs.Bool("dht", false, "Resolve strictly via serverless BEP-44 Mainline DHT (zero HTTP/DNS calls to gateways)")
 	noDHT := fs.Bool("no-dht", false, "Disable automatic serverless BEP-44 Mainline DHT fallback when HTTP gateways are unreachable")
 	forceNostr := fs.Bool("nostr", false, "Resolve via Nostr NIP-35 (kind:2003) relays with dual BIP-340 + Ed25519 witness verification (zero HTTP calls to gateways)")
-	nostrRelays := fs.String("nostr-relays", os.Getenv("OPENFACE_NOSTR_RELAYS"), "Comma-separated wss:// Nostr relay URLs for --nostr or automatic fallback")
-	nostrPubKey := fs.String("nostr-pubkey", os.Getenv("OPENFACE_NOSTR_PUBKEY"), "Trusted 64-char hex or npub1... Nostr public key (required for Nostr resolution; fail-closed)")
+	nostrRelays := fs.String("nostr-relays", os.Getenv("OPENFACE_NOSTR_RELAYS"), "Comma-separated wss:// Nostr relay URLs (defaults to OpenFace official relays when --nostr is set)")
+	nostrPubKey := fs.String("nostr-pubkey", os.Getenv("OPENFACE_NOSTR_PUBKEY"), "Trusted 64-char hex or npub1... Nostr public key (defaults to pinned OpenFace official pubkey when --nostr is set)")
 	allowNostrWebSeeds := fs.Bool("allow-nostr-webseeds", false, "Allow un-witnessed third-party WebSeed URLs advertised in Nostr tags (disabled by default)")
 	allowInsecureRelay := fs.Bool("allow-insecure-relay", false, "Allow ws:// or loopback Nostr relays (local dev/testing only)")
 	var includeGlobs multiStringFlag
@@ -417,6 +417,24 @@ func cmdPull(args []string) error {
 	token := fs.String("hf-token", os.Getenv("HF_TOKEN"), "Optional Hugging Face token for WebSeed fallback")
 	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
+	}
+	nostrPubKeySet := false
+	nostrRelaysSet := false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "nostr-pubkey":
+			nostrPubKeySet = true
+		case "nostr-relays":
+			nostrRelaysSet = true
+		}
+	})
+	if *forceNostr {
+		if !nostrPubKeySet && strings.TrimSpace(*nostrPubKey) == "" {
+			*nostrPubKey = syndicate.DefaultOfficialNostrPubKeyHex
+		}
+		if !nostrRelaysSet && strings.TrimSpace(*nostrRelays) == "" {
+			*nostrRelays = syndicate.DefaultOfficialNostrRelaysCSV
+		}
 	}
 	validType, typeErr := validateRepoType(*repoType)
 	if typeErr != nil {
@@ -2050,6 +2068,19 @@ func verifiedWitnessLabelsForVerify(m manifest.Manifest, parsedTrusted map[[32]b
 	return labels
 }
 
+func isVerifyWeightOrDataFile(relPath string) bool {
+	ext := strings.ToLower(path.Ext(strings.TrimSpace(relPath)))
+	switch ext {
+	case ".safetensors", ".gguf", ".bin", ".pt", ".pth", ".ckpt", ".onnx",
+		".parquet", ".arrow", ".ipc", ".feather", ".h5", ".hdf5", ".npz", ".npy",
+		".msgpack", ".mlmodel", ".mlpackage", ".tar", ".tgz", ".gz", ".zst", ".zip",
+		".jsonl", ".tsv", ".csv", ".wav", ".mp3", ".flac", ".ogg", ".mp4", ".webm":
+		return true
+	default:
+		return false
+	}
+}
+
 func verifyLocalTargetAgainstCatalog(ctx context.Context, opts zeroConfigVerifyOptions) (*zeroConfigVerifyReport, error) {
 	out := opts.Out
 	if out == nil {
@@ -2214,15 +2245,30 @@ func verifyLocalTargetAgainstCatalog(ctx context.Context, opts zeroConfigVerifyO
 		sort.Strings(unmatched)
 	}
 
+	type rankedMatch struct {
+		match          zeroConfigVerifyMatch
+		coversAllLocal bool
+		hasWeightMatch bool
+	}
 	hasCompleteDirCover := false
-	matches := make([]zeroConfigVerifyMatch, 0, len(byKey))
+	hasAnyWeightMatch := false
+	ranked := make([]rankedMatch, 0, len(byKey))
 	for _, agg := range byKey {
 		e := agg.entry
 		m := e.Manifest
 		sec := manifest.EffectiveSecurity(m)
 		witnesses := verifiedWitnessLabelsForVerify(m, parsedTrusted, enforceWitness)
-		if isDir && len(agg.coveredLocal) == len(hashed) {
+		coversAll := isDir && len(agg.coveredLocal) == len(hashed)
+		if coversAll {
 			hasCompleteDirCover = true
+		}
+		hasWeight := false
+		for _, fp := range agg.matchedList {
+			if isVerifyWeightOrDataFile(fp) {
+				hasWeight = true
+				hasAnyWeightMatch = true
+				break
+			}
 		}
 		secStatus := "SafeTensors / Clean"
 		if sec.HasPickleFiles && sec.HasPythonCode {
@@ -2237,37 +2283,63 @@ func verifyLocalTargetAgainstCatalog(ctx context.Context, opts zeroConfigVerifyO
 			upSHA = strings.TrimSpace(e.UpstreamLatestRev)
 		}
 		sort.Strings(agg.matchedList)
-		matches = append(matches, zeroConfigVerifyMatch{
-			RepoID:            m.RepoID,
-			RepoType:          m.RepoType,
-			Subset:            m.Subset,
-			Revision:          m.Revision,
-			InfoHashV2:        m.InfoHashV2,
-			OfficialOrg:       catalog.IsOfficialOrg(m.RepoID),
-			VerifiedWitnesses: len(witnesses),
-			Witnesses:         witnesses,
-			MatchedFiles:      len(agg.matchedList),
-			TotalManifest:     len(m.Files),
-			MatchedBytes:      agg.matchedB,
-			TotalBytes:        m.TotalSizeBytes,
-			HasPickle:         sec.HasPickleFiles,
-			HasPython:         sec.HasPythonCode,
-			SecurityStatus:    secStatus,
-			UpstreamAhead:     e.UpstreamAhead,
-			UpstreamCommitSHA: upSHA,
-			Files:             agg.matchedList,
+		ranked = append(ranked, rankedMatch{
+			coversAllLocal: coversAll,
+			hasWeightMatch: hasWeight,
+			match: zeroConfigVerifyMatch{
+				RepoID:            m.RepoID,
+				RepoType:          m.RepoType,
+				Subset:            m.Subset,
+				Revision:          m.Revision,
+				InfoHashV2:        m.InfoHashV2,
+				OfficialOrg:       catalog.IsOfficialOrg(m.RepoID),
+				VerifiedWitnesses: len(witnesses),
+				Witnesses:         witnesses,
+				MatchedFiles:      len(agg.matchedList),
+				TotalManifest:     len(m.Files),
+				MatchedBytes:      agg.matchedB,
+				TotalBytes:        m.TotalSizeBytes,
+				HasPickle:         sec.HasPickleFiles,
+				HasPython:         sec.HasPythonCode,
+				SecurityStatus:    secStatus,
+				UpstreamAhead:     e.UpstreamAhead,
+				UpstreamCommitSHA: upSHA,
+				Files:             agg.matchedList,
+			},
 		})
 	}
 
-	sort.Slice(matches, func(i, j int) bool {
-		if matches[i].MatchedBytes != matches[j].MatchedBytes {
-			return matches[i].MatchedBytes > matches[j].MatchedBytes
+	sort.Slice(ranked, func(i, j int) bool {
+		if ranked[i].coversAllLocal != ranked[j].coversAllLocal {
+			return ranked[i].coversAllLocal
 		}
-		if matches[i].MatchedFiles != matches[j].MatchedFiles {
-			return matches[i].MatchedFiles > matches[j].MatchedFiles
+		if ranked[i].hasWeightMatch != ranked[j].hasWeightMatch {
+			return ranked[i].hasWeightMatch
 		}
-		return matches[i].RepoID < matches[j].RepoID
+		if ranked[i].match.MatchedBytes != ranked[j].match.MatchedBytes {
+			return ranked[i].match.MatchedBytes > ranked[j].match.MatchedBytes
+		}
+		if ranked[i].match.MatchedFiles != ranked[j].match.MatchedFiles {
+			return ranked[i].match.MatchedFiles > ranked[j].match.MatchedFiles
+		}
+		return ranked[i].match.RepoID < ranked[j].match.RepoID
 	})
+
+	omittedSharedMatches := 0
+	matches := make([]zeroConfigVerifyMatch, 0, len(ranked))
+	for _, rm := range ranked {
+		if isDir {
+			if hasCompleteDirCover && !rm.coversAllLocal {
+				omittedSharedMatches++
+				continue
+			}
+			if !hasCompleteDirCover && hasAnyWeightMatch && !rm.hasWeightMatch {
+				omittedSharedMatches++
+				continue
+			}
+		}
+		matches = append(matches, rm.match)
+	}
 
 	crossSeedPath := opts.TargetPath
 	if !isDir {
@@ -2327,7 +2399,14 @@ func verifyLocalTargetAgainstCatalog(ctx context.Context, opts zeroConfigVerifyO
 		fmt.Fprintf(out, "[FAIL] 0 local files matched any cryptographically verified OpenFace catalog entry.\n")
 		return rep, fmt.Errorf("verification failed: 0 of %d file(s) at %s matched the verified OpenFace catalog", len(hashed), opts.TargetPath)
 	}
-	for i, m := range matches {
+	const maxTerminalVerifyMatches = 10
+	displayMatches := matches
+	cappedTerminalMatches := 0
+	if len(displayMatches) > maxTerminalVerifyMatches {
+		cappedTerminalMatches = len(displayMatches) - maxTerminalVerifyMatches
+		displayMatches = displayMatches[:maxTerminalVerifyMatches]
+	}
+	for i, m := range displayMatches {
 		orgBadge := "Community Org"
 		if m.OfficialOrg {
 			orgBadge = "Official Org"
@@ -2364,6 +2443,12 @@ func verifyLocalTargetAgainstCatalog(ctx context.Context, opts zeroConfigVerifyO
 				fmt.Fprintf(out, "    Upstream  : NOTICE — upstream repo has newer commits beyond archived revision %s\n", revShort)
 			}
 		}
+	}
+	if cappedTerminalMatches > 0 {
+		fmt.Fprintf(out, "\n... and %d more match(es) omitted (pass --json for full list)\n", cappedTerminalMatches)
+	}
+	if omittedSharedMatches > 0 {
+		fmt.Fprintf(out, "\n[INFO] Omitted %d partial shared-file match(es) (e.g. identical .gitattributes / tokenizer files).\n", omittedSharedMatches)
 	}
 	if len(unmatched) > 0 {
 		preview := unmatched

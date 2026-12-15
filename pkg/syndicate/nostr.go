@@ -44,6 +44,13 @@ const (
 	// KindTorrent is the Nostr NIP-35 BitTorrent event kind.
 	KindTorrent = 2003
 
+	// DefaultOfficialNostrPubKeyHex is OpenFace's pinned official Nostr x-only public key
+	// published at https://openface.co/.well-known/nostr.json (_@openface.co / archive@openface.co).
+	DefaultOfficialNostrPubKeyHex = "503b3a585932fbea6aec56c0ed5a9b2a8309402ff5f092459e1014936e131e67"
+	// DefaultOfficialNostrRelaysCSV lists OpenFace's default public Nostr relays for
+	// explicit --nostr CLI resolution when --nostr-relays / OPENFACE_NOSTR_RELAYS is unset.
+	DefaultOfficialNostrRelaysCSV = "wss://relay.damus.io,wss://nos.lol,wss://relay.primal.net,wss://relay.snort.social"
+
 	// DefaultRelayTimeout is the default per-relay WebSocket dial + roundtrip timeout.
 	DefaultRelayTimeout = 8 * time.Second
 	// DefaultMaxFrameBytes caps inbound/outbound WebSocket frames to 512 KiB.

@@ -386,3 +386,56 @@ func TestRecommendOptionsNoMMProjSmallestFallbackIncompleteShardsAndOverflow(t *
 		t.Fatalf("bytesToRoundedGB(0) = %d, want 0", gotZero)
 	}
 }
+
+func TestRecommendExcludesAuxiliaryMTPDraftImatrixGGUFs(t *testing.T) {
+	// Mirrors real Unsloth / ggml-org Qwen4-35B-A3B-GGUF layouts where small MTP / dflash
+	// speculative-decoding sidecar heads carry BF16/Q4_K_M tags and must never hijack
+	// primary base-model quant selection.
+	m := &manifest.Manifest{
+		RepoID: "unsloth/Qwen4-35B-A3B-GGUF",
+		Files: []manifest.FileEntry{
+			{Path: "MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf", SizeBytes: 230 * MiB},
+			{Path: "MTP/mtp-Qwen4-35B-A3B-BF16.gguf", SizeBytes: 3*GiB + 500*MiB},
+			{Path: "mtp-Qwen4-35B-A3B-BF16.gguf", SizeBytes: 3*GiB + 500*MiB},
+			{Path: "imatrix.gguf", SizeBytes: 5 * MiB},
+			{Path: "draft-Qwen4-0.5B-Q8_0.gguf", SizeBytes: 600 * MiB},
+			{Path: "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", SizeBytes: 22 * GiB},
+			{Path: "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf", SizeBytes: 11 * GiB},
+			{Path: "Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf", SizeBytes: 35 * GiB},
+			{Path: "Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf", SizeBytes: 20 * GiB},
+			{Path: "mmproj-F16.gguf", SizeBytes: 850 * MiB},
+		},
+	}
+
+	for _, aux := range []string{
+		"MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf",
+		"MTP/mtp-Qwen4-35B-A3B-BF16.gguf",
+		"mtp-Qwen4-35B-A3B-BF16.gguf",
+		"imatrix.gguf",
+		"draft-Qwen4-0.5B-Q8_0.gguf",
+	} {
+		if !IsAuxiliaryGGUFPath(aux) {
+			t.Fatalf("expected IsAuxiliaryGGUFPath(%q) = true", aux)
+		}
+	}
+	for _, base := range []string{
+		"UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+		"bartowski/my-lora-merged-Q4_K_M.gguf",
+		"Qwen3-0.6B-Q8_0.gguf",
+	} {
+		if IsAuxiliaryGGUFPath(base) {
+			t.Fatalf("expected IsAuxiliaryGGUFPath(%q) = false", base)
+		}
+	}
+
+	rec := RecommendForManifest(m, 48)
+	if len(rec.Options) != 2 {
+		t.Fatalf("expected exactly 2 base quant options (Q8_0, Q4_K_M), got %d: %+v", len(rec.Options), rec.Options)
+	}
+	if rec.Best == nil || rec.Best.Label != "Q4_K_M" || len(rec.Best.Paths) != 2 {
+		t.Fatalf("48 GB recommendation must pick split UD-Q4_K_M (2 shards), got %+v", rec.Best)
+	}
+	if len(rec.Best.CompanionFiles) != 1 || rec.Best.CompanionFiles[0] != "mmproj-F16.gguf" {
+		t.Fatalf("expected auto-paired mmproj-F16.gguf, got %+v", rec.Best.CompanionFiles)
+	}
+}

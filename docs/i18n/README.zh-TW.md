@@ -2,11 +2,11 @@
 
 [English](../../README.md) | [简体中文](README.zh-CN.md) | 繁體中文 | [Español](README.es.md) | [हिन्दी](README.hi.md) | [العربية](README.ar.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Bahasa Indonesia](README.id.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
 
-> 本文件同步自[英文版 `v0.4.1`](../../README.md)。如有差異，請以[英文原文](../../README.md)為準。
+> 本文件同步自[英文版 `v0.4.5`](../../README.md)。如有差異，請以[英文原文](../../README.md)為準。
 
 **為開源 AI 打造的永久、抗審查典藏封存層。**
 
-線上目錄與閘道：**[https://openface.co](https://openface.co)** · 完整更新紀錄：**[CHANGELOG.md](../../CHANGELOG.md)** · 節點維運指南：**[docs/node-setup.md](../node-setup.md)** · 協定規範：**[spec/CANONICAL_PACKING.md](../../spec/CANONICAL_PACKING.md)**
+線上目錄與閘道：**[https://openface.co](https://openface.co)** · 完整更新紀錄：**[CHANGELOG.md](../../CHANGELOG.md)** · 節點維運指南：**[docs/node-setup.md](../node-setup.md)** · 探索與多協定聯播：**[docs/syndication.md](../syndication.md)** · 協定規範：**[spec/CANONICAL_PACKING.md](../../spec/CANONICAL_PACKING.md)**
 
 OpenFace 是一套採用 MIT 授權條款的封存協定、命令列工具（CLI）、具自動修復能力的 BitTorrent v2 做種網路，以及可直接接入的 `HF_ENDPOINT` 代理伺服器，旨在確保開放權重模型與資料集得以永久驗證並下載——即使中心化託管平台離線、下架儲存庫或面臨移除要求。
 
@@ -15,15 +15,15 @@ OpenFace 是一套採用 MIT 授權條款的封存協定、命令列工具（CLI
 ## 核心架構與特色
 
 - **零中央權重儲存：** `openface.co` 僅儲存輕量的 JSON 清單（Manifest）、搜尋索引與極小的 `.torrent` 中繼資料檔案。動輒數 TB 的模型權重分散保存於社群做種節點與上游 WebSeed 上，絕不集中於單一計費伺服器。
-- **決定性混合 BitTorrent v1+v2（BEP-52）+ HTTP WebSeed（BEP-19）：** 每次儲存庫提交皆以統一規範封裝，檔案對齊區塊邊界（BEP-47）並建立逐檔 SHA-256 Merkle 樹。即使首日尚無 P2P 做種節點，仍能透過 HTTP WebSeed 全速下載，並隨節點群擴張無縫銜接至 Mainline DHT 與社群對等節點。
+- **決定性混合 BitTorrent v1+v2（BEP-52）+ 封裝標準 v1.1 + HTTP WebSeed（BEP-19）：** 新建立索引與封裝的儲存庫均遵循 **Packing Standard v1.1**（區塊大小曲線最高可達 `256 MiB`、具索引編號的 BEP-47 `.pad/<n>-<len>` 對齊、統一的隱藏檔與機密檔案排除規則，並與相容 v1.1 的跨生態工具達成 infohash 完全一致），同時與所有既有 OpenFace v1.0 節點群維持 **100% 向下相容**（提供 `--packing-version 1.0` 覆寫選項及自動雙設定檔 `openface co-sign`）。即使首日尚無 P2P 做種節點，仍能透過 HTTP WebSeed 全速下載，並隨節點群擴張無縫銜接至 Mainline DHT 與社群對等節點。
 - **無須協調的決定性重現：** 任何兩人對同一儲存庫的同一提交版本分別執行 `openface pack`，皆能獨立推導出**完全一致的 `infohash_v2`** 並加入同一個 DHT 節點群——即使 `openface.co` 不復存在亦然。
 - **多 TB 資料集長期存活（`v0.2`）：** 像 `HuggingFaceFW/fineweb-2` 這類超大型資料集無須單一 20 TB 志願節點承擔。索引器可透過 `--include-prefix` / `--subset` / `--max-archive-size` 俐落分割儲存庫；當封存檔超過剩餘 `STORAGE_BUDGET` 時，做種節點會自動接管區塊對齊切片。
 - **通用零複製跨源做種（`v0.3.6`）：** 除了既有的 Hugging Face 快取做種（`openface seed-hf-cache`）外，`openface cross-seed` 可依精確 SHA-256 比對 **PirateFace、ModelScope、LM Studio、Ollama、llama.cpp、ComfyUI、Hugging Face 快取或任何 NAS** 中的權重並直接做種，**完全不占額外磁碟空間**。
 - **直接寫入原生 HF 快取與單一量化版篩選（`v0.3.6`）：** `openface pull --hf-cache` 會將經 SHA-256 驗證的權重直接寫入 `~/.cache/huggingface/hub`，讓 `transformers`、`vllm` 與 `diffusers` 免代理即可離線載入。搭配 `--include "*Q4_K_M*.gguf"` 即可從數百 GB 的量化儲存庫中只下載你需要的確切檔案。
 - **無伺服器 BEP-44 簽署 DHT 備援（`v0.3.6`）：** 無私鑰鏡像站與做種節點會持續於 Mainline BitTorrent DHT 上更新預先以 Ed25519 簽署的 BEP-44 可變指標，確保即使所有網域、鏡像站與 `.onion` 服務全數離線，`openface pull` 與 `openface resolve --dht` 仍能解析已驗證封存檔。
 - **安全強化的零信任機制（`v0.3.0`–`v0.4.1`）：** 內建 Ed25519 見證者公鑰鎖定（驗證失敗即拒絕）、具網域隔離並拒絕非標準編碼／小階金鑰的 v2 見證簽章、獨立多見證者聯署（`openface co-sign`）、自動稽核 `trust_remote_code`（`.py`）與 Pickle 權重、官方組織允許清單徽章、仿冒拼寫防護、SLSA 建置來源證明，以及選用的即時 `--verify-hf` 交叉核對。
-- **上游刪除監測（`RESCUED`）、本機桌面應用（`openface ui`）與本機統計分析（`v0.4.0`–`v0.4.1`）：** 具遲滯防抖機制的上游存活監測會將遭刪除或設限的儲存庫提升至搶救優先、防止自動平衡將其移除，並自動將 `openface pull` 切換至 BitTorrent P2P；`openface ui` 啟動內嵌的僅限本機（`127.0.0.1:8787`）桌面應用，支援一鍵下載 GGUF／Ollama、本機快取掃描與做種控制；`openface status` 與選用的 `--metrics-addr` 提供 100% 本機的每日／7 日／30 日／累計傳輸遙測資料，零中央追蹤。
-- **100% 可分支的多鏡像網路：** 內建 HTTPS 鏡像站自動容錯切換（`openface.co`、`us`、`nl`、`se` —— 含 HTTP `451`/`403` 法律或地區封鎖切換）、免 DNS 歐洲 Tor v3 `.onion` 鏡像站、獨立 BEP-15 UDP Tracker，以及採 gzip 壓縮與 ETag 快取的完整目錄快照 [`/api/v1/snapshot/catalog.jsonl`](https://openface.co/api/v1/snapshot/catalog.jsonl)。
+- **上游刪除監測（`RESCUED`）、本機桌面應用（`openface ui`）、硬體適配與已驗證本機執行器（`v0.4.0`–`v0.4.5`）：** 具遲滯防抖機制的上游存活監測會將遭刪除或設限的儲存庫提升至搶救優先、標記上游更新漂移（`Update Available`），並防止已搶救封存檔遭到驅逐；`openface run` 會驗證 Ed25519 簽章與 SHA-256、自動排除輔助性的 MTP／draft／imatrix 附屬 GGUF 檔案、自動配對視覺語言模型（VLM）的 `mmproj` 投影權重、依據你的 VRAM（`8`–`128 GB`）挑選最佳量化版本，並嚴格於 `127.0.0.1` 啟動 `llama-server`、`llama-cli`、`mlx_lm.server`、`ollama` 或 `vllm`；`openface ui` 執行內嵌的僅限本機（`127.0.0.1:8787`）桌面應用；`openface list`/`rm`、`openface archive` 與免設定 `openface verify <path>` 可輕鬆管理本機已驗證權重。
+- **100% 可分支的多協定探索網路（`13` 條開放通道）：** 內建 HTTPS 鏡像站自動容錯切換（`openface.co`、`us`、`nl`、`se`）、免 DNS 的 Tor v3 `.onion` 鏡像站、BEP-44 DHT ＋ 目錄種子（`openface sync --dht`）、RSS 2.0（`/feed.xml?org=`）、JSON Feed 1.1（`/feed.json`）、Torznab（`/api/v1/torznab`）、Nostr NIP-35（`kind:2003`）、ActivityPub（`@archive@openface.co`）、ATProto（`did:web`）、決定性 Git／Codeberg／Radicle 鏡像（`openface syndicate git-mirror`）、DNSSEC `TXT`（`_openface.openface.co`）、IPNS（`openface resolve --ipns`）以及 HMAC-SHA256 Webhook。詳見 **[docs/syndication.md](../syndication.md)** 與 **[docs/ecosystem-activation.md](../ecosystem-activation.md)**。
 
 ---
 
@@ -56,9 +56,9 @@ uvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8
 偏好先檢視安裝指令碼或鎖定特定版本？
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.3/web/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.5/web/install.sh -o install.sh
 less install.sh
-OPENFACE_VERSION=v0.4.3 sh install.sh
+OPENFACE_VERSION=v0.4.5 sh install.sh
 ```
 
 或者直接從 [GitHub Releases](https://github.com/openface-ai/openface/releases) 下載預先建置的靜態執行檔（`linux/amd64`、`linux/arm64`、`darwin/arm64`、`darwin/amd64`、`windows/amd64`、`windows/arm64`）、`SHA256SUMS.txt` 與 SLSA 建置來源證明。設定 `OPENFACE_INSTALL_ALL=1` 即可一併安裝 `openface`、`openface-seeder` 與 `openface-api`。
@@ -76,8 +76,21 @@ openface ui
 # 直接下載至 ~/.cache/huggingface/hub，讓 transformers / vllm / diffusers 免代理離線載入
 openface pull --hf-cache Qwen/Qwen3-0.6B-FP8 --seed
 
-# 透過 BitTorrent v2 P2P 僅下載單一 GGUF 量化檔，並自動匯入本機 Ollama
-openface pull --p2p --include "*Q4_K_M*.gguf" --ollama bartowski/Qwen3-32B-GGUF
+# 透過 BitTorrent v2 P2P 僅下載單一 GGUF 量化檔，並自動匯入本機 Ollama、LM Studio 或 ComfyUI
+openface pull --p2p --include "*Q4_K_M*.gguf" --ollama Qwen/Qwen3-32B-GGUF
+openface pull --include "*Q4_K_M*.gguf" --lmstudio Qwen/Qwen3-32B-GGUF
+openface pull black-forest-labs/FLUX.2-klein-4B --comfyui
+
+# 單一指令啟動已驗證本機推論（依 VRAM 自動挑選量化版 ＋ 配對 VLM mmproj；僅限 127.0.0.1）
+openface run Qwen/Qwen3-32B-GGUF --vram 24
+openface run bartowski/Qwen4-35B-A3B-GGUF
+openface run mlx-community/Qwen2.5-0.5B-Instruct-4bit   # Apple Silicon mlx_lm.server
+
+# 免設定本機檔案／目錄驗證、提交典藏封存與本機模型清單管理
+openface verify ./Qwen3-32B-Q4_K_M.gguf
+openface list
+openface rm Qwen/Qwen3-32B-GGUF
+openface archive Qwen/Qwen3-0.6B-FP8
 
 # 掃描並安全硬連結 ~/.cache/huggingface/hub 中內容完全相同的重複檔案（預設為模擬執行）
 openface dedupe
@@ -125,9 +138,12 @@ openface search --type dataset wikipedia
 openface find ./my-model.gguf
 openface find 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
 
-# 透過 HTTPS 鏡像站或純無伺服器 BEP-44 Mainline DHT 解析儲存庫指標
+# 透過 HTTPS 鏡像站、無伺服器 BEP-44 DHT、Nostr NIP-35 或 IPNS 解析儲存庫指標
 openface resolve Qwen/Qwen3-0.6B-FP8
 openface resolve --dht Qwen/Qwen3-0.6B-FP8
+openface resolve --nostr Qwen/Qwen4-35B-A3B
+openface resolve --ipns openface.co
+openface sync --dht   # 嚴格透過 Mainline DHT 同步完整的已驗證目錄種子
 ```
 
 ### 3. 可直接接入的 `HF_ENDPOINT` 代理（`transformers`、`vllm`、`diffusers`）
@@ -190,8 +206,11 @@ docker run -d --name openface-seeder --restart unless-stopped \
   -e STRATEGY=endangered-first \
   -e ENABLE_P2P=true \
   -e ENABLE_REBALANCE=true \
-  ghcr.io/openface-ai/openface-seeder:v0.4.3
+  -e MIN_FREE_DISK=10GB \
+  ghcr.io/openface-ai/openface-seeder:v0.4.5
 ```
+
+精細的家庭實驗室（Homelab）控制選項（`v0.4.4`–`v0.4.5`）：以 `--max-upload` / `--max-download`（`MAX_UPLOAD_RATE` / `MAX_DOWNLOAD_RATE`）限制上下行頻寬；以 `--schedule "23:00-07:00=unlimited,07:00-23:00=5MB"`（`BANDWIDTH_SCHEDULE`）設定勿擾時段速限；以 `--pin`（`PIN_REPOS`）釘選喜愛的儲存庫免於驅逐；以 `--models-only` / `--only-org` / `--exclude` 篩選條件；以 `--min-free-disk`（`MIN_FREE_DISK`，預設 `10GB`）保留磁碟安全底線；並可透過 `openface doctor` 檢查 UPnP／NAT 連接埠可達性（`openface seed` 預設埠為 `6883`；`openface-seeder` 預設埠為 `6881`）。
 
 在 **Unraid、TrueNAS、Synology、CasaOS 或 Docker Compose** 上部署？請直接取用 [`deploy/nas/`](../../deploy/nas/) 內安全強化的現成範本。啟用 `-e OPENFACE_METRICS_ADDR=:9090`（對應至 `127.0.0.1:9090`，原生執行則用 `--metrics-addr 127.0.0.1:9090`）即可開啟 100% 本機狀態儀表板，包含 14 天每日上傳圖表、永續本機新手里程碑、`/api/stats` 與 Prometheus `/metrics`——或隨時在終端機執行 `openface status`。
 
@@ -265,7 +284,7 @@ docker run -d --name openface-mirror --restart unless-stopped \
   -p 8080:8080 -v openface-mirror:/data \
   -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
   -e OPENFACE_DHT_REPUBLISH=true \
-  ghcr.io/openface-ai/openface-api:v0.4.3
+  ghcr.io/openface-ai/openface-api:v0.4.5
 ```
 
 每 5 分鐘自動複製並持續同步 `catalog.jsonl` 與通過 Ed25519 驗證的 `.torrent` 檔案，並在主機完全不存放私鑰的情況下，平緩更新 Mainline DHT 上預先簽署的 BEP-44 指標。
@@ -332,21 +351,27 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # 或環境變數：LA
 
 | 指令 | 用途 |
 | :--- | :--- |
-| `openface ui` | 啟動內嵌的僅限本機（`127.0.0.1:8787`）瀏覽器儀表板，提供一鍵下載、本機快取掃描與做種控制 |
-| `openface pull` | 透過 WebSeed 或 `--p2p` 下載已驗證模型與資料集（`--hf-cache`、`--include`、`--file`、`--ollama`、`--dht`、`--verify-hf`、`--seed`、原始磁力連結／infohash） |
+| `openface ui` | 啟動內嵌的僅限本機（`127.0.0.1:8787`）瀏覽器儀表板，提供一鍵下載、VRAM 適配選擇器、本機快取掃描與做種控制 |
+| `openface run` | 自動拉取（若尚未快取）、驗證 Ed25519 簽章與 SHA-256、自動配對 VLM `mmproj`，並嚴格於 `127.0.0.1` 啟動 `llama-server` / `mlx_lm.server` / `ollama` / `vllm` |
+| `openface pull` | 透過 WebSeed 或 `--p2p` 下載已驗證模型與資料集（`--hf-cache`、`--include`、`--file`、`--ollama`、`--lmstudio`、`--comfyui`、`--dht`、`--nostr`、`--verify-hf`、`--seed`、原始磁力連結／infohash） |
+| `openface list` / `openface rm` | 檢視各快取目錄中本機已快取／已下載的 OpenFace 模型並安全清理釋放磁碟空間 |
+| `openface archive` | 直接從終端機將任何公開 Hugging Face 模型或資料集儲存庫送入見證封存佇列（`--type`、`--wait`） |
 | `openface cross-seed` | 依 SHA-256 比對 PirateFace、ModelScope、LM Studio、Ollama、ComfyUI、HF 快取或 NAS 權重，零額外磁碟空間做種（`--auto`、`--seed`、`--daemon`、`--qbt-url`、`--transmission-url`） |
 | `openface dedupe` | 安全掃描並硬連結 `~/.cache/huggingface/hub` 或自訂資料夾中位元組完全相同的重複權重檔案（預設模擬執行；加上 `--apply` 釋放空間） |
 | `openface status` | 檢視本機保存貢獻、14 天傳輸歷史、9 項本機里程碑與累計傳輸總量（`--json`、`--markdown`；100% 本機） |
+| `openface doctor` | 診斷本機環境就緒狀態：閘道／鏡像站連線、鎖定的 Ed25519 見證公鑰、HF 快取與做種目錄剩餘空間、背景做種常駐程式狀態、UPnP／NAT 連接埠 `6883` 可達性、選用 `ollama` CLI 與符號連結／硬連結支援 |
 | `openface co-sign` | 獨立重新驗證目錄中的儲存庫提交（`--from-hf` 或 `--dir`）並附加 Ed25519 v2 見證聯署簽章 |
 | `openface search` | 在經 Ed25519 驗證的 OpenFace 目錄快照上執行可離線搜尋 |
 | `openface find` | 批次反查本機 `.safetensors`/`.gguf` 檔案、整個目錄或 SHA-256 十六進位摘要之原始來源 |
-| `openface resolve` | 透過 HTTPS 鏡像站或純無伺服器 BEP-44 DHT（`--dht`）解析儲存庫的已驗證磁力連結／infohash |
+| `openface resolve` | 透過 HTTPS 鏡像站、BEP-44 DHT（`--dht`）、Nostr（`--nostr`）、DNSSEC TXT（`--dns`）或 IPNS（`--ipns`）解析儲存庫的已驗證磁力連結／infohash |
+| `openface sync --dht` | 嚴格透過 Mainline BitTorrent DHT 同步完整的已簽署 `catalog.jsonl.gz` 快照種子，零 DNS／HTTP 請求 |
+| `openface syndicate` | 協定無關聯播發布（`nostr`、`catalog-torrent`、`git-mirror`、`dns-txt`、`ipns-bundle`、`bluesky`），公開閘道無須存放任何私鑰 |
 | `openface seed` (`daemon`) | 管理零複製背景做種常駐程式（`on`、`off`、`status`、`rm`、`--max-upload`、`--autostart`、`--latency-pad`） |
 | `openface serve` | 執行可直接接入的本機 `HF_ENDPOINT` HTTP 代理伺服器，以 OpenFace 已驗證清單為後端（驗證失敗即拒絕、強制 SHA-256 驗證） |
 | `openface seed-hf-cache` | 掃描 `~/.cache/huggingface/hub`、跨源做種已驗證模型，並可選擇提交未索引的 HF 儲存庫 |
 | `openface index-hf` | 無磁碟串流 Hugging Face 索引器（`--hashing-threads`、`--checkpoint-dir`、`--include-prefix`、`--subset`、`--max-archive-size`、`--sign-key`） |
 | `openface pack` | 將本機目錄以決定性規則封裝為混合 BEP-52 `.torrent` 與已簽署清單 |
-| `openface verify` | 離線密碼學驗證 `.torrent`、清單、Ed25519 見證簽章與檔案 SHA-256 |
+| `openface verify` | 免設定（`openface verify <path>`）或明確離線（`--torrent`/`--manifest`）密碼學驗證 Ed25519 見證簽章與檔案 SHA-256 |
 | `openface worker` | 執行分散式無磁碟見證索引工作程序，自 `/api/v1/archive/jobs/claim` 領取任務 |
 | `openface mirror-sync` | 將 `/api/v1/snapshot/catalog.jsonl` 與已驗證 `.torrent` 檔案複製／同步至本機 |
 | `openface keygen` | 產生 Ed25519 見證者金鑰對 |
@@ -365,9 +390,13 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # 或環境變數：LA
 | `GET /api/v1/stats` | 即時目錄統計、已驗證位元組數、Tier-0 涵蓋率、活躍做種節點數，以及節點群做種／下載節點數 |
 | `GET /api/v1/metrics` | 供監控系統與 Grafana 使用的 Prometheus 純文字指標 |
 | `GET /api/v1/repos` | 伺服器端搜尋、多維度篩選（`type`、`format`、`tier`、`health`、`org`、`license`、`tag`、`min_bytes`、`max_bytes`、`verified`、`official`、`slim`）與分頁 |
-| `GET /api/v1/repos/{type}/{org}/{repo}` | 完整已驗證清單、逐檔 SHA-256 列表、安全稽核、見證簽章、切片健康度與 BEP-44 `dht_record` |
+| `GET /api/v1/repos/{type}/{org}/{repo}` | 完整已驗證清單、逐檔 SHA-256 列表、安全稽核、同系列變體 `variants[]`、見證簽章、切片健康度、`upstream_ahead` 與 BEP-44 `dht_record` |
+| `GET /api/v1/repos/{type}/{org}/{repo}/variants` | 格式與量化版切換端點，依官方組織與安全性排序列出同系列的 BF16、FP8、GGUF、MLX 與 NVFP4 封存檔 |
+| `GET /api/v1/badge/{type}/{org}/{repo}.svg` | 供 README 嵌入的 Shields 風格即時 SVG 狀態徽章（`Verified · N seeders`、`Verified · WebSeed`、`RESCUED`） |
+| `GET /models/{org}/{repo}` · `/datasets/{org}/{repo}` | 簡潔可供爬蟲索引的儲存庫頁面，附伺服器端算繪 SEO `<head>` 中繼資料、JSON-LD 與 `/sitemap.xml` |
+| `GET /feed.xml` · `/feed.json` · `/api/v1/torznab` | 僅限已驗證封存檔的 RSS 2.0、JSON Feed 1.1 與 Torznab 訂閱源，支援 `?org=`、`tier`、`format`、`official`、`rescued` 與 `safe` 篩選 |
 | `GET /api/v1/torrents/{infohash_v2}.torrent` | 標準混合 BEP-52 `.torrent` 檔案（注入自主 Tracker 與鏡像站 WebSeed） |
-| `GET /api/v1/snapshot/catalog.jsonl` | 完整可分支 NDJSON 目錄快照（`Content-Encoding: gzip`、弱 `ETag`、`If-None-Match` → `304`） |
+| `GET /api/v1/snapshot/catalog.jsonl` | 完整或精簡（`?slim=1`）可分支 NDJSON 目錄快照（預先 gzip 壓縮、弱 `ETag`、`If-None-Match` → `304`） |
 | `GET /api/v1/swarm/endangered` | 供 `openface-seeder` 讀取之依優先度排序的瀕危已驗證封存檔 |
 | `GET /api/v1/mirrors` | 官方明網與 Tor v3 `.onion` 備援鏡像站清單 |
 | `GET /api/v1/witnesses` | 活躍的已驗證 Ed25519 見證者與簽章計數 |
@@ -382,7 +411,7 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # 或環境變數：LA
 ```text
 openface/
 ├── spec/                  # 標準封裝規範 v1+v2、清單 JSON Schema、Tier-0 諾亞方舟目標清單
-├── docs/                  # 部署與參考文件（local-ui.md、cli-cookbook.md、node-setup.md）
+├── docs/                  # 部署、聯播與生態啟用文件（node-setup.md、syndication.md、ecosystem-activation.md、become-a-witness.md、local-ui.md、cli-cookbook.md）
 ├── SECURITY.md            # 發行簽章金鑰、SLSA 驗證、威脅模型與私密通報政策
 ├── CONTRIBUTING.md        # 開發／測試流程、新增語系與 PR 檢查清單
 ├── pkg/
@@ -394,6 +423,10 @@ openface/
 │   ├── crossseed/         # 通用零複製 SHA-256 跨源做種引擎（HF、PirateFace、ModelScope、LM Studio、Ollama、NAS）
 │   ├── btclient/          # 供零複製跨源做種使用的 qBittorrent Web UI 與 Transmission RPC 直連用戶端
 │   ├── localui/           # 內嵌僅限本機迴路之瀏覽器儀表板（`openface ui`），含 CSRF 與 Origin 隔離
+│   ├── hwfit/             # 原生 RAM／VRAM 偵測、GGUF 量化排序（排除輔助 MTP／draft／imatrix）與自動 mmproj 配對
+│   ├── localrun/          # 已驗證本機推論啟動器（`openface run`），支援 llama-server、llama-cli、mlx_lm.server、ollama 與 vllm
+│   ├── localmodels/       # 統一本機模型清單管理（`openface list` / `openface rm`），含活躍做種刪除保護鎖
+│   ├── syndicate/         # 協定無關聯播引擎（Nostr NIP-35、ActivityPub、ATProto、RSS／Torznab／JSON Feed、IPNS、Git、DNS、Webhooks）
 │   ├── hfclient/          # 無磁碟串流 HF 索引器（平行雜湊、檢查點）、快取掃描器與原生快取寫入器
 │   ├── fastfetch/         # 具備 SafeDialContext 與強制 SHA-256 驗證的平行多區段 HTTP/WebSeed 下載器
 │   ├── p2p/               # 純 Go BitTorrent/DHT/WebSeed 引擎（切片做種、--include 篩選、上傳速限、RTT 延遲填充）

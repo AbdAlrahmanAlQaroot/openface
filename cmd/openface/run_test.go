@@ -95,7 +95,7 @@ func mockRunHTTPClient(entry catalog.Entry, files map[string][]byte) *http.Clien
 
 func TestRunRejectsNonLoopbackHostAndUnsafeCode(t *testing.T) {
 	files := map[string][]byte{
-		"model-Q4_K_M.gguf": []byte("gguf-q4-bytes"),
+		"model.safetensors": []byte("safetensors-weights"),
 		"custom_code.py":    []byte("print('unsafe')"),
 	}
 	entry, pubHex := buildSignedRunCatalogFixture(t, "org/unsafe-vlm", files)
@@ -116,7 +116,7 @@ func TestRunRejectsNonLoopbackHostAndUnsafeCode(t *testing.T) {
 		}
 	}
 
-	// 2. Repo with custom .py MUST be refused without --allow-unsafe-code.
+	// 2. Repo with custom .py MUST be refused without --allow-unsafe-code when running full repo / non-GGUF weights.
 	err := runVerifiedLocalModel(context.Background(), runCommandOptions{
 		RepoID:           "org/unsafe-vlm",
 		APIURL:           "https://catalog.test",
@@ -149,6 +149,60 @@ func TestRunRejectsNonLoopbackHostAndUnsafeCode(t *testing.T) {
 	}
 	if !strings.Contains(outBuf.String(), "[DRY-RUN]") || !strings.Contains(outBuf.String(), "Memory budget") {
 		t.Fatalf("expected dry-run summary output, got:\n%s", outBuf.String())
+	}
+
+	// 4. Native GGUF-only run on a repo with unpulled helper scripts (e.g. Unsloth MTP/graft_mtp.py)
+	// AND auxiliary MTP/dflash GGUFs MUST skip auxiliary GGUFs, select the real base quant, and succeed
+	// without --allow-unsafe-code while STILL blocking whole-dir Python runners (mlx_lm / vllm).
+	ggufWithHelpers := map[string][]byte{
+		"MTP/mtp-Model-BF16.gguf":          bytes.Repeat([]byte("m"), 256),
+		"MTP/dflash-Model-Q4_K_M.gguf":     bytes.Repeat([]byte("d"), 128),
+		"MTP/graft_mtp.py":                 []byte("print('helper script')"),
+		"engram/set_split.py":              []byte("print('split script')"),
+		"UD-Q4_K_M/Model-UD-Q4_K_M.gguf":   bytes.Repeat([]byte("w"), 4096),
+		"mmproj-F16.gguf":                  bytes.Repeat([]byte("v"), 512),
+	}
+	ggufEntry, ggufPub := buildSignedRunCatalogFixture(t, "unsloth/HelperScripts-GGUF", ggufWithHelpers)
+	ggufClient := mockRunHTTPClient(ggufEntry, ggufWithHelpers)
+
+	var ggufOut, ggufErr bytes.Buffer
+	err = runVerifiedLocalModel(context.Background(), runCommandOptions{
+		RepoID:           "unsloth/HelperScripts-GGUF",
+		APIURL:           "https://catalog.test",
+		Host:             "127.0.0.1",
+		VRAMGB:           24,
+		TrustedWitnesses: ggufPub,
+		DryRun:           true,
+		HTTPClient:       ggufClient,
+		Out:              &ggufOut,
+		ErrOut:           &ggufErr,
+	})
+	if err != nil {
+		t.Fatalf("expected GGUF-only native dry-run with unpulled helper .py to succeed, got %v", err)
+	}
+	if strings.Contains(ggufOut.String(), "MTP/mtp-Model-BF16.gguf") || strings.Contains(ggufOut.String(), "MTP/dflash") {
+		t.Fatalf("expected auxiliary MTP/dflash GGUFs to be excluded from selection, got:\n%s", ggufOut.String())
+	}
+	if !strings.Contains(ggufOut.String(), "UD-Q4_K_M/Model-UD-Q4_K_M.gguf") {
+		t.Fatalf("expected real base GGUF quant selected, got:\n%s", ggufOut.String())
+	}
+	if !strings.Contains(ggufErr.String(), "SECURITY NOTICE") {
+		t.Fatalf("expected informational SECURITY NOTICE on stderr for unpulled scripts, got:\n%s", ggufErr.String())
+	}
+
+	// Same repo requested with whole-dir Python runner (mlx_lm) MUST still fail closed!
+	err = runVerifiedLocalModel(context.Background(), runCommandOptions{
+		RepoID:           "unsloth/HelperScripts-GGUF",
+		APIURL:           "https://catalog.test",
+		Host:             "127.0.0.1",
+		VRAMGB:           24,
+		Runner:           localrun.RunnerMLXLM,
+		TrustedWitnesses: ggufPub,
+		DryRun:           true,
+		HTTPClient:       ggufClient,
+	})
+	if !errors.Is(err, localrun.ErrUnsafeModel) {
+		t.Fatalf("SECURITY: whole-dir Python runner mlx_lm must fail closed on repo with .py, got %v", err)
 	}
 }
 

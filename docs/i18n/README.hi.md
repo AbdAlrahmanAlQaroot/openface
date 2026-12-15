@@ -2,11 +2,11 @@
 
 [English](../../README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | हिन्दी | [العربية](README.ar.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Bahasa Indonesia](README.id.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
 
-> यह दस्तावेज़ आधिकारिक [English v0.4.3](../../README.md) संस्करण का हिन्दी अनुवाद है। किसी भी विसंगति की स्थिति में अंग्रेज़ी संस्करण मान्य होगा।
+> यह दस्तावेज़ आधिकारिक [English v0.4.5](../../README.md) संस्करण का हिन्दी अनुवाद है। किसी भी विसंगति की स्थिति में अंग्रेज़ी संस्करण मान्य होगा।
 
 **ओपन-सोर्स AI के लिए स्थायी, सेंसरशिप-प्रतिरोधी आर्काइव परत।**
 
-लाइव कैटलॉग और गेटवे: **[https://openface.co](https://openface.co)** · पूर्ण रिलीज़ इतिहास: **[CHANGELOG.md](../../CHANGELOG.md)** · ऑपरेटर गाइड: **[docs/node-setup.md](../node-setup.md)** · प्रोटोकॉल विनिर्देश: **[spec/CANONICAL_PACKING.md](../../spec/CANONICAL_PACKING.md)**
+लाइव कैटलॉग और गेटवे: **[https://openface.co](https://openface.co)** · पूर्ण रिलीज़ इतिहास: **[CHANGELOG.md](../../CHANGELOG.md)** · ऑपरेटर गाइड: **[docs/node-setup.md](../node-setup.md)** · खोज और सिंडिकेशन: **[docs/syndication.md](../syndication.md)** · प्रोटोकॉल विनिर्देश: **[spec/CANONICAL_PACKING.md](../../spec/CANONICAL_PACKING.md)**
 
 OpenFace एक MIT-लाइसेंस प्राप्त आर्काइव प्रोटोकॉल, CLI, ऑटो-हीलिंग BitTorrent v2 सीडर नेटवर्क और ड्रॉप-इन `HF_ENDPOINT` प्रॉक्सी है, जिसे यह सुनिश्चित करने के लिए बनाया गया है कि ओपन-वेट मॉडल और डेटासेट स्थायी रूप से सत्यापन योग्य और डाउनलोड योग्य बने रहें — भले ही केंद्रीकृत हब ऑफ़लाइन हो जाएँ, रिपॉज़िटरी हटा दी जाएँ या टेकडाउन का सामना करना पड़े।
 
@@ -15,15 +15,15 @@ OpenFace एक MIT-लाइसेंस प्राप्त आर्का�
 ## मुख्य आर्किटेक्चर और विशेषताएँ
 
 - **शून्य केंद्रीय वेट स्टोरेज:** `openface.co` केवल हल्के JSON मैनिफ़ेस्ट, खोज इंडेक्स और छोटे `.torrent` मेटाडेटा फ़ाइलें सहेजता है। मल्टी-टेराबाइट वेट्स सामुदायिक सीडर और अपस्ट्रीम WebSeed पर रहते हैं — कभी भी किसी एक बिल करने योग्य सर्वर पर नहीं।
-- **नियतात्मक हाइब्रिड BitTorrent v1+v2 (BEP-52) + HTTP WebSeed (BEP-19):** प्रत्येक रिपॉज़िटरी कमिट को पीस-अलाइन्ड फ़ाइलों (BEP-47) और प्रति-फ़ाइल SHA-256 मर्कल ट्री के साथ कैनोनिकल रूप से पैक किया जाता है। HTTP WebSeed के ज़रिए पहले ही दिन से (भले ही 0 P2P सीडर हों) पूर्ण गति से डाउनलोड काम करते हैं और स्वॉर्म बढ़ने पर सहजता से Mainline DHT + सामुदायिक पीयर पर स्थानांतरित हो जाते हैं।
+- **नियतात्मक हाइब्रिड BitTorrent v1+v2 (BEP-52) + पैकिंग मानक v1.1 + HTTP WebSeed (BEP-19):** नई इंडेक्स और पैक की गई रिपॉज़िटरी **पैकिंग मानक v1.1** के अनुरूप होती हैं (`256 MiB` तक पीस-लेंथ कर्व, इंडेक्स्ड BEP-47 `.pad/<n>-<len>` अलाइनमेंट, एकीकृत डॉटफ़ाइल/सीक्रेट अपवर्जन और संगत v1.1 टूलिंग के साथ क्रॉस-इकोसिस्टम `infohash` समरूपता), जबकि मौजूदा सभी OpenFace v1.0 स्वॉर्म के साथ **100% बैकवर्ड संगतता** बनी रहती है (`--packing-version 1.0` ओवरराइड और स्वचालित डुअल-प्रोफ़ाइल `openface co-sign`)। HTTP WebSeed के ज़रिए पहले ही दिन से (भले ही 0 P2P सीडर हों) पूर्ण गति से डाउनलोड काम करते हैं और स्वॉर्म बढ़ने पर सहजता से Mainline DHT + सामुदायिक पीयर पर स्थानांतरित हो जाते हैं।
 - **समन्वयक-रहित नियतात्मकता:** एक ही रिपॉज़िटरी कमिट पर `openface pack` चलाने वाले कोई भी दो लोग स्वतंत्र रूप से **बिल्कुल वही `infohash_v2`** प्राप्त करते हैं और ठीक उसी DHT स्वॉर्म से जुड़ते हैं — भले ही `openface.co` गायब हो जाए।
 - **मल्टी-TB डेटासेट संरक्षण (`v0.2`):** विशाल डेटासेट (जैसे `HuggingFaceFW/fineweb-2`) के लिए कभी भी किसी एक 20 TB स्वयंसेवी नोड की आवश्यकता नहीं होती। इंडेक्सर `--include-prefix` / `--subset` / `--max-archive-size` के ज़रिए रिपॉज़िटरी को साफ़-सुथरे ढंग से विभाजित करते हैं, और जब कोई आर्काइव शेष `STORAGE_BUDGET` से बड़ा होता है तो सीडर स्वचालित रूप से पीस-अलाइन्ड स्लाइस अपना लेते हैं।
 - **यूनिवर्सल ज़ीरो-कॉपी क्रॉस-सीडिंग (`v0.3.6`):** मौजूदा Hugging Face कैश सीडिंग (`openface seed-hf-cache`) के अतिरिक्त, `openface cross-seed` सटीक SHA-256 द्वारा **PirateFace, ModelScope, LM Studio, Ollama, llama.cpp, ComfyUI, Hugging Face कैश या किसी भी NAS** से वेट्स का मिलान करता है और उन्हें **0 अतिरिक्त डिस्क स्थान** के साथ सीड करता है।
 - **सीधे नेटिव HF कैश में पुल और चुनिंदा क्वांट (`v0.3.6`):** `openface pull --hf-cache` SHA-256 सत्यापित वेट्स को सीधे `~/.cache/huggingface/hub` में लिखता है ताकि `transformers`, `vllm` और `diffusers` बिना किसी प्रॉक्सी के ऑफ़लाइन लोड कर सकें। `--include "*Q4_K_M*.gguf"` सैकड़ों GB के क्वांट रेपो से केवल आपकी वांछित फ़ाइल(फ़ाइलें) पुल करता है।
 - **सर्वरलेस BEP-44 हस्ताक्षरित DHT फ़ॉलबैक (`v0.3.6`):** बिना निजी कुंजी वाले मिरर और सीडर द्वारा Mainline BitTorrent DHT पर रीफ़्रेश किए जाने वाले पूर्व-हस्ताक्षरित Ed25519 BEP-44 म्यूटेबल पॉइंटर का अर्थ है कि भले ही हर डोमेन, मिरर और `.onion` ऑफ़लाइन हो जाए, `openface pull` और `openface resolve --dht` सत्यापित आर्काइव रिज़ॉल्व कर लेते हैं।
 - **सुदृढ़ ज़ीरो-ट्रस्ट सुरक्षा (`v0.3.0`–`v0.4.1`):** अंतर्निहित Ed25519 विटनेस पब्लिक कुंजी पिनिंग (फ़ेल-क्लोज़्ड), नॉन-कैनोनिकल/स्मॉल-ऑर्डर कुंजी अस्वीकृति के साथ डोमेन-पृथक v2 प्रमाणन, स्वतंत्र मल्टी-विटनेस सह-हस्ताक्षर (`openface co-sign`), स्वचालित `trust_remote_code` (`.py`) व Pickle वेट ऑडिटिंग, आधिकारिक संगठन (Official Org) अनुमत सूची बैज, टाइपोस्क्वैटिंग अस्वीकृति, SLSA बिल्ड प्रोवेनेंस और वैकल्पिक लाइव `--verify-hf` क्रॉस-चेकिंग।
-- **अपस्ट्रीम विलोपन कैनरी (`RESCUED`), लोकल डेस्कटॉप ऐप (`openface ui`) और स्थानीय एनालिटिक्स (`v0.4.0`–`v0.4.1`):** हिस्टैरिसीस-सुरक्षित अपस्ट्रीम लाइवनेस मॉनिटर हटाए गए/प्रतिबंधित रेपो को बचाव प्राथमिकता पर ले जाता है, उन्हें हटाए जाने से बचाता है और `openface pull` को स्वचालित रूप से BitTorrent P2P पर स्विच करता है; `openface ui` 1-क्लिक GGUF/Ollama डाउनलोड, PC कैश स्कैनिंग और सीडर नियंत्रण के लिए अंतर्निहित लोकलहोस्ट-ओनली (`127.0.0.1:8787`) डेस्कटॉप ऐप लॉन्च करता है; `openface status` और वैकल्पिक `--metrics-addr` शून्य केंद्रीय ट्रैकिंग के साथ 100% स्थानीय दैनिक/7-दिन/30-दिन/आजीवन ट्रांसफ़र टेलीमेट्री दिखाते हैं।
-- **100% फ़ॉर्क करने योग्य मल्टी-मिरर नेटवर्क:** अंतर्निहित स्वचालित HTTPS मिरर फ़ेलओवर (`openface.co`, `us`, `nl`, `se` — HTTP `451`/`403` कानूनी/भू-अवरोध फ़ेलओवर सहित), शून्य-DNS EU Tor v3 `.onion` मिरर, समर्पित BEP-15 UDP ट्रैकर और [`/api/v1/snapshot/catalog.jsonl`](https://openface.co/api/v1/snapshot/catalog.jsonl) पर gzip-संकुचित ETag-कैश्ड कैटलॉग स्नैपशॉट।
+- **अपस्ट्रीम विलोपन कैनरी (`RESCUED`), लोकल डेस्कटॉप ऐप (`openface ui`), हार्डवेयर फ़िट और सत्यापित लोकल रनर (`v0.4.0`–`v0.4.5`):** हिस्टैरिसीस-सुरक्षित अपस्ट्रीम लाइवनेस मॉनिटर हटाए गए/प्रतिबंधित रेपो को बचाव प्राथमिकता पर ले जाता है, अपस्ट्रीम बदलावों को चिह्नित करता है (`Update Available`) और बचाए गए आर्काइव को हटाए जाने से सुरक्षित रखता है; `openface run` Ed25519 + SHA-256 सत्यापित करता है, सहायक MTP/draft/imatrix साइडकार GGUF फ़ाइलों को स्वतः बाहर रखता है, VLM `mmproj` प्रोजेक्टर को स्वतः जोड़ता है, आपके VRAM (`8`–`128 GB`) के लिए सर्वोत्तम क्वांट चुनता है और `llama-server`, `llama-cli`, `mlx_lm.server`, `ollama` या `vllm` को सख्ती से केवल `127.0.0.1` पर लॉन्च करता है; `openface ui` अंतर्निहित लोकलहोस्ट-ओनली (`127.0.0.1:8787`) डेस्कटॉप ऐप चलाता है; `openface list`/`rm`, `openface archive` और ज़ीरो-कॉन्फ़िग `openface verify <path>` स्थानीय सत्यापित वेट्स का प्रबंधन करते हैं।
+- **100% फ़ॉर्क करने योग्य मल्टी-प्रोटोकॉल डिस्कवरी नेटवर्क (`13` खुले चैनल):** अंतर्निहित स्वचालित HTTPS मिरर फ़ेलओवर (`openface.co`, `us`, `nl`, `se`), शून्य-DNS Tor v3 `.onion` मिरर, BEP-44 DHT + कैटलॉग टॉरेंट (`openface sync --dht`), RSS 2.0 (`/feed.xml?org=`), JSON Feed 1.1 (`/feed.json`), Torznab (`/api/v1/torznab`), Nostr NIP-35 (`kind:2003`), ActivityPub (`@archive@openface.co`), ATProto (`did:web`), नियतात्मक Git/Codeberg/Radicle मिरर (`openface syndicate git-mirror`), DNSSEC `TXT` (`_openface.openface.co`), IPNS (`openface resolve --ipns`) और HMAC-SHA256 वेबहुक। देखें **[docs/syndication.md](../syndication.md)** और **[docs/ecosystem-activation.md](../ecosystem-activation.md)**।
 
 ---
 
@@ -56,9 +56,9 @@ uvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8
 क्या आप किसी विशिष्ट संस्करण की जाँच करना या उसे पिन करना पसंद करते हैं?
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.3/web/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.5/web/install.sh -o install.sh
 less install.sh
-OPENFACE_VERSION=v0.4.3 sh install.sh
+OPENFACE_VERSION=v0.4.5 sh install.sh
 ```
 
 या [GitHub Releases](https://github.com/openface-ai/openface/releases) से `SHA256SUMS.txt` और SLSA प्रोवेनेंस के साथ प्री-बिल्ट स्टैटिक बाइनरी (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`, `windows/amd64`, `windows/arm64`) डाउनलोड करें। `openface`, `openface-seeder` और `openface-api` को एक साथ इंस्टॉल करने के लिए `OPENFACE_INSTALL_ALL=1` पास करें।
@@ -76,8 +76,21 @@ openface ui
 # सीधे ~/.cache/huggingface/hub में पुल करें ताकि transformers / vllm / diffusers ऑफ़लाइन लोड कर सकें (कोई प्रॉक्सी नहीं)
 openface pull --hf-cache Qwen/Qwen3-0.6B-FP8 --seed
 
-# BitTorrent v2 P2P से केवल एक GGUF क्वांट पुल करें और सीधे लोकल Ollama में ऑटो-इम्पोर्ट करें
-openface pull --p2p --include "*Q4_K_M*.gguf" --ollama bartowski/Qwen3-32B-GGUF
+# BitTorrent v2 P2P से केवल एक GGUF क्वांट पुल करें और सीधे लोकल Ollama, LM Studio या ComfyUI में ऑटो-इम्पोर्ट करें
+openface pull --p2p --include "*Q4_K_M*.gguf" --ollama Qwen/Qwen3-32B-GGUF
+openface pull --include "*Q4_K_M*.gguf" --lmstudio Qwen/Qwen3-32B-GGUF
+openface pull black-forest-labs/FLUX.2-klein-4B --comfyui
+
+# 1-कमांड सत्यापित लोकल इन्फ़रेंस (VRAM के अनुसार क्वांट स्वतः चुनता है + VLM mmproj जोड़ता है; केवल 127.0.0.1)
+openface run Qwen/Qwen3-32B-GGUF --vram 24
+openface run bartowski/Qwen4-35B-A3B-GGUF
+openface run mlx-community/Qwen2.5-0.5B-Instruct-4bit   # Apple Silicon पर mlx_lm.server
+
+# ज़ीरो-कॉन्फ़िग लोकल फ़ाइल/निर्देशिका सत्यापन, आर्काइव सबमिशन और स्थानीय मॉडल इन्वेंटरी प्रबंधन
+openface verify ./Qwen3-32B-Q4_K_M.gguf
+openface list
+openface rm Qwen/Qwen3-32B-GGUF
+openface archive Qwen/Qwen3-0.6B-FP8
 
 # ~/.cache/huggingface/hub में समान डुप्लिकेट ब्लॉब्स खोजें और सुरक्षित रूप से हार्डलिंक करें (डिफ़ॉल्ट रूप से ड्राई-रन)
 openface dedupe
@@ -125,9 +138,12 @@ openface search --type dataset wikipedia
 openface find ./my-model.gguf
 openface find 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
 
-# HTTPS मिरर या केवल सर्वरलेस BEP-44 Mainline DHT से रेपो पॉइंटर रिज़ॉल्व करें
+# HTTPS मिरर, सर्वरलेस BEP-44 DHT, Nostr NIP-35 या IPNS से रेपो पॉइंटर रिज़ॉल्व करें
 openface resolve Qwen/Qwen3-0.6B-FP8
 openface resolve --dht Qwen/Qwen3-0.6B-FP8
+openface resolve --nostr Qwen/Qwen4-35B-A3B
+openface resolve --ipns openface.co
+openface sync --dht   # पूर्ण सत्यापित कैटलॉग टॉरेंट को सख्ती से केवल Mainline DHT पर सिंक करें
 ```
 
 ### 3. ड्रॉप-इन `HF_ENDPOINT` प्रॉक्सी (`transformers`, `vllm`, `diffusers`)
@@ -190,8 +206,11 @@ docker run -d --name openface-seeder --restart unless-stopped \
   -e STRATEGY=endangered-first \
   -e ENABLE_P2P=true \
   -e ENABLE_REBALANCE=true \
-  ghcr.io/openface-ai/openface-seeder:v0.4.3
+  -e MIN_FREE_DISK=10GB \
+  ghcr.io/openface-ai/openface-seeder:v0.4.5
 ```
+
+सूक्ष्म होमलैब नियंत्रण (`v0.4.4`–`v0.4.5`): `--max-upload` / `--max-download` (`MAX_UPLOAD_RATE` / `MAX_DOWNLOAD_RATE`) से अपलोड/डाउनलोड सीमा तय करें, `--schedule "23:00-07:00=unlimited,07:00-23:00=5MB"` (`BANDWIDTH_SCHEDULE`) से क्वाइट आवर्स (Quiet Hours) सेट करें, `--pin` (`PIN_REPOS`) से पसंदीदा रेपो पिन करें, `--models-only` / `--only-org` / `--exclude` से फ़िल्टर करें, `--min-free-disk` (`MIN_FREE_DISK`, डिफ़ॉल्ट `10GB`) से न्यूनतम खाली डिस्क स्थान सुनिश्चित करें और `openface doctor` से UPnP/NAT पोर्ट पहुँच की जाँच करें (`openface seed` के लिए डिफ़ॉल्ट पोर्ट `6883`; `openface-seeder` के लिए `6881`)।
 
 क्या आप **Unraid, TrueNAS, Synology, CasaOS या Docker Compose** पर चला रहे हैं? [`deploy/nas/`](../../deploy/nas/) से तैयार सुदृढ़ टेम्पलेट लें। 14-दिन के दैनिक अपलोड चार्ट, स्थायी स्थानीय शुरुआती उपलब्धियों, `/api/stats` और Prometheus `/metrics` के साथ 100% स्थानीय स्टेटस डैशबोर्ड के लिए `-e OPENFACE_METRICS_ADDR=:9090` (`127.0.0.1:9090` पर मैप किया गया, या नेटिव रूप से `--metrics-addr 127.0.0.1:9090`) सक्षम करें — या अपने टर्मिनल में कभी भी `openface status` चलाएँ।
 
@@ -265,7 +284,7 @@ docker run -d --name openface-mirror --restart unless-stopped \
   -p 8080:8080 -v openface-mirror:/data \
   -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
   -e OPENFACE_DHT_REPUBLISH=true \
-  ghcr.io/openface-ai/openface-api:v0.4.3
+  ghcr.io/openface-ai/openface-api:v0.4.5
 ```
 
 यह स्वचालित रूप से `catalog.jsonl` और Ed25519-सत्यापित `.torrent` ब्लॉब्स दोनों को क्लोन करता है, हर 5 मिनट में लगातार सिंक करता है, और होस्ट पर शून्य निजी कुंजी के साथ Mainline DHT पर पूर्व-हस्ताक्षरित BEP-44 DHT पॉइंटर को धीरे-धीरे रीफ़्रेश करता है।
@@ -332,21 +351,27 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # या env: LATENCY_
 
 | कमांड | उद्देश्य |
 | :--- | :--- |
-| `openface ui` | 1-क्लिक डाउनलोड, PC कैश स्कैन और सीडर नियंत्रण के लिए अंतर्निहित लोकलहोस्ट-ओनली (`127.0.0.1:8787`) स्थानीय ब्राउज़र डैशबोर्ड लॉन्च करें |
-| `openface pull` | WebSeed या `--p2p` के ज़रिए सत्यापित मॉडल/डेटासेट डाउनलोड करें (`--hf-cache`, `--include`, `--file`, `--ollama`, `--dht`, `--verify-hf`, `--seed`, कच्चे मैग्नेट/इन्फ़ोहैश) |
+| `openface ui` | 1-क्लिक डाउनलोड, VRAM फ़िट चयनकर्ता, PC कैश स्कैन और सीडर नियंत्रण के लिए अंतर्निहित लोकलहोस्ट-ओनली (`127.0.0.1:8787`) स्थानीय ब्राउज़र डैशबोर्ड लॉन्च करें |
+| `openface run` | आवश्यकता होने पर पुल करें, Ed25519 + SHA-256 सत्यापित करें, VLM `mmproj` स्वतः जोड़ें और `llama-server` / `mlx_lm.server` / `ollama` / `vllm` को सख्ती से केवल `127.0.0.1` पर लॉन्च करें |
+| `openface pull` | WebSeed या `--p2p` के ज़रिए सत्यापित मॉडल/डेटासेट डाउनलोड करें (`--hf-cache`, `--include`, `--file`, `--ollama`, `--lmstudio`, `--comfyui`, `--dht`, `--nostr`, `--verify-hf`, `--seed`, कच्चे मैग्नेट/इन्फ़ोहैश) |
+| `openface list` / `openface rm` | विभिन्न कैश में स्थानीय रूप से सहेजे/डाउनलोड किए गए OpenFace मॉडलों का निरीक्षण करें और डिस्क स्थान को साफ़-सुथरे ढंग से खाली करें |
+| `openface archive` | अपने टर्मिनल से किसी भी सार्वजनिक Hugging Face मॉडल या डेटासेट रेपो को विटनेस आर्काइव कतार में सबमिट करें (`--type`, `--wait`) |
 | `openface cross-seed` | PirateFace, ModelScope, LM Studio, Ollama, ComfyUI, HF कैश या NAS वेट्स को SHA-256 द्वारा मिलाएँ और 0 अतिरिक्त डिस्क के साथ सीड करें (`--auto`, `--seed`, `--daemon`, `--qbt-url`, `--transmission-url`) |
 | `openface dedupe` | `~/.cache/huggingface/hub` या कस्टम फ़ोल्डरों में बाइट-समान डुप्लिकेट वेट ब्लॉब्स को सुरक्षित रूप से स्कैन और हार्डलिंक करें (डिफ़ॉल्ट ड्राई-रन; GB बचाने के लिए `--apply`) |
 | `openface status` | स्थानीय संरक्षण प्रभाव, 14-दिन का डिलीवरी इतिहास, 9 स्थानीय उपलब्धियाँ और रोलिंग ट्रांसफ़र कुल देखें (`--json`, `--markdown`; 100% स्थानीय) |
+| `openface doctor` | स्थानीय होस्ट की तैयारी की जाँच करें: गेटवे/मिरर पहुँच, पिन की गई Ed25519 विटनेस कुंजियाँ, HF कैश और सीड-होम में खाली डिस्क स्थान, बैकग्राउंड सीड डीमन की स्थिति, UPnP/NAT पोर्ट `6883` की पहुँच, वैकल्पिक `ollama` CLI और सिमलिंक/हार्डलिंक समर्थन |
 | `openface co-sign` | कैटलॉग कमिट को स्वतंत्र रूप से पुनः सत्यापित करें (`--from-hf` या `--dir`) और Ed25519 v2 विटनेस सह-हस्ताक्षर जोड़ें |
 | `openface search` | Ed25519-सत्यापित OpenFace कैटलॉग स्नैपशॉट पर ऑफ़लाइन-सक्षम खोज |
 | `openface find` | स्थानीय `.safetensors`/`.gguf` फ़ाइलों, संपूर्ण निर्देशिकाओं या SHA-256 हेक्स डाइजेस्ट की बैच रिवर्स-पहचान करें |
-| `openface resolve` | HTTPS मिरर या केवल सर्वरलेस BEP-44 DHT (`--dht`) के ज़रिए रेपो का सत्यापित मैग्नेट/इन्फ़ोहैश रिज़ॉल्व करें |
+| `openface resolve` | HTTPS मिरर, BEP-44 DHT (`--dht`), Nostr (`--nostr`), DNSSEC TXT (`--dns`) या IPNS (`--ipns`) के ज़रिए रेपो का सत्यापित मैग्नेट/इन्फ़ोहैश रिज़ॉल्व करें |
+| `openface sync --dht` | शून्य DNS/HTTP के साथ सख्ती से केवल Mainline BitTorrent DHT पर संपूर्ण हस्ताक्षरित `catalog.jsonl.gz` स्नैपशॉट टॉरेंट सिंक करें |
+| `openface syndicate` | सार्वजनिक गेटवे पर शून्य निजी कुंजी के साथ प्रोटोकॉल-निरपेक्ष सिंडिकेशन (`nostr`, `catalog-torrent`, `git-mirror`, `dns-txt`, `ipns-bundle`, `bluesky`) |
 | `openface seed` (`daemon`) | ज़ीरो-कॉपी बैकग्राउंड सीडर डीमन प्रबंधित करें (`on`, `off`, `status`, `rm`, `--max-upload`, `--autostart`, `--latency-pad`) |
 | `openface serve` | OpenFace सत्यापित मैनिफ़ेस्ट द्वारा समर्थित लोकल ड्रॉप-इन `HF_ENDPOINT` HTTP प्रॉक्सी चलाएँ (फ़ेल-क्लोज़्ड, SHA-256 सत्यापित) |
 | `openface seed-hf-cache` | `~/.cache/huggingface/hub` स्कैन करें, सत्यापित मॉडल क्रॉस-सीड करें और वैकल्पिक रूप से अन-इंडेक्स्ड HF रेपो सबमिट करें |
 | `openface index-hf` | ज़ीरो-डिस्क स्ट्रीमिंग Hugging Face इंडेक्सर (`--hashing-threads`, `--checkpoint-dir`, `--include-prefix`, `--subset`, `--max-archive-size`, `--sign-key`) |
 | `openface pack` | स्थानीय निर्देशिका को नियतात्मक रूप से हाइब्रिड BEP-52 `.torrent` + हस्ताक्षरित मैनिफ़ेस्ट में पैक करें |
-| `openface verify` | `.torrent`, मैनिफ़ेस्ट, Ed25519 विटनेस प्रमाणन और फ़ाइल SHA-256 का ऑफ़लाइन क्रिप्टोग्राफ़िक सत्यापन |
+| `openface verify` | Ed25519 प्रमाणन और SHA-256 का ज़ीरो-कॉन्फ़िग (`openface verify <path>`) या स्पष्ट ऑफ़लाइन (`--torrent`/`--manifest`) क्रिप्टोग्राफ़िक सत्यापन |
 | `openface worker` | `/api/v1/archive/jobs/claim` को पोल करने वाला वितरित ज़ीरो-डिस्क विटनेस इंडेक्सर वर्कर चलाएँ |
 | `openface mirror-sync` | `/api/v1/snapshot/catalog.jsonl` और सत्यापित `.torrent` ब्लॉब्स को स्थानीय रूप से क्लोन/सिंक करें |
 | `openface keygen` | Ed25519 विटनेस कुंजी युग्म बनाएँ |
@@ -365,9 +390,13 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # या env: LATENCY_
 | `GET /api/v1/stats` | लाइव कैटलॉग, सत्यापित बाइट्स, टियर-0 कवरेज, सक्रिय सीड नोड और स्वॉर्म सीडर/लीचर संख्या |
 | `GET /api/v1/metrics` | मॉनिटरिंग और Grafana के लिए Prometheus टेक्स्ट एक्सपोज़िशन मेट्रिक्स |
 | `GET /api/v1/repos` | सर्वर-साइड खोज, फ़ैसेटेड फ़िल्टरिंग (`type`, `format`, `tier`, `health`, `org`, `license`, `tag`, `min_bytes`, `max_bytes`, `verified`, `official`, `slim`) और पृष्ठांकन |
-| `GET /api/v1/repos/{type}/{org}/{repo}` | पूर्ण सत्यापित मैनिफ़ेस्ट, प्रति-फ़ाइल SHA-256 सूची, सुरक्षा ऑडिट, विटनेस प्रमाणन, स्लाइस स्वास्थ्य और BEP-44 `dht_record` |
+| `GET /api/v1/repos/{type}/{org}/{repo}` | पूर्ण सत्यापित मैनिफ़ेस्ट, प्रति-फ़ाइल SHA-256 सूची, सुरक्षा ऑडिट, सहोदर `variants[]`, विटनेस प्रमाणन, स्लाइस स्वास्थ्य, `upstream_ahead` और BEP-44 `dht_record` |
+| `GET /api/v1/repos/{type}/{org}/{repo}/variants` | फ़ॉर्मैट और क्वांटाइज़ेशन स्विचर जो आधिकारिक संगठन और सुरक्षा के आधार पर क्रमबद्ध सहोदर BF16, FP8, GGUF, MLX और NVFP4 आर्काइव सूचीबद्ध करता है |
+| `GET /api/v1/badge/{type}/{org}/{repo}.svg` | README के लिए Shields-शैली का लाइव SVG स्टेटस बैज (`Verified · N seeders`, `Verified · WebSeed`, `RESCUED`) |
+| `GET /models/{org}/{repo}` · `/datasets/{org}/{repo}` | सर्वर-रेंडर्ड SEO `<head>` मेटाडेटा, JSON-LD और `/sitemap.xml` के साथ स्वच्छ, क्रॉल करने योग्य रेपो पृष्ठ |
+| `GET /feed.xml` · `/feed.json` · `/api/v1/torznab` | `?org=`, `tier`, `format`, `official`, `rescued` और `safe` का समर्थन करने वाले केवल-सत्यापित RSS 2.0, JSON Feed 1.1 और Torznab फ़ीड |
 | `GET /api/v1/torrents/{infohash_v2}.torrent` | कैनोनिकल हाइब्रिड BEP-52 `.torrent` ब्लॉब (स्वतंत्र ट्रैकर और मिरर WebSeed इंजेक्शन सहित) |
-| `GET /api/v1/snapshot/catalog.jsonl` | पूर्ण फ़ॉर्क करने योग्य NDJSON कैटलॉग स्नैपशॉट (`Content-Encoding: gzip`, वीक `ETag`, `If-None-Match` → `304`) |
+| `GET /api/v1/snapshot/catalog.jsonl` | पूर्ण या कॉम्पैक्ट (`?slim=1`) फ़ॉर्क करने योग्य NDJSON कैटलॉग स्नैपशॉट (पूर्व-gzip संकुचित, वीक `ETag`, `If-None-Match` → `304`) |
 | `GET /api/v1/swarm/endangered` | `openface-seeder` द्वारा उपयोग किए जाने वाले प्राथमिकता-क्रमबद्ध संकटग्रस्त सत्यापित आर्काइव |
 | `GET /api/v1/mirrors` | आधिकारिक क्लियरनेट + Tor v3 `.onion` फ़ेलओवर मिरर सूची |
 | `GET /api/v1/witnesses` | सक्रिय सत्यापित Ed25519 विटनेस और प्रमाणन संख्या |
@@ -382,7 +411,7 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # या env: LATENCY_
 ```text
 openface/
 ├── spec/                  # कैनोनिकल पैकिंग विनिर्देश v1+v2, मैनिफ़ेस्ट JSON स्कीमा, टियर-0 नोआज़ आर्क लक्ष्य
-├── docs/                  # सेटअप और संदर्भ दस्तावेज़ (local-ui.md, cli-cookbook.md, node-setup.md)
+├── docs/                  # सेटअप, सिंडिकेशन और एक्टिवेशन दस्तावेज़ (node-setup.md, syndication.md, ecosystem-activation.md, become-a-witness.md, local-ui.md, cli-cookbook.md)
 ├── SECURITY.md            # रिलीज़ साइनिंग कुंजी, SLSA सत्यापन, थ्रेट मॉडल और निजी प्रकटीकरण नीति
 ├── CONTRIBUTING.md        # विकास/परीक्षण वर्कफ़्लो, भाषाएँ जोड़ना और PR चेकलिस्ट
 ├── pkg/
@@ -394,6 +423,10 @@ openface/
 │   ├── crossseed/         # यूनिवर्सल ज़ीरो-कॉपी SHA-256 क्रॉस-सीडर (HF, PirateFace, ModelScope, LM Studio, Ollama, NAS)
 │   ├── btclient/          # ज़ीरो-कॉपी क्रॉस-सीडिंग के लिए सीधे qBittorrent Web UI और Transmission RPC क्लाइंट
 │   ├── localui/           # CSRF और Origin अलगाव के साथ अंतर्निहित लूपबैक-ओनली ब्राउज़र डैशबोर्ड (`openface ui`)
+│   ├── hwfit/             # नेटिव RAM/VRAM पहचान, GGUF क्वांट रैंकिंग (सहायक MTP/draft/imatrix को छोड़कर) और ऑटो-mmproj पेयरिंग
+│   ├── localrun/          # llama-server, llama-cli, mlx_lm.server, ollama और vllm के लिए सत्यापित लोकल इन्फ़रेंस लॉन्चर (`openface run`)
+│   ├── localmodels/       # सक्रिय-सीड विलोपन लॉक के साथ एकीकृत स्थानीय मॉडल इन्वेंटरी (`openface list` / `openface rm`)
+│   ├── syndicate/         # प्रोटोकॉल-निरपेक्ष सिंडिकेशन (Nostr NIP-35, ActivityPub, ATProto, RSS/Torznab/JSON Feed, IPNS, Git, DNS, Webhooks)
 │   ├── hfclient/          # ज़ीरो-डिस्क स्ट्रीमिंग HF इंडेक्सर (पैरेलल हैशिंग, चेकपॉइंट), कैश स्कैनर और नेटिव राइटर
 │   ├── fastfetch/         # SafeDialContext और अनिवार्य SHA-256 जाँच वाला पैरेलल मल्टी-रेंज HTTP/WebSeed फ़ेचर
 │   ├── p2p/               # शुद्ध-Go BitTorrent/DHT/WebSeed इंजन (स्लाइस सीडिंग, --include फ़िल्टर, अपलोड सीमा, RTT पैडिंग)
