@@ -151,6 +151,8 @@ func (d *Daemon) MetricsHandler() http.Handler {
 		fmt.Fprintf(w, "openface_seeder_active_days %d\n", st.ActiveDays)
 		fmt.Fprintf(w, "openface_seeder_upload_rate_bytes_per_sec %.2f\n", st.UploadRateBps)
 		fmt.Fprintf(w, "openface_seeder_download_rate_bytes_per_sec %.2f\n", st.DownloadRateBps)
+		fmt.Fprintf(w, "openface_seeder_max_upload_bytes_per_sec %d\n", snap.MaxUploadBps)
+		fmt.Fprintf(w, "openface_seeder_max_download_bytes_per_sec %d\n", snap.MaxDownloadBps)
 		fmt.Fprintf(w, "openface_seeder_active_torrents %d\n", st.ActiveTorrents)
 		fmt.Fprintf(w, "openface_seeder_active_peers %d\n", st.ActivePeers)
 		fmt.Fprintf(w, "openface_seeder_adopted_archives %d\n", snap.AdoptedCount)
@@ -198,6 +200,17 @@ func (d *Daemon) MetricsHandler() http.Handler {
 			if pct > 100 {
 				pct = 100
 			}
+		}
+
+		uploadLimitText := formatDashboardRateLimit(snap.MaxUploadBps)
+		downloadLimitText := formatDashboardRateLimit(snap.MaxDownloadBps)
+		scheduleChipHTML := ""
+		if snap.ActiveSchedule != "" {
+			scheduleChipHTML = fmt.Sprintf(`<span class="meta-chip meta-chip-accent" title="Active bandwidth schedule rule">Schedule <strong>%s</strong> <span class="muted">(↑ %s · ↓ %s)</span></span>`,
+				html.EscapeString(snap.ActiveSchedule),
+				html.EscapeString(uploadLimitText),
+				html.EscapeString(downloadLimitText),
+			)
 		}
 
 		// Tangible impact callout
@@ -419,6 +432,8 @@ main{padding:28px 0 48px}
 .meta-strip{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 .meta-chip{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:6px;font-size:.76rem;color:var(--text-secondary);background:var(--bg-elevated);border:1px solid var(--border)}
 .meta-chip strong{color:var(--text);font-family:var(--mono);font-weight:600}
+.meta-chip-accent{background:var(--accent-bg);border-color:var(--accent);color:var(--text)}
+.meta-chip-accent strong{color:var(--accent)}
 .impact-banner{display:flex;align-items:center;gap:11px;padding:12px 16px;border-radius:10px;background:var(--safe-bg);border:1px solid var(--safe-border);color:var(--text);font-size:.88rem;margin-bottom:20px}
 .impact-dot{width:8px;height:8px;border-radius:50%%;background:var(--safe);flex-shrink:0}
 .stats-bar{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;background:var(--border);border:1px solid var(--border);border-radius:12px;overflow:hidden;margin:0 0 22px;box-shadow:var(--shadow-sm)}
@@ -523,6 +538,7 @@ footer{margin-top:26px;padding-top:16px;border-top:1px solid var(--border);font-
         <span class="meta-chip">Peer <strong>%s</strong></span>
         <span class="meta-chip">Region <strong>%s</strong></span>
         <span class="meta-chip">Strategy <strong>%s</strong></span>
+        %s
         <span class="meta-chip">100%% Local · Zero Tracking</span>
       </div>
     </div>
@@ -539,12 +555,12 @@ footer{margin-top:26px;padding-top:16px;border-top:1px solid var(--border);font-
     <div class="stat-cell">
       <span class="stat-lbl">Lifetime Uploaded</span>
       <strong class="stat-val">%s</strong>
-      <span class="stat-sub"><span class="nowrap">Live: %s/s</span> · <span class="nowrap">%d peers</span></span>
+      <span class="stat-sub"><span class="nowrap">Live: %s/s</span> · <span class="nowrap">Max: %s</span> · <span class="nowrap">%d peers</span></span>
     </div>
     <div class="stat-cell">
       <span class="stat-lbl">Lifetime Downloaded</span>
       <strong class="stat-val">%s</strong>
-      <span class="stat-sub"><span class="nowrap">Live: %s/s</span> · <span class="nowrap">%d torrents</span></span>
+      <span class="stat-sub"><span class="nowrap">Live: %s/s</span> · <span class="nowrap">Max: %s</span> · <span class="nowrap">%d torrents</span></span>
     </div>
     <div class="stat-cell">
       <span class="stat-lbl">Storage Budget (%.1f%%)</span>
@@ -598,15 +614,18 @@ footer{margin-top:26px;padding-top:16px;border-top:1px solid var(--border);font-
 			html.EscapeString(snap.PeerID),
 			html.EscapeString(snap.Region),
 			html.EscapeString(snap.Strategy),
+			scheduleChipHTML,
 			impactHTML,
 			html.EscapeString(formatHumanBytes(st.TodayUploaded)),
 			html.EscapeString(formatHumanBytes(st.Last7DaysUploaded)),
 			html.EscapeString(formatHumanBytes(st.Last30DaysUploaded)),
 			html.EscapeString(formatHumanBytes(st.LifetimeUploaded)),
 			html.EscapeString(formatHumanBytes(int64(st.UploadRateBps))),
+			html.EscapeString(uploadLimitText),
 			st.ActivePeers,
 			html.EscapeString(formatHumanBytes(st.LifetimeDownloaded)),
 			html.EscapeString(formatHumanBytes(int64(st.DownloadRateBps))),
+			html.EscapeString(downloadLimitText),
 			st.ActiveTorrents,
 			pct,
 			html.EscapeString(formatHumanBytes(snap.UsedBytes)),
@@ -632,6 +651,13 @@ func pluralS(n int) string {
 		return ""
 	}
 	return "s"
+}
+
+func formatDashboardRateLimit(bps int64) string {
+	if bps <= 0 {
+		return "Unlimited"
+	}
+	return formatHumanBytes(bps) + "/s"
 }
 
 func explicitBindIP(listenAddr string) net.IP {
