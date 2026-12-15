@@ -15,6 +15,8 @@ const (
 	maxDailyRetention = 365
 	recentDailyWindow = 14
 	statsSaveInterval = 30 * time.Second
+	rateHistoryWindow = 15 * time.Minute
+	maxRateSamples    = 360
 )
 
 // DailyTransfer records verified local upload/download bytes for one UTC calendar day.
@@ -28,6 +30,14 @@ type DailyHistoryPoint struct {
 	Date       string `json:"date"`
 	Uploaded   int64  `json:"uploaded"`
 	Downloaded int64  `json:"downloaded"`
+}
+
+// RateHistoryPoint is one sampled upload/download transfer rate in the rolling in-memory
+// bandwidth window (last 15 minutes) returned by Summary() and /api/stats.
+type RateHistoryPoint struct {
+	Timestamp       time.Time `json:"timestamp"`
+	UploadRateBps   float64   `json:"upload_rate_bps"`
+	DownloadRateBps float64   `json:"download_rate_bps"`
 }
 
 // Milestone represents a 100% locally evaluated contributor milestone.
@@ -91,6 +101,7 @@ type StatsSummary struct {
 	Last30DaysDownloaded int64                `json:"last_30d_downloaded"`
 	ActiveDays           int                  `json:"active_days"`
 	RecentDaily          []DailyHistoryPoint  `json:"recent_daily,omitempty"`
+	RecentRates          []RateHistoryPoint   `json:"recent_rates,omitempty"`
 	UploadRateBps        float64              `json:"upload_rate_bps"`
 	DownloadRateBps      float64              `json:"download_rate_bps"`
 	ActiveTorrents       int                  `json:"active_torrents"`
@@ -111,6 +122,7 @@ type StatsStore struct {
 	lastSavedTime  time.Time
 	uploadRateBps  float64
 	downloadRate   float64
+	rateHistory    []RateHistoryPoint
 	activeTorrents int
 	activePeers    int
 	seededBytes    int64
@@ -189,6 +201,12 @@ func (s *StatsStore) RecordSessionCounters(now time.Time, sessionUploaded, sessi
 		if dt := now.Sub(s.lastSampleTime).Seconds(); dt > 0.1 {
 			s.uploadRateBps = float64(dUp) / dt
 			s.downloadRate = float64(dDn) / dt
+			s.rateHistory = append(s.rateHistory, RateHistoryPoint{
+				Timestamp:       now.Truncate(time.Second),
+				UploadRateBps:   s.uploadRateBps,
+				DownloadRateBps: s.downloadRate,
+			})
+			s.pruneRateHistoryLocked(now)
 		}
 	}
 
@@ -292,6 +310,18 @@ func (s *StatsStore) Summary(now time.Time) StatsSummary {
 	sum.ActiveTorrents = s.activeTorrents
 	sum.ActivePeers = s.activePeers
 	sum.SeededBytes = s.seededBytes
+	if len(s.rateHistory) > 0 {
+		cutoff := now.Add(-rateHistoryWindow)
+		rates := make([]RateHistoryPoint, 0, len(s.rateHistory))
+		for _, pt := range s.rateHistory {
+			if !pt.Timestamp.Before(cutoff) && !pt.Timestamp.After(now.Add(time.Second)) {
+				rates = append(rates, pt)
+			}
+		}
+		if len(rates) > 0 {
+			sum.RecentRates = rates
+		}
+	}
 	return sum
 }
 
@@ -511,6 +541,21 @@ func summarizePersisted(p PersistedStats, now time.Time) StatsSummary {
 	}
 	sum.RecentDaily = recent
 	return sum
+}
+
+func (s *StatsStore) pruneRateHistoryLocked(now time.Time) {
+	cutoff := now.Add(-rateHistoryWindow)
+	drop := 0
+	for drop < len(s.rateHistory) && s.rateHistory[drop].Timestamp.Before(cutoff) {
+		drop++
+	}
+	if drop > 0 {
+		s.rateHistory = append([]RateHistoryPoint(nil), s.rateHistory[drop:]...)
+	}
+	if len(s.rateHistory) > maxRateSamples {
+		excess := len(s.rateHistory) - maxRateSamples
+		s.rateHistory = append([]RateHistoryPoint(nil), s.rateHistory[excess:]...)
+	}
 }
 
 func (s *StatsStore) pruneOldDaysLocked(now time.Time) {

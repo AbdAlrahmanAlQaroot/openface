@@ -216,6 +216,9 @@ func (d *Daemon) MetricsHandler() http.Handler {
 			)
 		}
 
+		// Pure-HTML/SVG rolling 15-minute upload/download bandwidth chart (zero JS, strict CSP compatible)
+		bwChartHTML := renderBandwidthChartHTML(st.RecentRates, time.Now().UTC(), st.UploadRateBps, st.DownloadRateBps)
+
 		// Pure-HTML/CSS 14-day daily upload chart (zero JS, strict CSP compatible)
 		var maxDayUp int64
 		var sum14Up int64
@@ -331,7 +334,7 @@ func (d *Daemon) MetricsHandler() http.Handler {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="refresh" content="15">
+<meta http-equiv="refresh" content="5">
 <link rel="icon" type="image/png" href="/logo.png">
 <title>OpenFace Local Seeder — %s</title>
 <style>
@@ -430,6 +433,25 @@ main{padding:28px 0 48px}
 .progress-fill{height:100%%;background:var(--safe);border-radius:999px}
 .progress-fill.warn{background:var(--warn)}
 .dash-grid{display:grid;grid-template-columns:1.15fr 1fr;gap:16px;margin-bottom:22px}
+.bw-panel{margin:0 0 22px}
+.bw-legend{display:flex;align-items:center;gap:14px;flex-wrap:wrap;font-size:.78rem;color:var(--text-secondary)}
+.bw-leg-item{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.bw-leg-item strong{color:var(--text);font-family:var(--mono);font-weight:600}
+.bw-dot{width:8px;height:8px;border-radius:50%%;flex-shrink:0}
+.bw-dot.up{background:var(--safe)}
+.bw-dot.dn{background:var(--accent)}
+.bw-frame{display:grid;grid-template-columns:72px 1fr;gap:8px;align-items:stretch}
+.bw-yaxis{display:flex;flex-direction:column;justify-content:space-between;align-items:flex-end;padding:2px 0 22px;font-family:var(--mono);font-size:.69rem;color:var(--text-muted);white-space:nowrap}
+.bw-plot-col{min-width:0;display:flex;flex-direction:column;gap:6px}
+.bw-plot{position:relative;height:144px;background:var(--surface);border:1px solid var(--border);border-radius:8px;overflow:hidden}
+.bw-svg{display:block;width:100%%;height:100%%}
+.bw-grid{stroke:var(--border-strong);stroke-width:1;stroke-dasharray:3 4;vector-effect:non-scaling-stroke}
+.bw-line-up{fill:none;stroke:var(--safe);stroke-width:2.2;stroke-linejoin:round;stroke-linecap:round;vector-effect:non-scaling-stroke}
+.bw-area-up{fill:var(--safe);fill-opacity:.14}
+.bw-line-dn{fill:none;stroke:var(--accent);stroke-width:2;stroke-linejoin:round;stroke-linecap:round;vector-effect:non-scaling-stroke}
+.bw-area-dn{fill:var(--accent);fill-opacity:.11}
+.bw-xaxis{display:flex;justify-content:space-between;font-family:var(--mono);font-size:.69rem;color:var(--text-muted)}
+.bw-empty{height:110px;display:flex;align-items:center;justify-content:center;background:var(--surface);border:1px dashed var(--border-strong);border-radius:8px;color:var(--text-muted);font-size:.82rem;text-align:center;padding:12px}
 .panel{background:var(--bg-elevated);border:1px solid var(--border);border-radius:12px;padding:18px 20px;box-shadow:var(--shadow-sm);min-width:0}
 .panel-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:14px}
 .panel-head h2{margin:0;font-size:.95rem;font-weight:650;letter-spacing:-.015em}
@@ -492,6 +514,8 @@ footer{margin-top:26px;padding-top:16px;border-top:1px solid var(--border);font-
   table{min-width:460px}
   th,td{padding:10px 14px;font-size:.82rem}
   .chart{gap:4px}
+  .bw-frame{grid-template-columns:58px 1fr;gap:6px}
+  .bw-yaxis{font-size:.63rem}
   .ccol .clbl{visibility:hidden}
   .ccol:nth-child(1) .clbl,.ccol:nth-child(5) .clbl,.ccol:nth-child(9) .clbl,.ccol:last-child .clbl{visibility:visible;font-size:.64rem}
 }
@@ -505,7 +529,7 @@ footer{margin-top:26px;padding-top:16px;border-top:1px solid var(--border);font-
         <img src="/logo.png" alt="OpenFace logo" width="24" height="24" class="brand-logo">
         <span>openface<span class="brand-dot">.local</span></span>
       </a>
-      <span class="live-pill"><span class="live-dot" aria-hidden="true"></span>Live<span class="nav-hide-sm"> · 15s</span></span>
+      <span class="live-pill"><span class="live-dot" aria-hidden="true"></span>Live<span class="nav-hide-sm"> · 5s</span></span>
     </div>
     <nav class="topbar-right" aria-label="Local telemetry endpoints">
       <a class="nav-link" href="/api/stats">JSON</a>
@@ -553,6 +577,8 @@ footer{margin-top:26px;padding-top:16px;border-top:1px solid var(--border);font-
       <span class="stat-sub" style="margin-top:4px;">Cap: %s · %d archives</span>
     </div>
   </div>
+
+  %s
 
   <div class="dash-grid">
     <section class="panel">
@@ -613,6 +639,7 @@ footer{margin-top:26px;padding-top:16px;border-top:1px solid var(--border);font-
 			pct,
 			html.EscapeString(formatHumanBytes(snap.StorageBudget)),
 			snap.AdoptedCount,
+			bwChartHTML,
 			html.EscapeString(chartMeta),
 			chartBars.String(),
 			earnedCount,
@@ -632,6 +659,129 @@ func pluralS(n int) string {
 		return ""
 	}
 	return "s"
+}
+
+func formatHumanRate(bps float64) string {
+	if bps <= 0 {
+		return "0 B/s"
+	}
+	return formatHumanBytes(int64(bps+0.5)) + "/s"
+}
+
+// renderBandwidthChartHTML builds a strict-CSP, zero-JS inline SVG rolling bandwidth chart
+// covering the last 15 minutes for both upload and download transfer rates.
+func renderBandwidthChartHTML(points []RateHistoryPoint, now time.Time, curUp, curDn float64) string {
+	var peakUp, peakDn float64
+	for _, pt := range points {
+		if pt.UploadRateBps > peakUp {
+			peakUp = pt.UploadRateBps
+		}
+		if pt.DownloadRateBps > peakDn {
+			peakDn = pt.DownloadRateBps
+		}
+	}
+	legend := fmt.Sprintf(`<div class="bw-legend"><span class="bw-leg-item"><span class="bw-dot up" aria-hidden="true"></span>Upload <strong>%s</strong> <span class="muted">(peak %s)</span></span><span class="bw-leg-item"><span class="bw-dot dn" aria-hidden="true"></span>Download <strong>%s</strong> <span class="muted">(peak %s)</span></span></div>`,
+		html.EscapeString(formatHumanRate(curUp)),
+		html.EscapeString(formatHumanRate(peakUp)),
+		html.EscapeString(formatHumanRate(curDn)),
+		html.EscapeString(formatHumanRate(peakDn)),
+	)
+
+	if len(points) == 0 {
+		return fmt.Sprintf(`<section class="panel bw-panel" aria-label="Rolling 15-minute bandwidth chart"><div class="panel-head"><h2>Live Bandwidth (Last 15 Minutes)</h2>%s</div><div class="bw-empty">Collecting transfer rate samples — updates every 5s.</div></section>`, legend)
+	}
+
+	maxRate := peakUp
+	if peakDn > maxRate {
+		maxRate = peakDn
+	}
+	if maxRate < 100_000 {
+		maxRate = 100_000 // 100 KB/s minimum ceiling so idle 0 B/s draws cleanly along the baseline
+	}
+
+	const (
+		plotW = 800.0
+		plotH = 140.0
+		padY  = 6.0
+	)
+	usableH := plotH - 2*padY
+	windowSec := rateHistoryWindow.Seconds()
+	startTime := now.Add(-rateHistoryWindow)
+
+	xOf := func(ts time.Time) float64 {
+		frac := ts.Sub(startTime).Seconds() / windowSec
+		if frac < 0 {
+			frac = 0
+		} else if frac > 1 {
+			frac = 1
+		}
+		return frac * plotW
+	}
+	yOf := func(rate float64) float64 {
+		if rate < 0 {
+			rate = 0
+		}
+		frac := rate / maxRate
+		if frac > 1 {
+			frac = 1
+		}
+		return padY + (1.0-frac)*usableH
+	}
+
+	var upLine, dnLine strings.Builder
+	var firstX, lastX float64
+	for i, pt := range points {
+		x := xOf(pt.Timestamp)
+		if i == 0 {
+			firstX = x
+		}
+		lastX = x
+		if i > 0 {
+			upLine.WriteByte(' ')
+			dnLine.WriteByte(' ')
+		}
+		upLine.WriteString(fmt.Sprintf("%.1f,%.1f", x, yOf(pt.UploadRateBps)))
+		dnLine.WriteString(fmt.Sprintf("%.1f,%.1f", x, yOf(pt.DownloadRateBps)))
+	}
+
+	// Single-sample fallback: draw a short visible horizontal segment so a lone point renders clearly.
+	if len(points) == 1 {
+		x0 := firstX - 10
+		if x0 < 0 {
+			x0 = 0
+		}
+		x1 := firstX + 10
+		if x1 > plotW {
+			x1 = plotW
+		}
+		firstX, lastX = x0, x1
+		upY := yOf(points[0].UploadRateBps)
+		dnY := yOf(points[0].DownloadRateBps)
+		upLine.Reset()
+		dnLine.Reset()
+		upLine.WriteString(fmt.Sprintf("%.1f,%.1f %.1f,%.1f", x0, upY, x1, upY))
+		dnLine.WriteString(fmt.Sprintf("%.1f,%.1f %.1f,%.1f", x0, dnY, x1, dnY))
+	}
+
+	baseY := plotH - padY
+	upArea := fmt.Sprintf("%.1f,%.1f %s %.1f,%.1f", firstX, baseY, upLine.String(), lastX, baseY)
+	dnArea := fmt.Sprintf("%.1f,%.1f %s %.1f,%.1f", firstX, baseY, dnLine.String(), lastX, baseY)
+	midY := padY + usableH/2
+
+	svg := fmt.Sprintf(`<svg class="bw-svg" viewBox="0 0 %.0f %.0f" preserveAspectRatio="none" role="img" aria-label="Upload and download transfer rate over the last 15 minutes"><line class="bw-grid" x1="0" y1="%.1f" x2="%.0f" y2="%.1f"/><line class="bw-grid" x1="0" y1="%.1f" x2="%.0f" y2="%.1f"/><line class="bw-grid" x1="0" y1="%.1f" x2="%.0f" y2="%.1f"/><polygon class="bw-area-dn" points="%s"/><polygon class="bw-area-up" points="%s"/><polyline class="bw-line-dn" points="%s"/><polyline class="bw-line-up" points="%s"/></svg>`,
+		plotW, plotH,
+		padY, plotW, padY,
+		midY, plotW, midY,
+		baseY, plotW, baseY,
+		dnArea, upArea, dnLine.String(), upLine.String(),
+	)
+
+	return fmt.Sprintf(`<section class="panel bw-panel" aria-label="Rolling 15-minute bandwidth chart"><div class="panel-head"><h2>Live Bandwidth (Last 15 Minutes)</h2>%s</div><div class="bw-frame"><div class="bw-yaxis" aria-hidden="true"><span>%s</span><span>%s</span><span>0 B/s</span></div><div class="bw-plot-col"><div class="bw-plot">%s</div><div class="bw-xaxis" aria-hidden="true"><span>-15m</span><span>-10m</span><span>-5m</span><span>Now</span></div></div></div></section>`,
+		legend,
+		html.EscapeString(formatHumanRate(maxRate)),
+		html.EscapeString(formatHumanRate(maxRate/2)),
+		svg,
+	)
 }
 
 func explicitBindIP(listenAddr string) net.IP {
