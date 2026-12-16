@@ -310,7 +310,7 @@ function isAuxiliaryGGUFPath(p) {
     }
   }
   const base = parts[parts.length - 1] || "";
-  return (
+  if (
     base.startsWith("imatrix") ||
     base.startsWith("mtp-") ||
     base.startsWith("mtp_") ||
@@ -322,7 +322,28 @@ function isAuxiliaryGGUFPath(p) {
     base.startsWith("control_vector") ||
     base.startsWith("vocab-") ||
     base.startsWith("vocab_")
-  );
+  ) {
+    return true;
+  }
+  const stem = base.slice(0, -5);
+  if (
+    stem.includes("-control-vector") ||
+    stem.includes("_control_vector") ||
+    stem.includes("-control_vector") ||
+    stem.includes("_control-vector") ||
+    stem.includes("vocab-only") ||
+    stem.includes("vocab_only") ||
+    stem.endsWith("-vocab") ||
+    stem.endsWith("_vocab")
+  ) {
+    return true;
+  }
+  if (stem.endsWith("-imatrix") || stem.endsWith("_imatrix") || stem.endsWith(".imatrix")) {
+    const upper = stem.toUpperCase();
+    const hasQuant = /(?:^|[-_./ ()])(IQ[1-4]_[A-Z0-9]+|Q[2-8]_[A-Z0-9_]+|TQ[1-2]_[A-Z0-9]+|UD-[A-Z0-9_]+|MXFP4(?:_MOE)?|NVFP4)(?:$|[-_./ ()])/.test(upper);
+    if (!hasQuant) return true;
+  }
+  return false;
 }
 
 function isTokenDelim(ch) {
@@ -3604,18 +3625,18 @@ function renderNodeRole() {
     let cmd = `# macOS / Linux (Homebrew):\nbrew install openface-ai/tap/openface\n# Python / uvx (includes huggingface_hub P2P hook):\npip install openface-ai\nuvx openface-ai pull Qwen/Qwen3-0.6B-FP8 --hf-cache\n# Windows (Scoop):\nscoop bucket add openface https://github.com/openface-ai/scoop-bucket\nscoop install openface`;
     let lbl = t("node.installPkgLbl");
     let auditLbl = t("node.installAuditUnix");
-    let auditCmd = `VER=v0.4.5\nBASE=https://github.com/${ghRepo}/releases/download/$VER\ncurl -fsSLO $BASE/openface-linux-amd64\ncurl -fsSLO $BASE/SHA256SUMS.txt && curl -fsSLO $BASE/SHA256SUMS.txt.sig\nsha256sum -c --ignore-missing SHA256SUMS.txt`;
+    let auditCmd = `VER=v0.4.6\nBASE=https://github.com/${ghRepo}/releases/download/$VER\ncurl -fsSLO $BASE/openface-linux-amd64\ncurl -fsSLO $BASE/SHA256SUMS.txt && curl -fsSLO $BASE/SHA256SUMS.txt.sig\nsha256sum -c --ignore-missing SHA256SUMS.txt`;
 
     if (state.installMode === "cli") {
       lbl = t("node.installQuickUnix");
       cmd = `curl -fsSL ${origin}/install.sh | sh`;
       auditLbl = t("node.installAuditUnix");
-      auditCmd = `curl -fsSL https://raw.githubusercontent.com/${ghRepo}/v0.4.5/web/install.sh -o install.sh\nless install.sh   # review before running (verifies Ed25519 SHA256SUMS.txt.sig)\nOPENFACE_VERSION=v0.4.5 sh install.sh`;
+      auditCmd = `curl -fsSL https://raw.githubusercontent.com/${ghRepo}/v0.4.6/web/install.sh -o install.sh\nless install.sh   # review before running (verifies Ed25519 SHA256SUMS.txt.sig)\nOPENFACE_VERSION=v0.4.6 sh install.sh`;
     } else if (state.installMode === "windows") {
       lbl = t("node.installQuickWin");
       cmd = `# Scoop (verifiable package manager):\nscoop bucket add openface https://github.com/openface-ai/scoop-bucket\nscoop install openface\n# Or PowerShell quick installer (verifies SHA256SUMS.txt + .sig):\nirm ${origin}/install.ps1 | iex`;
       auditLbl = t("node.installAuditWin");
-      auditCmd = `irm https://raw.githubusercontent.com/${ghRepo}/v0.4.5/web/install.ps1 -OutFile install.ps1\nnotepad install.ps1   # review before running (verifies Ed25519 SHA256SUMS.txt.sig)\n$env:OPENFACE_VERSION="v0.4.5"; .\\install.ps1`;
+      auditCmd = `irm https://raw.githubusercontent.com/${ghRepo}/v0.4.6/web/install.ps1 -OutFile install.ps1\nnotepad install.ps1   # review before running (verifies Ed25519 SHA256SUMS.txt.sig)\n$env:OPENFACE_VERSION="v0.4.6"; .\\install.ps1`;
     } else if (state.installMode === "python") {
       lbl = t("node.installPythonLbl");
       cmd = `pip install openface-ai\n# Or run without installing:\nuvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8`;
@@ -3625,7 +3646,7 @@ function renderNodeRole() {
       lbl = t("node.installQuickAll");
       cmd = `curl -fsSL ${origin}/install.sh | OPENFACE_INSTALL_ALL=1 sh`;
       auditLbl = t("node.installAuditAll");
-      auditCmd = `curl -fsSL https://raw.githubusercontent.com/${ghRepo}/v0.4.5/web/install.sh -o install.sh\nless install.sh   # review before running (verifies Ed25519 SHA256SUMS.txt.sig)\nOPENFACE_VERSION=v0.4.5 OPENFACE_INSTALL_ALL=1 sh install.sh`;
+      auditCmd = `curl -fsSL https://raw.githubusercontent.com/${ghRepo}/v0.4.6/web/install.sh -o install.sh\nless install.sh   # review before running (verifies Ed25519 SHA256SUMS.txt.sig)\nOPENFACE_VERSION=v0.4.6 OPENFACE_INSTALL_ALL=1 sh install.sh`;
     }
     const auditBox = auditCmd
       ? `<div class="code-box" style="margin-top:12px;"><div class="code-box-head"><span>${escapeHTML(auditLbl)}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(auditCmd)}">${ht("start.copy")}</button></div><pre>${escapeHTML(auditCmd)}</pre></div>`

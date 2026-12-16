@@ -2,7 +2,7 @@
 
 [English](../../README.md) | 简体中文 | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [हिन्दी](README.hi.md) | [العربية](README.ar.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Bahasa Indonesia](README.id.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
 
-> 同步自 [英文版 `v0.4.5`](../../README.md)。如有差异，以[英文原文](../../README.md)为准。
+> 同步自 [英文版 `v0.4.6`](../../README.md)。如有差异，以[英文原文](../../README.md)为准。
 
 **为开源 AI 提供抗审查的永久归档层。**
 
@@ -22,7 +22,7 @@ OpenFace 采用 MIT 许可证，包含归档协议、命令行工具（CLI）、
 - **直接写入 HF 原生缓存，按需下载量化版本（`v0.3.6`）：** `openface pull --hf-cache` 将通过 SHA-256 校验的权重直接写入 `~/.cache/huggingface/hub`，让 `transformers`、`vllm` 和 `diffusers` 无需代理就能离线加载。用 `--include "*Q4_K_M*.gguf"` 即可从数百 GB 的量化仓库中只下载需要的文件。
 - **无服务器的 BEP-44 签名 DHT 备用通道（`v0.3.6`）：** 镜像和做种节点无需持有密钥，即可在 Mainline BitTorrent DHT 上刷新已用 Ed25519 预签名的 BEP-44 可变指针。即使所有域名、镜像和 `.onion` 服务均离线，`openface pull` 和 `openface resolve --dht` 仍可解析已验证的归档。
 - **零信任安全加固（`v0.3.0`–`v0.4.1`）：** 内置 Ed25519 见证者（Witness）公钥固定机制（验证失败即拒绝），支持采用域分离的 v2 证明，拒绝非规范编码和小阶密钥，并支持独立多方联合见证（`openface co-sign`）。自动审计 `trust_remote_code`（`.py`）和 Pickle 权重，为白名单内的官方组织显示标识，拒绝仿冒名称，提供 SLSA 构建溯源，并可用 `--verify-hf` 在线交叉核验。
-- **上游删除监控（`RESCUED`）、本地桌面应用（`openface ui`）、硬件适配与已验证本地运行器（`v0.4.0`–`v0.4.5`）：** 具备防抖滞后机制的上游存活监控可将已删除或设限的仓库提升至抢救优先级、标记上游更新漂移（`Update Available`），并防止已抢救归档被驱逐；`openface run` 会验证 Ed25519 签名与 SHA-256，自动排除辅助性的 MTP/draft/imatrix 伴随 GGUF 文件、自动配对视觉多模态（VLM）的 `mmproj` 投影权重、按显存大小（`8`–`128 GB`）择优推荐量化版本，并严格在 `127.0.0.1` 上启动 `llama-server`、`llama-cli`、`mlx_lm.server`、`ollama` 或 `vllm`；`openface ui` 运行内置的仅限本机访问（`127.0.0.1:8787`）的桌面应用；`openface list`/`rm`、`openface archive` 及零配置 `openface verify <path>` 用于管理本地已验证权重。
+- **上游删除监控（`RESCUED`）、本地桌面应用（`openface ui`）、硬件适配与已验证本地运行器（`v0.4.0`–`v0.4.6`）：** 具备防抖滞后机制的上游存活监控可将已删除或设限的仓库提升至抢救优先级、标记上游更新漂移（`Update Available`），并防止已抢救归档被驱逐；`openface run` 会验证 Ed25519 签名与 SHA-256，自动排除辅助性的 MTP/draft/imatrix 伴随 GGUF 文件、自动配对视觉多模态（VLM）的 `mmproj` 投影权重、按显存大小（`8`–`128 GB`）择优推荐量化版本，并严格在 `127.0.0.1` 上启动 `llama-server`、`llama-cli`、`mlx_lm.server`、`ollama` 或 `vllm`；`openface ui` 运行内置的仅限本机访问（`127.0.0.1:8787`）的桌面应用；`openface list`/`rm`、`openface archive` 及零配置 `openface verify <path>` 用于管理本地已验证权重。
 - **100% 可复刻的多协议发现网络（`13` 个开放通道）：** 内置 HTTPS 镜像自动故障切换（`openface.co`、`us`、`nl`、`se`）、无需 DNS 的 Tor v3 `.onion` 镜像、BEP-44 DHT + 目录种子（`openface sync --dht`）、RSS 2.0（`/feed.xml?org=`）、JSON Feed 1.1（`/feed.json`）、Torznab（`/api/v1/torznab`）、Nostr NIP-35（`kind:2003`）、ActivityPub（`@archive@openface.co`）、ATProto（`did:web`）、确定性 Git/Codeberg/Radicle 镜像（`openface syndicate git-mirror`）、DNSSEC `TXT`（`_openface.openface.co`）、IPNS（`openface resolve --ipns`）以及 HMAC-SHA256 Webhook。详见 **[docs/syndication.md](../syndication.md)** 和 **[docs/ecosystem-activation.md](../ecosystem-activation.md)**。
 
 ---
@@ -56,9 +56,9 @@ uvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8
 想先检查安装脚本，或者指定版本？
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.5/web/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.6/web/install.sh -o install.sh
 less install.sh
-OPENFACE_VERSION=v0.4.5 sh install.sh
+OPENFACE_VERSION=v0.4.6 sh install.sh
 ```
 
 也可以从 [GitHub Releases](https://github.com/openface-ai/openface/releases) 下载预编译的静态二进制文件（`linux/amd64`、`linux/arm64`、`darwin/arm64`、`darwin/amd64`、`windows/amd64`、`windows/arm64`）、`SHA256SUMS.txt` 及 SLSA 构建溯源证明。设置 `OPENFACE_INSTALL_ALL=1` 即可同时安装 `openface`、`openface-seeder` 和 `openface-api`。
@@ -82,8 +82,8 @@ openface pull --include "*Q4_K_M*.gguf" --lmstudio Qwen/Qwen3-32B-GGUF
 openface pull black-forest-labs/FLUX.2-klein-4B --comfyui
 
 # 一条命令启动已验证的本地推理（按显存自动挑选量化版本 + 自动配对 VLM mmproj；仅监听 127.0.0.1）
-openface run Qwen/Qwen3-32B-GGUF --vram 24
-openface run bartowski/Qwen4-35B-A3B-GGUF
+openface run Qwen/Qwen3-32B-GGUF --vram 24 --seed
+openface run --family qwen4-35b-a3b --model GSQ-RCO-IQ3_XXS --context 256k --runner strata --seed
 openface run mlx-community/Qwen2.5-0.5B-Instruct-4bit   # Apple Silicon mlx_lm.server
 
 # 零配置本地文件/目录验证、提交归档以及本地模型清单管理
@@ -151,7 +151,7 @@ openface sync --dht   # 仅通过 Mainline DHT 同步完整的已验证目录种
 无需改动现有 Python 机器学习代码即可使用 OpenFace：
 
 ```bash
-openface serve --addr 127.0.0.1:8081 --catalog https://openface.co
+openface proxy --addr 127.0.0.1:8081 --catalog https://openface.co --seed
 export HF_ENDPOINT=http://127.0.0.1:8081
 ```
 
@@ -207,10 +207,10 @@ docker run -d --name openface-seeder --restart unless-stopped \
   -e ENABLE_P2P=true \
   -e ENABLE_REBALANCE=true \
   -e MIN_FREE_DISK=10GB \
-  ghcr.io/openface-ai/openface-seeder:v0.4.5
+  ghcr.io/openface-ai/openface-seeder:v0.4.6
 ```
 
-精细化的家庭实验室（Homelab）控制选项（`v0.4.4`–`v0.4.5`）：使用 `--max-upload` / `--max-download`（`MAX_UPLOAD_RATE` / `MAX_DOWNLOAD_RATE`）限制上下行带宽；使用 `--schedule "23:00-07:00=unlimited,07:00-23:00=5MB"`（`BANDWIDTH_SCHEDULE`）设置免打扰时段限速；使用 `--pin`（`PIN_REPOS`）固定收藏仓库防止驱逐；使用 `--models-only` / `--only-org` / `--exclude` 精细筛选归档；使用 `--min-free-disk`（`MIN_FREE_DISK`，默认 `10GB`）设定剩余磁盘安全底线；并可通过 `openface doctor` 检查 UPnP/NAT 端口可达性（`openface seed` 默认端口 `6883`；`openface-seeder` 默认端口 `6881`）。
+精细化的家庭实验室（Homelab）控制选项（`v0.4.4`–`v0.4.6`）：使用 `--max-upload` / `--max-download`（`MAX_UPLOAD_RATE` / `MAX_DOWNLOAD_RATE`）限制上下行带宽；使用 `--schedule "23:00-07:00=unlimited,07:00-23:00=5MB"`（`BANDWIDTH_SCHEDULE`）设置免打扰时段限速；使用 `--pin`（`PIN_REPOS`）固定收藏仓库防止驱逐；使用 `--models-only` / `--only-org` / `--exclude` 精细筛选归档；使用 `--min-free-disk`（`MIN_FREE_DISK`，默认 `10GB`）设定剩余磁盘安全底线；并可通过 `openface doctor` 检查 UPnP/NAT 端口可达性（`openface seed` 默认端口 `6883`；`openface-seeder` 默认端口 `6881`）。
 
 在 **Unraid、TrueNAS、Synology、CasaOS 或 Docker Compose** 上部署？可直接使用 [`deploy/nas/`](../../deploy/nas/) 中加固好的现成模板。设置 `-e OPENFACE_METRICS_ADDR=:9090`（映射至 `127.0.0.1:9090`，原生运行用 `--metrics-addr 127.0.0.1:9090`）即可开启 100% 本地仪表板（含 14 天上传柱状图、持久本地里程碑、`/api/stats` 和 Prometheus `/metrics`），或随时在终端运行 `openface status`。
 
@@ -284,7 +284,7 @@ docker run -d --name openface-mirror --restart unless-stopped \
   -p 8080:8080 -v openface-mirror:/data \
   -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
   -e OPENFACE_DHT_REPUBLISH=true \
-  ghcr.io/openface-ai/openface-api:v0.4.5
+  ghcr.io/openface-ai/openface-api:v0.4.6
 ```
 
 镜像会自动克隆 `catalog.jsonl` 和经 Ed25519 验证的 `.torrent` 文件，之后每 5 分钟同步一次，并以较低频率在 Mainline DHT 上刷新预签名的 BEP-44 DHT 指针。主机无需存储私钥。
@@ -352,7 +352,7 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # 或设置环境变�
 | 命令 | 用途 |
 | :--- | :--- |
 | `openface ui` | 启动内置的仅限本机（`127.0.0.1:8787`）浏览器仪表盘，支持一键下载、显存适配量化选择、本机缓存扫描与做种控制 |
-| `openface run` | 自动拉取（如尚未缓存）、校验 Ed25519 签名与 SHA-256、自动配对 VLM `mmproj`，并严格在 `127.0.0.1` 上启动 `llama-server` / `mlx_lm.server` / `ollama` / `vllm` |
+| `openface run` | 自动拉取（如尚未缓存）、校验 Ed25519 签名与 SHA-256、自动配对 VLM `mmproj`，并严格在 `127.0.0.1` 上启动 `llama-server` / `llama-cli` / `strata` / `koboldcpp` / `mlx_lm` / `ollama` / `vllm` / `sglang` |
 | `openface pull` | 通过 WebSeed 或 `--p2p` 下载已验证的模型和数据集（`--hf-cache`、`--include`、`--file`、`--ollama`、`--lmstudio`、`--comfyui`、`--dht`、`--nostr`、`--verify-hf`、`--seed`、原始磁力链接/infohash） |
 | `openface list` / `openface rm` | 查看各缓存目录中本地已缓存/已下载的 OpenFace 模型，并安全清理回收磁盘空间 |
 | `openface archive` | 直接从终端将任意公开 Hugging Face 模型或数据集仓库提交至见证归档队列（`--type`、`--wait`） |
@@ -367,7 +367,7 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # 或设置环境变�
 | `openface sync --dht` | 仅通过 Mainline BitTorrent DHT 同步完整的已签名 `catalog.jsonl.gz` 快照种子，零 DNS/HTTP 请求 |
 | `openface syndicate` | 协议无关的多通道分发（`nostr`、`catalog-torrent`、`git-mirror`、`dns-txt`、`ipns-bundle`、`bluesky`），公共网关无需存放任何私钥 |
 | `openface seed` (`daemon`) | 管理零拷贝后台做种进程（`on`、`off`、`status`、`rm`、`--max-upload`、`--autostart`、`--latency-pad`） |
-| `openface serve` | 基于 OpenFace 已验证的清单运行可直接接入的本地 `HF_ENDPOINT` HTTP 代理（默认安全拒绝、强制 SHA-256 校验） |
+| `openface serve` / `proxy` | 基于 OpenFace 已验证的清单运行可直接接入的本地 `HF_ENDPOINT` HTTP 代理（默认安全拒绝、强制 SHA-256 校验） |
 | `openface seed-hf-cache` | 扫描 `~/.cache/huggingface/hub`，为已验证的模型跨源做种，可选择提交未索引的 HF 仓库 |
 | `openface index-hf` | 零磁盘流式 Hugging Face 索引器（`--hashing-threads`、`--checkpoint-dir`、`--include-prefix`、`--subset`、`--max-archive-size`、`--sign-key`） |
 | `openface pack` | 将本地目录按确定性规则打包为混合 BEP-52 `.torrent` 和已签名的清单 |

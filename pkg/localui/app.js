@@ -299,7 +299,7 @@
       }
     }
     const base = parts[parts.length - 1] || "";
-    return (
+    if (
       base.startsWith("imatrix") ||
       base.startsWith("mtp-") ||
       base.startsWith("mtp_") ||
@@ -311,7 +311,28 @@
       base.startsWith("control_vector") ||
       base.startsWith("vocab-") ||
       base.startsWith("vocab_")
-    );
+    ) {
+      return true;
+    }
+    const stem = base.slice(0, -5);
+    if (
+      stem.includes("-control-vector") ||
+      stem.includes("_control_vector") ||
+      stem.includes("-control_vector") ||
+      stem.includes("_control-vector") ||
+      stem.includes("vocab-only") ||
+      stem.includes("vocab_only") ||
+      stem.endsWith("-vocab") ||
+      stem.endsWith("_vocab")
+    ) {
+      return true;
+    }
+    if (stem.endsWith("-imatrix") || stem.endsWith("_imatrix") || stem.endsWith(".imatrix")) {
+      const upper = stem.toUpperCase();
+      const hasQuant = /(?:^|[-_./ ()])(IQ[1-4]_[A-Z0-9]+|Q[2-8]_[A-Z0-9_]+|TQ[1-2]_[A-Z0-9]+|UD-[A-Z0-9_]+|MXFP4(?:_MOE)?|NVFP4)(?:$|[-_./ ()])/.test(upper);
+      if (!hasQuant) return true;
+    }
+    return false;
   }
 
   function isTokenDelim(ch) {
@@ -1181,7 +1202,7 @@
     if (list) {
       list.textContent = runners.length
         ? runners.map((r) => r.binary || r.kind).join(", ")
-        : "Install llama.cpp, mlx-lm, ollama, or vllm";
+        : "Install llama.cpp, strata, koboldcpp, mlx-lm, ollama, vllm, or sglang";
     }
   }
 
@@ -1361,7 +1382,7 @@
   }
 
   function isWholeDirRunner(runner) {
-    return runner === "vllm" || runner === "mlx_lm";
+    return runner === "vllm" || runner === "mlx_lm" || runner === "sglang";
   }
 
   function syncRunModalFields() {

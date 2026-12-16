@@ -53,6 +53,10 @@ type Server struct {
 	P2P              P2PFileFetcher  // Optional embedded BitTorrent P2P engine
 	TrustedWitnesses map[string]bool // Optional explicit Ed25519 witness key set (hex)
 	AllowUnverified  bool            // Set true to bypass Ed25519 witness verification on remote catalogs
+	// OnVerifiedFile, when non-nil, is invoked after a manifest-verified file (with pinned
+	// SHA-256 and a canonical torrent blob) is written to or served from CacheDir.
+	// Never invoked for unverified/hash-less upstream files or when AllowUnverified is true.
+	OnVerifiedFile func(entry *catalog.Entry, relPath, cachePath string)
 
 	fetchLockMu sync.Mutex
 	fetchLocks  map[string]*pathLockEntry
@@ -363,6 +367,15 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
+		// Key verified cache files by immutable archived commit SHA (never mutable "main")
+		// so upstream branch updates never overwrite or invalidate active zero-copy seed symlinks.
+		if matchedFile != nil && expectedSHA != "" {
+			if pinnedRev := strings.TrimSpace(entry.Manifest.Revision); pinnedRev != "" {
+				if revPath, rErr := s.localFilePath(repoType, repoID, pinnedRev, filePath); rErr == nil {
+					cachePath = revPath
+				}
+			}
+		}
 		canonRoot := torrentpack.CanonicalSubsetName(entry.Manifest.RepoID, entry.Manifest.Subset, entry.Manifest.Revision)
 		// Mirrors/WebSeeds may only serve files that the signed manifest explicitly lists
 		// with a SHA-256 digest so every byte is cryptographically verified. Unlisted files
@@ -390,6 +403,7 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 	// Serve from local verified cache only when it is a real regular file (never a symlink)
 	// and matches any known manifest size + SHA-256 sidecar/digest.
 	if r.Method != http.MethodHead && verifyCachedHit(cachePath, matchedFile, expectedSHA) {
+		s.notifyVerifiedFile(entry, filePath, cachePath, expectedSHA)
 		w.Header().Set("X-OpenFace-Cache", "HIT")
 		http.ServeFile(w, r, cachePath)
 		return
@@ -434,6 +448,7 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 		defer unlockCache()
 		if verifyCachedHit(cachePath, matchedFile, expectedSHA) {
 			unlockCache()
+			s.notifyVerifiedFile(entry, filePath, cachePath, expectedSHA)
 			w.Header().Set("X-OpenFace-Cache", "HIT")
 			http.ServeFile(w, r, cachePath)
 			return
@@ -449,6 +464,7 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 			if unlockCache != nil {
 				unlockCache()
 			}
+			s.notifyVerifiedFile(entry, filePath, cachePath, expectedSHA)
 			w.Header().Set("X-OpenFace-Cache", "MISS-P2P-VERIFIED")
 			http.ServeFile(w, r, cachePath)
 			return
@@ -505,6 +521,7 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 				if unlockCache != nil {
 					unlockCache()
 				}
+				s.notifyVerifiedFile(entry, filePath, cachePath, expectedSHA)
 				w.Header().Set("X-OpenFace-Cache", "MISS-P2P-FAILOVER")
 				http.ServeFile(w, r, cachePath)
 				return
@@ -524,12 +541,20 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 		if unlockCache != nil {
 			unlockCache()
 		}
+		s.notifyVerifiedFile(entry, filePath, cachePath, expectedSHA)
 		w.Header().Set("X-OpenFace-Cache", "MISS-VERIFIED")
 	} else {
 		w.Header().Set("X-OpenFace-Cache", "MISS-UPSTREAM")
 	}
 	w.Header().Set("X-OpenFace-Chunks", fmt.Sprintf("%d", res.ParallelChunks))
 	http.ServeFile(w, r, destPath)
+}
+
+func (s *Server) notifyVerifiedFile(entry *catalog.Entry, relPath, cachePath, expectedSHA string) {
+	if s.OnVerifiedFile == nil || s.AllowUnverified || expectedSHA == "" || entry == nil || !entry.HasTorrentBlob {
+		return
+	}
+	s.OnVerifiedFile(entry, relPath, cachePath)
 }
 
 func (s *Server) fetchViaP2PVerified(ctx context.Context, entry *catalog.Entry, filePath, cachePath, expectedSHA string) error {

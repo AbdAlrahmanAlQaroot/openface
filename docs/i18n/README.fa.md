@@ -2,7 +2,7 @@
 
 [English](../../README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [हिन्दी](README.hi.md) | [العربية](README.ar.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Bahasa Indonesia](README.id.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | فارسی
 
-> ترجمه همگام با [نسخه انگلیسی `v0.4.5`](../../README.md)؛ در صورت وجود هرگونه تفاوت، [متن اصلی انگلیسی](../../README.md) مرجع معتبر است.
+> ترجمه همگام با [نسخه انگلیسی `v0.4.6`](../../README.md)؛ در صورت وجود هرگونه تفاوت، [متن اصلی انگلیسی](../../README.md) مرجع معتبر است.
 
 **لایه آرشیوسازی دائمی و مقاوم در برابر سانسور برای هوش مصنوعی متن‌باز.**
 
@@ -22,7 +22,7 @@ OpenFace یک پروتکل آرشیوسازی با مجوز MIT، ابزار خ�
 - **دریافت مستقیم به کش بومی HF و انتخاب کوانت‌های دلخواه (`v0.3.6`):** `openface pull --hf-cache` وزن‌های تأییدشده با SHA-256 را مستقیماً در `~/.cache/huggingface/hub` می‌نویسد تا `transformers`، `vllm` و `diffusers` بدون نیاز به پروکسی به‌صورت آفلاین آن‌ها را بارگذاری کنند. گزینه `--include "*Q4_K_M*.gguf"` فقط فایل یا فایل‌های دقیق موردنظر شما را از مخازن کوانت چندصد گیگابایتی دریافت می‌کند.
 - **پشتیبان بدون سرور از طریق DHT امضاشده BEP-44 (`v0.3.6`):** اشاره‌گرهای تغییرپذیر BEP-44 پیش‌امضاشده با Ed25519 که توسط آینه‌های بدون کلید و سیدرها روی Mainline BitTorrent DHT تازه‌سازی می‌شوند، باعث می‌شوند `openface pull` و `openface resolve --dht` حتی در صورت آفلاین شدن همه دامنه‌ها، آینه‌ها و نشانی‌های `.onion` همچنان آرشیوهای تأییدشده را بازیابی کنند.
 - **امنیت سخت‌گیرانه بدون اعتماد (`v0.3.0`–`v0.4.1`):** پین‌کردن داخلی کلیدهای عمومی شاهد Ed25519 (بسته‌شدن ایمن / fail-closed)، گواهی‌های v2 با تفکیک دامنه همراه با رد کلیدهای غیراستاندارد یا با مرتبه کوچک، هم‌امضای مستقل چندشاهدی (`openface co-sign`)، ممیزی خودکار فایل‌های `trust_remote_code` (`.py`) و وزن‌های Pickle، نشان فهرست مجاز سازمان‌های رسمی، رد نام‌های جعلی و شبه‌املایی (typosquatting)، گواهی اصالت ساخت SLSA و بررسی متقابل زنده اختیاری `--verify-hf`.
-- **پایشگر حذف بالادستی (`RESCUED`)، برنامه دسکتاپ محلی (`openface ui`)، تناسب سخت‌افزاری و اجراکننده محلی تأییدشده (`v0.4.0`–`v0.4.5`):** پایشگر وضعیت حیات مبدأ با مکانیزم هیسترزیس، مخازن حذف‌شده یا محدودشده را به اولویت نجات ارتقا می‌دهد، تغییر نسخه در مبدأ را علامت‌گذاری می‌کند (`Update Available`) و از حذف شدن آرشیوهای نجات‌یافته جلوگیری می‌نماید؛ دستور `openface run` امضای Ed25519 و هش SHA-256 را راستی‌آزمایی می‌کند، فایل‌های GGUF جانبی کمکی (MTP/draft/imatrix) را به‌طور خودکار کنار می‌گذارد، پروژکتورهای `mmproj` مدل‌های بینایی-زبانی (VLM) را جفت می‌کند، کوانت بهینه برای حافظه VRAM شما (`8`–`128 GB`) را برمی‌گزیند و `llama-server`، `llama-cli`، `mlx_lm.server`، `ollama` یا `vllm` را صرفاً روی `127.0.0.1` اجرا می‌کند؛ `openface ui` یک برنامه دسکتاپ داخلی صرفاً محلی (`127.0.0.1:8787`) را اجرا می‌نماید؛ و دستورات `openface list`/`rm`، `openface archive` و راستی‌آزمایی بدون پیکربندی `openface verify <path>` وزن‌های محلی تأییدشده را مدیریت می‌کنند.
+- **پایشگر حذف بالادستی (`RESCUED`)، برنامه دسکتاپ محلی (`openface ui`)، تناسب سخت‌افزاری و اجراکننده محلی تأییدشده (`v0.4.0`–`v0.4.6`):** پایشگر وضعیت حیات مبدأ با مکانیزم هیسترزیس، مخازن حذف‌شده یا محدودشده را به اولویت نجات ارتقا می‌دهد، تغییر نسخه در مبدأ را علامت‌گذاری می‌کند (`Update Available`) و از حذف شدن آرشیوهای نجات‌یافته جلوگیری می‌نماید؛ دستور `openface run` امضای Ed25519 و هش SHA-256 را راستی‌آزمایی می‌کند، فایل‌های GGUF جانبی کمکی (MTP/draft/imatrix) را به‌طور خودکار کنار می‌گذارد، پروژکتورهای `mmproj` مدل‌های بینایی-زبانی (VLM) را جفت می‌کند، کوانت بهینه برای حافظه VRAM شما (`8`–`128 GB`) را برمی‌گزیند و `llama-server`، `llama-cli`، `mlx_lm.server`، `ollama` یا `vllm` را صرفاً روی `127.0.0.1` اجرا می‌کند؛ `openface ui` یک برنامه دسکتاپ داخلی صرفاً محلی (`127.0.0.1:8787`) را اجرا می‌نماید؛ و دستورات `openface list`/`rm`، `openface archive` و راستی‌آزمایی بدون پیکربندی `openface verify <path>` وزن‌های محلی تأییدشده را مدیریت می‌کنند.
 - **شبکه کشف چندپروتکلی 100% قابل فورک (`13` کانال باز):** جابه‌جایی خودکار داخلی میان آینه‌های HTTPS (`openface.co`، `us`، `nl`، `se`)، آینه Tor v3 `.onion` بدون DNS، شبکه BEP-44 DHT + تورنت کاتالوگ (`openface sync --dht`)، خوراک RSS 2.0 (`/feed.xml?org=`)، خوراک JSON Feed 1.1 (`/feed.json`)، رابط Torznab (`/api/v1/torznab`)، شبکه Nostr NIP-35 (`kind:2003`)، شبکه ActivityPub (`@archive@openface.co`)، پروتکل ATProto (`did:web`)، آینه‌های قطعی Git/Codeberg/Radicle (`openface syndicate git-mirror`)، رکوردهای DNSSEC `TXT` (`_openface.openface.co`)، نشانی IPNS (`openface resolve --ipns`) و وب‌هوک‌های HMAC-SHA256. مستندات **[docs/syndication.md](../syndication.md)** و **[docs/ecosystem-activation.md](../ecosystem-activation.md)** را ببینید.
 
 ---
@@ -56,9 +56,9 @@ uvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8
 ترجیح می‌دهید اسکریپت را پیش از اجرا بررسی یا نسخه خاصی را تثبیت کنید؟
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.5/web/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.6/web/install.sh -o install.sh
 less install.sh
-OPENFACE_VERSION=v0.4.5 sh install.sh
+OPENFACE_VERSION=v0.4.6 sh install.sh
 ```
 
 یا باینری‌های ایستای از پیش ساخته‌شده (`linux/amd64`، `linux/arm64`، `darwin/arm64`، `darwin/amd64`، `windows/amd64`، `windows/arm64`) را همراه با `SHA256SUMS.txt` و گواهی SLSA از [انتشارهای GitHub](https://github.com/openface-ai/openface/releases) دانلود کنید. برای نصب هم‌زمان `openface`، `openface-seeder` و `openface-api`، متغیر `OPENFACE_INSTALL_ALL=1` را تنظیم کنید.
@@ -82,8 +82,8 @@ openface pull --include "*Q4_K_M*.gguf" --lmstudio Qwen/Qwen3-32B-GGUF
 openface pull black-forest-labs/FLUX.2-klein-4B --comfyui
 
 # اجرای استنتاج محلی تأییدشده با 1 دستور (انتخاب خودکار کوانت متناسب با VRAM + جفت‌کردن VLM mmproj؛ فقط روی 127.0.0.1)
-openface run Qwen/Qwen3-32B-GGUF --vram 24
-openface run bartowski/Qwen4-35B-A3B-GGUF
+openface run Qwen/Qwen3-32B-GGUF --vram 24 --seed
+openface run --family qwen4-35b-a3b --model GSQ-RCO-IQ3_XXS --context 256k --runner strata --seed
 openface run mlx-community/Qwen2.5-0.5B-Instruct-4bit   # سرور mlx_lm.server در Apple Silicon
 
 # راستی‌آزمایی بدون پیکربندی فایل/پوشه محلی، ارسال برای آرشیو و مدیریت فهرست مدل‌های محلی
@@ -151,7 +151,7 @@ openface sync --dht   # همگام‌سازی کامل تورنت کاتالوگ
 از OpenFace در کنار ابزارهای یادگیری ماشین Python فعلی خود بدون هیچ تغییری در کد استفاده کنید:
 
 ```bash
-openface serve --addr 127.0.0.1:8081 --catalog https://openface.co
+openface proxy --addr 127.0.0.1:8081 --catalog https://openface.co --seed
 export HF_ENDPOINT=http://127.0.0.1:8081
 ```
 
@@ -207,10 +207,10 @@ docker run -d --name openface-seeder --restart unless-stopped \
   -e ENABLE_P2P=true \
   -e ENABLE_REBALANCE=true \
   -e MIN_FREE_DISK=10GB \
-  ghcr.io/openface-ai/openface-seeder:v0.4.5
+  ghcr.io/openface-ai/openface-seeder:v0.4.6
 ```
 
-کنترل‌های دقیق برای سرور خانگی (`v0.4.4`–`v0.4.5`): سرعت ورودی/خروجی را با `--max-upload` / `--max-download` (`MAX_UPLOAD_RATE` / `MAX_DOWNLOAD_RATE`) محدود کنید، ساعات خلوت (Quiet Hours) را با `--schedule "23:00-07:00=unlimited,07:00-23:00=5MB"` (`BANDWIDTH_SCHEDULE`) زمان‌بندی نمایید، مخازن محبوب را با `--pin` (`PIN_REPOS`) پین کنید، با `--models-only` / `--only-org` / `--exclude` فیلتر بگذارید، حداقل فضای آزاد را با `--min-free-disk` (`MIN_FREE_DISK`، پیش‌فرض `10GB`) تضمین کنید و دسترس‌پذیری پورت UPnP/NAT را با `openface doctor` بررسی نمایید (پورت پیش‌فرض `6883` برای `openface seed` و `6881` برای `openface-seeder`).
+کنترل‌های دقیق برای سرور خانگی (`v0.4.4`–`v0.4.6`): سرعت ورودی/خروجی را با `--max-upload` / `--max-download` (`MAX_UPLOAD_RATE` / `MAX_DOWNLOAD_RATE`) محدود کنید، ساعات خلوت (Quiet Hours) را با `--schedule "23:00-07:00=unlimited,07:00-23:00=5MB"` (`BANDWIDTH_SCHEDULE`) زمان‌بندی نمایید، مخازن محبوب را با `--pin` (`PIN_REPOS`) پین کنید، با `--models-only` / `--only-org` / `--exclude` فیلتر بگذارید، حداقل فضای آزاد را با `--min-free-disk` (`MIN_FREE_DISK`، پیش‌فرض `10GB`) تضمین کنید و دسترس‌پذیری پورت UPnP/NAT را با `openface doctor` بررسی نمایید (پورت پیش‌فرض `6883` برای `openface seed` و `6881` برای `openface-seeder`).
 
 روی **Unraid، TrueNAS، Synology، CasaOS یا Docker Compose** اجرا می‌کنید؟ قالب‌های آماده و ایمن‌سازی‌شده را از [`deploy/nas/`](../../deploy/nas/) بردارید. متغیر `-e OPENFACE_METRICS_ADDR=:9090` (نگاشت‌شده به `127.0.0.1:9090`، یا گزینه بومی `--metrics-addr 127.0.0.1:9090`) را فعال کنید تا یک داشبورد وضعیت 100% محلی شامل نمودار آپلود روزانه 14 روزه، دستاوردهای اولیه محلی، `/api/stats` و خروجی Prometheus در `/metrics` داشته باشید — یا هر زمان `openface status` را در ترمینال اجرا کنید.
 
@@ -284,7 +284,7 @@ docker run -d --name openface-mirror --restart unless-stopped \
   -p 8080:8080 -v openface-mirror:/data \
   -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
   -e OPENFACE_DHT_REPUBLISH=true \
-  ghcr.io/openface-ai/openface-api:v0.4.5
+  ghcr.io/openface-ai/openface-api:v0.4.6
 ```
 
 به‌طور خودکار هم `catalog.jsonl` و هم فایل‌های `.torrent` تأییدشده با Ed25519 را هر 5 دقیقه کپی و همگام‌سازی می‌کند و اشاره‌گرهای پیش‌امضاشده BEP-44 DHT را بدون نیاز به هیچ کلید خصوصی روی میزبان در Mainline DHT تازه‌سازی می‌نماید.
@@ -352,7 +352,7 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # یا متغیر مح
 | دستور | کاربرد |
 | :--- | :--- |
 | `openface ui` | اجرای داشبورد مرورگر محلی تعبیه‌شده صرفاً روی localhost (`127.0.0.1:8787`) برای دانلود با 1 کلیک، انتخابگر تناسب VRAM، اسکن کش سیستم و کنترل سیدر |
-| `openface run` | دانلود (در صورت نیاز)، راستی‌آزمایی Ed25519 + SHA-256، جفت‌کردن خودکار پروژکتور VLM `mmproj` و اجرای `llama-server` / `mlx_lm.server` / `ollama` / `vllm` صرفاً روی `127.0.0.1` |
+| `openface run` | دانلود (در صورت نیاز)، راستی‌آزمایی Ed25519 + SHA-256، جفت‌کردن خودکار پروژکتور VLM `mmproj` و اجرای `llama-server` / `llama-cli` / `strata` / `koboldcpp` / `mlx_lm` / `ollama` / `vllm` / `sglang` صرفاً روی `127.0.0.1` |
 | `openface pull` | دانلود مدل‌ها/مجموعه داده‌های تأییدشده از طریق WebSeed یا `--p2p` (`--hf-cache`، `--include`، `--file`، `--ollama`، `--lmstudio`، `--comfyui`، `--dht`، `--nostr`، `--verify-hf`، `--seed`، مگنت/infohash خام) |
 | `openface list` / `openface rm` | بررسی مدل‌های کش‌شده یا دانلودشده OpenFace در سراسر کش‌های محلی و آزادسازی تمیز فضای دیسک |
 | `openface archive` | ارسال هر مخزن عمومی مدل یا مجموعه داده Hugging Face به صف آرشیوسازی شاهدان مستقیم از ترمینال (`--type`، `--wait`) |
@@ -367,7 +367,7 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # یا متغیر مح
 | `openface sync --dht` | همگام‌سازی کامل تورنت اسنپ‌شات امضاشده `catalog.jsonl.gz` صرفاً روی Mainline BitTorrent DHT بدون هیچ DNS یا HTTP |
 | `openface syndicate` | هم‌نشری مستقل از پروتکل (`nostr`، `catalog-torrent`، `git-mirror`، `dns-txt`، `ipns-bundle`، `bluesky`) بدون نگهداری کلید خصوصی روی درگاه‌های عمومی |
 | `openface seed` (`daemon`) | مدیریت سرویس پس‌زمینه سیدر بدون کپی (`on`، `off`، `status`، `rm`، `--max-upload`، `--autostart`، `--latency-pad`) |
-| `openface serve` | اجرای پروکسی HTTP محلی جایگزین مستقیم `HF_ENDPOINT` با پشتوانه مانیفست‌های تأییدشده OpenFace (fail-closed، تأییدشده با SHA-256) |
+| `openface serve` / `proxy` | اجرای پروکسی HTTP محلی جایگزین مستقیم `HF_ENDPOINT` با پشتوانه مانیفست‌های تأییدشده OpenFace (fail-closed، تأییدشده با SHA-256) |
 | `openface seed-hf-cache` | اسکن `~/.cache/huggingface/hub`، سید متقاطع مدل‌های تأییدشده و ارسال اختیاری مخازن نمایه‌نشده HF |
 | `openface index-hf` | نمایه‌ساز جریانی بدون دیسک Hugging Face (`--hashing-threads`، `--checkpoint-dir`، `--include-prefix`، `--subset`، `--max-archive-size`، `--sign-key`) |
 | `openface pack` | بسته‌بندی قطعی یک پوشه محلی به فایل `.torrent` ترکیبی BEP-52 + مانیفست امضاشده |

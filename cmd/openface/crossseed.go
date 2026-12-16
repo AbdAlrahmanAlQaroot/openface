@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"github.com/openface-ai/openface/pkg/btclient"
 	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/crossseed"
+	"github.com/openface-ai/openface/pkg/manifest"
 	"github.com/openface-ai/openface/pkg/mirror"
 	"github.com/openface-ai/openface/pkg/p2p"
 	"github.com/openface-ai/openface/pkg/snapshotcache"
@@ -31,7 +33,7 @@ func cmdCrossSeed(args []string) error {
 	fs := flag.NewFlagSet("cross-seed", flag.ExitOnError)
 	var dirs multiStringFlag
 	fs.Var(&dirs, "dir", "Directory containing AI weights to scan (repeatable; positional dirs also accepted)")
-	autoDiscover := fs.Bool("auto", false, "Auto-discover existing local AI model caches (HF Hub, ModelScope, LM Studio, Ollama, llama.cpp, ComfyUI)")
+	autoDiscover := fs.Bool("auto", false, "Auto-discover existing local AI model caches (HF Hub, ModelScope, LM Studio, Ollama, Strata, PirateFace, llama.cpp, ComfyUI)")
 	var apiURL string
 	fs.StringVar(&apiURL, "api", "https://openface.co", "OpenFace catalog API URL for verified snapshot & canonical torrents")
 	fs.StringVar(&apiURL, "catalog", "https://openface.co", "Alias for --api")
@@ -173,8 +175,12 @@ func cmdCrossSeed(args []string) error {
 		if m.Subset != "" {
 			subsetNote = " [" + m.Subset + "]"
 		}
-		fmt.Printf("  [%d] %s/%s%s — %s (%s)\n",
-			i+1, m.RepoType, m.RepoID, subsetNote, crossseed.FormatMatchSummary(m), formatSeedBytes(m.MatchedBytes))
+		packNote := ""
+		if m.Entry.Manifest.PackingVersion == torrentpack.PackProfileV1_1 {
+			packNote = " [Packing v1.1]"
+		}
+		fmt.Printf("  [%d] %s/%s%s%s — %s (%s)\n",
+			i+1, m.RepoType, m.RepoID, subsetNote, packNote, crossseed.FormatMatchSummary(m), formatSeedBytes(m.MatchedBytes))
 	}
 
 	if !*seedLive && !*useDaemon && !useQBT && !useTR {
@@ -336,8 +342,11 @@ func cmdCrossSeed(args []string) error {
 		}
 
 		persistedStageMode := normalizeCrossSeedStageMode(*stageMode)
-		var newRecords []seedRegistryEntry
-		registered := 0
+		type preparedCrossSeed struct {
+			match crossseed.RepoMatch
+			tName string
+		}
+		var prepared []preparedCrossSeed
 		for _, m := range scanRes.Matches {
 			tPath := filepath.Join(seedTorrentsDir(home), m.InfoHashV2+".torrent")
 			tBytes, rerr := os.ReadFile(tPath)
@@ -354,44 +363,23 @@ func cmdCrossSeed(args []string) error {
 					fmt.Fprintf(os.Stderr, "  [daemon] skipped %s: fetch torrent: %v\n", m.RepoID, ferr)
 					continue
 				}
-				if err := os.WriteFile(tPath, tBytes, 0o644); err != nil {
+				if err := writeFileAtomic(tPath, tBytes, 0o644); err != nil {
 					fmt.Fprintf(os.Stderr, "  [daemon] skipped %s: write torrent: %v\n", m.RepoID, err)
 					continue
 				}
 			}
-			linkRoot, _, err := crossseed.StageMatchWithOptions(daemonStageDir, tName, m.MatchedFiles, resolvedStageOpts)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "  [daemon] skipped %s: stage symlinks: %v\n", m.RepoID, err)
-				continue
-			}
-			if perr := crossseed.StagePadFiles(linkRoot, m.Entry.Manifest, m.MatchedFiles); perr != nil {
-				fmt.Fprintf(os.Stderr, "  [daemon] skipped %s: stage BEP-47 pad files: %v\n", m.RepoID, perr)
-				continue
-			}
-
-			fmap := make(map[string]string, len(m.MatchedFiles))
-			for _, mf := range m.MatchedFiles {
-				fmap[mf.ManifestPath] = mf.LocalPath
-			}
-			newRecords = append(newRecords, seedRegistryEntry{
-				RepoID:        m.RepoID,
-				RepoType:      m.RepoType,
-				Subset:        m.Subset,
-				InfoHashV1:    m.InfoHashV1,
-				InfoHashV2:    m.InfoHashV2,
-				TorrentName:   tName,
-				SizeBytes:     m.MatchedBytes,
-				FileMap:       fmap,
-				StageMode:     persistedStageMode,
-				Partial:       !m.FullMatch,
-				CoveredSlices: m.CoveredSliceIDs,
-				AddedAt:       time.Now().UTC(),
-			})
-			registered++
+			prepared = append(prepared, preparedCrossSeed{match: m, tName: tName})
 		}
+		registered := 0
 		if err := withSeedRegistryLock(home, func() error {
 			reg := loadSeedRegistry(home)
-			for _, rec := range newRecords {
+			for _, item := range prepared {
+				m := item.match
+				tName := item.tName
+				rec, ok := mergeAndStageCrossSeedRecord(daemonStageDir, tName, m, reg, persistedStageMode, resolvedStageOpts)
+				if !ok {
+					continue
+				}
 				replaced := false
 				for i := range reg {
 					if strings.EqualFold(reg[i].InfoHashV2, rec.InfoHashV2) {
@@ -403,6 +391,10 @@ func cmdCrossSeed(args []string) error {
 				if !replaced {
 					reg = append(reg, rec)
 				}
+				registered++
+			}
+			if registered == 0 {
+				return nil
 			}
 			return saveSeedRegistry(home, reg)
 		}); err != nil {
@@ -478,7 +470,7 @@ func cmdCrossSeed(args []string) error {
 				fmt.Fprintf(os.Stderr, "  [cross-seed] skipped %s: fetch torrent: %v\n", m.RepoID, ferr)
 				continue
 			}
-			_ = os.WriteFile(tCache, tBytes, 0o644)
+			_ = writeFileAtomic(tCache, tBytes, 0o644)
 		}
 		linkRoot, _, err := crossseed.StageMatchWithOptions(linksDir, tName, m.MatchedFiles, resolvedStageOpts)
 		if err != nil {
@@ -631,4 +623,163 @@ func resolveCrossSeedStageOptions(stageMode string, containerMode bool) (crossse
 	default:
 		return crossseed.StageOptions{}, fmt.Errorf("invalid --stage-mode %q (expected auto, symlink, relative, or hardlink)", stageMode)
 	}
+}
+
+// mergeAndStageCrossSeedRecord atomically merges newly cross-seeded files into any existing
+// daemon registry entry for the same InfoHashV2 (preserving previously registered quants from
+// `openface run --seed`, `openface proxy --seed`, or earlier `openface cross-seed` runs on
+// other folders), stages the merged zero-copy link tree + BEP-47 .pad files, and automatically
+// promotes the entry to Partial=false once all non-empty manifest files are present on disk.
+func mergeAndStageCrossSeedRecord(daemonStageDir, tName string, m crossseed.RepoMatch, reg []seedRegistryEntry, persistedStageMode string, resolvedStageOpts crossseed.StageOptions) (seedRegistryEntry, bool) {
+	manifestByNorm := make(map[string]manifest.FileEntry, len(m.Entry.Manifest.Files))
+	zeroByteFiles := make(map[string]bool)
+	for _, f := range m.Entry.Manifest.Files {
+		norm := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(f.Path)), "/")
+		if norm == "" {
+			continue
+		}
+		manifestByNorm[norm] = f
+		if f.SizeBytes == 0 {
+			zeroByteFiles[norm] = true
+		}
+	}
+
+	mergedMap := make(map[string]string, len(m.MatchedFiles))
+	effectiveStageMode := persistedStageMode
+	for i := range reg {
+		if !strings.EqualFold(reg[i].InfoHashV2, m.InfoHashV2) {
+			continue
+		}
+		if effectiveStageMode == "" && reg[i].StageMode != "" {
+			effectiveStageMode = reg[i].StageMode
+		}
+		if len(reg[i].FileMap) > 0 {
+			for rel, p := range reg[i].FileMap {
+				norm := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(rel)), "/")
+				fe, ok := manifestByNorm[norm]
+				if !ok {
+					continue
+				}
+				if fe.SizeBytes == 0 && strings.TrimSpace(p) == "" {
+					mergedMap[norm] = ""
+					continue
+				}
+				if fi, statErr := os.Stat(p); statErr == nil && fi.Mode().IsRegular() && (fe.SizeBytes < 0 || fi.Size() == fe.SizeBytes) {
+					mergedMap[norm] = p
+				}
+			}
+		} else if strings.TrimSpace(reg[i].SourceDir) != "" {
+			for _, rel := range reg[i].Files {
+				norm := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(rel)), "/")
+				fe, ok := manifestByNorm[norm]
+				if !ok {
+					continue
+				}
+				if full, jErr := safeJoinUnder(reg[i].SourceDir, norm); jErr == nil {
+					if fi, statErr := os.Stat(full); statErr == nil && fi.Mode().IsRegular() && (fe.SizeBytes < 0 || fi.Size() == fe.SizeBytes) {
+						mergedMap[norm] = full
+					}
+				}
+			}
+		}
+		break
+	}
+
+	for _, mf := range m.MatchedFiles {
+		norm := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(mf.ManifestPath)), "/")
+		if norm == "" {
+			continue
+		}
+		mergedMap[norm] = mf.LocalPath
+	}
+
+	presentPaths := make([]string, 0, len(mergedMap))
+	for rel, p := range mergedMap {
+		if strings.TrimSpace(p) != "" {
+			presentPaths = append(presentPaths, rel)
+		}
+	}
+	nonEmptyMatched, nonEmptyTotal, computedCovered := computeCoveredSlicesForPull(m.Entry.Manifest.Files, presentPaths)
+	isFull := m.FullMatch || (nonEmptyTotal > 0 && nonEmptyMatched >= nonEmptyTotal)
+	if isFull {
+		for zRel := range zeroByteFiles {
+			if _, exists := mergedMap[zRel]; !exists {
+				mergedMap[zRel] = ""
+			}
+		}
+	}
+
+	sortedPaths := make([]string, 0, len(mergedMap))
+	for rel := range mergedMap {
+		sortedPaths = append(sortedPaths, rel)
+	}
+	sort.Strings(sortedPaths)
+
+	mfiles := make([]crossseed.MatchedFile, 0, len(sortedPaths))
+	var totalBytes int64
+	for _, norm := range sortedPaths {
+		full := mergedMap[norm]
+		if strings.TrimSpace(full) == "" {
+			if zeroByteFiles[norm] {
+				mfiles = append(mfiles, crossseed.MatchedFile{
+					ManifestPath: norm,
+					LocalPath:    "",
+					SizeBytes:    0,
+				})
+			}
+			continue
+		}
+		fi, statErr := os.Stat(full)
+		if statErr != nil || !fi.Mode().IsRegular() {
+			continue
+		}
+		mfiles = append(mfiles, crossseed.MatchedFile{
+			ManifestPath: norm,
+			LocalPath:    full,
+			SizeBytes:    fi.Size(),
+		})
+		totalBytes += fi.Size()
+	}
+	if len(mfiles) == 0 {
+		fmt.Fprintf(os.Stderr, "  [daemon] skipped %s: no valid matched files on disk\n", m.RepoID)
+		return seedRegistryEntry{}, false
+	}
+
+	effectiveStageOpts := resolvedStageOpts
+	if persistedStageMode == "" && effectiveStageMode != "" {
+		if parsed, perr := resolveCrossSeedStageOptions(effectiveStageMode, false); perr == nil {
+			effectiveStageOpts = parsed
+		}
+	}
+	linkRoot, _, err := crossseed.StageMatchWithOptions(daemonStageDir, tName, mfiles, effectiveStageOpts)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "  [daemon] skipped %s: stage symlinks: %v\n", m.RepoID, err)
+		return seedRegistryEntry{}, false
+	}
+	if perr := crossseed.StagePadFiles(linkRoot, m.Entry.Manifest, mfiles); perr != nil {
+		fmt.Fprintf(os.Stderr, "  [daemon] skipped %s: stage BEP-47 pad files: %v\n", m.RepoID, perr)
+		return seedRegistryEntry{}, false
+	}
+
+	covered := computedCovered
+	if len(covered) == 0 && len(m.CoveredSliceIDs) > 0 {
+		covered = append([]string(nil), m.CoveredSliceIDs...)
+	}
+	if isFull {
+		covered = nil
+	}
+	return seedRegistryEntry{
+		RepoID:        m.RepoID,
+		RepoType:      m.RepoType,
+		Subset:        m.Subset,
+		InfoHashV1:    m.InfoHashV1,
+		InfoHashV2:    m.InfoHashV2,
+		TorrentName:   tName,
+		SizeBytes:     totalBytes,
+		FileMap:       mergedMap,
+		StageMode:     effectiveStageMode,
+		Partial:       !isFull,
+		CoveredSlices: covered,
+		AddedAt:       time.Now().UTC(),
+	}, true
 }

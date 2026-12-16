@@ -904,12 +904,26 @@ func seedRegistryEntrySameTarget(prev, cur seedRegistryEntry) bool {
 
 func stageCrossSeedRegistryEntry(dataDir, tName string, it seedRegistryEntry, tBytes []byte) (string, crossseed.StageStats, error) {
 	mfiles := make([]crossseed.MatchedFile, 0, len(it.FileMap))
+	seen := make(map[string]bool, len(it.FileMap))
 	for rel, localPath := range it.FileMap {
+		norm := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(rel)), "/")
+		if norm == "" {
+			continue
+		}
+		seen[norm] = true
 		sz := int64(1)
 		if localPath == "" {
 			sz = 0
 		}
-		mfiles = append(mfiles, crossseed.MatchedFile{ManifestPath: rel, LocalPath: localPath, SizeBytes: sz})
+		mfiles = append(mfiles, crossseed.MatchedFile{ManifestPath: norm, LocalPath: localPath, SizeBytes: sz})
+	}
+	if !it.Partial && len(tBytes) > 0 {
+		for zRel := range torrentZeroByteFiles(tBytes) {
+			if !seen[zRel] {
+				seen[zRel] = true
+				mfiles = append(mfiles, crossseed.MatchedFile{ManifestPath: zRel, LocalPath: "", SizeBytes: 0})
+			}
+		}
 	}
 	sort.Slice(mfiles, func(i, j int) bool {
 		return mfiles[i].ManifestPath < mfiles[j].ManifestPath
@@ -1790,9 +1804,55 @@ func upsertSeedRegistryEntry(home string, rec seedRegistryEntry) error {
 	})
 }
 
-// registerPartialPulledRepoForSeeding registers a filtered pull whose downloaded files cover
-// one or more complete piece-aligned slices into the background seed daemon registry.
+// registerPartialPulledRepoForSeeding registers a filtered pull (single quant, subset of files,
+// or piece-aligned slice) into the background seed daemon registry, merging with any previously
+// registered verified files for the same InfoHashV2 so multi-quant pulls accumulate seamlessly.
 func registerPartialPulledRepoForSeeding(ctx context.Context, home, apiBase string, entry *catalog.Entry, downloadDir string, pulledRelPaths []string, coveredSlices []string) error {
+	absDir, err := filepath.Abs(downloadDir)
+	if err != nil {
+		return err
+	}
+	ih := strings.ToLower(strings.TrimSpace(entry.Manifest.InfoHashV2))
+	if !isValidHex64(ih) {
+		return fmt.Errorf("invalid infohash_v2")
+	}
+	tPath := filepath.Join(seedTorrentsDir(home), ih+".torrent")
+	sourceDir := absDir
+	if raw, rErr := os.ReadFile(tPath); rErr == nil && len(raw) > 0 {
+		if tName, nErr := p2p.TorrentName(raw); nErr == nil && tName != "" {
+			nested := filepath.Join(absDir, tName)
+			if fi, statErr := os.Stat(nested); statErr == nil && fi.IsDir() {
+				sourceDir = nested
+			}
+		}
+	}
+	newFileMap := make(map[string]string, len(pulledRelPaths))
+	for _, rel := range pulledRelPaths {
+		norm := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(rel)), "/")
+		if norm == "" {
+			continue
+		}
+		full, jErr := safeJoinUnder(sourceDir, norm)
+		if jErr != nil {
+			continue
+		}
+		// Always populate the candidate path even if files reside under <absDir>/<tName>
+		// (e.g. first-time P2P pull before <ih>.torrent is cached) so registerPartialPulledFileMapForSeeding
+		// can resolve them from nestedDir right after fetching and verifying the canonical .torrent.
+		newFileMap[norm] = full
+	}
+	return registerPartialPulledFileMapForSeeding(ctx, home, apiBase, entry, absDir, newFileMap, coveredSlices)
+}
+
+// registerPartialPulledFileMapForSeeding registers one or more verified manifest-relative files
+// mapped to arbitrary local absolute paths (used by `openface pull --quant --seed`, `openface run --seed`,
+// and `openface serve --seed`). Existing verified files in the seed registry for the same InfoHashV2
+// are atomically merged under the registry lock; once all non-empty manifest files are present on disk,
+// the entry automatically promotes to a full verified archive seed.
+func registerPartialPulledFileMapForSeeding(ctx context.Context, home, apiBase string, entry *catalog.Entry, fallbackDir string, newFileMap map[string]string, explicitCoveredSlices []string) error {
+	if entry == nil {
+		return fmt.Errorf("catalog entry is required")
+	}
 	ih := strings.ToLower(strings.TrimSpace(entry.Manifest.InfoHashV2))
 	if !isValidHex64(ih) {
 		return fmt.Errorf("invalid infohash_v2")
@@ -1800,10 +1860,6 @@ func registerPartialPulledRepoForSeeding(ctx context.Context, home, apiBase stri
 	cfg := loadSeedConfig(home)
 	if allowed, reason := seedPolicyAllowsEntry(cfg, entry.Manifest.RepoType, entry.Manifest.RepoID, home, seedAvailableDiskBytesFn); !allowed {
 		return fmt.Errorf("seed policy rejected %s: %s", entry.Manifest.RepoID, reason)
-	}
-	absDir, err := filepath.Abs(downloadDir)
-	if err != nil {
-		return err
 	}
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		return err
@@ -1842,62 +1898,204 @@ func registerPartialPulledRepoForSeeding(ctx context.Context, home, apiBase stri
 	if len(sanitized) == 0 {
 		return errors.New("sanitize canonical torrent: empty output")
 	}
-	if err := os.WriteFile(tPath, sanitized, 0o644); err != nil {
+	if err := writeFileAtomic(tPath, sanitized, 0o644); err != nil {
 		return err
 	}
-	sourceDir := absDir
-	nested := filepath.Join(absDir, tName)
-	if fi, statErr := os.Stat(nested); statErr == nil && fi.IsDir() {
-		sourceDir = nested
+
+	// If fallbackDir contained a nested <tName> directory (e.g. P2P pull output) and newFileMap
+	// wasn't resolved against it yet, resolve any missing files cleanly from nested dir.
+	resolvedNew := make(map[string]string, len(newFileMap))
+	nestedDir := ""
+	if strings.TrimSpace(fallbackDir) != "" {
+		cand := filepath.Join(fallbackDir, tName)
+		if fi, statErr := os.Stat(cand); statErr == nil && fi.IsDir() {
+			nestedDir = cand
+		}
 	}
-	fmap := make(map[string]string, len(pulledRelPaths))
-	var mfiles []crossseed.MatchedFile
-	var totalBytes int64
-	for _, rel := range pulledRelPaths {
-		norm := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(rel)), "/")
+	manifestByNorm := make(map[string]manifest.FileEntry, len(entry.Manifest.Files))
+	zeroByteFiles := make(map[string]bool)
+	for _, f := range entry.Manifest.Files {
+		norm := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(f.Path)), "/")
 		if norm == "" {
 			continue
 		}
-		full, jErr := safeJoinUnder(sourceDir, norm)
-		if jErr != nil {
+		manifestByNorm[norm] = f
+		if f.SizeBytes == 0 {
+			zeroByteFiles[norm] = true
+		}
+	}
+	for rel, localPath := range newFileMap {
+		norm := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(rel)), "/")
+		fe, ok := manifestByNorm[norm]
+		if !ok {
 			continue
 		}
-		fi, statErr := os.Stat(full)
-		if statErr != nil || !fi.Mode().IsRegular() {
+		target := strings.TrimSpace(localPath)
+		if nestedDir != "" {
+			if nPath, jErr := safeJoinUnder(nestedDir, norm); jErr == nil {
+				if fi, statErr := os.Stat(nPath); statErr == nil && fi.Mode().IsRegular() {
+					target = nPath
+				}
+			}
+		}
+		if target == "" {
 			continue
 		}
-		fmap[norm] = full
-		mfiles = append(mfiles, crossseed.MatchedFile{
-			ManifestPath: norm,
-			LocalPath:    full,
-			SizeBytes:    fi.Size(),
-		})
-		totalBytes += fi.Size()
+		absPath, aErr := filepath.Abs(target)
+		if aErr != nil {
+			continue
+		}
+		fi, statErr := os.Stat(absPath)
+		if statErr != nil || !fi.Mode().IsRegular() || (fe.SizeBytes >= 0 && fi.Size() != fe.SizeBytes) {
+			continue
+		}
+		resolvedNew[norm] = absPath
 	}
-	if len(mfiles) == 0 {
-		return fmt.Errorf("no local pulled files found to stage for partial slice seeding")
+	if len(resolvedNew) == 0 {
+		return fmt.Errorf("no local pulled files found to stage for partial seeding")
 	}
-	linkRoot, err := crossseed.StageMatch(seedDataDir(home), tName, mfiles)
-	if err != nil {
-		return err
-	}
-	if err := crossseed.StagePadFiles(linkRoot, entry.Manifest, mfiles); err != nil {
-		return fmt.Errorf("stage BEP-47 pad files: %w", err)
-	}
-	rec := seedRegistryEntry{
-		RepoID:        entry.Manifest.RepoID,
-		RepoType:      entry.Manifest.RepoType,
-		Subset:        entry.Manifest.Subset,
-		InfoHashV1:    v1,
-		InfoHashV2:    ih,
-		TorrentName:   tName,
-		SizeBytes:     totalBytes,
-		FileMap:       fmap,
-		Partial:       true,
-		CoveredSlices: coveredSlices,
-		AddedAt:       time.Now().UTC(),
-	}
-	return upsertSeedRegistryEntry(home, rec)
+
+	return withSeedRegistryLock(home, func() error {
+		reg := loadSeedRegistry(home)
+		mergedMap := make(map[string]string, len(resolvedNew))
+		prevIdx := -1
+		prevStageMode := ""
+		for i := range reg {
+			if strings.EqualFold(reg[i].InfoHashV2, ih) {
+				prevIdx = i
+				prevStageMode = reg[i].StageMode
+				// Preserve previously verified files on disk for this same InfoHashV2.
+				if len(reg[i].FileMap) > 0 {
+					for rel, p := range reg[i].FileMap {
+						norm := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(rel)), "/")
+						fe, ok := manifestByNorm[norm]
+						if !ok {
+							continue
+						}
+						if fe.SizeBytes == 0 && strings.TrimSpace(p) == "" {
+							mergedMap[norm] = ""
+							continue
+						}
+						if fi, statErr := os.Stat(p); statErr == nil && fi.Mode().IsRegular() && (fe.SizeBytes < 0 || fi.Size() == fe.SizeBytes) {
+							mergedMap[norm] = p
+						}
+					}
+				} else if strings.TrimSpace(reg[i].SourceDir) != "" {
+					for _, rel := range reg[i].Files {
+						norm := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(rel)), "/")
+						fe, ok := manifestByNorm[norm]
+						if !ok {
+							continue
+						}
+						if full, jErr := safeJoinUnder(reg[i].SourceDir, norm); jErr == nil {
+							if fi, statErr := os.Stat(full); statErr == nil && fi.Mode().IsRegular() && (fe.SizeBytes < 0 || fi.Size() == fe.SizeBytes) {
+								mergedMap[norm] = full
+							}
+						}
+					}
+				}
+				break
+			}
+		}
+		for rel, absPath := range resolvedNew {
+			mergedMap[rel] = absPath
+		}
+
+		// Compute coverage across all present non-empty files first; if complete, materialize
+		// manifest zero-byte files via StageMatchWithOptions (O_CREATE|O_EXCL, never os.WriteFile)
+		// and persist them in FileMap as "" so daemon restarts/re-stages preserve them cleanly.
+		presentPaths := make([]string, 0, len(mergedMap))
+		for rel, p := range mergedMap {
+			if strings.TrimSpace(p) != "" {
+				presentPaths = append(presentPaths, rel)
+			}
+		}
+		nonEmptyMatched, nonEmptyTotal, computedCovered := computeCoveredSlicesForPull(entry.Manifest.Files, presentPaths)
+		isFull := nonEmptyTotal > 0 && nonEmptyMatched >= nonEmptyTotal
+		if isFull {
+			for zRel := range zeroByteFiles {
+				if _, exists := mergedMap[zRel]; !exists {
+					mergedMap[zRel] = ""
+				}
+			}
+		}
+
+		sortedPaths := make([]string, 0, len(mergedMap))
+		for rel := range mergedMap {
+			sortedPaths = append(sortedPaths, rel)
+		}
+		sort.Strings(sortedPaths)
+
+		mfiles := make([]crossseed.MatchedFile, 0, len(sortedPaths))
+		var totalBytes int64
+		for _, norm := range sortedPaths {
+			full := mergedMap[norm]
+			if strings.TrimSpace(full) == "" {
+				if zeroByteFiles[norm] {
+					mfiles = append(mfiles, crossseed.MatchedFile{
+						ManifestPath: norm,
+						LocalPath:    "",
+						SizeBytes:    0,
+					})
+				}
+				continue
+			}
+			fi, statErr := os.Stat(full)
+			if statErr != nil || !fi.Mode().IsRegular() {
+				continue
+			}
+			mfiles = append(mfiles, crossseed.MatchedFile{
+				ManifestPath: norm,
+				LocalPath:    full,
+				SizeBytes:    fi.Size(),
+			})
+			totalBytes += fi.Size()
+		}
+		if len(mfiles) == 0 {
+			return fmt.Errorf("no local pulled files found to stage for partial seeding")
+		}
+
+		stageOpts, sErr := resolveCrossSeedStageOptions(prevStageMode, false)
+		if sErr != nil {
+			stageOpts = crossseed.StageOptions{}
+		}
+		linkRoot, _, err := crossseed.StageMatchWithOptions(seedDataDir(home), tName, mfiles, stageOpts)
+		if err != nil {
+			return err
+		}
+		if err := crossseed.StagePadFiles(linkRoot, entry.Manifest, mfiles); err != nil {
+			return fmt.Errorf("stage BEP-47 pad files: %w", err)
+		}
+
+		covered := computedCovered
+		if len(covered) == 0 && len(explicitCoveredSlices) > 0 {
+			covered = append([]string(nil), explicitCoveredSlices...)
+		}
+		if isFull {
+			covered = nil
+		}
+
+		rec := seedRegistryEntry{
+			RepoID:        entry.Manifest.RepoID,
+			RepoType:      entry.Manifest.RepoType,
+			Subset:        entry.Manifest.Subset,
+			InfoHashV1:    v1,
+			InfoHashV2:    ih,
+			TorrentName:   tName,
+			SizeBytes:     totalBytes,
+			FileMap:       mergedMap,
+			StageMode:     prevStageMode,
+			Partial:       !isFull,
+			CoveredSlices: covered,
+			AddedAt:       time.Now().UTC(),
+		}
+		if prevIdx >= 0 {
+			reg[prevIdx] = rec
+		} else {
+			reg = append(reg, rec)
+		}
+		return saveSeedRegistry(home, reg)
+	})
 }
 
 func torrentZeroByteFiles(tBytes []byte) map[string]bool {

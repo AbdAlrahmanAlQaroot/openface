@@ -42,7 +42,7 @@ import (
 	"github.com/openface-ai/openface/pkg/tracker"
 )
 
-var version = "0.4.5"
+var version = "0.4.6"
 
 const defaultTrustedProxyCIDRs = "127.0.0.0/8,::1/128"
 

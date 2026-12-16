@@ -1,4 +1,4 @@
-# OpenFace CLI Cookbook (`v0.4.5`)
+# OpenFace CLI Cookbook (`v0.4.6`)
 
 Copy-paste recipes for every OpenFace CLI command and workflow. Run `openface <command> -h` anytime for complete flag help.
 
@@ -63,16 +63,28 @@ openface pull Qwen/Qwen3-0.6B-FP8 --p2p --hf-cache --seed
 
 ## 2. Verified Local Inference & Local Model Management (`run`, `list`, `rm`)
 
-### 1-Command Verified Local Inference (`openface run`)
-Pulls (if needed), verifies Ed25519 + SHA-256, pairs VLM `mmproj` projectors automatically, refuses custom `.py` / Pickle weights unless `--allow-unsafe-code` is passed, and binds strictly to loopback (`127.0.0.1` / `[::1]`):
+### 1-Command Verified Local Inference & Zero-Copy Sharing (`openface run`)
+Pulls (if needed), verifies Ed25519 + SHA-256, pairs VLM `mmproj` projectors automatically, refuses custom `.py` / Pickle weights unless `--allow-unsafe-code` is passed, binds strictly to loopback (`127.0.0.1` / `[::1]`), and with `--seed` (or `openface seed on`) **shares the exact verified weights you run back onto the OpenFace P2P swarm with 0 extra disk**:
 ```bash
-# Auto-pick best quant for 24 GB VRAM and launch the best installed runner (llama-server, llama-cli, mlx_lm, ollama, or vllm)
-openface run Qwen/Qwen3-32B-GGUF --vram 24
-openface run bartowski/Qwen4-35B-A3B-GGUF
-openface run mlx-community/Qwen2.5-0.5B-Instruct-4bit   # Apple Silicon MLX
+# Auto-pick best quant for 24 GB VRAM and launch the best installed runner (llama-server, strata, koboldcpp, mlx_lm, ollama, vllm, sglang, or llama-cli)
+openface run Qwen/Qwen3-32B-GGUF --vram 24 --seed
+openface run bartowski/Qwen4-35B-A3B-GGUF --seed
+openface run mlx-community/Qwen2.5-0.5B-Instruct-4bit --seed   # Apple Silicon MLX
 
-# Preview quant selection and launch command without downloading or spawning
-openface run Qwen/Qwen3-32B-GGUF --quant Q4_K_M --runner llama-server --dry-run
+# Launch by model family + quant + context window (works across strata, llama-server, koboldcpp, vllm, sglang, etc.)
+openface run \
+  --family qwen4-35b-a3b \
+  --model GSQ-RCO-IQ3_XXS \
+  --context 262144 \
+  --runner strata \
+  --seed
+
+# Preview quant selection and launch plan without downloading or spawning
+openface run Qwen/Qwen3-32B-GGUF --quant Q4_K_M --context 64k --runner llama-server --dry-run
+
+# Or use ANY Hugging Face runner (`strata launch`, `vllm`, `sglang`, `llama-cli -hf`) and auto-share via HF_ENDPOINT proxy:
+openface proxy --addr 127.0.0.1:8081 --seed
+export HF_ENDPOINT=http://127.0.0.1:8081
 
 # Queue any public Hugging Face repo for witness archival directly from the CLI
 openface archive Qwen/Qwen3-0.6B-FP8 --wait

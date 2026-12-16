@@ -38,9 +38,12 @@ const (
 	RunnerAuto        RunnerKind = "auto"
 	RunnerLlamaServer RunnerKind = "llama-server"
 	RunnerLlamaCLI    RunnerKind = "llama-cli"
+	RunnerStrata      RunnerKind = "strata"
+	RunnerKoboldCPP   RunnerKind = "koboldcpp"
 	RunnerMLXLM       RunnerKind = "mlx_lm"
 	RunnerOllama      RunnerKind = "ollama"
 	RunnerVLLM        RunnerKind = "vllm"
+	RunnerSGLang      RunnerKind = "sglang"
 )
 
 const (
@@ -89,9 +92,12 @@ type runnerSpec struct {
 var supportedRunners = []runnerSpec{
 	{kind: RunnerLlamaServer, binary: "llama-server"},
 	{kind: RunnerLlamaCLI, binary: "llama-cli"},
+	{kind: RunnerStrata, binary: "strata"},
+	{kind: RunnerKoboldCPP, binary: "koboldcpp"},
 	{kind: RunnerMLXLM, binary: "mlx_lm.server"},
 	{kind: RunnerOllama, binary: "ollama"},
 	{kind: RunnerVLLM, binary: "vllm"},
+	{kind: RunnerSGLang, binary: "sglang"},
 }
 
 // DetectInstalledRunners probes PATH via exec.LookPath for supported local inference engines.
@@ -363,10 +369,12 @@ type LaunchOptions struct {
 	Port            int        // 0 = auto-allocate a free loopback port
 	AllowUnsafeCode bool       // Must be true to permit pickle or .py code repositories
 	NoMMProj        bool       // Disable automatic VLM mmproj*.gguf verification & --mmproj wiring
-	ContextSize     int        // Optional context window (--ctx-size / --max-model-len)
-	GPULayers       int        // Optional llama.cpp GPU layers (--n-gpu-layers)
-	Threads         int        // Optional llama.cpp CPU threads (--threads)
+	ContextSize     int        // Optional context window (--ctx-size / --context / --contextsize / --max-model-len / --context-length)
+	GPULayers       int        // Optional llama.cpp / koboldcpp GPU layers (--n-gpu-layers / --gpulayers)
+	Threads         int        // Optional llama.cpp / koboldcpp CPU threads (--threads)
 	OllamaModelName string     // Optional Ollama model tag when Runner == "ollama"
+	StrataFamily    string     // Optional Strata --family identifier when Runner == "strata"
+	StrataModel     string     // Optional Strata --model quant identifier when Runner == "strata"
 	MaxLogLines     int        // Ring buffer capacity (default 200)
 	Stdin           io.Reader  // Optional stdin stream (e.g. os.Stdin for interactive llama-cli; nil for headless/server)
 	Interactive     bool       // Keep child in foreground TTY process group (no Setpgid) and stream directly without line buffering
@@ -449,7 +457,9 @@ func BuildCommand(ctx context.Context, opts LaunchOptions) (*LaunchPlan, *exec.C
 	}
 
 	var verifyPaths []string
-	if isWholeDirRunner(runnerKind) {
+	wholeDirMode := isWholeDirRunner(runnerKind) ||
+		(runnerKind == RunnerStrata && (!candidateHasGGUF || !isStrictlyGGUFSelection(opts.Manifest, candidateRelPaths)))
+	if wholeDirMode {
 		if err := SecurityCheck(opts.Manifest, opts.AllowUnsafeCode); err != nil {
 			return nil, nil, err
 		}
@@ -554,6 +564,81 @@ func BuildCommand(ctx context.Context, opts LaunchOptions) (*LaunchPlan, *exec.C
 			args = append(args, "--threads", strconv.Itoa(opts.Threads))
 		}
 
+	case RunnerStrata:
+		if bindHost != "127.0.0.1" {
+			return nil, nil, fmt.Errorf("%w: strata runner requires 127.0.0.1 loopback bind host (got %q)", ErrInvalidBindHost, bindHost)
+		}
+		var targetPath string
+		if hasGGUF && ggufRel != "" && !wholeDirMode {
+			modelAbs, _, _, err := resolveVerifiedPathInRoot(realRoot, ggufRel)
+			if err != nil {
+				return nil, nil, err
+			}
+			targetPath = modelAbs
+		} else {
+			targetPath = realRoot
+		}
+		if err := validateNoControlChars(targetPath); err != nil {
+			return nil, nil, err
+		}
+		plan.ModelPath = targetPath
+		args = append(args, "launch", "--model-path", targetPath, "--access", "local", "--port", strconv.Itoa(port), "--yes", "--no-tui")
+		if fam := strings.TrimSpace(opts.StrataFamily); fam != "" {
+			if !isValidOllamaModelName(fam) {
+				return nil, nil, fmt.Errorf("localrun: invalid strata --family value %q", fam)
+			}
+			args = append(args, "--family", fam)
+		}
+		if mdl := strings.TrimSpace(opts.StrataModel); mdl != "" {
+			if !isValidOllamaModelName(mdl) {
+				return nil, nil, fmt.Errorf("localrun: invalid strata --model value %q", mdl)
+			}
+			args = append(args, "--model", mdl)
+		}
+		if opts.ContextSize > 0 {
+			args = append(args, "--context", strconv.Itoa(opts.ContextSize))
+		}
+		if opts.NoMMProj {
+			args = append(args, "--vision", "off")
+		}
+		plan.EndpointURL = "http://" + net.JoinHostPort(bindHost, strconv.Itoa(port))
+
+	case RunnerKoboldCPP:
+		if !hasGGUF || ggufRel == "" {
+			return nil, nil, fmt.Errorf("localrun: runner %q requires a verified .gguf model file", runnerKind)
+		}
+		modelAbs, _, _, err := resolveVerifiedPathInRoot(realRoot, ggufRel)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := validateNoControlChars(modelAbs); err != nil {
+			return nil, nil, err
+		}
+		plan.ModelPath = modelAbs
+		args = append(args, "--model", modelAbs)
+		if mmprojRel != "" {
+			mmAbs, _, _, err := resolveVerifiedPathInRoot(realRoot, mmprojRel)
+			if err != nil {
+				return nil, nil, err
+			}
+			if err := validateNoControlChars(mmAbs); err != nil {
+				return nil, nil, err
+			}
+			plan.MMProjPath = mmAbs
+			args = append(args, "--mmproj", mmAbs)
+		}
+		args = append(args, "--host", bindHost, "--port", strconv.Itoa(port))
+		if opts.ContextSize > 0 {
+			args = append(args, "--contextsize", strconv.Itoa(opts.ContextSize))
+		}
+		if opts.GPULayers != 0 {
+			args = append(args, "--gpulayers", strconv.Itoa(opts.GPULayers))
+		}
+		if opts.Threads > 0 {
+			args = append(args, "--threads", strconv.Itoa(opts.Threads))
+		}
+		plan.EndpointURL = "http://" + net.JoinHostPort(bindHost, strconv.Itoa(port))
+
 	case RunnerMLXLM:
 		if err := validateNoControlChars(realRoot); err != nil {
 			return nil, nil, err
@@ -570,6 +655,17 @@ func BuildCommand(ctx context.Context, opts LaunchOptions) (*LaunchPlan, *exec.C
 		args = append(args, "serve", realRoot, "--host", bindHost, "--port", strconv.Itoa(port))
 		if opts.ContextSize > 0 {
 			args = append(args, "--max-model-len", strconv.Itoa(opts.ContextSize))
+		}
+		plan.EndpointURL = "http://" + net.JoinHostPort(bindHost, strconv.Itoa(port))
+
+	case RunnerSGLang:
+		if err := validateNoControlChars(realRoot); err != nil {
+			return nil, nil, err
+		}
+		plan.ModelPath = realRoot
+		args = append(args, "serve", "--model-path", realRoot, "--host", bindHost, "--port", strconv.Itoa(port))
+		if opts.ContextSize > 0 {
+			args = append(args, "--context-length", strconv.Itoa(opts.ContextSize))
 		}
 		plan.EndpointURL = "http://" + net.JoinHostPort(bindHost, strconv.Itoa(port))
 
@@ -1415,7 +1511,7 @@ func isHex64(s string) bool {
 }
 
 func isWholeDirRunner(kind RunnerKind) bool {
-	return kind == RunnerVLLM || kind == RunnerMLXLM
+	return kind == RunnerVLLM || kind == RunnerMLXLM || kind == RunnerSGLang
 }
 
 func requireFullManifestSelection(m *manifest.Manifest, selectedPaths []string, runnerKind RunnerKind) error {
@@ -1749,20 +1845,25 @@ func resolveRunnerAndBinary(m *manifest.Manifest, requested RunnerKind, explicit
 
 	var order []RunnerKind
 	switch {
-	case isMLXManifest(m) && currentGOOS == "darwin" && currentGOARCH == "arm64":
-		order = []RunnerKind{RunnerMLXLM, RunnerVLLM}
+	case IsStrataManifest(m):
+		order = []RunnerKind{RunnerStrata}
 		if hasGGUF {
-			order = append(order, RunnerLlamaServer, RunnerLlamaCLI, RunnerOllama)
+			order = append(order, RunnerLlamaServer, RunnerKoboldCPP, RunnerLlamaCLI, RunnerOllama)
+		}
+	case isMLXManifest(m) && currentGOOS == "darwin" && currentGOARCH == "arm64":
+		order = []RunnerKind{RunnerMLXLM, RunnerVLLM, RunnerSGLang}
+		if hasGGUF {
+			order = append(order, RunnerLlamaServer, RunnerStrata, RunnerKoboldCPP, RunnerLlamaCLI, RunnerOllama)
 		}
 	case hasGGUF:
-		order = []RunnerKind{RunnerLlamaServer, RunnerLlamaCLI, RunnerOllama}
+		order = []RunnerKind{RunnerLlamaServer, RunnerStrata, RunnerKoboldCPP, RunnerLlamaCLI, RunnerOllama}
 	case isMLXManifest(m):
-		order = []RunnerKind{RunnerMLXLM, RunnerVLLM}
+		order = []RunnerKind{RunnerMLXLM, RunnerVLLM, RunnerSGLang}
 	default:
 		if currentGOOS == "darwin" && currentGOARCH == "arm64" {
-			order = []RunnerKind{RunnerMLXLM, RunnerVLLM}
+			order = []RunnerKind{RunnerMLXLM, RunnerVLLM, RunnerSGLang}
 		} else {
-			order = []RunnerKind{RunnerVLLM, RunnerMLXLM}
+			order = []RunnerKind{RunnerVLLM, RunnerSGLang, RunnerMLXLM}
 		}
 	}
 
@@ -1784,7 +1885,21 @@ func runnerBinaryName(kind RunnerKind) string {
 }
 
 func runnerNeedsPort(kind RunnerKind) bool {
-	return kind == RunnerLlamaServer || kind == RunnerMLXLM || kind == RunnerVLLM
+	return kind == RunnerLlamaServer || kind == RunnerStrata || kind == RunnerKoboldCPP ||
+		kind == RunnerMLXLM || kind == RunnerVLLM || kind == RunnerSGLang
+}
+
+// IsStrataManifest reports whether m contains native .strata weight packs.
+func IsStrataManifest(m *manifest.Manifest) bool {
+	if m == nil {
+		return false
+	}
+	for _, f := range m.Files {
+		if strings.HasSuffix(strings.ToLower(strings.TrimSpace(f.Path)), ".strata") {
+			return true
+		}
+	}
+	return false
 }
 
 // IsMLXManifest reports whether m represents an Apple Silicon MLX repository

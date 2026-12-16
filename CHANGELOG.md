@@ -4,6 +4,23 @@ All notable releases and features shipped in **OpenFace** (`https://openface.co`
 
 ---
 
+## [v0.4.6] — Run & Share Everywhere (`openface run --seed`, Strata/KoboldCpp/SGLang Runners, `--family`/`--context 256k`, `openface proxy --seed` & Suffix `-imatrix.gguf` Filtering)
+
+- **Zero-Copy Swarm Sharing on Every `openface run` & Single-Quant Pull (`cmd/openface/run.go`, `cmd/openface/seed_daemon.go`, `cmd/openface/main.go`):**
+  - Added `--seed` and `--no-seed` to `openface run` (and automatic opt-in sharing when `openface seed on` is active), sharing the exact SHA-256-verified weights you run back onto the OpenFace P2P swarm with **0 extra disk** — including single GGUF quants inside multi-hundred-GB repos via BEP-47 piece-aligned `.pad` staging.
+  - Upgraded partial-seeding registration (`registerPartialPulledFileMapForSeeding`) to **atomically merge** multiple pulled/run quants for the same `InfoHashV2`, automatically promote to a full archive seeder once all non-empty manifest files are present on disk, preserve zero-byte files and custom `StageMode` safely across daemon reloads, and stage symlinks/hardlinks idempotently without disrupting live seeder reads.
+  - Upgraded `openface pull --quant/--vram/--include --seed` (and `openface seed on`) so single-quant filtered pulls immediately share piece-aligned files on P2P instead of skipping when a slice spans multiple quants.
+- **8 Local Inference Runners + `--family` Shorthand + `--context 256k` (`pkg/localrun`, `cmd/openface/run.go`, `pkg/localui`):**
+  - Added first-class support for **`strata`** (`strata launch --model-path ... --access local --port ... --yes --no-tui`, supporting both verified GGUF and native `.strata` packs), **`koboldcpp`** (`--model`, `--mmproj`, `--host`, `--port`, `--contextsize`, `--gpulayers`, `--threads`), and **`sglang`** (`sglang serve --model-path ... --host ... --port ... --context-length ...`) alongside `llama-server`, `llama-cli`, `mlx_lm.server`, `ollama`, and `vllm` — in both `openface run` and `openface ui`!
+  - Added `--family <name>` shorthand resolution (matching strictly against Ed25519-signed manifest fields, never unsigned metadata), `--model` alias for `--quant` with compound selector matching (e.g. `openface run --family qwen4-35b-a3b --model GSQ-RCO-IQ3_XXS --context 262144 --runner strata --seed`), and `--context` alias supporting both raw counts (`262144`) and shorthand (`256k`, `128k`, `64k`, `1m`).
+- **Universal `HF_ENDPOINT` Proxy Auto-Seeding (`openface serve --seed` / `openface proxy --seed`, `pkg/hfproxy`):**
+  - Added `openface proxy` alias for `openface serve`, `--seed` / `--no-seed` flags, and immutable commit-SHA cache keying in `pkg/hfproxy` so **any** Hugging Face-compatible runner (`strata`, `vllm`, `sglang`, `llama-cli -hf`, `mlx_lm`, `transformers`, `ComfyUI`, etc.) pointed at `HF_ENDPOINT=http://127.0.0.1:8081` automatically downloads SHA-256-verified bytes and shares them back on the OpenFace P2P swarm with 0 extra disk.
+  - Added Strata (`STRATA_HOME` / `~/.strata`, Linux `$XDG_DATA_HOME/strata`, Windows `%LOCALAPPDATA%\Strata` & `Documents\Strata\Models`) and PirateFace (`PIRATEFACE_SEEDS` / `~/pirateface-seeds`) model cache auto-discovery to `openface cross-seed --auto` (macOS TCC-safe), skipped BEP-47 `.pad` directories during scans, surfaced `[Packing v1.1]` badges in scan output, switched `.torrent` caching to atomic writes, and upgraded `openface cross-seed --daemon` to atomically merge `FileMap` entries across multiple scans/folders without overwriting previously seeded quants.
+- **Suffix `-imatrix.gguf` / `-BF16-imatrix.gguf` Auxiliary Sidecar Fix (`pkg/hwfit`, `web/app.js`, `pkg/localui/app.js`):**
+  - Hardened `IsAuxiliaryGGUFPath` across Go and JS to also exclude suffix calibration tables (`*-imatrix.gguf`, `*_imatrix.gguf`, `*.imatrix.gguf`, `*-BF16-imatrix.gguf`, `*-F16-imatrix.gguf`, `*-control-vector*`, `*-vocab.gguf`) while keeping actual quantized imatrix models (`*-Q4_K_M-imatrix.gguf`, `*-IQ4_KS-imatrix.gguf`, `*-TQ2_0-imatrix.gguf`) — fixing `min_quant_bytes` and hardware-fit recommendations across `bartowski/*-GGUF` and community quant repos.
+
+---
+
 ## [v0.4.5] — Real-Runner & Live-Catalog Fixes (`openface run`, `hwfit`, `openface verify`, 1-Command Nostr & Updated Docs/Guides)
 
 - **Auxiliary GGUF Sidecar Exclusion Across CLI, Catalog API, Web UI & `openface ui` (`pkg/hwfit`, `pkg/catalog`, `pkg/localrun`, `web/app.js`, `pkg/localui`):**

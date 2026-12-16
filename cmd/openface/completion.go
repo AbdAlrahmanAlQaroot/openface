@@ -51,13 +51,13 @@ var allCompletionCommands = []string{
 	"ui", "search", "find", "resolve", "dedupe", "doctor",
 	"update", "upgrade", "completion", "version",
 	"seed", "daemon", "status", "cross-seed", "seed-hf-cache",
-	"serve", "pack", "co-sign", "publish", "index-hf",
+	"serve", "proxy", "pack", "co-sign", "publish", "index-hf",
 	"worker", "mirror-sync", "dht-backfill", "syndicate", "keygen",
 }
 
 var completionSubcommandFlags = map[string][]string{
 	"pull":          {"--repo", "--type", "--subset", "--catalog", "--api", "--out", "--hf-cache", "--concurrency", "--mode", "--p2p", "--http", "--no-p2p", "--dht", "--no-dht", "--nostr", "--nostr-relays", "--nostr-pubkey", "--allow-nostr-webseeds", "--allow-insecure-relay", "--include", "--include-case-sensitive", "--file", "--quant", "--vram", "--no-mmproj", "--no-resume", "--catalog-only", "--revision", "--rev", "--no-clobber-ref", "--latency-pad", "--seed", "--no-seed", "--trusted-witnesses", "--allow-unverified", "--verify-hf", "--ollama", "--ollama-name", "--lmstudio", "--lmstudio-dir", "--comfyui", "--comfyui-dir", "--hf-token"},
-	"run":           {"--repo", "--api", "--catalog", "--type", "--subset", "--out", "--vram", "--file", "--quant", "--runner", "--port", "--host", "--allow-unsafe-code", "--no-mmproj", "--trusted-witnesses", "--allow-unverified", "--dry-run", "--hf-token", "--ctx-size", "--gpu-layers", "--threads", "--ollama-name"},
+	"run":           {"--repo", "--family", "--api", "--catalog", "--type", "--subset", "--out", "--vram", "--file", "--quant", "--model", "--runner", "--port", "--host", "--allow-unsafe-code", "--no-mmproj", "--trusted-witnesses", "--allow-unverified", "--dry-run", "--hf-token", "--ctx-size", "--context", "--gpu-layers", "--threads", "--ollama-name", "--seed", "--no-seed"},
 	"list":          {"--json", "--source", "--home", "--data-dir", "--hf-cache-dir", "--lmstudio-dir", "--ollama-dir"},
 	"rm":            {"--force", "--dry-run", "--source", "--home", "--data-dir", "--hf-cache-dir", "--lmstudio-dir", "--ollama-dir"},
 	"archive":       {"--api", "--catalog", "--repo", "--type", "--revision", "--rev", "--submitted-by", "--wait", "--json", "--timeout"},
@@ -76,7 +76,8 @@ var completionSubcommandFlags = map[string][]string{
 	"status":        {"--home", "--data-dir", "--json", "--markdown"},
 	"cross-seed":    {"--dir", "--auto", "--api", "--catalog", "--seed", "--daemon", "--home", "--qbt-url", "--qbt-user", "--qbt-pass", "--transmission-url", "--transmission-user", "--transmission-pass", "--remote-save-dir", "--stage-mode", "--bt-category", "--refresh", "--follow-symlinks", "--json", "--stage-dir", "--listen-port", "--port", "--max-upload", "--latency-pad", "--peer-id", "--region", "--trusted-witnesses", "--allow-unverified"},
 	"seed-hf-cache": {"--cache-dir", "--dir", "--out", "--api", "--webseed-gateway", "--seed", "--auto-submit", "--sync-interval", "--include-unverified", "--listen-port", "--port", "--latency-pad", "--peer-id", "--region", "--publish", "--publish-token", "--trusted-witnesses", "--allow-unverified", "--sign-key", "--witness-id", "--dry-run", "--hash-cache", "--no-hash-cache", "--packing-version"},
-	"serve":         {"--addr", "--catalog", "--api", "--cache-dir", "--concurrency", "--p2p", "--latency-pad", "--trusted-witnesses", "--allow-unverified", "--hf-token"},
+	"serve":         {"--addr", "--catalog", "--api", "--cache-dir", "--concurrency", "--p2p", "--latency-pad", "--trusted-witnesses", "--allow-unverified", "--hf-token", "--seed", "--no-seed", "--seed-home"},
+	"proxy":         {"--addr", "--catalog", "--api", "--cache-dir", "--concurrency", "--p2p", "--latency-pad", "--trusted-witnesses", "--allow-unverified", "--hf-token", "--seed", "--no-seed", "--seed-home"},
 	"pack":          {"--dir", "--repo", "--type", "--rev", "--revision", "--license", "--tier", "--webseed", "--out", "--sign-key", "--witness-id", "--publish", "--publish-token", "--packing-version"},
 	"verify":        {"--torrent", "--manifest", "--dir", "--api", "--catalog", "--refresh", "--offline", "--json", "--trusted-witnesses", "--allow-unverified"},
 	"co-sign":       {"--repo", "--type", "--subset", "--api", "--sign-key", "--witness-id", "--dir", "--from-hf", "--hf-token", "--trusted-witnesses", "--allow-unverified", "--dry-run"},

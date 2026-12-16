@@ -36,38 +36,79 @@ import (
 )
 
 type runCommandOptions struct {
-	RepoID           string
-	RepoType         string
-	Subset           string
-	APIURL           string
-	OutDir           string
-	VRAMGB           int
-	Files            []string
-	Quant            string
-	Runner           localrun.RunnerKind
-	BinaryPath       string
-	Port             int
-	Host             string
-	AllowUnsafeCode  bool
-	NoMMProj         bool
-	TrustedWitnesses string
-	AllowUnverified  bool
-	DryRun           bool
-	HFToken          string
-	ContextSize      int
-	GPULayers        int
-	Threads          int
-	OllamaModelName  string
-	CacheDir         string
-	HTTPClient       *http.Client
-	Stdin            io.Reader
-	Out              io.Writer
-	ErrOut           io.Writer
+	RepoID              string
+	Family              string
+	RepoType            string
+	Subset              string
+	APIURL              string
+	OutDir              string
+	VRAMGB              int
+	Files               []string
+	Quant               string
+	StrataModel         string
+	Runner              localrun.RunnerKind
+	BinaryPath          string
+	Port                int
+	Host                string
+	AllowUnsafeCode     bool
+	NoMMProj            bool
+	TrustedWitnesses    string
+	AllowUnverified     bool
+	DryRun              bool
+	HFToken             string
+	ContextSize         int
+	GPULayers           int
+	Threads             int
+	OllamaModelName     string
+	Seed                bool
+	NoSeed              bool
+	SeedHome            string
+	SkipSeedDaemonStart bool // Test hook: register seed files without spawning external daemon
+	CacheDir            string
+	HTTPClient          *http.Client
+	Stdin               io.Reader
+	Out                 io.Writer
+	ErrOut              io.Writer
+}
+
+// parseContextSize parses an explicit context window token count such as "262144", "256k",
+// "128K", "64k", or "1m" into a positive integer token limit (empty / "0" returns 0).
+func parseContextSize(raw string) (int, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, nil
+	}
+	lower := strings.ToLower(s)
+	mult := 1
+	switch {
+	case strings.HasSuffix(lower, "k"):
+		mult = 1024
+		lower = strings.TrimSpace(strings.TrimSuffix(lower, "k"))
+	case strings.HasSuffix(lower, "m"):
+		mult = 1024 * 1024
+		lower = strings.TrimSpace(strings.TrimSuffix(lower, "m"))
+	}
+	if lower == "" {
+		return 0, fmt.Errorf("invalid context size %q (expected integer like 262144 or shorthand like 256k)", raw)
+	}
+	n, err := strconv.Atoi(lower)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("invalid context size %q (expected non-negative integer like 262144 or 256k)", raw)
+	}
+	if n == 0 && mult > 1 {
+		return 0, fmt.Errorf("invalid context size %q", raw)
+	}
+	const maxContextTokens = 16 * 1024 * 1024
+	if n > maxContextTokens/mult {
+		return 0, fmt.Errorf("context size %q exceeds maximum allowed limit (%d)", raw, maxContextTokens)
+	}
+	return n * mult, nil
 }
 
 func cmdRun(args []string) error {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	repoID := fs.String("repo", "", "Repository ID (e.g. Qwen/Qwen3-0.6B-GGUF)")
+	family := fs.String("family", "", "Optional model family shorthand (e.g. qwen4-35b-a3b) resolved automatically to a verified catalog repo")
 	var apiURL string
 	fs.StringVar(&apiURL, "api", "https://openface.co", "OpenFace catalog API URL")
 	fs.StringVar(&apiURL, "catalog", "https://openface.co", "Alias for --api")
@@ -77,8 +118,10 @@ func cmdRun(args []string) error {
 	vramGB := fs.Int("vram", 0, "Target GPU/unified VRAM budget in GB (0 = auto-detect system memory)")
 	var exactFiles multiStringFlag
 	fs.Var(&exactFiles, "file", "Exact repo-relative file path to pull & run (repeatable)")
-	quant := fs.String("quant", "", "Quantization selector (e.g. Q4_K_M, Q8_0, BF16)")
-	runnerStr := fs.String("runner", string(localrun.RunnerAuto), "Local runner: auto|llama-server|llama-cli|mlx_lm|ollama|vllm")
+	var quant string
+	fs.StringVar(&quant, "quant", "", "Quantization selector (e.g. Q4_K_M, IQ3_XXS, GSQ-RCO-IQ3_XXS, BF16)")
+	modelAlias := fs.String("model", "", "Alias for --quant (also passed to Strata as --model when --runner strata is used)")
+	runnerStr := fs.String("runner", string(localrun.RunnerAuto), "Local runner: auto|llama-server|llama-cli|strata|koboldcpp|mlx_lm|ollama|vllm|sglang")
 	port := fs.Int("port", 0, "Loopback listen port (0 = auto-allocate free port)")
 	host := fs.String("host", localrun.DefaultBindHost, "Loopback bind host (must be 127.0.0.1 or ::1)")
 	allowUnsafeCode := fs.Bool("allow-unsafe-code", false, "Allow launching repositories containing .py code or legacy pickle weights (unsafe)")
@@ -87,20 +130,41 @@ func cmdRun(args []string) error {
 	allowUnverified := fs.Bool("allow-unverified", false, "Allow launching a manifest without a trusted Ed25519 witness signature (unsafe)")
 	dryRun := fs.Bool("dry-run", false, "Inspect hardware fit, file selection, and launch plan without downloading or starting the runner")
 	hfToken := fs.String("hf-token", os.Getenv("HF_TOKEN"), "Optional Hugging Face token for WebSeed fallback")
-	ctxSize := fs.Int("ctx-size", 0, "Optional context window size (--ctx-size / --max-model-len)")
-	gpuLayers := fs.Int("gpu-layers", 0, "Optional llama.cpp GPU layers (--n-gpu-layers)")
-	threads := fs.Int("threads", 0, "Optional llama.cpp CPU threads (--threads)")
+	var ctxSizeRaw string
+	fs.StringVar(&ctxSizeRaw, "ctx-size", "", "Optional context window size (e.g. 8192, 64k, 262144, 256k)")
+	fs.StringVar(&ctxSizeRaw, "context", "", "Alias for --ctx-size")
+	gpuLayers := fs.Int("gpu-layers", 0, "Optional llama.cpp / koboldcpp GPU layers (--n-gpu-layers / --gpulayers)")
+	threads := fs.Int("threads", 0, "Optional llama.cpp / koboldcpp CPU threads (--threads)")
 	ollamaName := fs.String("ollama-name", "", "Optional Ollama model name when using --runner ollama")
+	forceSeed := fs.Bool("seed", false, "Share the downloaded verified weights back on the OpenFace P2P swarm with 0 extra disk")
+	noSeed := fs.Bool("no-seed", false, "Do not register downloaded weights for background seeding even if `openface seed on` is enabled")
 	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
+	if *forceSeed && *noSeed {
+		return fmt.Errorf("--seed and --no-seed are mutually exclusive")
+	}
+
+	ctxSize, err := parseContextSize(ctxSizeRaw)
+	if err != nil {
+		return err
+	}
+
+	effQuant := strings.TrimSpace(quant)
+	if mAlias := strings.TrimSpace(*modelAlias); mAlias != "" {
+		if effQuant != "" && !strings.EqualFold(effQuant, mAlias) {
+			return fmt.Errorf("--quant (%q) and --model (%q) conflict; specify only one", effQuant, mAlias)
+		}
+		effQuant = mAlias
+	}
 
 	targetRepo := strings.TrimSpace(*repoID)
+	targetFamily := strings.TrimSpace(*family)
 	if targetRepo == "" && fs.NArg() > 0 {
 		targetRepo = strings.TrimSpace(fs.Arg(0))
 	}
-	if targetRepo == "" {
-		return fmt.Errorf("usage: openface run <org/model> [--vram <GB>] [--quant Q4_K_M] [--runner auto|llama-server|llama-cli|mlx_lm|ollama|vllm] [--port 0] [--host 127.0.0.1] [--dry-run]")
+	if targetRepo == "" && targetFamily == "" {
+		return fmt.Errorf("usage: openface run <org/model> | --family <name> [--quant/--model <quant>] [--vram <GB>] [--context 256k] [--runner auto|llama-server|strata|koboldcpp|mlx_lm|vllm|sglang|ollama|llama-cli] [--seed] [--dry-run]")
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -108,13 +172,15 @@ func cmdRun(args []string) error {
 
 	return runVerifiedLocalModel(ctx, runCommandOptions{
 		RepoID:           targetRepo,
+		Family:           targetFamily,
 		RepoType:         *repoType,
 		Subset:           *subset,
 		APIURL:           apiURL,
 		OutDir:           *outDir,
 		VRAMGB:           *vramGB,
 		Files:            exactFiles,
-		Quant:            *quant,
+		Quant:            effQuant,
+		StrataModel:      strings.TrimSpace(*modelAlias),
 		Runner:           localrun.RunnerKind(strings.ToLower(strings.TrimSpace(*runnerStr))),
 		Port:             *port,
 		Host:             *host,
@@ -124,10 +190,12 @@ func cmdRun(args []string) error {
 		AllowUnverified:  *allowUnverified,
 		DryRun:           *dryRun,
 		HFToken:          *hfToken,
-		ContextSize:      *ctxSize,
+		ContextSize:      ctxSize,
 		GPULayers:        *gpuLayers,
 		Threads:          *threads,
 		OllamaModelName:  *ollamaName,
+		Seed:             *forceSeed,
+		NoSeed:           *noSeed,
 		Stdin:            os.Stdin,
 		Out:              os.Stdout,
 		ErrOut:           os.Stderr,
@@ -208,11 +276,11 @@ func shouldWireRunStdin(runnerKind localrun.RunnerKind, m *manifest.Manifest, se
 			byKind[info.Kind] = true
 		}
 	}
-	if byKind[localrun.RunnerLlamaServer] {
+	if byKind[localrun.RunnerLlamaServer] || byKind[localrun.RunnerStrata] || byKind[localrun.RunnerKoboldCPP] {
 		return false
 	}
 	if localrun.IsMLXManifest(m) && runCurrentGOOS == "darwin" && runCurrentGOARCH == "arm64" {
-		if byKind[localrun.RunnerMLXLM] || byKind[localrun.RunnerVLLM] {
+		if byKind[localrun.RunnerMLXLM] || byKind[localrun.RunnerVLLM] || byKind[localrun.RunnerSGLang] {
 			return false
 		}
 	}
@@ -311,12 +379,15 @@ func validateRunnerKind(kind localrun.RunnerKind) (localrun.RunnerKind, error) {
 	case localrun.RunnerAuto,
 		localrun.RunnerLlamaServer,
 		localrun.RunnerLlamaCLI,
+		localrun.RunnerStrata,
+		localrun.RunnerKoboldCPP,
 		localrun.RunnerMLXLM,
 		localrun.RunnerOllama,
-		localrun.RunnerVLLM:
+		localrun.RunnerVLLM,
+		localrun.RunnerSGLang:
 		return kind, nil
 	default:
-		return "", fmt.Errorf("invalid --runner %q (expected auto, llama-server, llama-cli, mlx_lm, ollama, or vllm)", kind)
+		return "", fmt.Errorf("invalid --runner %q (expected auto, llama-server, llama-cli, strata, koboldcpp, mlx_lm, ollama, vllm, or sglang)", kind)
 	}
 }
 
@@ -330,8 +401,18 @@ func runVerifiedLocalModel(ctx context.Context, opts runCommandOptions) error {
 		errOut = os.Stderr
 	}
 
-	if err := validateRepoID(opts.RepoID); err != nil {
-		return err
+	if opts.Seed && opts.NoSeed {
+		return fmt.Errorf("--seed and --no-seed are mutually exclusive")
+	}
+	repoTarget := strings.TrimSpace(opts.RepoID)
+	familyTarget := strings.TrimSpace(opts.Family)
+	if repoTarget == "" && familyTarget == "" {
+		return fmt.Errorf("repository ID or --family is required")
+	}
+	if repoTarget != "" {
+		if err := validateRepoID(repoTarget); err != nil {
+			return err
+		}
 	}
 	repoType := strings.ToLower(strings.TrimSpace(opts.RepoType))
 	if repoType == "" {
@@ -368,8 +449,30 @@ func runVerifiedLocalModel(ctx context.Context, opts runCommandOptions) error {
 		apiBase = "https://openface.co"
 	}
 
-	// 1. Fetch & cryptographically witness-verify manifest (API/mirrors, falling back to local verified snapshot cache).
-	entry, winnerAPI, err := fetchVerifiedEntryForRun(ctx, apiBase, repoType, opts.RepoID, opts.Subset, opts.TrustedWitnesses, opts.AllowUnverified, opts.CacheDir, opts.HTTPClient, errOut)
+	// 1. Fetch & cryptographically witness-verify manifest (or resolve --family shorthand
+	// to the best verified matching repository in the OpenFace catalog / snapshot cache).
+	var entry *catalog.Entry
+	var winnerAPI string
+	if repoTarget != "" {
+		entry, winnerAPI, err = fetchVerifiedEntryForRun(ctx, apiBase, repoType, repoTarget, opts.Subset, opts.TrustedWitnesses, opts.AllowUnverified, opts.CacheDir, opts.HTTPClient, errOut)
+		// If a 1-segment positional shorthand (e.g. "qwen4-35b-a3b") isn't an exact repo ID,
+		// automatically fall back to family resolution so both exact 1-segment HF repos ("gpt2")
+		// and friendly model family names work seamlessly.
+		if err != nil && !strings.Contains(repoTarget, "/") && errors.Is(err, errCatalogNotFound) && familyTarget == "" {
+			if famEntry, famWin, famErr := resolveFamilyEntryForRun(ctx, apiBase, repoType, repoTarget, opts.Quant, runnerKind, opts.VRAMGB, opts.TrustedWitnesses, opts.AllowUnverified, opts.CacheDir, opts.HTTPClient, errOut); famErr == nil && famEntry != nil {
+				entry = famEntry
+				winnerAPI = famWin
+				err = nil
+				familyTarget = repoTarget
+				fmt.Fprintf(out, "[openface] resolved family %q -> %s @ %s\n", repoTarget, entry.Manifest.RepoID, entry.Manifest.Revision[:min(12, len(entry.Manifest.Revision))])
+			}
+		}
+	} else {
+		entry, winnerAPI, err = resolveFamilyEntryForRun(ctx, apiBase, repoType, familyTarget, opts.Quant, runnerKind, opts.VRAMGB, opts.TrustedWitnesses, opts.AllowUnverified, opts.CacheDir, opts.HTTPClient, errOut)
+		if err == nil && entry != nil {
+			fmt.Fprintf(out, "[openface] resolved family %q -> %s @ %s\n", familyTarget, entry.Manifest.RepoID, entry.Manifest.Revision[:min(12, len(entry.Manifest.Revision))])
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -430,6 +533,9 @@ func runVerifiedLocalModel(ctx context.Context, opts runCommandOptions) error {
 
 	localDir := strings.TrimSpace(opts.OutDir)
 	if localDir == "" {
+		if err := validateRepoID(m.RepoID); err != nil {
+			return fmt.Errorf("invalid manifest repo_id %q: %w", m.RepoID, err)
+		}
 		base := strings.ReplaceAll(m.RepoID, "/", "--")
 		if strings.TrimSpace(m.Subset) != "" {
 			base += "--" + torrentpack.SanitizeSubsetLabel(m.Subset)
@@ -472,6 +578,20 @@ func runVerifiedLocalModel(ctx context.Context, opts runCommandOptions) error {
 		fmt.Fprintf(out, "  Local dir     : %s\n", localDir)
 		fmt.Fprintf(out, "  Bind address  : %s:%s (loopback only)\n", bindHost, portDesc)
 		fmt.Fprintf(out, "  Runner        : %s (installed: %s)\n", runnerKind, strings.Join(runnerNames, ", "))
+		if opts.ContextSize > 0 {
+			fmt.Fprintf(out, "  Context size  : %d tokens\n", opts.ContextSize)
+		}
+		seedHome := strings.TrimSpace(opts.SeedHome)
+		if seedHome == "" {
+			seedHome = defaultSeedHome()
+		}
+		seedMode := "off (pass --seed or run `openface seed on` to share on P2P swarm)"
+		if opts.NoSeed {
+			seedMode = "disabled (--no-seed)"
+		} else if opts.Seed || loadSeedConfig(seedHome).Enabled {
+			seedMode = "enabled (zero-copy P2P swarm sharing after SHA-256 verification)"
+		}
+		fmt.Fprintf(out, "  Swarm sharing : %s\n", seedMode)
 		fmt.Fprintf(out, "  Files (%d):\n", len(selectedFiles))
 		for _, rel := range selectedFiles {
 			status := "pull"
@@ -528,6 +648,8 @@ func runVerifiedLocalModel(ctx context.Context, opts runCommandOptions) error {
 		GPULayers:       opts.GPULayers,
 		Threads:         opts.Threads,
 		OllamaModelName: opts.OllamaModelName,
+		StrataFamily:    strings.TrimSpace(familyTarget),
+		StrataModel:     strings.TrimSpace(opts.StrataModel),
 		Stdin:           launchStdin,
 		Interactive:     interactive,
 		Stdout:          launchStdout,
@@ -539,6 +661,7 @@ func runVerifiedLocalModel(ctx context.Context, opts runCommandOptions) error {
 		if !opts.AllowUnverified && errors.Is(err, localrun.ErrNoRunnerAvailable) && len(missingFiles) > 0 {
 			if localrun.VerifyRepoFilesOnDisk(ctx, m, localDir, selectedFiles) == nil {
 				_ = persistVerifiedRunManifest(localDir, m)
+				maybeRegisterRunForSeeding(ctx, opts.SeedHome, apiBase, entry, localDir, selectedFiles, opts.Seed, opts.NoSeed, opts.SkipSeedDaemonStart, out, errOut)
 			}
 		}
 		return err
@@ -547,6 +670,7 @@ func runVerifiedLocalModel(ctx context.Context, opts runCommandOptions) error {
 		if pErr := persistVerifiedRunManifest(localDir, m); pErr != nil {
 			fmt.Fprintf(errOut, "[openface] warning: could not save local manifest in %s: %v\n", localDir, pErr)
 		}
+		maybeRegisterRunForSeeding(ctx, opts.SeedHome, apiBase, entry, localDir, selectedFiles, opts.Seed, opts.NoSeed, opts.SkipSeedDaemonStart, out, errOut)
 	}
 	plan := proc.Plan()
 	switch {
@@ -741,9 +865,9 @@ func selectRunFiles(
 		return dedupePreserveOrder(selected), nil, nil
 	}
 
-	// Case 2: explicit --quant selector
+	// Case 2: explicit --quant / --model selector
 	if q := strings.TrimSpace(quantSelector); q != "" {
-		opt := matchQuantOption(rec.Options, q)
+		opt := matchQuantOptionForRepo(rec.Options, m.RepoID, q)
 		if opt == nil {
 			var avail []string
 			for _, o := range rec.Options {
@@ -852,7 +976,26 @@ func expandAllSplitGGUFsForRun(m *manifest.Manifest, paths []string) ([]string, 
 }
 
 func matchQuantOption(options []hwfit.QuantOption, selector string) *hwfit.QuantOption {
+	return matchQuantOptionForRepo(options, "", selector)
+}
+
+func splitSelectorTokens(s string) []string {
+	var out []string
+	for _, part := range strings.FieldsFunc(strings.ToUpper(strings.TrimSpace(s)), func(r rune) bool {
+		return r == '-' || r == '/' || r == ' ' || r == ','
+	}) {
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+func matchQuantOptionForRepo(options []hwfit.QuantOption, repoID, selector string) *hwfit.QuantOption {
 	want := strings.ToUpper(strings.TrimSpace(selector))
+	if want == "" {
+		return nil
+	}
 	// 1. Exact label match
 	for i := range options {
 		if strings.EqualFold(strings.TrimSpace(options[i].Label), want) {
@@ -868,7 +1011,363 @@ func matchQuantOption(options []hwfit.QuantOption, selector string) *hwfit.Quant
 			return &cp
 		}
 	}
+	// 3. Compound token match (e.g. "GSQ-RCO-IQ3_XXS" matching repo "...-GSQ-RCO-GGUF" + file "...-IQ3_XXS-GSQ-....gguf").
+	// Every selector token must match repoID+label+filename, and at least one token must match the option's label or filename directly.
+	tokens := splitSelectorTokens(want)
+	if len(tokens) < 2 {
+		return nil
+	}
+	repoUpper := strings.ToUpper(repoID)
+	bestIdx := -1
+	bestScore := -1
+	for i := range options {
+		lblUpper := strings.ToUpper(strings.TrimSpace(options[i].Label))
+		baseUpper := strings.ToUpper(path.Base(options[i].Path))
+		combined := repoUpper + " " + lblUpper + " " + baseUpper
+
+		allFound := true
+		directHits := 0
+		exactLabelHit := false
+		for _, tok := range tokens {
+			if !strings.Contains(combined, tok) {
+				allFound = false
+				break
+			}
+			if lblUpper == tok {
+				exactLabelHit = true
+				directHits += 3
+			} else if strings.Contains(lblUpper, tok) || strings.Contains(baseUpper, tok) {
+				directHits++
+			}
+		}
+		if !allFound || directHits == 0 {
+			continue
+		}
+		score := directHits * 10
+		if exactLabelHit {
+			score += 50
+		}
+		if score > bestScore || (score == bestScore && bestIdx >= 0 && options[i].Path < options[bestIdx].Path) {
+			bestScore = score
+			bestIdx = i
+		}
+	}
+	if bestIdx >= 0 {
+		cp := options[bestIdx]
+		return &cp
+	}
 	return nil
+}
+
+func maybeRegisterRunForSeeding(
+	ctx context.Context,
+	seedHomeOverride, apiBase string,
+	entry *catalog.Entry,
+	localDir string,
+	selectedFiles []string,
+	forceSeed, noSeed, skipDaemonStart bool,
+	out, warnOut io.Writer,
+) {
+	if noSeed || entry == nil || !entry.HasTorrentBlob || len(entry.Manifest.Files) == 0 {
+		if forceSeed && !noSeed && (entry == nil || !entry.HasTorrentBlob) && warnOut != nil {
+			fmt.Fprintf(warnOut, "[openface] note: --seed skipped because this repository has no verified canonical .torrent archive.\n")
+		}
+		return
+	}
+	home := strings.TrimSpace(seedHomeOverride)
+	if home == "" {
+		home = defaultSeedHome()
+	}
+	cfg := loadSeedConfig(home)
+	shouldSeed := forceSeed || cfg.Enabled
+	if !shouldSeed {
+		if out != nil {
+			fmt.Fprintf(out, "[openface] tip: pass --seed (or run `openface seed on`) to share these verified weights on the P2P swarm with 0 extra disk.\n")
+		}
+		return
+	}
+	if allowed, reason := seedPolicyAllowsEntry(cfg, entry.Manifest.RepoType, entry.Manifest.RepoID, home, seedAvailableDiskBytesFn); !allowed {
+		if warnOut != nil {
+			fmt.Fprintf(warnOut, "[openface] background seed handoff skipped for %s: %s\n", entry.Manifest.RepoID, reason)
+		}
+		return
+	}
+	if forceSeed && !cfg.Enabled {
+		cfg.Enabled = true
+		cfg.Prompted = true
+		cfg.CatalogAPI = strings.TrimRight(apiBase, "/")
+		if cfg.MaxUploadBytesPerS == 0 {
+			cfg.MaxUploadBytesPerS = defaultPullSeedUploadCap
+		}
+		_ = saveSeedConfig(home, cfg)
+	}
+
+	nonEmptyMatched, nonEmptyTotal, covered := computeCoveredSlicesForPull(entry.Manifest.Files, selectedFiles)
+	isFull := nonEmptyTotal > 0 && nonEmptyMatched >= nonEmptyTotal
+	var regErr error
+	if isFull {
+		regErr = registerPulledRepoForSeeding(ctx, home, apiBase, entry, localDir)
+	} else {
+		if nonEmptyMatched == 0 {
+			return
+		}
+		regErr = registerPartialPulledRepoForSeeding(ctx, home, apiBase, entry, localDir, selectedFiles, covered)
+	}
+	if regErr != nil {
+		if warnOut != nil {
+			fmt.Fprintf(warnOut, "[openface] background seed handoff skipped: %v\n", regErr)
+		}
+		return
+	}
+	if skipDaemonStart {
+		if out != nil {
+			fmt.Fprintf(out, "[openface] registered %s for zero-copy P2P swarm sharing (%d/%d verified files)\n",
+				entry.Manifest.RepoID, nonEmptyMatched, nonEmptyTotal)
+		}
+		return
+	}
+	pid, err := ensureSeedDaemonRunning(home, "", false)
+	if err != nil {
+		if warnOut != nil {
+			fmt.Fprintf(warnOut, "[openface] registered %s for seeding, but could not start background daemon: %v\n", entry.Manifest.RepoID, err)
+		}
+		return
+	}
+	if out != nil {
+		if isFull {
+			fmt.Fprintf(out, "[openface] background seeding active for %s (0 extra disk, pid=%d; stop anytime: openface seed off)\n",
+				entry.Manifest.RepoID, pid)
+		} else if len(covered) > 0 {
+			fmt.Fprintf(out, "[openface] background slice seeding active for %s (%d/%d verified files, %d slice(s), 0 extra disk, pid=%d; stop anytime: openface seed off)\n",
+				entry.Manifest.RepoID, nonEmptyMatched, nonEmptyTotal, len(covered), pid)
+		} else {
+			fmt.Fprintf(out, "[openface] background partial seeding active for %s (%d/%d verified files, 0 extra disk, pid=%d; stop anytime: openface seed off)\n",
+				entry.Manifest.RepoID, nonEmptyMatched, nonEmptyTotal, pid)
+		}
+	}
+}
+
+func resolveFamilyEntryForRun(
+	ctx context.Context,
+	apiBase, repoType, family, quantSelector string,
+	runnerKind localrun.RunnerKind,
+	vramGB int,
+	trustedWitnesses string,
+	allowUnverified bool,
+	cacheDir string,
+	httpClient *http.Client,
+	warnOut io.Writer,
+) (*catalog.Entry, string, error) {
+	fam := strings.TrimSpace(family)
+	if fam == "" {
+		return nil, apiBase, fmt.Errorf("empty --family query")
+	}
+	famTokens := splitSelectorTokens(strings.ReplaceAll(fam, "_", "-"))
+	if len(famTokens) == 0 {
+		return nil, apiBase, fmt.Errorf("invalid --family %q", family)
+	}
+
+	client := httpClient
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Second}
+	}
+	candidates := mirror.BuildCandidateList(apiBase, nil)
+	searchPath := fmt.Sprintf("/api/v1/repos?q=%s&type=%s&limit=50", url.QueryEscape(fam), url.QueryEscape(repoType))
+
+	var items []catalog.Entry
+	winner := apiBase
+	if resp, win, err := mirror.GetWithFailover(ctx, client, candidates, searchPath); err == nil {
+		if resp.StatusCode == http.StatusOK {
+			var page struct {
+				Items []catalog.Entry `json:"items"`
+			}
+			if json.NewDecoder(io.LimitReader(resp.Body, 48<<20)).Decode(&page) == nil {
+				items = page.Items
+				if win != "" {
+					winner = win
+				}
+			}
+		}
+		resp.Body.Close()
+	}
+
+	// Fallback to local verified snapshot cache when offline or search returned nothing.
+	if len(items) == 0 {
+		if entries, _, snapErr := snapshotcache.Load(ctx, snapshotcache.Options{
+			APIURL:              apiBase,
+			CacheDir:            cacheDir,
+			OfflineOnly:         true,
+			TrustedWitnessesCSV: trustedWitnesses,
+			AllowUnverified:     allowUnverified,
+			Client:              client,
+		}); snapErr == nil {
+			for _, e := range entries {
+				if e.Manifest.RepoType != "" && !strings.EqualFold(e.Manifest.RepoType, repoType) {
+					continue
+				}
+				items = append(items, e)
+			}
+		}
+	}
+
+	effVRAM := vramGB
+	if effVRAM <= 0 {
+		effVRAM = 16
+	}
+	installed := localrun.DetectInstalledRunners()
+	hasRunner := make(map[localrun.RunnerKind]bool, len(installed))
+	for _, r := range installed {
+		if r.Available {
+			hasRunner[r.Kind] = true
+		}
+	}
+	quantTokens := splitSelectorTokens(quantSelector)
+	wantGGUFHint := strings.Contains(strings.ToUpper(quantSelector), "GGUF")
+	for _, qt := range quantTokens {
+		if strings.HasPrefix(qt, "Q") || strings.HasPrefix(qt, "IQ") || strings.HasPrefix(qt, "UD") || qt == "GSQ" || qt == "RCO" || qt == "MXFP4" {
+			wantGGUFHint = true
+			break
+		}
+	}
+
+	var bestEntry *catalog.Entry
+	bestScore := -1_000_000
+	var matchedFamilyRepos []string
+	for i := range items {
+		e := items[i]
+		if len(e.Manifest.Files) == 0 {
+			continue
+		}
+		if validateRepoID(e.Manifest.RepoID) != nil {
+			continue
+		}
+		// Match family tokens strictly against witness-signed manifest fields (never unsigned Entry.BaseModel).
+		signedOnly := catalog.Entry{Manifest: e.Manifest}
+		repoUpper := strings.ToUpper(e.Manifest.RepoID)
+		famKeyUpper := strings.ToUpper(catalog.NormalizeModelFamily(&signedOnly))
+		combined := repoUpper + " " + famKeyUpper
+		allFam := true
+		for _, tok := range famTokens {
+			if !strings.Contains(combined, tok) {
+				allFam = false
+				break
+			}
+		}
+		if !allFam {
+			continue
+		}
+		if err := verifyEntryWitness(&e, repoType, e.Manifest.RepoID, e.Manifest.Subset, winner, trustedWitnesses, allowUnverified, io.Discard); err != nil {
+			continue
+		}
+		matchedFamilyRepos = append(matchedFamilyRepos, e.Manifest.RepoID)
+
+		rec := hwfit.RecommendForManifest(&e.Manifest, effVRAM)
+		hasGGUF := false
+		for _, o := range rec.Options {
+			if o.Format == "gguf" {
+				hasGGUF = true
+				break
+			}
+		}
+		isStrata := localrun.IsStrataManifest(&e.Manifest)
+		isMLX := localrun.IsMLXManifest(&e.Manifest)
+
+		score := 0
+		if strings.TrimSpace(quantSelector) != "" {
+			if opt := matchQuantOptionForRepo(rec.Options, e.Manifest.RepoID, quantSelector); opt != nil {
+				score += 1000
+			} else {
+				score -= 500
+			}
+			for _, qt := range quantTokens {
+				if strings.Contains(repoUpper, qt) {
+					score += 250
+				}
+			}
+		}
+
+		switch runnerKind {
+		case localrun.RunnerStrata:
+			if isStrata {
+				score += 400
+			} else if hasGGUF {
+				score += 350
+			} else {
+				score -= 300
+			}
+		case localrun.RunnerLlamaServer, localrun.RunnerLlamaCLI, localrun.RunnerKoboldCPP, localrun.RunnerOllama:
+			if hasGGUF {
+				score += 400
+			} else {
+				score -= 400
+			}
+		case localrun.RunnerMLXLM:
+			if isMLX {
+				score += 400
+			} else {
+				score -= 300
+			}
+		case localrun.RunnerVLLM, localrun.RunnerSGLang:
+			if !hasGGUF && !isStrata {
+				score += 350
+			} else {
+				score -= 300
+			}
+		default: // RunnerAuto
+			switch {
+			case wantGGUFHint && hasGGUF:
+				score += 350
+			case isMLX && runCurrentGOOS == "darwin" && runCurrentGOARCH == "arm64" && hasRunner[localrun.RunnerMLXLM] && !wantGGUFHint:
+				score += 320
+			case hasGGUF && (hasRunner[localrun.RunnerLlamaServer] || hasRunner[localrun.RunnerStrata] || hasRunner[localrun.RunnerKoboldCPP] || hasRunner[localrun.RunnerLlamaCLI] || hasRunner[localrun.RunnerOllama]):
+				score += 300
+			case isStrata && hasRunner[localrun.RunnerStrata]:
+				score += 300
+			case !hasGGUF && (hasRunner[localrun.RunnerVLLM] || hasRunner[localrun.RunnerSGLang]):
+				score += 260
+			case hasGGUF:
+				score += 200
+			}
+		}
+
+		if catalog.IsOfficialOrg(e.Manifest.RepoID) {
+			score += 150
+		}
+		sec := manifest.EffectiveSecurity(e.Manifest)
+		if !sec.HasPickleFiles && !sec.HasPythonCode {
+			score += 80
+		}
+		if e.SeederCount > 0 {
+			score += min(e.SeederCount, 50)
+		}
+		if e.HasTorrentBlob {
+			score += 20
+		}
+
+		if bestEntry == nil || score > bestScore || (score == bestScore && e.Manifest.RepoID < bestEntry.Manifest.RepoID) {
+			cp := e
+			bestEntry = &cp
+			bestScore = score
+		}
+	}
+
+	if bestEntry == nil {
+		return nil, winner, &exitCodeError{
+			code: exitCodeCatalogNotFound,
+			err:  fmt.Errorf("%w for family %q (try `openface search %s` or pass an explicit <org/repo>)", errCatalogNotFound, fam, fam),
+		}
+	}
+	if strings.TrimSpace(quantSelector) != "" {
+		rec := hwfit.RecommendForManifest(&bestEntry.Manifest, effVRAM)
+		if matchQuantOptionForRepo(rec.Options, bestEntry.Manifest.RepoID, quantSelector) == nil {
+			sort.Strings(matchedFamilyRepos)
+			if len(matchedFamilyRepos) > 5 {
+				matchedFamilyRepos = matchedFamilyRepos[:5]
+			}
+			return nil, winner, fmt.Errorf("no verified repo in family %q contains quant %q (matched repos: %s)", fam, quantSelector, strings.Join(matchedFamilyRepos, ", "))
+		}
+	}
+	return bestEntry, winner, nil
 }
 
 func filesForQuantOption(m *manifest.Manifest, opt *hwfit.QuantOption, vramGB int, noMMProj bool) []string {

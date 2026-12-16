@@ -2,7 +2,7 @@
 
 [English](../../README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [हिन्दी](README.hi.md) | [العربية](README.ar.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Bahasa Indonesia](README.id.md) | Tiếng Việt | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
 
-> Bản dịch đồng bộ với [bản tiếng Anh `v0.4.5`](../../README.md). Nếu có bất kỳ khác biệt nào, [bản gốc tiếng Anh](../../README.md) là tài liệu chuẩn.
+> Bản dịch đồng bộ với [bản tiếng Anh `v0.4.6`](../../README.md). Nếu có bất kỳ khác biệt nào, [bản gốc tiếng Anh](../../README.md) là tài liệu chuẩn.
 
 **Lớp lưu trữ vĩnh viễn và chống kiểm duyệt cho AI mã nguồn mở.**
 
@@ -22,7 +22,7 @@ OpenFace là một giao thức lưu trữ theo giấy phép MIT, công cụ dòn
 - **Tải thẳng vào bộ nhớ đệm HF gốc & chọn lọc bản lượng tử hóa (`v0.3.6`):** `openface pull --hf-cache` ghi trọng số đã xác minh SHA-256 trực tiếp vào `~/.cache/huggingface/hub` để `transformers`, `vllm` và `diffusers` nạp ngoại tuyến mà không cần proxy. `--include "*Q4_K_M*.gguf"` chỉ tải đúng tệp bạn cần từ các kho lượng tử hóa nặng hàng trăm GB.
 - **Dự phòng DHT ký số BEP-44 không máy chủ (`v0.3.6`):** Các con trỏ khả biến BEP-44 đã ký sẵn bằng Ed25519 được làm mới trên Mainline BitTorrent DHT bởi các mirror không giữ khóa và các seeder, giúp `openface pull` và `openface resolve --dht` phân giải được bản lưu trữ đã xác minh ngay cả khi mọi tên miền, mirror và `.onion` đều ngoại tuyến.
 - **Bảo mật Zero-Trust gia cố (`v0.3.0`–`v0.4.1`):** Tích hợp ghim khóa công khai nhân chứng Ed25519 (đóng an toàn / fail-closed), chứng thực v2 tách biệt miền kèm từ chối khóa không chuẩn/bậc nhỏ, đồng ký độc lập đa nhân chứng (`openface co-sign`), kiểm tra tự động `trust_remote_code` (`.py`) & trọng số Pickle, huy hiệu danh sách cho phép Tổ chức chính thức, chặn tên tổ chức giả mạo (typosquatting), nguồn gốc bản dựng SLSA và kiểm tra chéo trực tiếp tùy chọn `--verify-hf`.
-- **Cảnh báo xóa nguồn gốc (`RESCUED`), ứng dụng máy tính cục bộ (`openface ui`), tương thích phần cứng & trình chạy cục bộ đã xác minh (`v0.4.0`–`v0.4.5`):** Trình giám sát trạng thái nguồn gốc có cơ chế trễ (hysteresis) tự nâng các kho bị xóa/giới hạn lên mức ưu tiên giải cứu, gắn cờ khi nguồn gốc có cập nhật mới (`Update Available`) và bảo vệ bản lưu trữ đã giải cứu khỏi bị loại bỏ; `openface run` xác minh Ed25519 + SHA-256, tự động loại trừ các tệp GGUF phụ trợ MTP/draft/imatrix, tự ghép cặp tệp chiếu `mmproj` cho mô hình thị giác-ngôn ngữ (VLM), chọn bản lượng tử hóa tối ưu cho VRAM của bạn (`8`–`128 GB`) và khởi chạy `llama-server`, `llama-cli`, `mlx_lm.server`, `ollama` hoặc `vllm` nghiêm ngặt trên `127.0.0.1`; `openface ui` khởi chạy ứng dụng máy tính tích hợp chỉ chạy trên localhost (`127.0.0.1:8787`); `openface list`/`rm`, `openface archive` và `openface verify <path>` không cần cấu hình giúp quản lý các trọng số cục bộ đã xác minh.
+- **Cảnh báo xóa nguồn gốc (`RESCUED`), ứng dụng máy tính cục bộ (`openface ui`), tương thích phần cứng & trình chạy cục bộ đã xác minh (`v0.4.0`–`v0.4.6`):** Trình giám sát trạng thái nguồn gốc có cơ chế trễ (hysteresis) tự nâng các kho bị xóa/giới hạn lên mức ưu tiên giải cứu, gắn cờ khi nguồn gốc có cập nhật mới (`Update Available`) và bảo vệ bản lưu trữ đã giải cứu khỏi bị loại bỏ; `openface run` xác minh Ed25519 + SHA-256, tự động loại trừ các tệp GGUF phụ trợ MTP/draft/imatrix, tự ghép cặp tệp chiếu `mmproj` cho mô hình thị giác-ngôn ngữ (VLM), chọn bản lượng tử hóa tối ưu cho VRAM của bạn (`8`–`128 GB`) và khởi chạy `llama-server`, `llama-cli`, `strata`, `koboldcpp`, `mlx_lm.server`, `ollama`, `sglang` hoặc `vllm` nghiêm ngặt trên `127.0.0.1`; `openface ui` khởi chạy ứng dụng máy tính tích hợp chỉ chạy trên localhost (`127.0.0.1:8787`); `openface list`/`rm`, `openface archive` và `openface verify <path>` không cần cấu hình giúp quản lý các trọng số cục bộ đã xác minh.
 - **Mạng lưới khám phá đa giao thức có thể fork 100% (`13` kênh mở):** Tích hợp chuyển dự phòng mirror HTTPS tự động (`openface.co`, `us`, `nl`, `se`), mirror Tor v3 `.onion` không cần DNS, BEP-44 DHT + Torrent danh mục (`openface sync --dht`), RSS 2.0 (`/feed.xml?org=`), JSON Feed 1.1 (`/feed.json`), Torznab (`/api/v1/torznab`), Nostr NIP-35 (`kind:2003`), ActivityPub (`@archive@openface.co`), ATProto (`did:web`), các mirror Git/Codeberg/Radicle tất định (`openface syndicate git-mirror`), DNSSEC `TXT` (`_openface.openface.co`), IPNS (`openface resolve --ipns`) và webhook HMAC-SHA256. Xem **[docs/syndication.md](../syndication.md)** và **[docs/ecosystem-activation.md](../ecosystem-activation.md)**.
 
 ---
@@ -56,9 +56,9 @@ uvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8
 Muốn kiểm tra trước hoặc ghim một phiên bản cụ thể?
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.5/web/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.6/web/install.sh -o install.sh
 less install.sh
-OPENFACE_VERSION=v0.4.5 sh install.sh
+OPENFACE_VERSION=v0.4.6 sh install.sh
 ```
 
 Hoặc tải trực tiếp các tệp nhị phân tĩnh dựng sẵn (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`, `windows/amd64`, `windows/arm64`) kèm `SHA256SUMS.txt` và nguồn gốc SLSA từ [GitHub Releases](https://github.com/openface-ai/openface/releases). Truyền `OPENFACE_INSTALL_ALL=1` để cài đặt đồng thời `openface`, `openface-seeder` và `openface-api`.
@@ -82,8 +82,8 @@ openface pull --include "*Q4_K_M*.gguf" --lmstudio Qwen/Qwen3-32B-GGUF
 openface pull black-forest-labs/FLUX.2-klein-4B --comfyui
 
 # Suy luận cục bộ đã xác minh chỉ với 1 lệnh (tự chọn bản lượng tử hóa theo VRAM + ghép cặp VLM mmproj; chỉ chạy trên 127.0.0.1)
-openface run Qwen/Qwen3-32B-GGUF --vram 24
-openface run bartowski/Qwen4-35B-A3B-GGUF
+openface run Qwen/Qwen3-32B-GGUF --vram 24 --seed
+openface run --family qwen4-35b-a3b --model GSQ-RCO-IQ3_XXS --context 256k --runner strata --seed
 openface run mlx-community/Qwen2.5-0.5B-Instruct-4bit   # Apple Silicon mlx_lm.server
 
 # Xác minh tệp/thư mục cục bộ không cần cấu hình, gửi yêu cầu lưu trữ & quản lý danh mục mô hình cục bộ
@@ -151,7 +151,7 @@ openface sync --dht   # đồng bộ toàn bộ torrent danh mục đã xác min
 Dùng OpenFace với các công cụ Python ML hiện có mà không cần sửa bất kỳ dòng mã nào:
 
 ```bash
-openface serve --addr 127.0.0.1:8081 --catalog https://openface.co
+openface proxy --addr 127.0.0.1:8081 --catalog https://openface.co --seed
 export HF_ENDPOINT=http://127.0.0.1:8081
 ```
 
@@ -207,10 +207,10 @@ docker run -d --name openface-seeder --restart unless-stopped \
   -e ENABLE_P2P=true \
   -e ENABLE_REBALANCE=true \
   -e MIN_FREE_DISK=10GB \
-  ghcr.io/openface-ai/openface-seeder:v0.4.5
+  ghcr.io/openface-ai/openface-seeder:v0.4.6
 ```
 
-Kiểm soát homelab chi tiết (`v0.4.4`–`v0.4.5`): giới hạn băng thông vào/ra với `--max-upload` / `--max-download` (`MAX_UPLOAD_RATE` / `MAX_DOWNLOAD_RATE`), thiết lập Giờ yên tĩnh (Quiet Hours) qua `--schedule "23:00-07:00=unlimited,07:00-23:00=5MB"` (`BANDWIDTH_SCHEDULE`), ghim kho yêu thích bằng `--pin` (`PIN_REPOS`), lọc theo `--models-only` / `--only-org` / `--exclude`, áp dụng ngưỡng dung lượng đĩa trống tối thiểu `--min-free-disk` (`MIN_FREE_DISK`, mặc định `10GB`), và kiểm tra khả năng mở cổng UPnP/NAT qua `openface doctor` (cổng mặc định `6883` cho `openface seed`; `6881` cho `openface-seeder`).
+Kiểm soát homelab chi tiết (`v0.4.4`–`v0.4.6`): giới hạn băng thông vào/ra với `--max-upload` / `--max-download` (`MAX_UPLOAD_RATE` / `MAX_DOWNLOAD_RATE`), thiết lập Giờ yên tĩnh (Quiet Hours) qua `--schedule "23:00-07:00=unlimited,07:00-23:00=5MB"` (`BANDWIDTH_SCHEDULE`), ghim kho yêu thích bằng `--pin` (`PIN_REPOS`), lọc theo `--models-only` / `--only-org` / `--exclude`, áp dụng ngưỡng dung lượng đĩa trống tối thiểu `--min-free-disk` (`MIN_FREE_DISK`, mặc định `10GB`), và kiểm tra khả năng mở cổng UPnP/NAT qua `openface doctor` (cổng mặc định `6883` cho `openface seed`; `6881` cho `openface-seeder`).
 
 Bạn đang chạy trên **Unraid, TrueNAS, Synology, CasaOS hoặc Docker Compose**? Lấy mẫu cấu hình đã gia cố bảo mật sẵn dùng tại [`deploy/nas/`](../../deploy/nas/). Bật `-e OPENFACE_METRICS_ADDR=:9090` (ánh xạ sang `127.0.0.1:9090`, hoặc `--metrics-addr 127.0.0.1:9090` trên bản gốc) để có bảng điều khiển trạng thái 100% cục bộ với biểu đồ tải lên 14 ngày, các cột mốc khởi đầu lưu cục bộ, `/api/stats` và Prometheus `/metrics` — hoặc chạy `openface status` bất cứ lúc nào trong terminal.
 
@@ -284,7 +284,7 @@ docker run -d --name openface-mirror --restart unless-stopped \
   -p 8080:8080 -v openface-mirror:/data \
   -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
   -e OPENFACE_DHT_REPUBLISH=true \
-  ghcr.io/openface-ai/openface-api:v0.4.5
+  ghcr.io/openface-ai/openface-api:v0.4.6
 ```
 
 Tự động nhân bản và đồng bộ liên tục cả `catalog.jsonl` lẫn các tệp `.torrent` đã xác minh Ed25519 mỗi 5 phút, đồng thời làm mới nhẹ nhàng các con trỏ BEP-44 DHT đã ký sẵn trên Mainline DHT mà không cần bất kỳ khóa riêng tư nào trên máy chủ.
@@ -352,7 +352,7 @@ Chạy `openface <command> -h` để xem tài liệu cờ đầy đủ, hoặc t
 | Lệnh | Mục đích |
 | :--- | :--- |
 | `openface ui` | Khởi chạy bảng điều khiển trình duyệt cục bộ tích hợp chỉ trên localhost (`127.0.0.1:8787`) để tải 1 cú nhấp, chọn bản phù hợp VRAM, quét bộ nhớ đệm PC và điều khiển seeder |
-| `openface run` | Tự tải (nếu cần), xác minh Ed25519 + SHA-256, tự ghép cặp VLM `mmproj` và khởi chạy `llama-server` / `mlx_lm.server` / `ollama` / `vllm` nghiêm ngặt trên `127.0.0.1` |
+| `openface run` | Tự tải (nếu cần), xác minh Ed25519 + SHA-256, tự ghép cặp VLM `mmproj` và khởi chạy `llama-server` / `llama-cli` / `strata` / `koboldcpp` / `mlx_lm` / `ollama` / `vllm` / `sglang` nghiêm ngặt trên `127.0.0.1` |
 | `openface pull` | Tải mô hình/bộ dữ liệu đã xác minh qua WebSeed hoặc `--p2p` (`--hf-cache`, `--include`, `--file`, `--ollama`, `--lmstudio`, `--comfyui`, `--dht`, `--nostr`, `--verify-hf`, `--seed`, magnet/infohash thô) |
 | `openface list` / `openface rm` | Kiểm tra các mô hình OpenFace đã lưu đệm/tải về cục bộ trên các kho đệm và giải phóng dung lượng đĩa gọn gàng |
 | `openface archive` | Gửi bất kỳ kho mô hình hoặc bộ dữ liệu Hugging Face công khai nào vào hàng đợi lưu trữ nhân chứng ngay từ terminal (`--type`, `--wait`) |
@@ -367,7 +367,7 @@ Chạy `openface <command> -h` để xem tài liệu cờ đầy đủ, hoặc t
 | `openface sync --dht` | Đồng bộ toàn bộ torrent bản chụp `catalog.jsonl.gz` đã ký thuần túy qua Mainline BitTorrent DHT với 0 yêu cầu DNS/HTTP |
 | `openface syndicate` | Phân phối đa kênh độc lập giao thức (`nostr`, `catalog-torrent`, `git-mirror`, `dns-txt`, `ipns-bundle`, `bluesky`) với 0 khóa riêng tư trên các cổng công khai |
 | `openface seed` (`daemon`) | Quản lý daemon seeder chạy nền không sao chép (`on`, `off`, `status`, `rm`, `--max-upload`, `--autostart`, `--latency-pad`) |
-| `openface serve` | Chạy proxy HTTP `HF_ENDPOINT` thay thế trực tiếp cục bộ dựa trên bản kê đã xác minh của OpenFace (đóng an toàn, xác minh SHA-256) |
+| `openface serve` / `proxy` | Chạy proxy HTTP `HF_ENDPOINT` thay thế trực tiếp cục bộ dựa trên bản kê đã xác minh của OpenFace (đóng an toàn, xác minh SHA-256) |
 | `openface seed-hf-cache` | Quét `~/.cache/huggingface/hub`, cross-seed các mô hình đã xác minh và tùy chọn gửi các kho HF chưa lập chỉ mục |
 | `openface index-hf` | Trình lập chỉ mục luồng Hugging Face không ghi đĩa (`--hashing-threads`, `--checkpoint-dir`, `--include-prefix`, `--subset`, `--max-archive-size`, `--sign-key`) |
 | `openface pack` | Đóng gói tất định một thư mục cục bộ thành `.torrent` BEP-52 lai + bản kê đã ký |

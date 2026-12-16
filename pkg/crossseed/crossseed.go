@@ -187,9 +187,10 @@ func ScanContext(ctx context.Context, idx *snapshotcache.FileIndex, opts ScanOpt
 			if path == absRoot {
 				return nil
 			}
-			// Skip internal OpenFace staging directories to avoid self-matching our own symlink trees.
+			// Skip internal OpenFace staging directories and BEP-47 .pad directories
+			// so scans never self-match staging trees or waste I/O hashing sparse pad files.
 			baseName := d.Name()
-			if d.IsDir() && (baseName == ".openface" || baseName == "seed-links" || baseName == ".git") {
+			if d.IsDir() && (baseName == ".openface" || baseName == "seed-links" || baseName == ".git" || baseName == ".pad") {
 				return filepath.SkipDir
 			}
 
@@ -653,11 +654,19 @@ func StageMatchWithOptions(stageBaseDir, torrentName string, files []MatchedFile
 			return "", stats, err
 		}
 		if mf.SizeBytes == 0 && strings.TrimSpace(mf.LocalPath) == "" {
+			if fi, lErr := os.Lstat(dst); lErr == nil && fi.Mode().IsRegular() && fi.Size() == 0 {
+				continue
+			}
 			if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return "", stats, fmt.Errorf("crossseed: remove existing destination %s: %w", dst, err)
 			}
 			ef, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 			if err != nil {
+				if errors.Is(err, os.ErrExist) {
+					if fi, lErr := os.Lstat(dst); lErr == nil && fi.Mode().IsRegular() && fi.Size() == 0 {
+						continue
+					}
+				}
 				return "", stats, fmt.Errorf("crossseed: create empty file %s: %w", dst, err)
 			}
 			if err := ef.Close(); err != nil {
@@ -673,8 +682,31 @@ func StageMatchWithOptions(stageBaseDir, torrentName string, files []MatchedFile
 		if err != nil {
 			realSrc = src
 		}
-		if fi, err := os.Stat(realSrc); err != nil || !fi.Mode().IsRegular() {
+		srcInfo, err := os.Stat(realSrc)
+		if err != nil || !srcInfo.Mode().IsRegular() {
 			return "", stats, fmt.Errorf("crossseed: missing regular file %s", src)
+		}
+		// Idempotent staging: if dst is already linked to the exact same source file (and
+		// this source hasn't already been linked to another manifest path), keep it in place
+		// so concurrent seeder reads never hit a transient ENOENT or Windows sharing violation.
+		if !seenSources[realSrc] {
+			if dstLstat, lErr := os.Lstat(dst); lErr == nil {
+				if dstLstat.Mode()&os.ModeSymlink != 0 && !opts.PreferHardlinks {
+					if realDst, rErr := filepath.EvalSymlinks(dst); rErr == nil && filepath.Clean(realDst) == filepath.Clean(realSrc) {
+						seenSources[realSrc] = true
+						if rawTarget, rlErr := os.Readlink(dst); rlErr == nil && !filepath.IsAbs(rawTarget) {
+							stats.RelativeSymlinks++
+						} else {
+							stats.AbsoluteSymlinks++
+						}
+						continue
+					}
+				} else if dstLstat.Mode().IsRegular() && os.SameFile(dstLstat, srcInfo) {
+					seenSources[realSrc] = true
+					stats.Hardlinked++
+					continue
+				}
+			}
 		}
 		if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return "", stats, fmt.Errorf("crossseed: remove existing destination %s: %w", dst, err)
@@ -952,6 +984,11 @@ func writeSparsePadFile(linkRoot, padDir, padName string, padLen int64, state *p
 	}
 	pf, err := os.OpenFile(padPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			if fi, lErr := os.Lstat(padPath); lErr == nil && fi.Mode().IsRegular() && fi.Size() == padLen && isAllZeroPadFile(padPath, padLen) {
+				return nil
+			}
+		}
 		return err
 	}
 	var markedSparse bool
@@ -1385,11 +1422,30 @@ func DiscoverDefaultModelDirs() []DiscoveredSource {
 		add("Ollama Blobs", filepath.Join(home, ".ollama", "models", "blobs"))
 	}
 
+	if env := strings.TrimSpace(os.Getenv("STRATA_HOME")); env != "" {
+		add("Strata Models", env)
+	} else if home != "" {
+		add("Strata Models", filepath.Join(home, ".strata"))
+	}
+
+	if env := strings.TrimSpace(os.Getenv("PIRATEFACE_SEEDS")); env != "" {
+		add("PirateFace Seeds", env)
+	} else if home != "" {
+		add("PirateFace Seeds", filepath.Join(home, "pirateface-seeds"))
+	}
+
 	if home != "" {
 		add("llama.cpp Cache", filepath.Join(home, "Library", "Caches", "llama.cpp"))
 		add("llama.cpp Cache", filepath.Join(home, ".cache", "llama.cpp"))
 		add("ComfyUI Models", filepath.Join(home, "ComfyUI", "models"))
 		add("ComfyUI Models", filepath.Join(home, "comfyui", "models"))
+	}
+	if runtime.GOOS == "linux" {
+		if xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdg != "" {
+			add("Strata Models", filepath.Join(xdg, "strata"))
+		} else if home != "" {
+			add("Strata Models", filepath.Join(home, ".local", "share", "strata"))
+		}
 	}
 
 	// Windows ecosystem model cache locations (%LOCALAPPDATA% / %USERPROFILE%) — gated strictly
@@ -1401,9 +1457,11 @@ func DiscoverDefaultModelDirs() []DiscoveredSource {
 			add("Ollama Blobs", filepath.Join(localAppData, "Ollama", "models", "blobs"))
 			add("LM Studio", filepath.Join(localAppData, "LM Studio", "models"))
 			add("ComfyUI Models", filepath.Join(localAppData, "ComfyUI", "models"))
+			add("Strata Models", filepath.Join(localAppData, "Strata"))
 		}
 		if home != "" {
 			add("ComfyUI Models", filepath.Join(home, "Documents", "ComfyUI", "models"))
+			add("Strata Models", filepath.Join(home, "Documents", "Strata", "Models"))
 		}
 	}
 

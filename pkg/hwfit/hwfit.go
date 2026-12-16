@@ -169,7 +169,27 @@ func IsAuxiliaryGGUFPath(p string) bool {
 			return true
 		}
 	}
+	stem := strings.TrimSuffix(base, ".gguf")
+	if strings.Contains(stem, "-control-vector") || strings.Contains(stem, "_control_vector") ||
+		strings.Contains(stem, "-control_vector") || strings.Contains(stem, "_control-vector") ||
+		strings.Contains(stem, "vocab-only") || strings.Contains(stem, "vocab_only") ||
+		strings.HasSuffix(stem, "-vocab") || strings.HasSuffix(stem, "_vocab") {
+		return true
+	}
+	// Calibration importance-matrix files such as "Qwen4-35B-A3B-imatrix.gguf",
+	// "Qwen4-35B-A3B-BF16-imatrix.gguf", or "Model.imatrix.gguf" are NOT standalone quantized
+	// models. Only exempt files carrying an actual low-bit quant token (IQ*, Q*, TQ*, UD-*,
+	// MXFP4, NVFP4) — never full-precision F32/F16/FP16/BF16/FP8 (which llama-imatrix runs on).
+	if (strings.HasSuffix(stem, "-imatrix") || strings.HasSuffix(stem, "_imatrix") || strings.HasSuffix(stem, ".imatrix")) && !hasImatrixModelQuantToken(stem) {
+		return true
+	}
 	return false
+}
+
+var imatrixModelQuantRe = regexp.MustCompile(`(?:^|[-_./ ()])(IQ[1-4]_[A-Z0-9]+|Q[2-8]_[A-Z0-9_]+|TQ[1-2]_[A-Z0-9]+|UD-[A-Z0-9_]+|MXFP4(?:_MOE)?|NVFP4)(?:$|[-_./ ()])`)
+
+func hasImatrixModelQuantToken(stem string) bool {
+	return imatrixModelQuantRe.MatchString(strings.ToUpper(stem))
 }
 
 var splitGGUFRe = regexp.MustCompile(`(?i)^(.+?)-(\d{4,5})-of-(\d{4,5})\.gguf$`)

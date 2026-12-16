@@ -978,3 +978,74 @@ func TestWriteSparsePadFileReplacesTwoCorrupted100MiBPadsWithoutFalseCapFailure(
 		}
 	}
 }
+
+func TestDiscoverDefaultModelDirsIncludesPirateFaceAndStrata(t *testing.T) {
+	pfDir := filepath.Join(t.TempDir(), "pf-seeds")
+	strataDir := filepath.Join(t.TempDir(), "strata-home")
+	if err := os.MkdirAll(pfDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(strataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PIRATEFACE_SEEDS", pfDir)
+	t.Setenv("STRATA_HOME", strataDir)
+
+	found := DiscoverDefaultModelDirs()
+	var sawPF, sawStrata bool
+	for _, src := range found {
+		if src.Label == "PirateFace Seeds" && src.Path == pfDir {
+			sawPF = true
+		}
+		if src.Label == "Strata Models" && src.Path == strataDir {
+			sawStrata = true
+		}
+	}
+	if !sawPF {
+		t.Fatalf("expected DiscoverDefaultModelDirs to include PirateFace Seeds (%s), got: %+v", pfDir, found)
+	}
+	if !sawStrata {
+		t.Fatalf("expected DiscoverDefaultModelDirs to include Strata Models (%s), got: %+v", strataDir, found)
+	}
+}
+
+func TestScanSkipsBEP47PadDirectory(t *testing.T) {
+	root := t.TempDir()
+	padDir := filepath.Join(root, "org--repo@1234567890ab", ".pad")
+	if err := os.MkdirAll(padDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	weight := bytes.Repeat([]byte{0x42}, 128*1024)
+	if err := os.WriteFile(filepath.Join(root, "org--repo@1234567890ab", "model.gguf"), weight, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Create a same-size BEP-47 .pad file that would otherwise match the size pre-filter and waste hash I/O.
+	if err := os.WriteFile(filepath.Join(padDir, "1-131072"), make([]byte, len(weight)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	idx := snapshotcache.BuildFileIndex([]catalog.Entry{{
+		HasTorrentBlob: true,
+		Manifest: manifest.Manifest{
+			RepoID:         "org/repo",
+			RepoType:       "model",
+			Revision:       strings.Repeat("a", 40),
+			InfoHashV2:     strings.Repeat("1", 64),
+			TotalSizeBytes: int64(len(weight)),
+			Files: []manifest.FileEntry{
+				{Path: "model.gguf", SizeBytes: int64(len(weight)), SHA256: sha256Hex(weight)},
+			},
+		},
+	}})
+
+	res, err := ScanContext(context.Background(), idx, ScanOptions{
+		Dirs:           []string{root},
+		MinAnchorBytes: 64 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("ScanContext failed: %v", err)
+	}
+	if res.Stats.FilesVisited != 1 || res.Stats.FilesHashed != 1 || len(res.Matches) != 1 {
+		t.Fatalf("expected .pad directory to be skipped completely (1 visited, 1 hashed, 1 match), got stats=%+v matches=%d", res.Stats, len(res.Matches))
+	}
+}

@@ -1269,3 +1269,87 @@ func TestSeedOnMinFreeDiskConfiguredPersistsAndSurvivesSeedOff(t *testing.T) {
 		t.Fatalf("expected omitempty on false min_free_disk_configured, got %v", freshMap)
 	}
 }
+
+func TestMergeAndStageCrossSeedRecordMergesAndPromotesToFull(t *testing.T) {
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	stageDir := t.TempDir()
+
+	fileA := filepath.Join(dirA, "q4.gguf")
+	fileB := filepath.Join(dirB, "q8.gguf")
+	dataA := bytes.Repeat([]byte("A"), 256*1024)
+	dataB := bytes.Repeat([]byte("B"), 256*1024)
+	if err := os.WriteFile(fileA, dataA, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fileB, dataB, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ih2 := strings.Repeat("c", 64)
+	ih1 := strings.Repeat("d", 40)
+	m := manifest.Manifest{
+		RepoID:         "org/multi-quant-gguf",
+		RepoType:       "model",
+		Revision:       strings.Repeat("e", 40),
+		PackingVersion: torrentpack.PackProfileV1_1,
+		PieceLength:    256 * 1024,
+		InfoHashV1:     ih1,
+		InfoHashV2:     ih2,
+		TotalSizeBytes: int64(len(dataA) + len(dataB)),
+		Files: []manifest.FileEntry{
+			{Path: "q4.gguf", SizeBytes: int64(len(dataA))},
+			{Path: "q8.gguf", SizeBytes: int64(len(dataB))},
+			{Path: "empty.txt", SizeBytes: 0},
+		},
+	}
+
+	existing := []seedRegistryEntry{{
+		RepoID:      m.RepoID,
+		RepoType:    m.RepoType,
+		InfoHashV1:  ih1,
+		InfoHashV2:  ih2,
+		TorrentName: "org--multi-quant-gguf@eeeeeeeeeeee",
+		FileMap:     map[string]string{"q4.gguf": fileA},
+		StageMode:   "relative",
+		Partial:     true,
+	}}
+
+	matchB := crossseed.RepoMatch{
+		RepoID:       m.RepoID,
+		RepoType:     m.RepoType,
+		InfoHashV1:   ih1,
+		InfoHashV2:   ih2,
+		Entry:        catalog.Entry{HasTorrentBlob: true, Manifest: m},
+		FullMatch:    false,
+		MatchedBytes: int64(len(dataB)),
+		MatchedFiles: []crossseed.MatchedFile{{
+			ManifestPath: "q8.gguf",
+			LocalPath:    fileB,
+			SizeBytes:    int64(len(dataB)),
+		}},
+	}
+
+	rec, ok := mergeAndStageCrossSeedRecord(stageDir, "org--multi-quant-gguf@eeeeeeeeeeee", matchB, existing, "", crossseed.StageOptions{})
+	if !ok {
+		t.Fatal("expected mergeAndStageCrossSeedRecord to succeed")
+	}
+	if rec.Partial {
+		t.Fatalf("expected merged cross-seed record to auto-promote to full (Partial=false), got %+v", rec)
+	}
+	if rec.StageMode != "relative" {
+		t.Fatalf("expected existing StageMode='relative' to be preserved, got %q", rec.StageMode)
+	}
+	if rec.FileMap["q4.gguf"] != fileA || rec.FileMap["q8.gguf"] != fileB {
+		t.Fatalf("expected both q4.gguf and q8.gguf in merged FileMap, got %+v", rec.FileMap)
+	}
+	if _, hasZero := rec.FileMap["empty.txt"]; !hasZero {
+		t.Fatalf("expected full-archive zero-byte file empty.txt persisted in FileMap, got %+v", rec.FileMap)
+	}
+	linkRoot := filepath.Join(stageDir, "org--multi-quant-gguf@eeeeeeeeeeee")
+	for _, rel := range []string{"q4.gguf", "q8.gguf", "empty.txt"} {
+		if _, err := os.Stat(filepath.Join(linkRoot, rel)); err != nil {
+			t.Fatalf("expected staged file %s under %s: %v", rel, linkRoot, err)
+		}
+	}
+}

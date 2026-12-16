@@ -1199,4 +1199,171 @@ func TestSecurityCheckForSelectionAllowsGGUFOnlyNativeAndBlocksPythonRunners(t *
 	if err := SecurityCheckForSelection(m, []string{"UD-Q4_K_M/model-Q4_K_M.gguf", "MTP/graft_mtp.py"}, RunnerLlamaServer, false); !errors.Is(err, ErrUnsafeModel) {
 		t.Fatalf("SECURITY: selecting .py file must fail closed, got %v", err)
 	}
+	// SGLang is a whole-directory Python runner and MUST fail closed too.
+	if err := SecurityCheckForSelection(m, []string{"UD-Q4_K_M/model-Q4_K_M.gguf"}, RunnerSGLang, false); !errors.Is(err, ErrUnsafeModel) {
+		t.Fatalf("SECURITY: runner sglang must fail closed on repo with .py, got %v", err)
+	}
+	// Strata and KoboldCPP GGUF-only native launches pass without --allow-unsafe-code.
+	for _, r := range []RunnerKind{RunnerStrata, RunnerKoboldCPP} {
+		if err := SecurityCheckForSelection(m, []string{"UD-Q4_K_M/model-Q4_K_M.gguf"}, r, false); err != nil {
+			t.Fatalf("expected GGUF-only %s selection to pass, got %v", r, err)
+		}
+	}
+}
+
+func TestBuildCommandStrataKoboldCPPAndSGLang(t *testing.T) {
+	// 1. Strata GGUF launch with family, model, context, and no-mmproj (also allows unpulled helper .py).
+	ggufDir := t.TempDir()
+	ggufBytes := []byte("gguf-strata-verified-payload")
+	mmBytes := []byte("mmproj-verified-payload")
+	ggufPath := filepath.Join(ggufDir, "model-IQ3_XXS.gguf")
+	mmPath := filepath.Join(ggufDir, "mmproj-F16.gguf")
+	if err := os.WriteFile(ggufPath, ggufBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mmPath, mmBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ggufSHA := shaHex(ggufBytes)
+	mmSHA := shaHex(mmBytes)
+	mGGUF := &manifest.Manifest{
+		RepoID: "aimlapi/Qwen4-35B-A3B-Uncensored-Abliterated-GSQ-RCO-GGUF",
+		Files: []manifest.FileEntry{
+			{Path: "model-IQ3_XXS.gguf", SizeBytes: int64(len(ggufBytes)), SHA256: ggufSHA},
+			{Path: "mmproj-F16.gguf", SizeBytes: int64(len(mmBytes)), SHA256: mmSHA},
+			{Path: "MTP/helper.py", SizeBytes: 16, SHA256: strings.Repeat("a", 64)},
+		},
+	}
+	plan, cmd, err := BuildCommand(context.Background(), LaunchOptions{
+		Manifest:      mGGUF,
+		LocalDir:      ggufDir,
+		SelectedPaths: []string{"model-IQ3_XXS.gguf"},
+		Runner:        RunnerStrata,
+		BinaryPath:    "/usr/local/bin/strata",
+		BindHost:      "127.0.0.1",
+		Port:          18088,
+		ContextSize:   262144,
+		NoMMProj:      true,
+		StrataFamily:  "qwen4-35b-a3b",
+		StrataModel:   "GSQ-RCO-IQ3_XXS",
+	})
+	if err != nil {
+		t.Fatalf("BuildCommand(strata gguf): %v", err)
+	}
+	wantArgs := []string{
+		"launch", "--model-path", plan.ModelPath, "--access", "local", "--port", "18088", "--yes", "--no-tui",
+		"--family", "qwen4-35b-a3b", "--model", "GSQ-RCO-IQ3_XXS", "--context", "262144", "--vision", "off",
+	}
+	if strings.Join(plan.Args, "|") != strings.Join(wantArgs, "|") || len(cmd.Args) != len(wantArgs)+1 {
+		t.Fatalf("unexpected strata args:\ngot:  %v\nwant: %v", plan.Args, wantArgs)
+	}
+	if plan.EndpointURL != "http://127.0.0.1:18088" {
+		t.Fatalf("unexpected strata endpoint: %q", plan.EndpointURL)
+	}
+
+	// Strata MUST reject flag injection in StrataFamily / StrataModel and non-127.0.0.1 bind host.
+	if _, _, err := BuildCommand(context.Background(), LaunchOptions{
+		Manifest:      mGGUF,
+		LocalDir:      ggufDir,
+		SelectedPaths: []string{"model-IQ3_XXS.gguf"},
+		Runner:        RunnerStrata,
+		BinaryPath:    "/usr/local/bin/strata",
+		BindHost:      "::1",
+		Port:          18088,
+	}); !errors.Is(err, ErrInvalidBindHost) {
+		t.Fatalf("expected strata ::1 bind host rejection, got %v", err)
+	}
+	if _, _, err := BuildCommand(context.Background(), LaunchOptions{
+		Manifest:      mGGUF,
+		LocalDir:      ggufDir,
+		SelectedPaths: []string{"model-IQ3_XXS.gguf"},
+		Runner:        RunnerStrata,
+		BinaryPath:    "/usr/local/bin/strata",
+		BindHost:      "127.0.0.1",
+		Port:          18088,
+		StrataFamily:  "--access=lan",
+	}); err == nil {
+		t.Fatal("expected strata --family starting with '-' to be rejected")
+	}
+
+	// 2. Native .strata pack repo passes whole directory and enforces full-repo clean dir + security check.
+	strataDir := t.TempDir()
+	packBytes := []byte("native-strata-pack-bytes")
+	if err := os.WriteFile(filepath.Join(strataDir, "Qwen4-Balanced.strata"), packBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mStrata := &manifest.Manifest{
+		RepoID: "SC117/Qwen4-35B-A3B-abliterated-Strata",
+		Files: []manifest.FileEntry{
+			{Path: "Qwen4-Balanced.strata", SizeBytes: int64(len(packBytes)), SHA256: shaHex(packBytes)},
+		},
+	}
+	strataPlan, _, err := BuildCommand(context.Background(), LaunchOptions{
+		Manifest:   mStrata,
+		LocalDir:   strataDir,
+		Runner:     RunnerStrata,
+		BinaryPath: "/usr/local/bin/strata",
+		BindHost:   "127.0.0.1",
+		Port:       18089,
+	})
+	if err != nil {
+		t.Fatalf("BuildCommand(native .strata): %v", err)
+	}
+	if strataPlan.ModelPath != strataPlan.WorkDir {
+		t.Fatalf("expected native .strata ModelPath == WorkDir (%q), got %q", strataPlan.WorkDir, strataPlan.ModelPath)
+	}
+
+	// 3. KoboldCPP GGUF launch with auto-mmproj, contextsize, gpulayers, threads, and strict loopback host.
+	kPlan, _, err := BuildCommand(context.Background(), LaunchOptions{
+		Manifest:      mGGUF,
+		LocalDir:      ggufDir,
+		SelectedPaths: []string{"model-IQ3_XXS.gguf"},
+		Runner:        RunnerKoboldCPP,
+		BinaryPath:    "/usr/local/bin/koboldcpp",
+		BindHost:      "127.0.0.1",
+		Port:          15001,
+		ContextSize:   32768,
+		GPULayers:     -1,
+		Threads:       8,
+	})
+	if err != nil {
+		t.Fatalf("BuildCommand(koboldcpp): %v", err)
+	}
+	wantK := []string{
+		"--model", kPlan.ModelPath, "--mmproj", kPlan.MMProjPath,
+		"--host", "127.0.0.1", "--port", "15001",
+		"--contextsize", "32768", "--gpulayers", "-1", "--threads", "8",
+	}
+	if strings.Join(kPlan.Args, "|") != strings.Join(wantK, "|") {
+		t.Fatalf("unexpected koboldcpp args:\ngot:  %v\nwant: %v", kPlan.Args, wantK)
+	}
+
+	// 4. SGLang whole-directory launch with --context-length and strict security/clean-dir enforcement.
+	sgDir := t.TempDir()
+	stBytes := []byte("safetensors-weights")
+	if err := os.WriteFile(filepath.Join(sgDir, "model.safetensors"), stBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mSG := &manifest.Manifest{
+		RepoID: "Qwen/Qwen4-35B-A3B-FP8",
+		Files: []manifest.FileEntry{
+			{Path: "model.safetensors", SizeBytes: int64(len(stBytes)), SHA256: shaHex(stBytes)},
+		},
+	}
+	sgPlan, _, err := BuildCommand(context.Background(), LaunchOptions{
+		Manifest:    mSG,
+		LocalDir:    sgDir,
+		Runner:      RunnerSGLang,
+		BinaryPath:  "/usr/local/bin/sglang",
+		BindHost:    "127.0.0.1",
+		Port:        18090,
+		ContextSize: 262144,
+	})
+	if err != nil {
+		t.Fatalf("BuildCommand(sglang): %v", err)
+	}
+	wantSG := []string{"serve", "--model-path", sgPlan.WorkDir, "--host", "127.0.0.1", "--port", "18090", "--context-length", "262144"}
+	if strings.Join(sgPlan.Args, "|") != strings.Join(wantSG, "|") {
+		t.Fatalf("unexpected sglang args:\ngot:  %v\nwant: %v", sgPlan.Args, wantSG)
+	}
 }

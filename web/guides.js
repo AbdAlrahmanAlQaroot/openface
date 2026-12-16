@@ -102,7 +102,7 @@
             <rect x="22" y="22" width="164" height="30" rx="7" fill="var(--surface)" stroke="var(--border-strong)" />
             <text x="104" y="41" text-anchor="middle" fill="var(--text)">Hugging Face Cache</text>
             <rect x="22" y="60" width="164" height="30" rx="7" fill="var(--surface)" stroke="var(--border-strong)" />
-            <text x="104" y="79" text-anchor="middle" fill="var(--text)">LM Studio / Ollama</text>
+            <text x="104" y="79" text-anchor="middle" fill="var(--text)">LM Studio / Ollama / Strata</text>
             <rect x="22" y="98" width="164" height="30" rx="7" fill="var(--surface)" stroke="var(--border-strong)" />
             <text x="104" y="117" text-anchor="middle" fill="var(--text)">ComfyUI / llama.cpp</text>
             <rect x="22" y="136" width="164" height="30" rx="7" fill="var(--surface)" stroke="var(--border-strong)" />
@@ -128,10 +128,10 @@
           <polygon points="574,104 585,110 574,116" fill="var(--safe)" />
 
           <rect x="588" y="56" width="208" height="108" rx="11" fill="var(--surface)" stroke="var(--accent)" stroke-width="1.5" />
-          <text x="692" y="88" text-anchor="middle" fill="var(--text)" font-size="14" font-weight="700">OpenFace P2P Swarm</text>
-          <text x="692" y="111" text-anchor="middle" fill="var(--text-secondary)" font-size="11.5">Seeds full repos or individual</text>
-          <text x="692" y="128" text-anchor="middle" fill="var(--text-secondary)" font-size="11.5">piece-aligned slices live</text>
-          <text x="692" y="149" text-anchor="middle" fill="var(--accent)" font-size="11" font-weight="600">Your original files stay untouched</text>
+          <text x="692" y="86" text-anchor="middle" fill="var(--text)" font-size="13.5" font-weight="700">Unified Swarm (Packing v1.1)</text>
+          <text x="692" y="109" text-anchor="middle" fill="var(--text-secondary)" font-size="11.5">OpenFace · PirateFace · qBittorrent</text>
+          <text x="692" y="126" text-anchor="middle" fill="var(--text-secondary)" font-size="11.5">Full repos or single GGUF quants</text>
+          <text x="692" y="149" text-anchor="middle" fill="var(--accent)" font-size="11" font-weight="600">Seed once, seed everywhere</text>
         </svg>
         <figcaption>${_rt("guides.cs.figCap")}</figcaption>
       </figure>`,
@@ -188,7 +188,7 @@
       <figure class="guide-visual guide-visual-photo">
         <div class="guide-browser-bar">
           <span class="gb-dots"><i></i><i></i><i></i></span>
-          <span class="gb-url">http://127.0.0.1:8787 · openface.local · v0.4.5 (100% local · zero accounts)</span>
+          <span class="gb-url">http://127.0.0.1:8787 · openface.local · v0.4.6 (100% local · zero accounts)</span>
         </div>
         <img src="/assets/guide-openface-ui.png" alt="${_ht("guides.ui.figAria")}" loading="lazy" />
         <figcaption>${_rt("guides.ui.figCap")}</figcaption>
@@ -297,7 +297,7 @@
                 id: "verify",
                 label: _t("guides.qs.s1VerifyTab"),
                 html: renderCmdBlock(
-                  "VER=v0.4.5\nBASE=https://github.com/openface-ai/openface/releases/download/$VER\ncurl -fsSLO $BASE/openface-linux-amd64\ncurl -fsSLO $BASE/SHA256SUMS.txt && curl -fsSLO $BASE/SHA256SUMS.txt.sig\nsha256sum -c --ignore-missing SHA256SUMS.txt\n# Or audit the pinned installer before running:\ncurl -fsSL https://raw.githubusercontent.com/openface-ai/openface/$VER/web/install.sh -o install.sh\nless install.sh && OPENFACE_VERSION=$VER sh install.sh",
+                  "VER=v0.4.6\nBASE=https://github.com/openface-ai/openface/releases/download/$VER\ncurl -fsSLO $BASE/openface-linux-amd64\ncurl -fsSLO $BASE/SHA256SUMS.txt && curl -fsSLO $BASE/SHA256SUMS.txt.sig\nsha256sum -c --ignore-missing SHA256SUMS.txt\n# Or audit the pinned installer before running:\ncurl -fsSL https://raw.githubusercontent.com/openface-ai/openface/$VER/web/install.sh -o install.sh\nless install.sh && OPENFACE_VERSION=$VER sh install.sh",
                   _t("guides.qs.s1VerifyNote")
                 ),
               },
@@ -338,18 +338,18 @@
             <div class="guide-step-head"><span class="guide-step-num">3</span><h3>${_rt("guides.qs.s3Title")}</h3></div>
             <p class="muted">${_rt("guides.qs.s3Body")}</p>
             ${renderCmdBlock(
-`# 1-command verified pull + local launch (auto-picks quant for your VRAM & pairs VLM mmproj):
-openface run Qwen/Qwen3-32B-GGUF --vram 24
-openface run bartowski/Qwen4-35B-A3B-GGUF
-openface run mlx-community/Qwen2.5-0.5B-Instruct-4bit   # Apple Silicon MLX
+`# 1-command verified pull + local launch + zero-copy P2P sharing (--seed):
+openface run Qwen/Qwen3-32B-GGUF --vram 24 --seed
+openface run --family qwen4-35b-a3b --model GSQ-RCO-IQ3_XXS --context 256k --runner strata --seed
+openface run mlx-community/Qwen2.5-0.5B-Instruct-4bit --seed   # Apple Silicon MLX
 # List & manage downloaded models or open the embedded localhost app:
 openface list
 openface rm Qwen/Qwen3-32B-GGUF
 openface ui
+# Or use ANY runner (Strata, vLLM, SGLang, llama.cpp -hf) and auto-share via local proxy:
+openface proxy --addr 127.0.0.1:8081 --seed   # then: export HF_ENDPOINT=http://127.0.0.1:8081
 # Queue any unindexed public Hugging Face repo for witness archival:
-openface archive Qwen/Qwen3-0.6B-FP8
-# Or pull any direct magnet / bare infohash:
-openface pull "magnet:?xt=urn:btmh:1220..."`,
+openface archive Qwen/Qwen3-0.6B-FP8`,
               _t("guides.qs.s3Note")
             )}
           </div>
@@ -486,7 +486,11 @@ model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-0.6B-FP8")`
                 id: "custom",
                 label: _t("guides.cs.tabCustom"),
                 html: renderCmdBlock(
-`openface cross-seed --dir /mnt/nas/models --dir ~/pirateface-downloads --seed
+`openface cross-seed --dir /mnt/nas/models --dir ~/pirateface-seeds --seed
+
+# Auto-seed every model you run or pull via any HF_ENDPOINT runner:
+openface run bartowski/Qwen4-35B-A3B-GGUF --seed
+openface proxy --seed
 
 OPENFACE_QBT_PASS="secret" openface cross-seed --auto --qbt-url http://127.0.0.1:8080 --qbt-user admin
 OPENFACE_TRANSMISSION_PASS="secret" openface cross-seed --auto --transmission-url http://127.0.0.1:9091 --transmission-user tr`,
@@ -603,10 +607,11 @@ cd openface/deploy/nas && docker compose -f docker-compose.seeder.yml up -d`
                 id: "run",
                 label: _t("guides.ol.tabRun"),
                 html: renderCmdBlock(
-`# Verifies SHA-256 + Ed25519, auto-includes VLM mmproj, and launches 127.0.0.1 server:
-openface run Qwen/Qwen3-32B-GGUF --vram 24
-openface run bartowski/Qwen4-35B-A3B-GGUF          # GGUF + auto-paired vision mmproj
-openface run mlx-community/Qwen2.5-0.5B-Instruct-4bit   # Apple Silicon mlx_lm.server
+`# Verifies SHA-256 + Ed25519, auto-includes VLM mmproj, shares on P2P (--seed), and launches 127.0.0.1 server
+# Supports llama-server, strata, koboldcpp, mlx_lm.server, ollama, vllm, sglang, and llama-cli:
+openface run Qwen/Qwen3-32B-GGUF --vram 24 --seed
+openface run --family qwen4-35b-a3b --model GSQ-RCO-IQ3_XXS --context 256k --runner strata --seed
+openface run mlx-community/Qwen2.5-0.5B-Instruct-4bit --seed   # Apple Silicon mlx_lm.server
 openface list   # inspect local verified models (use 'openface rm <repo>' to clean up)`,
                   _t("guides.ol.tabRunNote")
                 ),

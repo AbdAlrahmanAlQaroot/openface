@@ -1,6 +1,6 @@
-# Track F: Ecosystem Activation Playbook (v0.4.5)
+# Track F: Ecosystem Activation Playbook (v0.4.6)
 
-This operator runbook walks through activating every OpenFace v0.4.5 ecosystem, distribution, and protocol-agnostic syndication channel in production — with **zero private signing keys on public web gateways** and strict least-privilege credentials.
+This operator runbook walks through activating every OpenFace v0.4.6 ecosystem, distribution, and protocol-agnostic syndication channel in production — with **zero private signing keys on public web gateways** and strict least-privilege credentials.
 
 ---
 
@@ -95,7 +95,7 @@ Every tagged release in [`.github/workflows/release.yml`](../.github/workflows/r
 
 ### 2.2 Submit the Initial `microsoft/winget-pkgs` PR
 
-1. Download the signed release manifests from the latest GitHub Release (`v0.4.5`):
+1. Download the signed release manifests from the latest GitHub Release (`v0.4.6`):
    - `OpenFace.OpenFace.yaml`
    - `OpenFace.OpenFace.installer.yaml`
    - `OpenFace.OpenFace.locale.en-US.yaml`
@@ -106,12 +106,12 @@ Every tagged release in [`.github/workflows/release.yml`](../.github/workflows/r
    ```
 3. Fork `https://github.com/microsoft/winget-pkgs`, place the three files under:
    ```text
-   manifests/o/OpenFace/OpenFace/0.4.5/
+   manifests/o/OpenFace/OpenFace/0.4.6/
      ├── OpenFace.OpenFace.yaml
      ├── OpenFace.OpenFace.installer.yaml
      └── OpenFace.OpenFace.locale.en-US.yaml
    ```
-4. Open the initial PR to `microsoft/winget-pkgs` (or automate subsequent releases via `wingetcreate update OpenFace.OpenFace --version 0.4.5 --urls ... --submit`).
+4. Open the initial PR to `microsoft/winget-pkgs` (or automate subsequent releases via `wingetcreate update OpenFace.OpenFace --version 0.4.6 --urls ... --submit`).
 
 ---
 

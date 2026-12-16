@@ -180,7 +180,7 @@ func TestProgressRendererTTYFallbackAndConcurrency(t *testing.T) {
 	}
 }
 
-func TestHandleFilteredPullSeedUncoveredPrintsClearNote(t *testing.T) {
+func TestHandleFilteredPullSeedZeroMatchedPrintsClearNote(t *testing.T) {
 	entry := &catalog.Entry{
 		HasTorrentBlob: true,
 		Manifest: manifest.Manifest{
@@ -194,10 +194,82 @@ func TestHandleFilteredPullSeedUncoveredPrintsClearNote(t *testing.T) {
 		},
 	}
 	var warn bytes.Buffer
-	handleFilteredPullSeed(context.Background(), t.TempDir(), "https://openface.co", entry, t.TempDir(), []string{"model-Q4.gguf"}, true, false, &warn)
+	handleFilteredPullSeed(context.Background(), t.TempDir(), "https://openface.co", entry, t.TempDir(), []string{"nonexistent.gguf"}, true, false, &warn)
 	msg := warn.String()
-	if !strings.Contains(msg, "--seed skipped") || !strings.Contains(msg, "piece-aligned") {
-		t.Fatalf("expected clear stderr explanation for uncovered filtered --seed, got %q", msg)
+	if !strings.Contains(msg, "--seed skipped") || !strings.Contains(msg, "0/2") {
+		t.Fatalf("expected clear stderr explanation when 0 files matched filtered --seed, got %q", msg)
+	}
+}
+
+func TestRegisterPartialPulledRepoMergesQuantsAndAutoPromotesToFull(t *testing.T) {
+	dir := t.TempDir()
+	f1 := filepath.Join(dir, "model-IQ3_XXS.gguf")
+	f2 := filepath.Join(dir, "model-Q4_K_M.gguf")
+	_ = os.WriteFile(f1, []byte("quant-iq3-bytes-1"), 0o644)
+	_ = os.WriteFile(f2, []byte("quant-q4-bytes-22"), 0o644)
+	packed, err := torrentpack.PackDirectory(dir, torrentpack.PackOptions{Name: "org--merge-quants@rev1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	_ = os.MkdirAll(seedTorrentsDir(home), 0o755)
+	_ = os.WriteFile(filepath.Join(seedTorrentsDir(home), packed.InfoHashV2+".torrent"), packed.TorrentBytes, 0o644)
+
+	entry := &catalog.Entry{
+		HasTorrentBlob: true,
+		Manifest: manifest.Manifest{
+			RepoID:         "org/merge-quants",
+			RepoType:       "model",
+			Revision:       "rev1",
+			InfoHashV1:     packed.InfoHashV1,
+			InfoHashV2:     packed.InfoHashV2,
+			TotalSizeBytes: packed.TotalBytes,
+			PieceLength:    packed.PieceLength,
+			Files: []manifest.FileEntry{
+				{Path: "model-IQ3_XXS.gguf", SizeBytes: 17},
+				{Path: "model-Q4_K_M.gguf", SizeBytes: 17},
+			},
+		},
+	}
+
+	// 1. Register first quant only -> Partial: true with 1 file in FileMap.
+	if err := registerPartialPulledRepoForSeeding(context.Background(), home, "https://openface.co", entry, dir, []string{"model-IQ3_XXS.gguf"}, nil); err != nil {
+		t.Fatalf("first partial register failed: %v", err)
+	}
+	reg := loadSeedRegistry(home)
+	if len(reg) != 1 || !reg[0].Partial || len(reg[0].FileMap) != 1 || reg[0].FileMap["model-IQ3_XXS.gguf"] == "" {
+		t.Fatalf("unexpected registry after first quant: %+v", reg)
+	}
+
+	// 2. Register second quant on the SAME repo -> merges FileMap and auto-promotes Partial: false!
+	if err := registerPartialPulledRepoForSeeding(context.Background(), home, "https://openface.co", entry, dir, []string{"model-Q4_K_M.gguf"}, nil); err != nil {
+		t.Fatalf("second partial register failed: %v", err)
+	}
+	reg = loadSeedRegistry(home)
+	if len(reg) != 1 || reg[0].Partial || len(reg[0].FileMap) != 2 || reg[0].FileMap["model-IQ3_XXS.gguf"] == "" || reg[0].FileMap["model-Q4_K_M.gguf"] == "" {
+		t.Fatalf("expected merged full archive after second quant, got: %+v", reg)
+	}
+
+	// 3. First-time P2P pull into nested <downloadDir>/<tName>/ before .torrent is cached MUST resolve!
+	p2pParent := t.TempDir()
+	nestedDir := filepath.Join(p2pParent, "org--merge-quants@rev1")
+	_ = os.MkdirAll(nestedDir, 0o755)
+	_ = os.WriteFile(filepath.Join(nestedDir, "model-IQ3_XXS.gguf"), []byte("quant-iq3-bytes-1"), 0o644)
+	freshHome := t.TempDir()
+	tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/torrents/"+packed.InfoHashV2+".torrent" {
+			_, _ = w.Write(packed.TorrentBytes)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer tsrv.Close()
+	if err := registerPartialPulledRepoForSeeding(context.Background(), freshHome, tsrv.URL, entry, p2pParent, []string{"model-IQ3_XXS.gguf"}, nil); err != nil {
+		t.Fatalf("first-time nested P2P partial register failed: %v", err)
+	}
+	freshReg := loadSeedRegistry(freshHome)
+	if len(freshReg) != 1 || !freshReg[0].Partial || !strings.Contains(freshReg[0].FileMap["model-IQ3_XXS.gguf"], "org--merge-quants@rev1") {
+		t.Fatalf("expected nested P2P file resolution in freshHome, got: %+v", freshReg)
 	}
 }
 

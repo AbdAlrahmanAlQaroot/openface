@@ -52,7 +52,7 @@ import (
 	"github.com/openface-ai/openface/pkg/worker"
 )
 
-var version = "0.4.5"
+var version = "0.4.6"
 
 const exitCodeCatalogNotFound = 44
 
@@ -120,7 +120,7 @@ func main() {
 		err = cmdDHTBackfill(os.Args[2:])
 	case "syndicate":
 		err = cmdSyndicate(os.Args[2:])
-	case "serve":
+	case "serve", "proxy":
 		err = cmdServe(os.Args[2:])
 	case "worker":
 		err = cmdWorker(os.Args[2:])
@@ -305,30 +305,35 @@ func computeCoveredSlicesForPull(manifestFiles []manifest.FileEntry, pulledRelPa
 	return nonEmptyMatched, nonEmptyTotal, covered
 }
 
-// handleFilteredPullSeed handles `--seed` when `--include` or `--file` filtered the pull.
-// If the pulled files cover all non-empty manifest files, registers normally; if they cover
-// one or more complete piece-aligned slices, registers partial slice seeding; otherwise prints
-// an actionable stderr explanation instead of silently ignoring `--seed`.
+// handleFilteredPullSeed handles `--seed` (and active `openface seed on`) when `--include`,
+// `--file`, `--quant`, or `--vram` filtered the pull. Because canonical OpenFace torrents
+// align every file on BEP-47 piece boundaries, even a single verified quant file can be
+// shared back on the P2P swarm with 0 extra disk via zero-copy symlinks + BEP-47 .pad staging.
 func handleFilteredPullSeed(ctx context.Context, home, apiBase string, entry *catalog.Entry, finalDir string, pulledRelPaths []string, forceSeed, noSeed bool, warnOut io.Writer) {
-	if !forceSeed || noSeed {
-		return
-	}
-	if warnOut == nil {
-		warnOut = os.Stderr
-	}
-	if entry == nil || !entry.HasTorrentBlob || len(entry.Manifest.Files) == 0 {
-		fmt.Fprintf(warnOut, "[openface] note: --seed skipped because %s is not indexed with a verified canonical .torrent archive.\n", func() string {
-			if entry != nil && entry.Manifest.RepoID != "" {
-				return entry.Manifest.RepoID
-			}
-			return "this repository"
-		}())
+	if noSeed {
 		return
 	}
 	if strings.TrimSpace(home) == "" {
 		home = defaultSeedHome()
 	}
 	cfg := loadSeedConfig(home)
+	if !forceSeed && !cfg.Enabled {
+		return
+	}
+	if warnOut == nil {
+		warnOut = os.Stderr
+	}
+	if entry == nil || !entry.HasTorrentBlob || len(entry.Manifest.Files) == 0 {
+		if forceSeed {
+			fmt.Fprintf(warnOut, "[openface] note: --seed skipped because %s is not indexed with a verified canonical .torrent archive.\n", func() string {
+				if entry != nil && entry.Manifest.RepoID != "" {
+					return entry.Manifest.RepoID
+				}
+				return "this repository"
+			}())
+		}
+		return
+	}
 	if allowed, reason := seedPolicyAllowsEntry(cfg, entry.Manifest.RepoType, entry.Manifest.RepoID, home, seedAvailableDiskBytesFn); !allowed {
 		fmt.Fprintf(warnOut, "[openface] note: --seed skipped for %s: %s\n", entry.Manifest.RepoID, reason)
 		return
@@ -338,9 +343,9 @@ func handleFilteredPullSeed(ctx context.Context, home, apiBase string, entry *ca
 		maybeRegisterPulledArchiveInHome(ctx, home, apiBase, entry, finalDir, true, false, warnOut)
 		return
 	}
-	if len(covered) == 0 {
-		fmt.Fprintf(warnOut, "[openface] note: --seed skipped for filtered pull (%d/%d files of %s) — full or slice seeding requires complete piece-aligned slice files (re-pull without --include/--file to seed the full archive, or use `openface cross-seed --daemon` to seed verified partial files).\n",
-			nonEmptyMatched, nonEmptyTotal, entry.Manifest.RepoID)
+	if nonEmptyMatched == 0 {
+		fmt.Fprintf(warnOut, "[openface] note: --seed skipped for filtered pull (0/%d non-empty files of %s matched).\n",
+			nonEmptyTotal, entry.Manifest.RepoID)
 		return
 	}
 	if !cfg.Enabled {
@@ -353,16 +358,21 @@ func handleFilteredPullSeed(ctx context.Context, home, apiBase string, entry *ca
 		_ = saveSeedConfig(home, cfg)
 	}
 	if err := registerPartialPulledRepoForSeeding(ctx, home, apiBase, entry, finalDir, pulledRelPaths, covered); err != nil {
-		fmt.Fprintf(warnOut, "[openface] note: partial slice --seed registration skipped: %v\n", err)
+		fmt.Fprintf(warnOut, "[openface] note: partial --seed registration skipped: %v\n", err)
 		return
 	}
 	pid, err := ensureSeedDaemonRunning(home, "", false)
 	if err != nil {
-		fmt.Fprintf(warnOut, "[openface] registered %d covered slice(s) for seeding, but could not start background daemon: %v\n", len(covered), err)
+		fmt.Fprintf(warnOut, "[openface] registered %d verified file(s) for partial seeding, but could not start background daemon: %v\n", nonEmptyMatched, err)
 		return
 	}
-	fmt.Printf("[openface] background slice seeding active for %s (%d complete slice(s): %s, 0 extra disk, pid=%d; stop anytime: openface seed off)\n",
-		entry.Manifest.RepoID, len(covered), strings.Join(covered, ", "), pid)
+	if len(covered) > 0 {
+		fmt.Printf("[openface] background slice seeding active for %s (%d/%d verified file(s), %d complete slice(s): %s, 0 extra disk, pid=%d; stop anytime: openface seed off)\n",
+			entry.Manifest.RepoID, nonEmptyMatched, nonEmptyTotal, len(covered), strings.Join(covered, ", "), pid)
+	} else {
+		fmt.Printf("[openface] background partial seeding active for %s (%d/%d verified file(s), 0 extra disk, pid=%d; stop anytime: openface seed off)\n",
+			entry.Manifest.RepoID, nonEmptyMatched, nonEmptyTotal, pid)
+	}
 }
 
 func cmdPull(args []string) error {
@@ -3676,8 +3686,14 @@ func cmdServe(args []string) error {
 	trustedWitnesses := fs.String("trusted-witnesses", os.Getenv("OPENFACE_TRUSTED_WITNESSES"), "Optional comma-separated Ed25519 witness public keys (hex) overriding built-in OpenFace witness pins")
 	allowUnverified := fs.Bool("allow-unverified", false, "Allow serving catalog manifests without a verified trusted Ed25519 witness signature (unsafe)")
 	hfToken := fs.String("hf-token", os.Getenv("HF_TOKEN"), "Optional Hugging Face token (sent strictly to huggingface.co only)")
+	forceSeed := fs.Bool("seed", false, "Automatically share verified files downloaded through this proxy back on the P2P swarm with 0 extra disk")
+	noSeed := fs.Bool("no-seed", false, "Disable automatic background seeding even when `openface seed on` is enabled")
+	seedHome := fs.String("seed-home", defaultSeedHome(), "State directory for background `openface seed` daemon when --seed is active")
 	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
+	}
+	if *forceSeed && *noSeed {
+		return fmt.Errorf("--seed and --no-seed are mutually exclusive")
 	}
 
 	srv, err := hfproxy.NewServer(catalogAPI, *cacheDir, nil)
@@ -3714,6 +3730,98 @@ func cmdServe(args []string) error {
 		fmt.Printf("[openface] embedded BitTorrent P2P + Mainline DHT engine active (automatic anti-shutdown failover enabled)\n")
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// Optional zero-copy auto-seeding of every verified file fetched via HF_ENDPOINT
+	// (lets raw `strata launch`, `vllm`, `sglang`, `llama-cli -hf`, `transformers`, etc.
+	// automatically share verified weights back onto the P2P swarm with 0 extra disk).
+	effSeedHome := strings.TrimSpace(*seedHome)
+	if effSeedHome == "" {
+		effSeedHome = defaultSeedHome()
+	}
+	seedCfg := loadSeedConfig(effSeedHome)
+	proxyAutoSeed := !*noSeed && !*allowUnverified && (*forceSeed || seedCfg.Enabled)
+	if proxyAutoSeed {
+		if *forceSeed && !seedCfg.Enabled {
+			seedCfg.Enabled = true
+			seedCfg.Prompted = true
+			seedCfg.CatalogAPI = strings.TrimRight(catalogAPI, "/")
+			if seedCfg.MaxUploadBytesPerS == 0 {
+				seedCfg.MaxUploadBytesPerS = defaultPullSeedUploadCap
+			}
+			_ = saveSeedConfig(effSeedHome, seedCfg)
+		}
+		type proxySeedJob struct {
+			entry     *catalog.Entry
+			relPath   string
+			cachePath string
+		}
+		seedJobs := make(chan proxySeedJob, 256)
+		var dedupeMu sync.Mutex
+		registered := make(map[string]bool)
+		srv.OnVerifiedFile = func(entry *catalog.Entry, relPath, cachePath string) {
+			if entry == nil || !entry.HasTorrentBlob || strings.TrimSpace(relPath) == "" || strings.TrimSpace(cachePath) == "" {
+				return
+			}
+			key := strings.ToLower(strings.TrimSpace(entry.Manifest.InfoHashV2)) + "|" + relPath
+			dedupeMu.Lock()
+			if registered[key] {
+				dedupeMu.Unlock()
+				return
+			}
+			registered[key] = true
+			dedupeMu.Unlock()
+			select {
+			case seedJobs <- proxySeedJob{entry: entry, relPath: relPath, cachePath: cachePath}:
+			default:
+				dedupeMu.Lock()
+				delete(registered, key)
+				dedupeMu.Unlock()
+			}
+		}
+		go func() {
+			daemonStarted := false
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case job := <-seedJobs:
+					regCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+					regErr := registerPartialPulledFileMapForSeeding(
+						regCtx,
+						effSeedHome,
+						catalogAPI,
+						job.entry,
+						"",
+						map[string]string{job.relPath: job.cachePath},
+						nil,
+					)
+					cancel()
+					if regErr != nil {
+						key := strings.ToLower(strings.TrimSpace(job.entry.Manifest.InfoHashV2)) + "|" + job.relPath
+						dedupeMu.Lock()
+						delete(registered, key)
+						dedupeMu.Unlock()
+						fmt.Fprintf(os.Stderr, "[openface-proxy] auto-seed skipped for %s/%s: %v\n", job.entry.Manifest.RepoID, job.relPath, regErr)
+						continue
+					}
+					if !daemonStarted {
+						if pid, dErr := ensureSeedDaemonRunning(effSeedHome, "", false); dErr == nil {
+							daemonStarted = true
+							fmt.Printf("[openface-proxy] auto-seeding active (0 extra disk, pid=%d; stop anytime: openface seed off)\n", pid)
+						} else {
+							fmt.Fprintf(os.Stderr, "[openface-proxy] registered %s/%s for seeding, daemon start warning: %v\n", job.entry.Manifest.RepoID, job.relPath, dErr)
+						}
+					} else {
+						fmt.Printf("[openface-proxy] sharing verified file on P2P swarm: %s/%s (0 extra disk)\n", job.entry.Manifest.RepoID, job.relPath)
+					}
+				}
+			}
+		}()
+		fmt.Printf("[openface] proxy auto-seeding enabled (verified files shared on P2P swarm with 0 extra disk)\n")
+	}
+
 	httpSrv := &http.Server{
 		Addr:              *addr,
 		Handler:           srv.Handler(),
@@ -3722,8 +3830,6 @@ func cmdServe(args []string) error {
 		MaxHeaderBytes:    1 << 20,
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	go func() {
 		<-ctx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

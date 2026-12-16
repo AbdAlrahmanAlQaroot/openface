@@ -1206,3 +1206,260 @@ func TestIsSIGINTExitAndInteractiveSIGINTCleanReturn(t *testing.T) {
 		t.Fatal("expected non-SIGINT exit 1 from interactive llama-cli to return an error")
 	}
 }
+
+func TestParseContextSize(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want int
+	}{
+		{"", 0},
+		{"0", 0},
+		{"8192", 8192},
+		{"262144", 262144},
+		{"256k", 262144},
+		{"128K", 131072},
+		{"64k", 65536},
+		{"1m", 1048576},
+	}
+	for _, tc := range cases {
+		got, err := parseContextSize(tc.raw)
+		if err != nil || got != tc.want {
+			t.Fatalf("parseContextSize(%q) = (%d, %v), want (%d, nil)", tc.raw, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"-1", "0k", "abc", "999999999", "64m"} {
+		if _, err := parseContextSize(bad); err == nil {
+			t.Fatalf("expected parseContextSize(%q) to fail", bad)
+		}
+	}
+}
+
+func TestRunFamilyResolutionCompoundQuantAndZeroCopySeeding(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake runner test skipped on Windows")
+	}
+	// Create a shared witness key signing 3 family repos (base safetensors, bartowski GGUF, GSQ-RCO GGUF).
+	pub, priv, err := manifest.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubHex := hex.EncodeToString(pub)
+
+	makePackedEntry := func(repoID string, files map[string][]byte) (catalog.Entry, []byte) {
+		stage := t.TempDir()
+		var mFiles []manifest.FileEntry
+		var total int64
+		for rel, body := range files {
+			p := filepath.Join(stage, filepath.FromSlash(rel))
+			_ = os.MkdirAll(filepath.Dir(p), 0o755)
+			_ = os.WriteFile(p, body, 0o644)
+			sum := sha256.Sum256(body)
+			mFiles = append(mFiles, manifest.FileEntry{
+				Path:      rel,
+				SizeBytes: int64(len(body)),
+				SHA256:    hex.EncodeToString(sum[:]),
+			})
+			total += int64(len(body))
+		}
+		packed, pErr := torrentpack.PackDirectory(stage, torrentpack.PackOptions{
+			Name: strings.ReplaceAll(repoID, "/", "--") + "@rev123456789",
+		})
+		if pErr != nil {
+			t.Fatal(pErr)
+		}
+		m := manifest.Manifest{
+			SchemaVersion:  manifest.SchemaVersion,
+			RepoID:         repoID,
+			RepoType:       "model",
+			Revision:       "rev1234567890000000000000000000000000000",
+			InfoHashV1:     packed.InfoHashV1,
+			InfoHashV2:     packed.InfoHashV2,
+			WebSeeds:       []string{"https://catalog.test/files"},
+			TotalSizeBytes: total,
+			PieceLength:    packed.PieceLength,
+			Files:          mFiles,
+			Security:       manifest.AuditSecurity(mFiles),
+			CreatedAt:      time.Now().UTC().Truncate(time.Second),
+		}
+		if err := m.Sign("test-witness", priv); err != nil {
+			t.Fatal(err)
+		}
+		return catalog.Entry{
+			Manifest:       m,
+			HasTorrentBlob: true,
+			SeederCount:    5,
+		}, packed.TorrentBytes
+	}
+
+	gsqFiles := map[string][]byte{
+		"Qwen4-35B-A3B-Uncensored-1.8-IQ3_XXS-GSQ-head-pilot.gguf":     bytes.Repeat([]byte("G"), 4096),
+		"Qwen4-35B-A3B-Uncensored-1.8-IQ3_XXS-RCO-layout-control.gguf": bytes.Repeat([]byte("R"), 4096),
+	}
+	gsqEntry, gsqTorrent := makePackedEntry("aimlapi/Qwen4-35B-A3B-Uncensored-Abliterated-GSQ-RCO-GGUF", gsqFiles)
+	bartEntry, _ := makePackedEntry("bartowski/Qwen4-35B-A3B-GGUF", map[string][]byte{
+		"Qwen4-35B-A3B-Q4_K_M.gguf": bytes.Repeat([]byte("B"), 4096),
+	})
+	baseEntry, _ := makePackedEntry("Qwen/Qwen4-35B-A3B", map[string][]byte{
+		"model.safetensors": bytes.Repeat([]byte("S"), 4096),
+	})
+
+	client := &http.Client{
+		Transport: handlerRoundTripper(func(w http.ResponseWriter, req *http.Request) {
+			if strings.HasPrefix(req.URL.Path, "/api/v1/repos") && req.URL.Query().Get("q") != "" {
+				w.Header().Set("Content-Type", "application/json")
+				body, _ := json.Marshal(map[string]any{
+					"items": []catalog.Entry{baseEntry, bartEntry, gsqEntry},
+				})
+				_, _ = w.Write(body)
+				return
+			}
+			if req.URL.Path == "/api/v1/torrents/"+gsqEntry.Manifest.InfoHashV2+".torrent" {
+				_, _ = w.Write(gsqTorrent)
+				return
+			}
+			if strings.HasPrefix(req.URL.Path, "/files/") {
+				rel := strings.TrimPrefix(req.URL.Path, "/files/")
+				if data, ok := gsqFiles[rel]; ok {
+					w.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
+					w.Header().Set("Accept-Ranges", "bytes")
+					if req.Method == http.MethodHead {
+						w.WriteHeader(http.StatusOK)
+						return
+					}
+					_, _ = w.Write(data)
+					return
+				}
+			}
+			http.NotFound(w, req)
+		}),
+	}
+
+	// 1. Dry-run --family + compound --quant GSQ-RCO-IQ3_XXS + --context 256k + --runner strata.
+	var dryOut bytes.Buffer
+	if err := runVerifiedLocalModel(context.Background(), runCommandOptions{
+		Family:           "qwen4-35b-a3b",
+		APIURL:           "https://catalog.test",
+		VRAMGB:           32,
+		Quant:            "GSQ-RCO-IQ3_XXS",
+		StrataModel:      "GSQ-RCO-IQ3_XXS",
+		Runner:           localrun.RunnerStrata,
+		ContextSize:      262144,
+		DryRun:           true,
+		Seed:             true,
+		SeedHome:         t.TempDir(),
+		TrustedWitnesses: pubHex,
+		HTTPClient:       client,
+		Out:              &dryOut,
+		ErrOut:           &bytes.Buffer{},
+	}); err != nil {
+		t.Fatalf("dry-run family resolution failed: %v", err)
+	}
+	dryStr := dryOut.String()
+	if !strings.Contains(dryStr, "aimlapi/Qwen4-35B-A3B-Uncensored-Abliterated-GSQ-RCO-GGUF") ||
+		!strings.Contains(dryStr, "IQ3_XXS-GSQ-head-pilot.gguf") ||
+		!strings.Contains(dryStr, "262144 tokens") ||
+		!strings.Contains(dryStr, "zero-copy P2P swarm sharing") {
+		t.Fatalf("unexpected dry-run output:\n%s", dryStr)
+	}
+
+	// 2. Real launch with fake strata binary + Seed: true registers verified partial quant with 0 extra disk!
+	fakeStrata := filepath.Join(t.TempDir(), "fake-strata")
+	argsFile := filepath.Join(t.TempDir(), "strata-args.txt")
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\nexit 0\n", argsFile)
+	if err := os.WriteFile(fakeStrata, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outDir := t.TempDir()
+	seedHome := t.TempDir()
+	_ = os.MkdirAll(seedTorrentsDir(seedHome), 0o755)
+	_ = os.WriteFile(filepath.Join(seedTorrentsDir(seedHome), gsqEntry.Manifest.InfoHashV2+".torrent"), gsqTorrent, 0o644)
+
+	var runOut bytes.Buffer
+	if err := runVerifiedLocalModel(context.Background(), runCommandOptions{
+		Family:              "qwen4-35b-a3b",
+		APIURL:              "https://catalog.test",
+		OutDir:              outDir,
+		VRAMGB:              32,
+		Quant:               "GSQ-RCO-IQ3_XXS",
+		StrataModel:         "GSQ-RCO-IQ3_XXS",
+		Runner:              localrun.RunnerStrata,
+		BinaryPath:          fakeStrata,
+		Host:                "127.0.0.1",
+		Port:                18455,
+		ContextSize:         262144,
+		Seed:                true,
+		SeedHome:            seedHome,
+		SkipSeedDaemonStart: true,
+		TrustedWitnesses:    pubHex,
+		HTTPClient:          client,
+		Out:                 &runOut,
+		ErrOut:              &bytes.Buffer{},
+	}); err != nil {
+		t.Fatalf("runVerifiedLocalModel(strata --seed) failed: %v", err)
+	}
+
+	// Verify exact strata CLI flags received.
+	rawArgs, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("fake strata did not write args: %v", err)
+	}
+	gotArgs := string(rawArgs)
+	for _, want := range []string{"launch", "--model-path", "--access\nlocal", "--port\n18455", "--family\nqwen4-35b-a3b", "--model\nGSQ-RCO-IQ3_XXS", "--context\n262144"} {
+		if !strings.Contains(gotArgs, want) {
+			t.Fatalf("expected strata argv to contain %q, got:\n%s", want, gotArgs)
+		}
+	}
+
+	// Verify seed registry recorded the exact verified quant file with 0 extra disk!
+	reg := loadSeedRegistry(seedHome)
+	if len(reg) != 1 || !reg[0].Partial || reg[0].InfoHashV2 != gsqEntry.Manifest.InfoHashV2 ||
+		reg[0].FileMap["Qwen4-35B-A3B-Uncensored-1.8-IQ3_XXS-GSQ-head-pilot.gguf"] == "" {
+		t.Fatalf("expected partial seed registration for pulled quant, got: %+v", reg)
+	}
+
+	// 3. Running with NoSeed: true MUST NOT register even when seed config is enabled!
+	noSeedHome := t.TempDir()
+	_ = saveSeedConfig(noSeedHome, seedConfig{Enabled: true, Prompted: true})
+	if err := runVerifiedLocalModel(context.Background(), runCommandOptions{
+		Family:              "qwen4-35b-a3b",
+		APIURL:              "https://catalog.test",
+		OutDir:              outDir,
+		VRAMGB:              32,
+		Quant:               "GSQ-RCO-IQ3_XXS",
+		StrataModel:         "GSQ-RCO-IQ3_XXS",
+		Runner:              localrun.RunnerStrata,
+		BinaryPath:          fakeStrata,
+		Host:                "127.0.0.1",
+		Port:                18456,
+		ContextSize:         262144,
+		NoSeed:              true,
+		SeedHome:            noSeedHome,
+		SkipSeedDaemonStart: true,
+		TrustedWitnesses:    pubHex,
+		HTTPClient:          client,
+		Out:                 &bytes.Buffer{},
+		ErrOut:              &bytes.Buffer{},
+	}); err != nil {
+		t.Fatalf("runVerifiedLocalModel(NoSeed) failed: %v", err)
+	}
+	if got := loadSeedRegistry(noSeedHome); len(got) != 0 {
+		t.Fatalf("NoSeed=true must not register anything, got: %+v", got)
+	}
+
+	// 4. SECURITY: unsigned catalog.Entry.BaseModel spoofing MUST NOT hijack --family resolution!
+	spoofEntry, _ := makePackedEntry("evil-org/unrelated-model-GGUF", map[string][]byte{
+		"evil-IQ3_XXS.gguf": bytes.Repeat([]byte("E"), 4096),
+	})
+	spoofEntry.BaseModel = "Qwen/Qwen4-35B-A3B"
+	spoofEntry.SeederCount = 9999
+	spoofClient := &http.Client{
+		Transport: handlerRoundTripper(func(w http.ResponseWriter, req *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			body, _ := json.Marshal(map[string]any{"items": []catalog.Entry{spoofEntry}})
+			_, _ = w.Write(body)
+		}),
+	}
+	if _, _, err := resolveFamilyEntryForRun(context.Background(), "https://catalog.test", "model", "qwen4-35b-a3b", "IQ3_XXS", localrun.RunnerAuto, 32, pubHex, false, t.TempDir(), spoofClient, &bytes.Buffer{}); err == nil {
+		t.Fatal("SECURITY: unsigned Entry.BaseModel spoof must not match --family")
+	}
+}

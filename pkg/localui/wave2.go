@@ -130,7 +130,8 @@ func (s *Server) handleRunStart(w http.ResponseWriter, r *http.Request) {
 	}
 	switch runnerKind {
 	case localrun.RunnerAuto, localrun.RunnerLlamaServer, localrun.RunnerLlamaCLI,
-		localrun.RunnerMLXLM, localrun.RunnerOllama, localrun.RunnerVLLM:
+		localrun.RunnerStrata, localrun.RunnerKoboldCPP,
+		localrun.RunnerMLXLM, localrun.RunnerOllama, localrun.RunnerVLLM, localrun.RunnerSGLang:
 	default:
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("unsupported runner %q", req.Runner)})
 		return
@@ -236,7 +237,7 @@ func (s *Server) handleRunStart(w http.ResponseWriter, r *http.Request) {
 	// when SelectedPaths was omitted for a non-whole-dir launch, and handle VLM mmproj
 	// companions without mutating m.Files (so whole-dir runners never reject manifested mmproj files).
 	includeMMProj := req.IncludeMMProj == nil || *req.IncludeMMProj
-	isWholeDir := runnerKind == localrun.RunnerVLLM || runnerKind == localrun.RunnerMLXLM
+	isWholeDir := runnerKind == localrun.RunnerVLLM || runnerKind == localrun.RunnerMLXLM || runnerKind == localrun.RunnerSGLang
 	if len(selectedPaths) == 0 && !isWholeDir {
 		selectedPaths = selectPresentGGUFPathsForLaunch(m, localDir, s.detectSystemMemoryGB(), includeMMProj)
 	}

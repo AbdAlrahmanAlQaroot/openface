@@ -439,3 +439,50 @@ func TestRecommendExcludesAuxiliaryMTPDraftImatrixGGUFs(t *testing.T) {
 		t.Fatalf("expected auto-paired mmproj-F16.gguf, got %+v", rec.Best.CompanionFiles)
 	}
 }
+
+func TestIsAuxiliaryGGUFPathExcludesSuffixImatrixAndKeepsQuantizedImatrix(t *testing.T) {
+	for _, aux := range []string{
+		"Qwen4-35B-A3B-imatrix.gguf",
+		"Qwen4-35B-A3B-BF16-imatrix.gguf",
+		"Qwen4-35B-A3B-F16-imatrix.gguf",
+		"Qwen4-35B-A3B-FP8-imatrix.gguf",
+		"Model.imatrix.gguf",
+		"sub/Model_imatrix.gguf",
+		"Qwen4-control-vector.gguf",
+		"Qwen4_control_vector.gguf",
+		"Qwen4-vocab.gguf",
+		"Qwen4-vocab-only.gguf",
+	} {
+		if !IsAuxiliaryGGUFPath(aux) {
+			t.Fatalf("expected IsAuxiliaryGGUFPath(%q) = true", aux)
+		}
+	}
+	for _, base := range []string{
+		"Llama-3-8B-Q4_K_M-imatrix.gguf",
+		"Qwen4-35B-A3B-IQ3_XXS-imatrix.gguf",
+		"Model-IQ4_KS-imatrix.gguf",
+		"Model-TQ2_0-imatrix.gguf",
+		"Qwen4-35B-A3B-IQ1_M.gguf",
+	} {
+		if IsAuxiliaryGGUFPath(base) {
+			t.Fatalf("expected IsAuxiliaryGGUFPath(%q) = false", base)
+		}
+	}
+
+	m := &manifest.Manifest{
+		RepoID: "bartowski/Qwen4-35B-A3B-GGUF",
+		Files: []manifest.FileEntry{
+			{Path: "Qwen4-35B-A3B-imatrix.gguf", SizeBytes: 390 * MiB},
+			{Path: "mmproj-Qwen4-35B-A3B-f16.gguf", SizeBytes: 900 * MiB},
+			{Path: "Qwen4-35B-A3B-IQ1_M.gguf", SizeBytes: 21 * GiB},
+			{Path: "Qwen4-35B-A3B-Q4_K_M.gguf", SizeBytes: 35 * GiB},
+		},
+	}
+	rec := RecommendForManifest(m, 32)
+	if len(rec.Options) != 2 {
+		t.Fatalf("expected 2 real quant options (excluding -imatrix.gguf), got %d: %+v", len(rec.Options), rec.Options)
+	}
+	if rec.Best == nil || rec.Best.Label != "IQ1_M" {
+		t.Fatalf("expected IQ1_M recommendation for 32 GB, got %+v", rec.Best)
+	}
+}

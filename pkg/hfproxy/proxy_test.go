@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/openface-ai/openface/pkg/catalog"
@@ -280,5 +281,92 @@ func TestSprint1ProxySymlinkTraversalAndCacheInvalidation(t *testing.T) {
 	}
 	if !isHFTargetHost("https://huggingface.co/api/models/x") {
 		t.Fatal("isHFTargetHost should accept https://huggingface.co")
+	}
+}
+
+func TestProxyOnVerifiedFileFiresOnlyForVerifiedTorrentEntries(t *testing.T) {
+	payload := []byte("verified-gguf-proxy-bytes")
+	sum := sha256.Sum256(payload)
+	shaHex := hex.EncodeToString(sum[:])
+
+	srcDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(srcDir, "model-IQ3_XXS.gguf"), payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	packed, err := torrentpack.PackDirectory(srcDir, torrentpack.PackOptions{Name: "org--proxy-seed-test@main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := catalog.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.UpsertManifest(manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "org/proxy-seed-test",
+		RepoType:       "model",
+		Revision:       "abcdef1234567890abcdef1234567890abcdef12",
+		InfoHashV1:     packed.InfoHashV1,
+		InfoHashV2:     packed.InfoHashV2,
+		PieceLength:    packed.PieceLength,
+		WebSeeds:       []string{"https://webseed.example/"},
+		TotalSizeBytes: int64(len(payload)),
+		Files:          []manifest.FileEntry{{Path: "model-IQ3_XXS.gguf", SizeBytes: int64(len(payload)), SHA256: shaHex}},
+	}, packed.TorrentBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer("", t.TempDir(), store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.HTTPClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			rec.WriteHeader(http.StatusOK)
+			_, _ = rec.Write(payload)
+			return rec.Result(), nil
+		}),
+	}
+
+	var gotEvents []string
+	var gotCachePaths []string
+	srv.OnVerifiedFile = func(entry *catalog.Entry, relPath, cachePath string) {
+		gotEvents = append(gotEvents, entry.Manifest.RepoID+"|"+relPath+"|"+filepath.Base(cachePath))
+		gotCachePaths = append(gotCachePaths, cachePath)
+	}
+
+	// 1. Verified cache miss on mutable /resolve/main/... stores under immutable commit SHA and triggers OnVerifiedFile.
+	rec1 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8081/org/proxy-seed-test/resolve/main/model-IQ3_XXS.gguf", nil))
+	if rec1.Code != http.StatusOK || len(gotEvents) != 1 || !strings.HasPrefix(gotEvents[0], "org/proxy-seed-test|model-IQ3_XXS.gguf|") {
+		t.Fatalf("expected OnVerifiedFile on MISS-VERIFIED, got status=%d events=%v", rec1.Code, gotEvents)
+	}
+	if !strings.Contains(filepath.ToSlash(gotCachePaths[0]), "/abcdef1234567890abcdef1234567890abcdef12/") {
+		t.Fatalf("expected verified cachePath keyed by immutable commit SHA (not mutable main), got %q", gotCachePaths[0])
+	}
+
+	// 2. Verified cache hit also triggers OnVerifiedFile.
+	rec2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8081/org/proxy-seed-test/resolve/main/model-IQ3_XXS.gguf", nil))
+	if rec2.Code != http.StatusOK || rec2.Header().Get("X-OpenFace-Cache") != "HIT" || len(gotEvents) != 2 {
+		t.Fatalf("expected OnVerifiedFile on verified HIT, got status=%d header=%s events=%v", rec2.Code, rec2.Header().Get("X-OpenFace-Cache"), gotEvents)
+	}
+
+	// 3. Uncataloged / hash-less upstream file MUST NOT trigger OnVerifiedFile.
+	rec3 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8081/org/uncataloged/resolve/main/file.bin", nil))
+	if rec3.Code != http.StatusOK || len(gotEvents) != 2 {
+		t.Fatalf("unverified upstream file must not trigger OnVerifiedFile: status=%d events=%v", rec3.Code, gotEvents)
+	}
+
+	// 4. AllowUnverified=true MUST suppress OnVerifiedFile.
+	srv.AllowUnverified = true
+	rec4 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec4, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8081/org/proxy-seed-test/resolve/main/model-IQ3_XXS.gguf", nil))
+	if rec4.Code != http.StatusOK || len(gotEvents) != 2 {
+		t.Fatalf("AllowUnverified=true must not trigger OnVerifiedFile: status=%d events=%v", rec4.Code, gotEvents)
 	}
 }
