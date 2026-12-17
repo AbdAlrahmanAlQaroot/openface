@@ -478,3 +478,90 @@ func TestLocalMilestonesPersistenceAndDashboardChart(t *testing.T) {
 		}
 	}
 }
+
+func TestDashboardDisplaysConfiguredBandwidthLimitsAndSchedule(t *testing.T) {
+	// 1. Both limits unlimited, no schedule active.
+	dUnlim, err := NewDaemon(Config{
+		DataDir:       t.TempDir(),
+		StorageBudget: 100_000_000,
+		DryRun:        true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dUnlim.Close()
+
+	recUnlim := httptest.NewRecorder()
+	dUnlim.MetricsHandler().ServeHTTP(recUnlim, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/", nil))
+	if recUnlim.Code != http.StatusOK {
+		t.Fatalf("unlimited dashboard status=%d", recUnlim.Code)
+	}
+	bodyUnlim := recUnlim.Body.String()
+	if strings.Count(bodyUnlim, "Max: Unlimited") != 2 {
+		t.Fatalf("expected both upload and download to show Max: Unlimited, got body snippet")
+	}
+	if strings.Contains(bodyUnlim, "Active bandwidth schedule rule") {
+		t.Fatalf("did not expect schedule chip when no schedule is active")
+	}
+
+	// 2. Explicit static upload cap + unlimited download cap.
+	dStatic, err := NewDaemon(Config{
+		DataDir:              t.TempDir(),
+		StorageBudget:        100_000_000,
+		MaxUploadBytesPerSec: 25_000_000,
+		DryRun:               true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dStatic.Close()
+
+	recStatic := httptest.NewRecorder()
+	dStatic.MetricsHandler().ServeHTTP(recStatic, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/", nil))
+	bodyStatic := recStatic.Body.String()
+	if !strings.Contains(bodyStatic, "Max: 25.0 MB/s") {
+		t.Fatalf("expected static upload limit 'Max: 25.0 MB/s' in dashboard HTML")
+	}
+	if !strings.Contains(bodyStatic, "Max: Unlimited") {
+		t.Fatalf("expected static download limit 'Max: Unlimited' in dashboard HTML")
+	}
+
+	// 3. Active bandwidth schedule overrides limits and shows the active rule + effective caps.
+	dSched, err := NewDaemon(Config{
+		DataDir:           t.TempDir(),
+		StorageBudget:     100_000_000,
+		BandwidthSchedule: "00:00-24:00=up:2MB/down:10MB",
+		DryRun:            true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dSched.Close()
+
+	recSched := httptest.NewRecorder()
+	dSched.MetricsHandler().ServeHTTP(recSched, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/", nil))
+	bodySched := recSched.Body.String()
+	for _, want := range []string{
+		"00:00-24:00=up:2MB/down:10MB",
+		"Max: 2.0 MB/s",
+		"Max: 10.0 MB/s",
+		"↑ 2.0 MB/s · ↓ 10.0 MB/s",
+	} {
+		if !strings.Contains(bodySched, want) {
+			t.Fatalf("scheduled dashboard missing %q", want)
+		}
+	}
+
+	// Prometheus metrics also expose configured max rates.
+	recProm := httptest.NewRecorder()
+	dSched.MetricsHandler().ServeHTTP(recProm, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/metrics", nil))
+	promBody := recProm.Body.String()
+	for _, want := range []string{
+		"openface_seeder_max_upload_bytes_per_sec 2000000",
+		"openface_seeder_max_download_bytes_per_sec 10000000",
+	} {
+		if !strings.Contains(promBody, want) {
+			t.Fatalf("prometheus metrics missing %q", want)
+		}
+	}
+}
