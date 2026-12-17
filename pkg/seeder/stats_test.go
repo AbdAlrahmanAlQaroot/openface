@@ -649,3 +649,111 @@ func TestDashboardShowsActualDiskUsageAndAssignedBudgetLabel(t *testing.T) {
 		t.Fatalf("expected danger progress bar class at 96%% disk usage")
 	}
 }
+
+func TestStatsStoreRollingRateHistoryWindowAndCap(t *testing.T) {
+	dir := t.TempDir()
+	st := OpenStatsStore(dir)
+
+	base := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	// Initial sample establishes baseline only (no dt yet).
+	st.RecordSessionCounters(base, 0, 0, 2, 4, 1_000_000)
+	// Old sample at +5s (will age out after >15m).
+	st.RecordSessionCounters(base.Add(5*time.Second), 5_000_000, 10_000_000, 2, 4, 1_000_000)
+	// Recent samples at +15m10s and +15m15s.
+	t1 := base.Add(15*time.Minute + 10*time.Second)
+	st.RecordSessionCounters(t1, 15_000_000, 30_000_000, 2, 4, 1_000_000)
+	t2 := base.Add(15*time.Minute + 15*time.Second)
+	st.RecordSessionCounters(t2, 40_000_000, 40_000_000, 2, 4, 1_000_000)
+
+	sum := st.Summary(t2)
+	if len(sum.RecentRates) != 2 {
+		t.Fatalf("expected 2 in-window rate samples (old sample pruned), got %d: %+v", len(sum.RecentRates), sum.RecentRates)
+	}
+	last := sum.RecentRates[len(sum.RecentRates)-1]
+	if last.UploadRateBps != 5_000_000 || last.DownloadRateBps != 2_000_000 {
+		t.Fatalf("unexpected latest sample rates: up=%.1f dn=%.1f want 5000000/2000000", last.UploadRateBps, last.DownloadRateBps)
+	}
+
+	// Verify sample ring buffer caps at maxRateSamples under high-frequency recording.
+	cur := t2
+	var up, dn int64 = 40_000_000, 40_000_000
+	for i := 0; i < maxRateSamples+50; i++ {
+		cur = cur.Add(1 * time.Second)
+		up += 1_000_000
+		dn += 500_000
+		st.RecordSessionCounters(cur, up, dn, 2, 4, 1_000_000)
+	}
+	sumCapped := st.Summary(cur)
+	if len(sumCapped.RecentRates) != maxRateSamples {
+		t.Fatalf("expected RecentRates capped at %d, got %d", maxRateSamples, len(sumCapped.RecentRates))
+	}
+}
+
+func TestDashboardRollingBandwidthChart(t *testing.T) {
+	d, err := NewDaemon(Config{
+		DataDir:       t.TempDir(),
+		StorageBudget: 500_000_000_000,
+		DryRun:        true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	// 1. Before rate samples exist, show clean empty state with 5s refresh and strict CSP.
+	recEmpty := httptest.NewRecorder()
+	d.MetricsHandler().ServeHTTP(recEmpty, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/", nil))
+	bodyEmpty := recEmpty.Body.String()
+	for _, want := range []string{
+		"Live Bandwidth (Last 15 Minutes)",
+		"Collecting transfer rate samples",
+		`<meta http-equiv="refresh" content="5">`,
+	} {
+		if !strings.Contains(bodyEmpty, want) {
+			t.Fatalf("empty bandwidth dashboard missing %q", want)
+		}
+	}
+	if !strings.Contains(recEmpty.Header().Get("Content-Security-Policy"), "default-src 'none'") {
+		t.Fatalf("missing strict CSP on dashboard")
+	}
+
+	// 2. Record rolling upload & download samples over the last 10 minutes.
+	now := time.Now().UTC()
+	d.stats.RecordSessionCounters(now.Add(-10*time.Minute), 0, 0, 3, 5, 100_000_000)
+	d.stats.RecordSessionCounters(now.Add(-5*time.Minute), 300_000_000, 600_000_000, 3, 6, 100_000_000)
+	d.stats.RecordSessionCounters(now.Add(-10*time.Second), 600_000_000, 1_200_000_000, 3, 7, 100_000_000)
+	d.stats.RecordSessionCounters(now.Add(-5*time.Second), 650_000_000, 1_225_000_000, 3, 8, 100_000_000)
+
+	// /api/stats returns recent_rates.
+	recJSON := httptest.NewRecorder()
+	d.MetricsHandler().ServeHTTP(recJSON, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/api/stats", nil))
+	var snap MetricsSnapshot
+	if err := json.NewDecoder(recJSON.Body).Decode(&snap); err != nil {
+		t.Fatalf("decode /api/stats: %v", err)
+	}
+	if len(snap.Stats.RecentRates) != 3 {
+		t.Fatalf("expected 3 recent_rates in /api/stats, got %d", len(snap.Stats.RecentRates))
+	}
+
+	// HTML renders inline SVG with both upload and download series + labeled rate units.
+	recChart := httptest.NewRecorder()
+	d.MetricsHandler().ServeHTTP(recChart, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/", nil))
+	bodyChart := recChart.Body.String()
+	for _, want := range []string{
+		"<svg class=\"bw-svg\"",
+		"class=\"bw-line-up\"",
+		"class=\"bw-line-dn\"",
+		"10.0 MB/s",
+		"5.0 MB/s",
+		"-15m",
+		"Now",
+		"0 B/s",
+	} {
+		if !strings.Contains(bodyChart, want) {
+			t.Fatalf("bandwidth chart HTML missing %q", want)
+		}
+	}
+	if strings.Contains(bodyChart, "<script") {
+		t.Fatalf("dashboard must remain zero-JS under strict CSP")
+	}
+}
