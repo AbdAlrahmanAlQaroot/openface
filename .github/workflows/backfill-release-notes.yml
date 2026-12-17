@@ -1,0 +1,112 @@
+name: Backfill GitHub Release Notes
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Preview updates without modifying GitHub Releases"
+        required: false
+        default: false
+        type: boolean
+      overwrite_existing:
+        description: "Also update releases that already have a non-empty body"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Backfill release notes from CHANGELOG.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          OVERWRITE_EXISTING: ${{ inputs.overwrite_existing }}
+        run: |
+          python3 - <<'PY'
+          import importlib.util
+          import json
+          import os
+          import sys
+          import urllib.request
+          from pathlib import Path
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_TOKEN"]
+          dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
+          overwrite = os.environ.get("OVERWRITE_EXISTING", "false").lower() == "true"
+
+          spec = importlib.util.spec_from_file_location("extract_release_notes", "scripts/extract_release_notes.py")
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+
+          def api(method: str, path: str, payload: dict | None = None):
+              url = f"https://api.github.com{path}"
+              data = json.dumps(payload).encode("utf-8") if payload is not None else None
+              req = urllib.request.Request(url, data=data, method=method)
+              req.add_header("Authorization", f"Bearer {token}")
+              req.add_header("Accept", "application/vnd.github+json")
+              req.add_header("X-GitHub-Api-Version", "2022-11-28")
+              if data is not None:
+                  req.add_header("Content-Type", "application/json")
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          releases = []
+          page = 1
+          while True:
+              batch = api("GET", f"/repos/{repo}/releases?per_page=100&page={page}")
+              if not batch:
+                  break
+              releases.extend(batch)
+              if len(batch) < 100:
+                  break
+              page += 1
+
+          # Sort ascending by semver so each release knows its exact previous tag.
+          valid = []
+          for r in releases:
+              tag = r.get("tag_name") or ""
+              core = mod.parse_semver_core(tag)
+              if core is not None:
+                  valid.append((core, tag, r))
+          valid.sort(key=lambda x: (x[0], x[1]))
+
+          updated = 0
+          skipped = 0
+          for idx, (_, tag, r) in enumerate(valid):
+              existing_body = (r.get("body") or "").strip()
+              if existing_body and not overwrite:
+                  print(f"[skip] {tag} already has {len(existing_body)} bytes of release notes")
+                  skipped += 1
+                  continue
+              prev_tag = valid[idx - 1][1] if idx > 0 else ""
+              try:
+                  title, notes = mod.render_release_notes(changelog, tag, repo=repo, prev_tag=prev_tag)
+              except (ValueError, LookupError) as exc:
+                  print(f"[warn] {tag}: {exc}")
+                  skipped += 1
+                  continue
+              if dry_run:
+                  print(f"[dry-run] would update {tag} -> title={title!r} ({len(notes)} bytes, prev={prev_tag or 'none'})")
+              else:
+                  api("PATCH", f"/repos/{repo}/releases/{r['id']}", {"name": title, "body": notes})
+                  print(f"[ok] updated {tag} -> title={title!r} ({len(notes)} bytes)")
+              updated += 1
+
+          print(f"Done: updated={updated} skipped={skipped} dry_run={dry_run}")
+          PY

@@ -20,6 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
@@ -101,6 +102,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
@@ -135,6 +137,7 @@ jobs:
           fi
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
@@ -197,9 +200,39 @@ jobs:
             dist/OpenFace.OpenFace.locale.en-US.yaml
             dist/SHA256SUMS.txt*
             dist/*.whl
+      - name: Extract Release Notes from CHANGELOG.md
+        id: notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build-meta
+          PREV_TAG="$(git tag --list 'v*' --sort=-version:refname | awk -v cur="${GITHUB_REF_NAME}" 'found {print; exit} $0==cur {found=1}' || true)"
+          if python3 scripts/extract_release_notes.py \
+            --tag "${GITHUB_REF_NAME}" \
+            --changelog CHANGELOG.md \
+            --repo "${GITHUB_REPOSITORY}" \
+            --prev-tag "${PREV_TAG}" \
+            --out build-meta/RELEASE_NOTES.md \
+            --title-out build-meta/RELEASE_TITLE.txt; then
+            echo "has_notes=true" >> "$GITHUB_OUTPUT"
+            echo "body_path=build-meta/RELEASE_NOTES.md" >> "$GITHUB_OUTPUT"
+            {
+              echo "title<<EOF_TITLE"
+              cat build-meta/RELEASE_TITLE.txt
+              echo "EOF_TITLE"
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No CHANGELOG.md section found for ${GITHUB_REF_NAME}; falling back to GitHub auto-generated release notes."
+            echo "has_notes=false" >> "$GITHUB_OUTPUT"
+            echo "body_path=" >> "$GITHUB_OUTPUT"
+            echo "title=OpenFace ${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
+          name: ${{ steps.notes.outputs.title }}
+          body_path: ${{ steps.notes.outputs.body_path }}
+          generate_release_notes: ${{ steps.notes.outputs.has_notes != 'true' }}
           files: dist/*
           prerelease: ${{ contains(github.ref_name, '-') }}
 
@@ -313,6 +346,7 @@ jobs:
           fi
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
