@@ -87,7 +87,8 @@ type Daemon struct {
 	httpClient         *http.Client
 	p2pEngine          *p2p.Engine
 	progressFn         func() []p2p.TorrentProgress // optional override for testing; defaults to p2pEngine.Progress
-	diskFreeFn         func(string) (int64, error)  // optional override for testing; defaults to AvailableDiskBytes
+	diskFreeFn         func(string) (int64, error)     // optional override for testing; defaults to AvailableDiskBytes
+	diskUsageFn        func(string) (DiskUsage, error) // optional override for testing; defaults to VolumeDiskUsage
 	nowFn              func() time.Time             // optional override for testing; defaults to time.Now
 	rateLimitFn        func(upBps, downBps int64)   // optional override for testing; defaults to p2pEngine.SetRateLimits
 	schedule           *BandwidthSchedule
@@ -264,7 +265,6 @@ func NewDaemon(cfg Config) (*Daemon, error) {
 	d := &Daemon{
 		cfg:              cfg,
 		httpClient:       safeHTTPClient,
-		diskFreeFn:       AvailableDiskBytes,
 		nowFn:            time.Now,
 		schedule:         sched,
 		pinnedSet:        pinnedSet,
@@ -2116,6 +2116,21 @@ func (d *Daemon) availableDiskBytes() (int64, error) {
 		fn = AvailableDiskBytes
 	}
 	return fn(d.diskCheckPath())
+}
+
+func (d *Daemon) volumeDiskUsage() (DiskUsage, error) {
+	path := d.diskCheckPath()
+	if d.diskUsageFn != nil {
+		return d.diskUsageFn(path)
+	}
+	if d.diskFreeFn != nil {
+		free, err := d.diskFreeFn(path)
+		if err != nil {
+			return DiskUsage{}, err
+		}
+		return DiskUsage{FreeBytes: free}, nil
+	}
+	return VolumeDiskUsage(path)
 }
 
 func addInt64Sat(a, b int64) int64 {

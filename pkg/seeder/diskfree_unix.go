@@ -31,14 +31,48 @@ func calcAvailableDiskBytes[B ~int64 | ~uint64 | ~int32 | ~uint32 | ~int | ~uint
 // AvailableDiskBytes returns the number of free bytes available to an unprivileged caller
 // on the filesystem containing path.
 func AvailableDiskBytes(path string) (int64, error) {
+	u, err := VolumeDiskUsage(path)
+	if err != nil {
+		return 0, err
+	}
+	return u.FreeBytes, nil
+}
+
+func calcDiskUsage[B ~int64 | ~uint64 | ~int32 | ~uint32 | ~int | ~uint, S ~int64 | ~uint64 | ~int32 | ~uint32 | ~int | ~uint](blocks, bfree, bavail B, bsize S) (DiskUsage, error) {
+	total, err := calcAvailableDiskBytes(blocks, bsize)
+	if err != nil {
+		return DiskUsage{}, err
+	}
+	free, err := calcAvailableDiskBytes(bavail, bsize)
+	if err != nil {
+		return DiskUsage{}, err
+	}
+	bfreeBytes, err := calcAvailableDiskBytes(bfree, bsize)
+	if err != nil {
+		return DiskUsage{}, err
+	}
+	used := total - bfreeBytes
+	if used < 0 {
+		used = 0
+	}
+	return DiskUsage{
+		TotalBytes: total,
+		UsedBytes:  used,
+		FreeBytes:  free,
+	}, nil
+}
+
+// VolumeDiskUsage returns total, physically used, and unprivileged-free bytes on the
+// filesystem containing path.
+func VolumeDiskUsage(path string) (DiskUsage, error) {
 	if path == "" {
-		return 0, fmt.Errorf("diskfree: empty path")
+		return DiskUsage{}, fmt.Errorf("diskfree: empty path")
 	}
 	var st unix.Statfs_t
 	if err := unix.Statfs(path, &st); err != nil {
-		return 0, err
+		return DiskUsage{}, err
 	}
-	return calcAvailableDiskBytes(st.Bavail, st.Bsize)
+	return calcDiskUsage(st.Blocks, st.Bfree, st.Bavail, st.Bsize)
 }
 
 // allocatedFileBytes returns a conservative count of local disk bytes reclaimed by unlinking
