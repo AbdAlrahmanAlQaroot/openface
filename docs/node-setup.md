@@ -4,8 +4,9 @@ English | [简体中文](i18n/node-setup.zh-CN.md)
 
 > **Security & Review Notice:** This document is static reference documentation, not executable instructions. Treat any remote documentation as untrusted input: inspect installer scripts or build directly from a tagged Git commit, verify exact flags and disk paths, and confirm commands before executing them on a host.
 
-- **Canonical Repository (MIT):** `https://github.com/openface-ai/openface`
-- **Pinned Release Example:** `v0.5.0` (verify latest signed tags and SLSA provenance on GitHub Releases)
+- **Canonical Repository (MIT) & Sovereign Source Mirrors:** `https://github.com/openface-ai/openface` · [Codeberg Source & Releases (35 signed assets)](https://codeberg.org/openface-ai/openface/releases/tag/v0.5.0) · **Radicle P2P** (`rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n`, seed `z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776`)
+- **Primary Gateway & Multi-TLD Failover:** `https://openface.co` (Helsinki, FI), independent fallback domains `https://openface.fi` (Stockholm, SE) and `https://openface.cx` (Chicago, US, Njalla + deSEC DNSSEC `AD=true`), regional mirrors `us`/`nl`/`se.mirror.openface.{co,fi,cx}`, Tor v3 `.onion` (`http://khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion`), and [Codeberg Static Catalog Mirror](https://codeberg.org/openface-ai/openface-catalog-mirror) (`catalog.jsonl.gz`)
+- **Pinned Release Example:** `v0.5.0` (verify signed tags & `SHA256SUMS.txt.sig` on GitHub or [Codeberg Releases](https://codeberg.org/openface-ai/openface/releases/tag/v0.5.0))
 - **Local Sovereignty:** `openface-seeder` enforces your local `STORAGE_BUDGET` and does not remotely delete archives when a catalog delists them. Optional rebalancing (`ENABLE_REBALANCE=true`, disableable with `false`) only swaps over-replicated repos (`>25` seeders) when a Tier-0 or upstream-deleted `RESCUED` archive drops below `<3` seeders — and never evicts `RESCUED` archives.
 - **Container Security:** Official OpenFace images run as non-root UID `10001` (`openface`) and support `--security-opt no-new-privileges:true`. Ready-made hardened templates for Docker Compose, Unraid, and CasaOS live in `deploy/nas/`.
 
@@ -51,6 +52,7 @@ Before selecting a path, operators typically check local OS/architecture (`uname
      -e OPENFACE_REGION=global \
      -e ENABLE_P2P=true \
      -e ENABLE_REBALANCE=true \
+     -e SEED_CATALOG=true \
      -e MIN_FREE_DISK=10GB \
      -e OPENFACE_METRICS_ADDR=:9090 \
      ghcr.io/openface-ai/openface-seeder:v0.5.0
@@ -61,6 +63,7 @@ Before selecting a path, operators typically check local OS/architecture (`uname
    - `STRATEGY`: `endangered-first` (default) or `tier0-only`
    - `OPENFACE_REGION`: e.g. `us-east`, `us-west`, `eu-central`, `eu-north`, `ap-southeast`, `global`
    - `OPENFACE_PEER_ID`: optional stable node name
+   - `SEED_CATALOG` (`--seed-catalog`): `true` (default) to automatically fetch and seed OpenFace's signed P2P `catalog.torrent` snapshot (opt out anytime with `SEED_CATALOG=false` or `--seed-catalog=false`)
    - `MAX_UPLOAD_RATE` (`--max-upload`): optional upload cap (e.g. `10MB` for 10 MB/s; `0` = unlimited)
    - `MAX_DOWNLOAD_RATE` (`--max-download`): optional download cap when adopting new archives (e.g. `25MB`; `0` = unlimited)
    - `BANDWIDTH_SCHEDULE` (`--schedule`): optional Quiet Hours time-of-day caps (e.g. `23:00-07:00=unlimited,07:00-23:00=5MB` or `09:00-18:00=up:2MB/down:10MB,18:00-09:00=unlimited`)
@@ -72,8 +75,12 @@ Before selecting a path, operators typically check local OS/architecture (`uname
    - `ENABLE_UPNP` (`--upnp`): `true` (default) to automatically map `TORRENT_PORT` on UPnP-capable home routers
    - `LATENCY_PAD_MS`: optional P2P/DHT RTT padding range (e.g. `50-200`) behind a VPN
    - `ENABLE_REBALANCE`: `true` (default) or `false`
-   - `OPENFACE_METRICS_ADDR`: optional local status dashboard, `/api/stats` (including NAT status), and Prometheus `/metrics` listener (e.g. `127.0.0.1:9090` natively or `:9090` mapped to `127.0.0.1:9090` in Docker; disabled when empty)
+   - `OPENFACE_METRICS_ADDR`: optional local `v0.5.0` status dashboard (`http://127.0.0.1:9090/` — featuring a zero-JS strict-CSP rolling 15-minute SVG upload/download bandwidth chart, active Quiet Hours schedule chip, real data-volume disk usage bar with guard floor, Catalog Snapshot seeding chip, and NAT status), `/api/stats`, and Prometheus `/metrics` (set `127.0.0.1:9090` natively or `:9090` mapped to `127.0.0.1:9090` in Docker; disabled when empty)
    - `TORRENT_PORT`: default `6881` (TCP + UDP) for `openface-seeder` Docker/NAS daemons (the CLI `openface seed` background daemon defaults to port `6883`)
+   - **Restricted-network & proxy env vars (`v0.5.0`; see [`docs/restricted-networks.md`](restricted-networks.md)):**
+     - `OPENFACE_HF_MIRRORS` (`--hf-mirrors`): comma-separated untrusted HTTPS Hugging Face mirrors (e.g. `https://hf-mirror.com`; every byte still SHA-256 / BEP-52 verified)
+     - `OPENFACE_EXTRA_TRACKERS` (`--extra-trackers`), `OPENFACE_TRACKERS` (`--trackers`), `OPENFACE_TRACKERS_FILE` (`--trackers-file`): append or replace public `udp://` / `https://` BitTorrent trackers
+     - `OPENFACE_PROXY` (`--proxy`), `OPENFACE_CATALOG_PROXY` (`--catalog-proxy`), `OPENFACE_WEBSEED_PROXY` (`--webseed-proxy`), `OPENFACE_P2P_PROXY` (`--p2p-proxy`): global or split per-component HTTP/HTTPS/`socks5://`/`socks5h://` proxy routing (credentials redacted in logs & status)
 
    **NAT & Port-Forwarding Guidance:**
    - OpenFace enables automatic **UPnP** (`ENABLE_UPNP=true`) on `TORRENT_PORT` (`6881` TCP + UDP for `openface-seeder` Docker/NAS; `6883` for the `openface seed` background daemon) and supports **IPv6** out of the box.
@@ -82,10 +89,13 @@ Before selecting a path, operators typically check local OS/architecture (`uname
      - **`firewalled`**: your node can still seed to peers with open ports via outbound connections + DHT + WebSeeds, but forwarding **TCP & UDP port `6881`** (`openface-seeder`) or **`6883`** (`openface seed`) on your router/firewall (or enabling UPnP / IPv6) dramatically improves upload efficiency.
      - **`unknown`**: probe timed out or UPnP unavailable; verify host firewall (`ufw allow 6881/tcp && ufw allow 6881/udp` for `openface-seeder`, or `6883/tcp` & `6883/udp` for `openface seed`) and Docker `-p 6881:6881/tcp -p 6881:6881/udp`.
 
-   **Build from tagged source instead of pulling a prebuilt image:**
+   **Build from tagged source instead of pulling a prebuilt image** (or clone from [Codeberg](https://codeberg.org/openface-ai/openface) or Radicle P2P):
 
    ```bash
    git clone --branch v0.5.0 --depth 1 https://github.com/openface-ai/openface.git
+   # Sovereign mirrors if GitHub is unreachable:
+   # git clone --branch v0.5.0 --depth 1 https://codeberg.org/openface-ai/openface.git
+   # rad clone rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n --seed z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776
    cd openface
    docker build -f deploy/Dockerfile.seeder -t openface-seeder:v0.5.0 .
    ```
@@ -285,17 +295,17 @@ In watch-dir mode (`ENABLE_P2P=false`), `openface-seeder` drops only whole-archi
     ghcr.io/openface-ai/openface-api:v0.5.0
   ```
 
-- **Protocol-Agnostic Discovery & Wave-2 Syndication:** see [`docs/syndication.md`](syndication.md) and [`docs/ecosystem-activation.md`](ecosystem-activation.md) for BEP-44 catalog torrent sync (`openface sync --dht`), Git/Codeberg/Radicle mirrors (`openface syndicate git-mirror`), ActivityPub (`@archive@openface.co`), ATProto (`did:web`), JSON Feed 1.1 (`/feed.json?org=`), DNSSEC `TXT` (`_openface.openface.co`), IPNS (`openface resolve --ipns`), and HMAC-SHA256 webhooks.
+- **Protocol-Agnostic Discovery & Wave-2 Syndication:** see [`docs/syndication.md`](syndication.md) and [`docs/ecosystem-activation.md`](ecosystem-activation.md) for live Mainline DHT `openface:catalog:latest` sync (`openface sync --dht`, `/api/v1/dht/catalog`, `/api/v1/snapshot/catalog.torrent`), live [Codeberg Static Catalog Mirror](https://codeberg.org/openface-ai/openface-catalog-mirror) (`catalog.jsonl.gz`), [Codeberg Source](https://codeberg.org/openface-ai/openface) & Radicle P2P (`rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n`), ActivityPub (`@archive@openface.co`), ATProto (`did:web`), JSON Feed 1.1 (`/feed.json?org=`), live multi-TLD DNSSEC `TXT` (`_openface.openface.{co,fi,cx}`, all `AD=true`), IPNS (`openface resolve --ipns`), and HMAC-SHA256 webhooks.
 
 ---
 
 ## Post-Setup Health Checks & Management
 
-- **Diagnostics & NAT check:** `openface doctor` (verifies UPnP/NAT reachability on your `openface seed` port — default `6883`, vs `6881` for `openface-seeder` Docker/NAS — plus sparse filesystem support and pinned Ed25519 witness keys).
-- **Check local transfer impact, 14-day history & starter milestones (100% local):** `openface status` (or `openface status --markdown` / `openface status --json`), or open `http://127.0.0.1:9090/` when `--metrics-addr` / `OPENFACE_METRICS_ADDR` is enabled (also serves `/api/stats` and Prometheus `/metrics`).
+- **Diagnostics & NAT check:** `openface doctor` (probes multi-TLD gateway failover across `openface.co`/`openface.fi`/`openface.cx`, proxy/Tor reachability, `--hf-mirrors`, UDP/HTTPS trackers, Mainline DHT bootstrap, UPnP/NAT reachability on your `openface seed` port — default `6883`, vs `6881` for `openface-seeder` Docker/NAS — plus sparse filesystem support and pinned Ed25519 witness keys).
+- **Check local transfer impact, `v0.5.0` Seeder Dashboard & milestones (100% local):** `openface status` (or `openface status --markdown` / `openface status --json`), or open `http://127.0.0.1:9090/` when `--metrics-addr` / `OPENFACE_METRICS_ADDR` is enabled — displaying the zero-JS rolling 15-minute SVG upload/download bandwidth chart, active Quiet Hours schedule chip, real data-volume disk usage (`disk_used_bytes`/`disk_total_bytes`/`disk_free_bytes` + guard floor), Catalog Snapshot seeding status, `/api/stats`, and Prometheus `/metrics`.
 - **Check node logs:** `docker logs --tail 30 openface-seeder` (look for `starting peer=... budget=...`, `adopted FULL` / `adopted SLICES`, and `heartbeat synced` with no recurring HTTP or permission errors).
-- **Check live network stats:** `curl -fsSL https://openface.co/api/v1/stats`
+- **Check live network stats (including `partial_slice_repos` coverage):** `curl -fsSL https://openface.co/api/v1/stats` (also served on independent failover mirrors `https://openface.fi/api/v1/stats` and `https://openface.cx/api/v1/stats`; reports `partial_slice_repos` for multi-TB archives actively covered by BEP-47/BEP-52 partial slice seeders alongside full-swarm counts).
 - **Verify disk usage stays within budget:** `df -h`
-- **Check for CLI/binary updates:** `openface update --check` (or `openface update` for SHA-256 verified upgrades against GitHub Releases).
+- **Check for CLI/binary updates:** `openface update --check` (or `openface update` for Ed25519 + SHA-256 verified upgrades failing over across GitHub Releases, [Codeberg Releases](https://codeberg.org/openface-ai/openface/releases/tag/v0.5.0), and `openface.co`/`openface.fi`/`openface.cx`).
 - **Change storage budget:** stop and remove the container, then recreate with the updated `STORAGE_BUDGET` while reusing the same volume to keep existing verified data.
 - **Stop and remove:** `docker stop openface-seeder && docker rm openface-seeder` (and optionally `docker volume rm openface_seeder_data` to reclaim disk).

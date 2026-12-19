@@ -6,9 +6,9 @@ OpenFace is engineered so no single domain seizure, hosting account suspension, 
 
 | Failure Scenario | Automatic Client Mitigation (0 Operator Action) | Full Operator Restoration |
 | :--- | :--- | :--- |
-| Primary domain (`openface.co`) suspended | 7-tier client cascade fails over automatically to pinned independent-TLD fallback domains (`openface.fi`, `openface.cx` on deSEC), DNSSEC `_openface.openface.{co,fi,cx}` TXT, static Git/Codeberg mirrors, BEP-44 DHT `catalog.torrent`, Nostr NIP-35, and Tor `.onion` | Point replacement domain + publish `_openface.<domain>` TXT + update `OPENFACE_PUBLIC_URL` (~5 min) |
-| Primary VPS (Helsinki) locked out / destroyed | Read-only mirrors (`us`, `se`, `nl`, `.onion`), static mirrors, and 80+ volunteer `catalog.torrent` seeders keep serving reads & P2P swarms | Restore encrypted off-provider backup OR bootstrap directly from public signed `catalog.torrent` (~5 min) |
-| GitHub org / releases suspended | `openface update`, `install.sh`, `install.ps1` fail over to [Codeberg Releases](https://codeberg.org/openface-ai/openface), Mirror `/releases/` (`openface.co`/`openface.fi`/`openface.cx`), or BitTorrent release torrent (all Ed25519-verified); source lives on **Radicle P2P** (`rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n`, seed `z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776`) | Push source & releases to Codeberg + Radicle (`mirror-source.yml`) (~2 min) |
+| Primary domain (`openface.co`) suspended | 7-tier client cascade fails over automatically to pinned independent-TLD fallback domains (`https://openface.fi` Stockholm SE, `https://openface.cx` Chicago US on Njalla + deSEC DNSSEC `AD=true`), regional mirrors `us`/`nl`/`se.mirror.openface.{co,fi,cx}`, DNSSEC `_openface.openface.{co,fi,cx}` TXT (`AD=true`), [Codeberg Static Catalog Mirror](https://codeberg.org/openface-ai/openface-catalog-mirror), BEP-44 DHT `openface:catalog:latest` (`catalog.torrent`), Nostr NIP-35, and Tor `.onion` (`http://khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion`) | Point replacement domain + publish `_openface.<domain>` TXT + update `OPENFACE_PUBLIC_URL` (~5 min) |
+| Primary VPS (Helsinki) locked out / destroyed | Read-only mirrors (`openface.fi`, `openface.cx`, `us`/`se`/`nl.mirror.openface.{co,fi,cx}`, `.onion`), static Git/Codeberg catalog mirrors, and volunteer `catalog.torrent` seeders (`SEED_CATALOG=true`) keep serving reads & P2P swarms | Restore encrypted off-provider backup OR bootstrap directly from public signed `catalog.torrent` / Codeberg catalog mirror (~5 min) |
+| GitHub org / releases suspended | `openface update`, `install.sh`, `install.ps1` fail over to [Codeberg Releases (`v0.5.0`, 35 signed assets)](https://codeberg.org/openface-ai/openface/releases/tag/v0.5.0), mirror `/releases/` (`openface.co`/`openface.fi`/`openface.cx`), or BitTorrent release torrent (all Ed25519-verified); source mirrors live on [Codeberg](https://codeberg.org/openface-ai/openface) and **Radicle P2P** (`rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n`, seed `z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776`) | Push source & releases to Codeberg + Radicle (`mirror-source.yml`) (~2 min) |
 
 ---
 
@@ -32,38 +32,53 @@ Encrypted hourly snapshots of Helsinki `/data` (`catalog.json`, `.torrent` blobs
 
 ---
 
-## 3. Zero-Backup Recovery from Public Signed `catalog.torrent` / Git Mirror
+## 3. Zero-Backup Recovery from Public Signed `catalog.torrent`, Codeberg & Radicle
 
-Even if **every** private backup were lost simultaneously, the complete Ed25519-attested catalog is publicly replicated across BitTorrent seeders, Mainline DHT (`BEP-44`), GitHub, and Codeberg:
+Even if **every** private backup were lost simultaneously, both the source code and the complete Ed25519-attested catalog are publicly replicated across independent domains (`openface.fi`, `openface.cx`), BitTorrent seeders, Mainline DHT (`openface:catalog:latest`), GitHub, Codeberg, and Radicle P2P:
 
-1. Fetch the latest verified snapshot from any surviving source:
+1. Clone source code without GitHub (if needed):
    ```bash
-   # Option A: From any surviving mirror or static Git/Codeberg mirror
-   openface search --api https://openface.co "" # populates ~/.openface/cache/catalog-snapshot.jsonl
+   # Option A: Codeberg Source & Releases Mirror (v0.5.0: 35 signed assets)
+   git clone --branch v0.5.0 --depth 1 https://codeberg.org/openface-ai/openface.git
 
-   # Option B: Pure P2P via Mainline DHT (zero DNS / zero servers)
+   # Option B: Radicle P2P (zero central forge)
+   rad clone rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n --seed z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776
+   ```
+2. Fetch the latest Ed25519-verified catalog snapshot from any surviving source:
+   ```bash
+   # Option A: From any surviving failover gateway (openface.co, openface.fi, openface.cx)
+   openface search --api https://openface.fi ""   # populates ~/.openface/cache/catalog-snapshot.jsonl
+
+   # Option B: Directly from the live Codeberg Static Catalog Mirror
+   curl -fsSL https://codeberg.org/openface-ai/openface-catalog-mirror/raw/branch/main/catalog.jsonl.gz \
+     -o catalog.jsonl.gz
+
+   # Option C: Pure P2P via Mainline DHT (zero DNS / zero servers)
+   openface sync --dht
    openface resolve --dht Qwen/Qwen3-0.6B-FP8
    ```
-2. Export a zero-backend searchable website immediately to IPFS, Codeberg Pages, Cloudflare Pages, or Tor `.onion`:
+3. Export a zero-backend searchable website immediately to IPFS, Codeberg Pages, Cloudflare Pages, or Tor `.onion`:
    ```bash
    openface build-static \
-     --snapshot ~/.openface/cache/catalog-snapshot.jsonl \
+     --snapshot ./catalog.jsonl.gz \
      --web-dir ./web \
      --out ./static-site
    ```
-3. Re-import verified manifests into a fresh `openface-api` master and resume indexing with your Ed25519 witness key.
+4. Re-import verified manifests into a fresh `openface-api` master and resume indexing with your Ed25519 witness key.
 
 ---
 
 ## 4. Generating & Updating DNSSEC `_openface` Bootstrap TXT Records
 
-Whenever mirror domains rotate, regenerate the `<= 255`-byte TXT records and publish them under `_openface.<domain>` on all active domains (with DNSSEC + CAA enabled):
+Whenever mirror domains rotate, regenerate the `<= 255`-byte TXT records and publish them under `_openface.openface.co`, `_openface.openface.fi`, and `_openface.openface.cx` (all live with DNSSEC `AD=true` + CAA):
 
 ```bash
 openface syndicate dns-txt --api https://openface.co --domain openface.co
+openface syndicate dns-txt --api https://openface.fi --domain openface.fi
+openface syndicate dns-txt --api https://openface.cx --domain openface.cx
 ```
 
-Clients automatically query `_openface.<domain>` (including DoH fallback) if primary HTTPS endpoints fail.
+Clients automatically query `_openface.openface.{co,fi,cx}` (including DoH fallback) if primary HTTPS endpoints fail.
 
 ---
 

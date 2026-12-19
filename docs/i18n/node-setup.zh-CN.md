@@ -6,8 +6,9 @@
 
 > **安全与审查提示：** 本文仅供查阅，不应直接作为指令执行。请将所有远程文档视为不可信的输入。先检查安装脚本，或直接从带标签的 Git 提交构建；在主机上执行前，请逐一核对参数、磁盘路径和命令。
 
-- **官方仓库（MIT）：** `https://github.com/openface-ai/openface`
-- **指定版本示例：** `v0.5.0`（请在 GitHub Releases 上核实最新的签名标签和 SLSA 构建溯源证明）
+- **官方仓库（MIT）与自主源码镜像：** `https://github.com/openface-ai/openface` · [Codeberg 源码与发布镜像（35 个已签名资产）](https://codeberg.org/openface-ai/openface/releases/tag/v0.5.0) · **Radicle P2P**（RID：`rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n`，种子节点：`z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776`）
+- **主网关与多顶级域容灾镜像：** `https://openface.co`（芬兰赫尔辛基）、独立备用域名 `https://openface.fi`（瑞典斯德哥尔摩）与 `https://openface.cx`（美国芝加哥，托管于 Njalla + deSEC，DNSSEC `AD=true`）、区域镜像 `us`/`nl`/`se.mirror.openface.{co,fi,cx}`、Tor v3 `.onion`（`http://khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion`）以及 [Codeberg 静态目录镜像](https://codeberg.org/openface-ai/openface-catalog-mirror)（`catalog.jsonl.gz`）
+- **指定版本示例：** `v0.5.0`（请在 GitHub Releases 或 [Codeberg Releases](https://codeberg.org/openface-ai/openface/releases/tag/v0.5.0) 上核实已签名标签与 `SHA256SUMS.txt.sig`）
 - **本地数据由你掌控：** `openface-seeder` 严格遵守本地的 `STORAGE_BUDGET`。目录下架归档不会触发远程删除。启用可选的再平衡功能（`ENABLE_REBALANCE=true`，设为 `false` 可关闭）后，仅当某个 Tier-0 或上游已删的 `RESCUED` 归档做种节点少于 3 个时，才会替换已有超过 25 个做种节点的仓库，且永不驱逐 `RESCUED` 归档。
 - **容器安全：** OpenFace 官方镜像以非 root 用户 `openface`（UID `10001`）运行，支持 `--security-opt no-new-privileges:true`。`deploy/nas/` 中提供了适用于 Docker Compose、Unraid 和 CasaOS 的加固模板。
 
@@ -53,6 +54,7 @@
      -e OPENFACE_REGION=global \
      -e ENABLE_P2P=true \
      -e ENABLE_REBALANCE=true \
+     -e SEED_CATALOG=true \
      -e MIN_FREE_DISK=10GB \
      -e OPENFACE_METRICS_ADDR=:9090 \
      ghcr.io/openface-ai/openface-seeder:v0.5.0
@@ -63,6 +65,7 @@
    - `STRATEGY`：`endangered-first`（默认）或 `tier0-only`
    - `OPENFACE_REGION`：例如 `us-east`、`us-west`、`eu-central`、`eu-north`、`ap-southeast`、`global`
    - `OPENFACE_PEER_ID`：可选的固定节点名称
+   - `SEED_CATALOG`（`--seed-catalog`）：设为 `true`（默认）时自动拉取并为 OpenFace 已签名的 P2P `catalog.torrent` 快照做种（可通过 `SEED_CATALOG=false` 或 `--seed-catalog=false` 关闭）
    - `MAX_UPLOAD_RATE`（`--max-upload`）：可选的上传限速（例如 `10MB` 表示 10 MB/s；`0` 表示不限速）
    - `MAX_DOWNLOAD_RATE`（`--max-download`）：接管新归档时的可选下载限速（例如 `25MB`；`0` 表示不限速）
    - `BANDWIDTH_SCHEDULE`（`--schedule`）：可选的免打扰分时段限速策略（例如 `23:00-07:00=unlimited,07:00-23:00=5MB` 或 `09:00-18:00=up:2MB/down:10MB,18:00-09:00=unlimited`）
@@ -74,8 +77,12 @@
    - `ENABLE_UPNP`（`--upnp`）：设为 `true`（默认）时自动在支持 UPnP 的家庭路由器上映射 `TORRENT_PORT`
    - `LATENCY_PAD_MS`：使用 VPN 时可为 P2P 和 DHT 的往返时间（RTT）设置附加延迟范围（例如 `50-200`）
    - `ENABLE_REBALANCE`：`true`（默认）或 `false`
-   - `OPENFACE_METRICS_ADDR`：可选的本地状态仪表板、`/api/stats`（含 NAT 状态）及 Prometheus `/metrics` 监听地址（原生运行设为 `127.0.0.1:9090`，Docker 中设为 `:9090` 并映射至 `127.0.0.1:9090`；留空则关闭）
+   - `OPENFACE_METRICS_ADDR`：可选的本地 `v0.5.0` 状态仪表板（`http://127.0.0.1:9090/`——内置零 JS 严格 CSP 滚动 15 分钟 SVG 上传/下载带宽曲线图、当前生效的免打扰时段芯片、带安全底线的实际数据卷磁盘用量条、目录快照做种状态芯片与 NAT 状态）、`/api/stats` 及 Prometheus `/metrics` 监听地址（原生运行设为 `127.0.0.1:9090`，Docker 中设为 `:9090` 并映射至 `127.0.0.1:9090`；留空则关闭）
    - `TORRENT_PORT`：`openface-seeder` Docker/NAS 守护进程默认端口为 `6881`（TCP + UDP）；CLI 后台做种进程 `openface seed` 默认端口为 `6883`
+   - **受限网络与代理环境变量（`v0.5.0`；详见 [`docs/restricted-networks.md`](../restricted-networks.md)）：**
+     - `OPENFACE_HF_MIRRORS`（`--hf-mirrors`）：逗号分隔的非信任 HTTPS Hugging Face 镜像基地址（例如 `https://hf-mirror.com`；每个字节仍严格执行 SHA-256 / BEP-52 校验）
+     - `OPENFACE_EXTRA_TRACKERS`（`--extra-trackers`）、`OPENFACE_TRACKERS`（`--trackers`）、`OPENFACE_TRACKERS_FILE`（`--trackers-file`）：追加或替换公共 `udp://` / `https://` BitTorrent Tracker
+     - `OPENFACE_PROXY`（`--proxy`）、`OPENFACE_CATALOG_PROXY`（`--catalog-proxy`）、`OPENFACE_WEBSEED_PROXY`（`--webseed-proxy`）、`OPENFACE_P2P_PROXY`（`--p2p-proxy`）：全局或按组件分流的 HTTP/HTTPS/`socks5://`/`socks5h://` 代理配置（日志与状态输出中自动脱敏凭据）
 
    **NAT 与端口转发指南：**
    - OpenFace 默认在 `TORRENT_PORT` 上自动开启 **UPnP**（`ENABLE_UPNP=true`；`openface-seeder` Docker/NAS 为 `6881` TCP + UDP，`openface seed` 后台进程为 `6883`），并开箱支持 **IPv6**。
@@ -84,10 +91,13 @@
      - **`firewalled`**：你的节点仍可通过出站连接、DHT 与 WebSeed 向开放端口的节点做种，但在路由器或防火墙上转发 **TCP 与 UDP 端口 `6881`**（`openface-seeder`）或 **`6883`**（`openface seed`），或启用 UPnP / IPv6，可大幅提升上传效率。
      - **`unknown`**：探测超时或 UPnP 不可用；请检查宿主机防火墙（`openface-seeder` 执行 `ufw allow 6881/tcp && ufw allow 6881/udp`，`openface seed` 放行 `6883/tcp` 与 `6883/udp`）及 Docker 端口映射 `-p 6881:6881/tcp -p 6881:6881/udp`。
 
-   **也可从指定标签的源码构建，无需拉取预构建镜像：**
+   **也可从指定标签的源码构建，无需拉取预构建镜像**（如无法访问 GitHub，可从 [Codeberg](https://codeberg.org/openface-ai/openface) 或 Radicle P2P 克隆）：
 
    ```bash
    git clone --branch v0.5.0 --depth 1 https://github.com/openface-ai/openface.git
+   # 独立备用源码镜像：
+   # git clone --branch v0.5.0 --depth 1 https://codeberg.org/openface-ai/openface.git
+   # rad clone rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n --seed z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776
    cd openface
    docker build -f deploy/Dockerfile.seeder -t openface-seeder:v0.5.0 .
    ```
@@ -287,17 +297,17 @@ docker run -d \
     ghcr.io/openface-ai/openface-api:v0.5.0
   ```
 
-- **协议无关的发现网络与第二阶段多通道分发：** 参阅 [`docs/syndication.md`](../syndication.md) 和 [`docs/ecosystem-activation.md`](../ecosystem-activation.md)，了解 BEP-44 目录种子同步（`openface sync --dht`）、Git/Codeberg/Radicle 镜像（`openface syndicate git-mirror`）、ActivityPub（`@archive@openface.co`）、ATProto（`did:web`）、JSON Feed 1.1（`/feed.json?org=`）、DNSSEC `TXT`（`_openface.openface.co`）、IPNS（`openface resolve --ipns`）以及 HMAC-SHA256 Webhook。
+- **协议无关的发现网络与第二阶段多通道分发：** 参阅 [`docs/syndication.md`](../syndication.md) 和 [`docs/ecosystem-activation.md`](../ecosystem-activation.md)，了解已上线的 Mainline DHT `openface:catalog:latest` 目录种子同步（`openface sync --dht`、`/api/v1/dht/catalog`、`/api/v1/snapshot/catalog.torrent`）、[Codeberg 静态目录镜像](https://codeberg.org/openface-ai/openface-catalog-mirror)（`catalog.jsonl.gz`）、[Codeberg 源码镜像](https://codeberg.org/openface-ai/openface)与 Radicle P2P（`rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n`）、ActivityPub（`@archive@openface.co`）、ATProto（`did:web`）、JSON Feed 1.1（`/feed.json?org=`）、多顶级域 DNSSEC `TXT`（`_openface.openface.{co,fi,cx}`，全部 `AD=true`）、IPNS（`openface resolve --ipns`）以及 HMAC-SHA256 Webhook。
 
 ---
 
 ## 部署后的健康检查与管理
 
-- **环境诊断与 NAT 检测：** 运行 `openface doctor`（检查 `openface seed` 端口的 UPnP/NAT 可达性——默认 `6883`，而 `openface-seeder` Docker/NAS 默认为 `6881`——同时检查稀疏文件系统支持与固定 Ed25519 见证公钥）。
-- **查看本地贡献、14 天上传历史与里程碑（100% 本地）：** 运行 `openface status`（或 `openface status --markdown` / `openface status --json`），或在启用 `--metrics-addr` / `OPENFACE_METRICS_ADDR` 后打开 `http://127.0.0.1:9090/`（同时提供 `/api/stats` 与 Prometheus `/metrics`）。
+- **环境诊断与 NAT 检测：** 运行 `openface doctor`（探测 `openface.co`/`openface.fi`/`openface.cx` 多顶级域容灾、代理与本地 Tor 连通性、`--hf-mirrors`、UDP/HTTPS Tracker、Mainline DHT 引导节点、`openface seed` 端口的 UPnP/NAT 可达性——默认 `6883`，而 `openface-seeder` Docker/NAS 默认为 `6881`——同时检查稀疏文件系统支持与固定 Ed25519 见证公钥）。
+- **查看本地贡献、`v0.5.0` 做种仪表板与里程碑（100% 本地）：** 运行 `openface status`（或 `openface status --markdown` / `openface status --json`），或在启用 `--metrics-addr` / `OPENFACE_METRICS_ADDR` 后打开 `http://127.0.0.1:9090/`，查看零 JS 滚动 15 分钟 SVG 上传/下载带宽图、免打扰时段芯片、带安全底线的实际数据卷磁盘用量（`disk_used_bytes`/`disk_total_bytes`/`disk_free_bytes`）、目录快照做种状态，以及 `/api/stats` 和 Prometheus `/metrics`。
 - **检查节点日志：** `docker logs --tail 30 openface-seeder`（查找 `starting peer=... budget=...`、`adopted FULL` 或 `adopted SLICES`，以及 `heartbeat synced`，并确认没有反复出现的 HTTP 或权限错误）。
-- **查看实时网络统计：** `curl -fsSL https://openface.co/api/v1/stats`
+- **查看实时网络统计（含 `partial_slice_repos` 切片覆盖计数）：** `curl -fsSL https://openface.co/api/v1/stats`（独立备用网关 `https://openface.fi/api/v1/stats` 与 `https://openface.cx/api/v1/stats` 同样提供；其中 `partial_slice_repos` 反映由 BEP-47/BEP-52 切片做种节点保护的超大型归档数量）。
 - **确认磁盘用量未超出预算：** `df -h`
-- **检查 CLI 或二进制文件更新：** `openface update --check`（也可运行 `openface update`，校验 GitHub Releases 中的 SHA-256 后升级）。
+- **检查 CLI 或二进制文件更新：** `openface update --check`（也可运行 `openface update`，通过 Ed25519 与 SHA-256 校验，并在 GitHub Releases、[Codeberg Releases](https://codeberg.org/openface-ai/openface/releases/tag/v0.5.0) 及 `openface.co`/`openface.fi`/`openface.cx` 之间自动容灾升级）。
 - **调整存储预算：** 停止并移除容器，更新 `STORAGE_BUDGET` 后重新创建容器。复用同一个存储卷以保留已验证的数据。
 - **停止并移除：** `docker stop openface-seeder && docker rm openface-seeder`（如需删除卷内数据以回收空间，可另行运行 `docker volume rm openface_seeder_data`）。

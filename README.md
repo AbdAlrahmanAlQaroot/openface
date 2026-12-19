@@ -59,7 +59,7 @@ less install.sh
 OPENFACE_VERSION=v0.5.0 sh install.sh
 ```
 
-Or download pre-built static binaries (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`, `windows/amd64`, `windows/arm64`) with `SHA256SUMS.txt` and SLSA provenance from [GitHub Releases](https://github.com/openface-ai/openface/releases). Pass `OPENFACE_INSTALL_ALL=1` to install `openface`, `openface-seeder`, and `openface-api` together.
+Or download pre-built static binaries (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`, `windows/amd64`, `windows/arm64`) with `SHA256SUMS.txt`, `SHA256SUMS.txt.sig`, and SLSA provenance from [GitHub Releases](https://github.com/openface-ai/openface/releases) or [Codeberg Releases](https://codeberg.org/openface-ai/openface/releases/latest) (35 signed assets; independent fallback domains: `https://openface.fi` and `https://openface.cx`). Pass `OPENFACE_INSTALL_ALL=1` to install `openface`, `openface-seeder`, and `openface-api` together.
 
 ---
 
@@ -283,9 +283,13 @@ openface worker --api https://your-gateway.example --sign-key witness.key --witn
 OpenFace CLI and seeders automatically fail over across official mirrors if a gateway is unreachable:
 
 - **Primary (Helsinki, FI):** `https://openface.co`
-- **Independent Fallback Domains (Njalla + deSEC DNSSEC):** `https://openface.fi` (Stockholm, SE) · `https://openface.cx` (Chicago, US)
+- **Independent Fallback Domains (Njalla + deSEC DNSSEC `AD=true`):** `https://openface.fi` (Stockholm, SE) · `https://openface.cx` (Chicago, US) · DNSSEC TXT bootstrap: `_openface.openface.co`, `_openface.openface.fi`, `_openface.openface.cx`
 - **Regional Mirrors:** `https://us.mirror.openface.{co,fi,cx}` (Chicago, US) · `https://nl.mirror.openface.{co,fi,cx}` (Amsterdam, NL) · `https://se.mirror.openface.{co,fi,cx}` (Stockholm, SE)
-- **Source & Release Mirrors:** [GitHub](https://github.com/openface-ai/openface) · [Codeberg](https://codeberg.org/openface-ai/openface) · **Radicle P2P:** `rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n` (seed: `z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776`)
+- **Source, Release & Catalog Mirrors:** [GitHub](https://github.com/openface-ai/openface) · [Codeberg](https://codeberg.org/openface-ai/openface) ([Releases](https://codeberg.org/openface-ai/openface/releases/latest)) · [Codeberg Catalog](https://codeberg.org/openface-ai/openface-catalog-mirror) (`catalog.jsonl.gz`)
+- **Radicle P2P Source Mirror:** RID `rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n` · Seed `z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776`
+  ```bash
+  rad clone rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n --seed z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776
+  ```
 - **Tor v3 Mirror (EU, zero DNS):** `http://khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion`
 - **Sovereign UDP Tracker (BEP-15):** `udp://tracker.openface.co:6969/announce`
 
@@ -300,7 +304,7 @@ docker run -d --name openface-mirror --restart unless-stopped \
   ghcr.io/openface-ai/openface-api:v0.5.0
 ```
 
-Automatically clones and continuously syncs both `catalog.jsonl` and Ed25519-verified `.torrent` blobs every 5 minutes, and gently refreshes pre-signed BEP-44 DHT pointers across Mainline DHT with zero private keys on the host.
+Automatically clones and continuously syncs both `catalog.jsonl` and Ed25519-verified `.torrent` blobs every 5 minutes, and gently refreshes pre-signed BEP-44 DHT pointers across Mainline DHT with zero private keys on the host. For a turnkey HTTPS + Tor v3 `.onion` community mirror (Caddy + optional Tor profile), use [`deploy/community-mirror/`](deploy/community-mirror/), or export a 100% static zero-backend mirror for IPFS / Codeberg Pages / Tor with `openface build-static --out ./static-site`.
 
 ### Or Run a Native Binary Mirror (No Docker)
 

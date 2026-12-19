@@ -260,7 +260,7 @@
           <text x="630" y="74" fill="var(--text)" font-size="13.5" font-weight="700">Zero Single Point</text>
           <text x="630" y="98" fill="var(--text-secondary)" font-size="11">Canary flags RESCUED</text>
           <text x="630" y="116" fill="var(--text-secondary)" font-size="11">BEP-44 signed DHT</text>
-          <text x="630" y="134" fill="var(--text-secondary)" font-size="11">3 Mirrors + Tor .onion</text>
+          <text x="630" y="134" fill="var(--text-secondary)" font-size="11">3 TLDs + Codeberg + Tor</text>
           <text x="630" y="160" fill="var(--safe-text)" font-size="10.5">Works even if DNS dies</text>
         </svg>
         <figcaption>${_rt("guides.vr.figCap")}</figcaption>
@@ -297,7 +297,7 @@
                 id: "verify",
                 label: _t("guides.qs.s1VerifyTab"),
                 html: renderCmdBlock(
-                  "VER=v0.5.0\nBASE=https://github.com/openface-ai/openface/releases/download/$VER\ncurl -fsSLO $BASE/openface-linux-amd64\ncurl -fsSLO $BASE/SHA256SUMS.txt && curl -fsSLO $BASE/SHA256SUMS.txt.sig\nsha256sum -c --ignore-missing SHA256SUMS.txt\n# Or audit the pinned installer before running:\ncurl -fsSL https://raw.githubusercontent.com/openface-ai/openface/$VER/web/install.sh -o install.sh\nless install.sh && OPENFACE_VERSION=$VER sh install.sh",
+                  "VER=v0.5.0\n# Multi-forge fallback: GitHub → Codeberg (https://codeberg.org/openface-ai/openface/releases/latest) → openface.fi / openface.cx\nBASE=https://github.com/openface-ai/openface/releases/download/$VER\ncurl -fsSLO $BASE/openface-linux-amd64\ncurl -fsSLO $BASE/SHA256SUMS.txt && curl -fsSLO $BASE/SHA256SUMS.txt.sig\nsha256sum -c --ignore-missing SHA256SUMS.txt\n# Or audit the pinned installer before running:\ncurl -fsSL https://raw.githubusercontent.com/openface-ai/openface/$VER/web/install.sh -o install.sh\nless install.sh && OPENFACE_VERSION=$VER sh install.sh",
                   _t("guides.qs.s1VerifyNote")
                 ),
               },
@@ -305,7 +305,7 @@
                 id: "unix",
                 label: _t("guides.qs.s1ScriptTab"),
                 html: renderCmdBlock(
-                  "curl -fsSL https://openface.co/install.sh | sh",
+                  "curl -fsSL https://openface.co/install.sh | sh\n# Independent DNSSEC fallbacks (Stockholm / Chicago) & Codeberg Releases:\n#   curl -fsSL https://openface.fi/install.sh | sh\n#   curl -fsSL https://openface.cx/install.sh | sh\n#   https://codeberg.org/openface-ai/openface/releases/latest",
                   _t("guides.qs.s1UnixNote")
                 ),
               },
@@ -313,7 +313,7 @@
                 id: "win",
                 label: "Windows PowerShell",
                 html: renderCmdBlock(
-                  "irm https://openface.co/install.ps1 | iex",
+                  "irm https://openface.co/install.ps1 | iex\n# Independent DNSSEC fallbacks (Stockholm / Chicago) & Codeberg Releases:\n#   irm https://openface.fi/install.ps1 | iex\n#   irm https://openface.cx/install.ps1 | iex\n#   https://codeberg.org/openface-ai/openface/releases/latest",
                   _t("guides.qs.s1WinNote")
                 ),
               },
@@ -342,10 +342,15 @@
 openface run Qwen/Qwen3-32B-GGUF --vram 24 --seed
 openface run --family qwen4-35b-a3b --model GSQ-RCO-IQ3_XXS --context 256k --runner strata --seed
 openface run mlx-community/Qwen2.5-0.5B-Instruct-4bit --seed   # Apple Silicon MLX
-# List & manage downloaded models or open the embedded localhost app:
+# Inspect immutable revision history & pull a pinned commit:
+openface revisions Qwen/Qwen3-0.6B-FP8
+openface pull Qwen/Qwen3-0.6B-FP8 --rev <commit-sha>
+# Restricted networks: untrusted HF mirror + split catalog/WebSeed proxies:
+openface pull Qwen/Qwen3-0.6B-FP8 --p2p --hf-mirrors https://hf-mirror.com --catalog-proxy socks5h://127.0.0.1:1080 --webseed-proxy http://127.0.0.1:7890
+# List & manage downloaded models or open the embedded localhost app (works offline too):
 openface list
 openface rm Qwen/Qwen3-32B-GGUF
-openface ui
+openface ui                 # add --offline for zero-network verified snapshot browsing
 # Or use ANY runner (Strata, vLLM, SGLang, llama.cpp -hf) and auto-share via local proxy:
 openface proxy --addr 127.0.0.1:8081 --seed   # then: export HF_ENDPOINT=http://127.0.0.1:8081
 # Queue any unindexed public Hugging Face repo for witness archival:
@@ -373,7 +378,7 @@ openface archive Qwen/Qwen3-0.6B-FP8`,
             <div class="guide-step-head"><span class="guide-step-num">1</span><h3>${_ht("guides.ui.s1Title")}</h3></div>
             <p class="muted">${_rt("guides.ui.s1Body")}</p>
             ${renderCmdBlock(
-              "openface ui",
+              "openface ui\n# Air-gapped / zero-network mode (serves strictly from verified local snapshot cache):\nopenface ui --offline",
               _t("guides.ui.s1Note")
             )}
           </div>
@@ -393,7 +398,7 @@ openface archive Qwen/Qwen3-0.6B-FP8`,
             <div class="guide-step-head"><span class="guide-step-num">3</span><h3>${_ht("guides.ui.s3Title")}</h3></div>
             <p class="muted">${_rt("guides.ui.s3Body")}</p>
             ${renderCmdBlock(
-              "openface ui --addr 127.0.0.1:8787 --no-open",
+              "openface ui --addr 127.0.0.1:8787 --no-open\nopenface ui --offline --no-open   # strictly offline verified snapshot mode",
               _t("guides.ui.s3Note")
             )}
           </div>
@@ -537,6 +542,7 @@ OPENFACE_TRANSMISSION_PASS="secret" openface cross-seed --auto --transmission-ur
   -p 127.0.0.1:9090:9090 \\
   -v openface-data:/data \\
   -e STORAGE_BUDGET=500GB \\
+  -e SEED_CATALOG=true \\
   -e MAX_UPLOAD_RATE=25MB -e MAX_DOWNLOAD_RATE=50MB \\
   -e BANDWIDTH_SCHEDULE="23:00-07:00=unlimited,07:00-23:00=5MB" \\
   -e PIN_REPOS="Qwen/Qwen3-0.6B-FP8" -e MIN_FREE_DISK=20GB \\
@@ -561,6 +567,9 @@ openface-seeder --budget 200GB --data-dir ~/openface-seeder \\
                 label: "Unraid · CasaOS · TrueNAS",
                 html: renderCmdBlock(
 `git clone https://github.com/openface-ai/openface.git
+# Or sovereign mirrors (Codeberg / Radicle P2P):
+#   git clone https://codeberg.org/openface-ai/openface.git
+#   rad clone rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n --seed z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776
 cd openface/deploy/nas && docker compose -f docker-compose.seeder.yml up -d`
                 ),
               },
@@ -571,7 +580,7 @@ cd openface/deploy/nas && docker compose -f docker-compose.seeder.yml up -d`
             <div class="guide-step-head"><span class="guide-step-num">2</span><h3>${_ht("guides.nas.s2Title")}</h3></div>
             <p class="muted">${_rt("guides.nas.s2Body")}</p>
             ${renderCmdBlock(
-              "openface status\nopenface status --markdown\nopenface doctor   # checks UPnP/NAT reachability (default port 6883 for openface seed; 6881 for openface-seeder), sparse FS & witness keys",
+              "openface status\nopenface status --markdown\nopenface doctor   # checks mirror failover, UPnP/NAT reachability (6883 for openface seed; 6881 for openface-seeder), trackers, DHT & witness keys\n# Restricted networks (probe HF mirrors, split proxies & custom trackers):\nopenface doctor --hf-mirrors https://hf-mirror.com --catalog-proxy socks5h://127.0.0.1:1080 --extra-trackers https://tracker.example.org/announce",
               "OpenFace Local Seeder · 482.1 GB / 500 GB · NAT: open (UPnP 6883) · 1.42 TB uploaded · 6/9 milestones unlocked"
             )}
           </div>
@@ -677,11 +686,17 @@ llama-server -m ./qwen4-q4/Qwen4-35B-A3B-Q4_K_M.gguf --port 8080 -ngl 99`
 `# Sync full catalog over BEP-44 DHT + Catalog Torrent (zero HTTP/DNS):
 openface sync --dht
 openface pull Qwen/Qwen3-0.6B-FP8 --dht --p2p
-# Or resolve via Nostr NIP-35 (pinned official pubkey), IPNS snapshot, or DNSSEC TXT:
+# Or resolve via Nostr NIP-35 (pinned official pubkey), IPNS, or DNSSEC TXT (_openface.openface.{co,fi,cx}):
 openface resolve --nostr Qwen/Qwen4-35B-A3B
 openface resolve --ipns openface.co
-openface resolve --dns openface.co --doh https://cloudflare-dns.com/dns-query --require-dnssec`,
-              "✓ Resolved signed BEP-44 DHT / IPNS catalog (pinned Ed25519 witness) · zero central gateway required"
+openface resolve --dns openface.co --doh https://cloudflare-dns.com/dns-query --require-dnssec
+openface resolve --dns openface.fi --doh https://cloudflare-dns.com/dns-query --require-dnssec
+openface resolve --dns openface.cx --doh https://cloudflare-dns.com/dns-query --require-dnssec
+# Sovereign source & catalog mirrors (Codeberg + Radicle P2P):
+#   Codeberg Source:  https://codeberg.org/openface-ai/openface
+#   Codeberg Catalog: https://codeberg.org/openface-ai/openface-catalog-mirror
+rad clone rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n --seed z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776`,
+              "✓ Resolved signed BEP-44 DHT / IPNS / DNSSEC catalog (pinned Ed25519 witness) · zero central gateway required"
             )}
           </div>
 
@@ -692,6 +707,12 @@ openface resolve --dns openface.co --doh https://cloudflare-dns.com/dns-query --
 `# Zero-config local file or directory verification (auto-matches signed catalog SHA-256):
 openface verify ./Qwen3-32B-Q4_K_M.gguf
 openface verify ./Qwen--Qwen3-0.6B-FP8
+# Inspect immutable revision history & pull a pinned historical commit:
+openface revisions Qwen/Qwen3-0.6B-FP8
+openface pull Qwen/Qwen3-0.6B-FP8 --rev <commit-sha>
+# Manage trusted Ed25519 witness co-signer keys (~/.openface/witnesses.json):
+openface trust list
+openface trust add <64-char-ed25519-pubkey-hex> --label my-lab
 # Or explicit offline verification against a local manifest + co-sign as a witness:
 openface verify --manifest ./openface.manifest.v1.json --dir ./Qwen--Qwen3-0.6B-FP8
 openface co-sign --repo Qwen/Qwen3-0.6B-FP8 --from-hf --sign-key ./witness.key --witness-id my-lab`
@@ -753,7 +774,8 @@ openface co-sign --repo Qwen/Qwen3-0.6B-FP8 --from-hf --sign-key ./witness.key -
             <div class="guide-step-head"><span class="guide-step-num">3</span><h3>${_ht("guides.ms.s3Title")}</h3></div>
             <p class="muted">${_rt("guides.ms.s3Body")}</p>
             ${renderCmdBlock(
-`docker run -d --name openface-mirror --restart unless-stopped \\
+`# Read-only Docker mirror (upstream failover: openface.co · openface.fi · openface.cx · {us,nl,se}.mirror.openface.{co,fi,cx}):
+docker run -d --name openface-mirror --restart unless-stopped \\
   -p 8080:8080 -v openface-mirror-data:/data \\
   -e OPENFACE_READ_ONLY=true \\
   -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \\
@@ -761,8 +783,18 @@ openface co-sign --repo Qwen/Qwen3-0.6B-FP8 --from-hf --sign-key ./witness.key -
   -e OPENFACE_DHT_REPUBLISH=true \\
   ghcr.io/openface-ai/openface-api:latest
 
-# Protocol-Agnostic Wave 2: deterministic Git / Codeberg / Radicle mirror & syndication:
-openface syndicate git-mirror --api https://openface.co --out ./openface-catalog-mirror`,
+# 1-command community HTTPS + Tor .onion mirror kit (deploy/community-mirror/):
+git clone https://codeberg.org/openface-ai/openface.git && cd openface/deploy/community-mirror
+cp .env.example .env && docker compose --profile tor up -d
+
+# Export a 100% static, zero-backend searchable mirror (IPFS, Codeberg/GitHub Pages, Tor .onion):
+openface build-static --out ./static-site
+
+# Sovereign Git / Codeberg / Radicle catalog & source mirrors:
+openface syndicate git-mirror --api https://openface.co --out ./openface-catalog-mirror
+# Codeberg Catalog Mirror: https://codeberg.org/openface-ai/openface-catalog-mirror
+# Codeberg Source Mirror:  https://codeberg.org/openface-ai/openface
+rad clone rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n --seed z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776`,
               _t("guides.ms.s3Note")
             )}
             <div class="guide-env-grid" style="margin-top:12px;">

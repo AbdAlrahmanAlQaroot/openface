@@ -17,7 +17,7 @@ When multiple independent witnesses co-sign the exact same commit (`InfoHashV2`,
 
 ## Step 1: Generate an Ed25519 Witness Keypair
 
-Install `openface` from a tagged signed release (or build from source — see [`docs/node-setup.md`](node-setup.md)) and generate a dedicated witness keypair:
+Install `openface` from a tagged signed release on GitHub or [Codeberg Releases (`v0.5.0`)](https://codeberg.org/openface-ai/openface/releases/tag/v0.5.0), or build from source via GitHub, [Codeberg](https://codeberg.org/openface-ai/openface), or Radicle P2P (`rad clone rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n --seed z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776` — see [`docs/node-setup.md`](node-setup.md)), then generate a dedicated witness keypair:
 
 ```bash
 mkdir -p ~/.openface
@@ -40,11 +40,11 @@ Public witness key : <64-char-lowercase-hex-ed25519-pubkey>
 To prevent Sybil flooding, OpenFace gateways only accept co-signatures from allowlisted canonical Ed25519 public keys (`--cosign-witnesses` / `OPENFACE_COSIGN_WITNESSES`).
 
 1. Choose a stable, human-readable `--witness-id` identifying your organization (for example `stanford-crfm-witness`, `eleuther-archive`, or `homelab-eu-01`). In v2 attestations, `witness_id` and `signed_at` are cryptographically bound inside the Ed25519 signature so they cannot be spoofed.
-2. Publish your **64-character hex public key** (never the private key!) on a verifiable channel owned by your organization (e.g. your GitHub org, lab website, or DNS TXT record) and open an onboarding issue/PR on `github.com/openface-ai/openface` with:
+2. Publish your **64-character hex public key** (never the private key!) on a verifiable channel owned by your organization (e.g. your GitHub org, lab website, or DNS TXT record) and open an onboarding issue/PR on `https://github.com/openface-ai/openface` (or [Codeberg](https://codeberg.org/openface-ai/openface)) with:
    - Your `--witness-id`
    - Your 64-char hex Ed25519 public key
    - A verifiable link proving organizational control of the key
-3. Once added to the gateway's co-sign allowlist, your co-signatures immediately appear in `/api/v1/witnesses` and increment `verified_witnesses` across every catalog entry you verify. Established multi-month witnesses can subsequently be proposed for inclusion in clients' pinned `DefaultTrustedWitnessKeys`.
+3. Once added to the gateway's co-sign allowlist, your co-signatures immediately appear in `/api/v1/witnesses` and increment `verified_witnesses` across every catalog entry you verify. Users can trust your key **immediately** via `openface trust add` (below) without waiting for a new binary release; established multi-month witnesses can also be proposed for inclusion in clients' pinned `DefaultTrustedWitnessKeys`.
 
 ---
 
@@ -102,3 +102,24 @@ curl -fsSL https://openface.co/api/v1/repos/model/Qwen/Qwen3-0.6B-FP8 | jq '.ver
 - Run a periodic scheduled job (e.g. daily systemd timer or cron) on an internal verification runner with `OPENFACE_SIGN_KEY` and `OPENFACE_WITNESS_ID` set via restricted environment files.
 - Submitting a co-signature for an archive you already signed is safely idempotent (`already_signed: true`).
 - If a private key is ever suspected compromised, notify OpenFace maintainers immediately so the public key can be removed from `--cosign-witnesses` and rotated cleanly.
+
+---
+
+## Step 5: Trusting Independent Witnesses Immediately (`openface trust`)
+
+Starting in `v0.5.0`, users and labs do **not** need to wait for a binary release to trust an independent witness co-signer. `openface trust` manages a local user trust store at `~/.openface/witnesses.json` (written atomically with mode `0600`) that merges with OpenFace's pinned built-in witnesses:
+
+```bash
+# List all built-in pinned witnesses and user-added witnesses
+openface trust list
+openface trust list --json
+
+# Add an independent lab witness public key (validated as a canonical non-small-order Ed25519 point)
+openface trust add <64-char-ed25519-pubkey-hex> --label stanford-crfm-witness
+
+# Remove a user-added witness by hex public key or label (built-in pinned keys cannot be removed)
+openface trust rm stanford-crfm-witness
+```
+
+- Pass `--store <path>` to target a custom trust-store file, or override the entire trust set explicitly with `--trusted-witnesses` / `OPENFACE_TRUSTED_WITNESSES`.
+- **Source & Issue Mirrors:** [GitHub](https://github.com/openface-ai/openface) · [Codeberg](https://codeberg.org/openface-ai/openface) · **Radicle P2P** (`rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n` via `rad clone rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n --seed z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776`).

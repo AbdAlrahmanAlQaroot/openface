@@ -937,6 +937,7 @@ function renderOpenProtocols() {
   const radicleRID = "rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n";
   const radicleCloneCmd = `rad clone ${radicleRID} --seed z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776`;
   const dnsCmd = "openface resolve --dns openface.co --doh https://cloudflare-dns.com/dns-query --require-dnssec";
+  const dnsFallbackCmd = "openface resolve --dns openface.fi --doh https://cloudflare-dns.com/dns-query --require-dnssec";
   const ipnsCmd = "openface resolve --ipns openface.co";
   const webhookEnv = "OPENFACE_WEBHOOK_URLS=https://your-hook.example/openface OPENFACE_WEBHOOK_SECRET=<hex>";
 
@@ -1004,13 +1005,14 @@ function renderOpenProtocols() {
       desc: t("protocols.gitMirrorDesc"),
       value: `${codebergCatalogURL} · ${radicleRID}`,
       copy: codebergCatalogURL,
-      extraCopy: { label: "Radicle RID", value: radicleCloneCmd },
+      extraCopy: { label: "rad clone", value: radicleCloneCmd },
     },
     {
       title: t("protocols.dnssec"),
       desc: t("protocols.dnssecDesc"),
       value: dnsCmd,
       copy: dnsCmd,
+      extraCopy: { label: "openface.fi", value: dnsFallbackCmd },
     },
     {
       title: t("protocols.ipns"),
@@ -4753,6 +4755,7 @@ function renderNodeRole() {
   } else if (r === "cli") {
     const ghRepo = state.siteConfig.github_repo || "openface-ai/openface";
     const releasesURL = `https://github.com/${ghRepo}/releases/latest`;
+    const codebergReleasesURL = "https://codeberg.org/openface-ai/openface/releases/latest";
     const sumsURL = `https://github.com/${ghRepo}/releases/latest/download/SHA256SUMS.txt`;
     const sigURL = `https://github.com/${ghRepo}/releases/latest/download/SHA256SUMS.txt.sig`;
     const scriptFile = state.installMode === "windows" ? "install.ps1" : "install.sh";
@@ -4761,18 +4764,18 @@ function renderNodeRole() {
     let cmd = `# macOS / Linux (Homebrew):\nbrew install openface-ai/tap/openface\n# Python / uvx (includes huggingface_hub P2P hook):\npip install openface-ai\nuvx openface-ai pull Qwen/Qwen3-0.6B-FP8 --hf-cache\n# Windows (Scoop):\nscoop bucket add openface https://github.com/openface-ai/scoop-bucket\nscoop install openface`;
     let lbl = t("node.installPkgLbl");
     let auditLbl = t("node.installAuditUnix");
-    let auditCmd = `VER=v0.5.0\nBASE=https://github.com/${ghRepo}/releases/download/$VER\ncurl -fsSLO $BASE/openface-linux-amd64\ncurl -fsSLO $BASE/SHA256SUMS.txt && curl -fsSLO $BASE/SHA256SUMS.txt.sig\nsha256sum -c --ignore-missing SHA256SUMS.txt`;
+    let auditCmd = `VER=v0.5.0\n# Multi-forge fallback: GitHub → Codeberg (https://codeberg.org/openface-ai/openface/releases/latest) → openface.fi / openface.cx\nBASE=https://github.com/${ghRepo}/releases/download/$VER\ncurl -fsSLO $BASE/openface-linux-amd64\ncurl -fsSLO $BASE/SHA256SUMS.txt && curl -fsSLO $BASE/SHA256SUMS.txt.sig\nsha256sum -c --ignore-missing SHA256SUMS.txt`;
 
     if (state.installMode === "cli") {
       lbl = t("node.installQuickUnix");
       cmd = `curl -fsSL ${origin}/install.sh | sh`;
       auditLbl = t("node.installAuditUnix");
-      auditCmd = `curl -fsSL https://raw.githubusercontent.com/${ghRepo}/v0.5.0/web/install.sh -o install.sh\nless install.sh   # review before running (verifies Ed25519 SHA256SUMS.txt.sig)\nOPENFACE_VERSION=v0.5.0 sh install.sh`;
+      auditCmd = `# Multi-forge fallback: GitHub → Codeberg → openface.fi / openface.cx (verifies Ed25519 SHA256SUMS.txt.sig)\ncurl -fsSL https://raw.githubusercontent.com/${ghRepo}/v0.5.0/web/install.sh -o install.sh\nless install.sh   # review before running (or curl -fsSL https://openface.fi/install.sh -o install.sh)\nOPENFACE_VERSION=v0.5.0 sh install.sh`;
     } else if (state.installMode === "windows") {
       lbl = t("node.installQuickWin");
-      cmd = `# Scoop (verifiable package manager):\nscoop bucket add openface https://github.com/openface-ai/scoop-bucket\nscoop install openface\n# Or PowerShell quick installer (verifies SHA256SUMS.txt + .sig):\nirm ${origin}/install.ps1 | iex`;
+      cmd = `# Scoop (verifiable package manager):\nscoop bucket add openface https://github.com/openface-ai/scoop-bucket\nscoop install openface\n# Or PowerShell quick installer (verifies SHA256SUMS.txt + .sig; fallbacks: openface.fi / openface.cx):\nirm ${origin}/install.ps1 | iex`;
       auditLbl = t("node.installAuditWin");
-      auditCmd = `irm https://raw.githubusercontent.com/${ghRepo}/v0.5.0/web/install.ps1 -OutFile install.ps1\nnotepad install.ps1   # review before running (verifies Ed25519 SHA256SUMS.txt.sig)\n$env:OPENFACE_VERSION="v0.5.0"; .\\install.ps1`;
+      auditCmd = `# Multi-forge fallback: GitHub → Codeberg → openface.fi / openface.cx (verifies Ed25519 SHA256SUMS.txt.sig)\nirm https://raw.githubusercontent.com/${ghRepo}/v0.5.0/web/install.ps1 -OutFile install.ps1\nnotepad install.ps1   # review before running (or irm https://openface.fi/install.ps1 -OutFile install.ps1)\n$env:OPENFACE_VERSION="v0.5.0"; .\\install.ps1`;
     } else if (state.installMode === "python") {
       lbl = t("node.installPythonLbl");
       cmd = `pip install openface-ai\n# Or run without installing:\nuvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8`;
@@ -4782,7 +4785,7 @@ function renderNodeRole() {
       lbl = t("node.installQuickAll");
       cmd = `curl -fsSL ${origin}/install.sh | OPENFACE_INSTALL_ALL=1 sh`;
       auditLbl = t("node.installAuditAll");
-      auditCmd = `curl -fsSL https://raw.githubusercontent.com/${ghRepo}/v0.5.0/web/install.sh -o install.sh\nless install.sh   # review before running (verifies Ed25519 SHA256SUMS.txt.sig)\nOPENFACE_VERSION=v0.5.0 OPENFACE_INSTALL_ALL=1 sh install.sh`;
+      auditCmd = `# Multi-forge fallback: GitHub → Codeberg → openface.fi / openface.cx (verifies Ed25519 SHA256SUMS.txt.sig)\ncurl -fsSL https://raw.githubusercontent.com/${ghRepo}/v0.5.0/web/install.sh -o install.sh\nless install.sh   # review before running (or curl -fsSL https://openface.fi/install.sh -o install.sh)\nOPENFACE_VERSION=v0.5.0 OPENFACE_INSTALL_ALL=1 sh install.sh`;
     }
     const auditBox = auditCmd
       ? `<div class="code-box" style="margin-top:12px;"><div class="code-box-head"><span>${escapeHTML(auditLbl)}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(auditCmd)}">${ht("start.copy")}</button></div><pre>${escapeHTML(auditCmd)}</pre></div>`
@@ -4801,6 +4804,7 @@ function renderNodeRole() {
       ${auditBox}
       <p class="muted" style="font-size:0.8rem;margin:12px 0 0;display:flex;gap:14px;flex-wrap:wrap;">
         <a class="text-link-sm" href="${escapeHTML(releasesURL)}" target="_blank" rel="noopener">${ht("node.directBinaries")}</a>
+        <a class="text-link-sm" href="${escapeHTML(codebergReleasesURL)}" target="_blank" rel="noopener">Codeberg Releases →</a>
         <a class="text-link-sm" href="${escapeHTML(sumsURL)}" target="_blank" rel="noopener">SHA256SUMS.txt →</a>
         <a class="text-link-sm" href="${escapeHTML(sigURL)}" target="_blank" rel="noopener">${ht("node.installSignedSig")}</a>
         <a class="text-link-sm" href="${escapeHTML(scriptSrcURL)}" target="_blank" rel="noopener">${ht("node.inspectScript", { file: scriptFile })}</a>
@@ -4808,8 +4812,8 @@ function renderNodeRole() {
     `;
   } else if (r === "mirror") {
     const cmd = state.mirrorMode === "native"
-      ? `curl -fsSL ${origin}/install.sh | OPENFACE_INSTALL_ALL=1 sh\nopenface mirror-sync --upstream ${origin} --data-dir ./mirror\nopenface-api --data-dir ./mirror --upstream-mirror ${origin} --addr :8080`
-      : `docker run -d --name openface-mirror --restart unless-stopped \\\n  --security-opt no-new-privileges:true \\\n  -p 8080:8080 -v openface-mirror:/data \\\n  -e OPENFACE_UPSTREAM_MIRROR=${origin} \\\n  ${apiImg}`;
+      ? `# Native read-only mirror (failover: openface.co · openface.fi · openface.cx · Codeberg catalog: https://codeberg.org/openface-ai/openface-catalog-mirror)\ncurl -fsSL ${origin}/install.sh | OPENFACE_INSTALL_ALL=1 sh\nopenface mirror-sync --upstream ${origin} --data-dir ./mirror --with-torrents\nopenface-api --data-dir ./mirror --read-only --upstream-mirror ${origin} --dht-republish --addr :8080\n\n# v0.5.0 zero-backend static site export (IPFS / Codeberg Pages / Tor .onion):\n#   openface build-static --out ./static-site\n# 1-command community HTTPS + Tor .onion mirror kit:\n#   deploy/community-mirror/ (cp .env.example .env && docker compose --profile tor up -d)`
+      : `# Read-only Docker mirror (failover: openface.co · openface.fi · openface.cx · Codeberg catalog: https://codeberg.org/openface-ai/openface-catalog-mirror)\ndocker run -d --name openface-mirror --restart unless-stopped \\\n  --security-opt no-new-privileges:true \\\n  -p 8080:8080 -v openface-mirror:/data \\\n  -e OPENFACE_READ_ONLY=true \\\n  -e OPENFACE_UPSTREAM_MIRROR=${origin} \\\n  -e OPENFACE_DHT_REPUBLISH=true \\\n  ${apiImg}\n\n# 1-command community HTTPS + Tor .onion mirror kit (deploy/community-mirror/):\n#   git clone https://codeberg.org/openface-ai/openface.git && cd openface/deploy/community-mirror\n#   cp .env.example .env && docker compose --profile tor up -d\n# v0.5.0 zero-backend static site export (IPFS / Codeberg Pages / Tor .onion):\n#   openface build-static --out ./static-site`;
     panel.innerHTML = `
       <h2>${ht("node.mirrorTitle")}</h2>
       <p class="muted">${richText("node.mirrorInfo")}</p>

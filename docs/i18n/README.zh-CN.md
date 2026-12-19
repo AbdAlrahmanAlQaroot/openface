@@ -23,7 +23,7 @@ OpenFace 采用 MIT 许可证，包含归档协议、命令行工具（CLI）、
 - **无服务器的 BEP-44 签名 DHT 备用通道（`v0.3.6`）：** 镜像和做种节点无需持有密钥，即可在 Mainline BitTorrent DHT 上刷新已用 Ed25519 预签名的 BEP-44 可变指针。即使所有域名、镜像和 `.onion` 服务均离线，`openface pull` 和 `openface resolve --dht` 仍可解析已验证的归档。
 - **零信任安全加固（`v0.3.0`–`v0.4.1`）：** 内置 Ed25519 见证者（Witness）公钥固定机制（验证失败即拒绝），支持采用域分离的 v2 证明，拒绝非规范编码和小阶密钥，并支持独立多方联合见证（`openface co-sign`）。自动审计 `trust_remote_code`（`.py`）和 Pickle 权重，为白名单内的官方组织显示标识，拒绝仿冒名称，提供 SLSA 构建溯源，并可用 `--verify-hf` 在线交叉核验。
 - **上游删除监控（`RESCUED`）、本地桌面应用（`openface ui`）、硬件适配与已验证本地运行器（`v0.4.0`–`v0.5.0`）：** 具备防抖滞后机制的上游存活监控可将已删除或设限的仓库提升至抢救优先级、标记上游更新漂移（`Update Available`），并防止已抢救归档被驱逐；`openface run` 会验证 Ed25519 签名与 SHA-256，自动排除辅助性的 MTP/draft/imatrix 伴随 GGUF 文件、自动配对视觉多模态（VLM）的 `mmproj` 投影权重、按显存大小（`8`–`128 GB`）择优推荐量化版本，并严格在 `127.0.0.1` 上启动 `llama-server`、`llama-cli`、`mlx_lm.server`、`ollama` 或 `vllm`；`openface ui` 运行内置的仅限本机访问（`127.0.0.1:8787`）的桌面应用；`openface list`/`rm`、`openface archive` 及零配置 `openface verify <path>` 用于管理本地已验证权重。
-- **100% 可复刻的多协议发现网络（`13` 个开放通道）：** 内置 HTTPS 镜像自动故障切换（`openface.co`、`us`、`nl`、`se`）、无需 DNS 的 Tor v3 `.onion` 镜像、BEP-44 DHT + 目录种子（`openface sync --dht`）、RSS 2.0（`/feed.xml?org=`）、JSON Feed 1.1（`/feed.json`）、Torznab（`/api/v1/torznab`）、Nostr NIP-35（`kind:2003`）、ActivityPub（`@archive@openface.co`）、ATProto（`did:web`）、确定性 Git/Codeberg/Radicle 镜像（`openface syndicate git-mirror`）、DNSSEC `TXT`（`_openface.openface.co`）、IPNS（`openface resolve --ipns`）以及 HMAC-SHA256 Webhook。详见 **[docs/syndication.md](../syndication.md)** 和 **[docs/ecosystem-activation.md](../ecosystem-activation.md)**。
+- **100% 可复刻的多协议发现网络（`13` 个开放通道）：** 内置多 TLD HTTPS 镜像自动故障切换（`openface.co`、`openface.fi`、`openface.cx`、`us`/`nl`/`se`）、无需 DNS 的 Tor v3 `.onion` 镜像、BEP-44 DHT + 目录种子（`openface sync --dht`）、RSS 2.0（`/feed.xml?org=`）、JSON Feed 1.1（`/feed.json`）、Torznab（`/api/v1/torznab`）、Nostr NIP-35（`kind:2003`）、ActivityPub（`@archive@openface.co`）、ATProto（`did:web`）、确定性 Git/Codeberg/Radicle 镜像（`openface syndicate git-mirror`）、DNSSEC `TXT`（`_openface.openface.{co,fi,cx}`）、IPNS（`openface resolve --ipns`）以及 HMAC-SHA256 Webhook。详见 **[docs/syndication.md](../syndication.md)** 和 **[docs/ecosystem-activation.md](../ecosystem-activation.md)**。
 
 ---
 
@@ -285,9 +285,9 @@ openface worker --api https://your-gateway.example --sign-key witness.key --witn
 网关不可达时，OpenFace CLI 和做种节点会自动切换到其他官方镜像：
 
 - **主站（芬兰赫尔辛基）：** `https://openface.co`
-- **镜像（美国芝加哥）：** `https://us.mirror.openface.co`
-- **镜像（荷兰阿姆斯特丹）：** `https://nl.mirror.openface.co`
-- **镜像（瑞典斯德哥尔摩）：** `https://se.mirror.openface.co`
+- **独立备用域名（Njalla + deSEC DNSSEC）：** `https://openface.fi`（瑞典斯德哥尔摩） · `https://openface.cx`（美国芝加哥）
+- **区域镜像：** `https://us.mirror.openface.{co,fi,cx}`（美国芝加哥） · `https://nl.mirror.openface.{co,fi,cx}`（荷兰阿姆斯特丹） · `https://se.mirror.openface.{co,fi,cx}`（瑞典斯德哥尔摩）
+- **源码、发布与目录镜像：** [GitHub](https://github.com/openface-ai/openface) · [Codeberg](https://codeberg.org/openface-ai/openface) · [Codeberg 目录](https://codeberg.org/openface-ai/openface-catalog-mirror) · **Radicle P2P：** `rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n`（种子节点：`z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776`）
 - **Tor v3 镜像（欧洲，无需 DNS）：** `http://khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion`
 - **独立 UDP Tracker（BEP-15）：** `udp://tracker.openface.co:6969/announce`
 

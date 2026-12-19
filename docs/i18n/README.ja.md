@@ -23,7 +23,7 @@ OpenFace は MIT ライセンスで提供されるアーカイブプロトコル
 - **サーバーレス BEP-44 署名付き DHT フォールバック（`v0.3.6`）:** 秘密鍵を持たないミラーやシーダーが、事前署名済みの Ed25519 BEP-44 可変ポインタを Mainline BitTorrent DHT 上で更新し続けるため、すべてのドメイン・ミラー・`.onion` が停止しても、`openface pull` と `openface resolve --dht` で検証済みアーカイブを解決できます。
 - **強化されたゼロトラスト・セキュリティ（`v0.3.0`–`v0.4.1`）:** 組み込みの Ed25519 ウィットネス公開鍵ピン留め（フェイルクローズド）、非正規エンコードや小位数鍵を拒否するドメイン分離 v2 証明、独立したマルチウィットネス共同署名（`openface co-sign`）、`trust_remote_code`（`.py`）および Pickle 重みの自動監査、公式組織（Official Org）許可リストバッジ、タイポスクワッティング拒否、SLSA ビルドプロベナンス、さらに任意のライブ `--verify-hf` クロスチェックを備えています。
 - **アップストリーム削除カナリア（`RESCUED`）、ローカルデスクトップアプリ（`openface ui`）、ハードウェア適合判定 & 検証済みローカルランナー（`v0.4.0`–`v0.5.0`）:** ヒステリシス保護付きのアップストリーム生存監視が、削除または制限されたリポジトリを救出最優先へ引き上げ、アップストリームの更新差分（`Update Available`）を検知し、救出済みアーカイブを容量再配分による退避から保護します。`openface run` は Ed25519 署名と SHA-256 を検証し、補助的な MTP／draft／imatrix サイドカー GGUF を自動除外したうえで VLM の `mmproj` プロジェクターを自動ペアリングし、手元の VRAM（`8`–`128 GB`）に最適な量子化版を選択して、`llama-server`、`llama-cli`、`mlx_lm.server`、`ollama`、または `vllm` を厳格に `127.0.0.1` 上で起動します。`openface ui` は内蔵のローカルホスト専用（`127.0.0.1:8787`）デスクトップアプリを実行し、`openface list`/`rm`、`openface archive`、設定不要の `openface verify <path>` でローカルの検証済み重みを管理できます。
-- **100% フォーク可能なマルチプロトコル・ディスカバリネットワーク（`13` のオープンチャネル）:** 自動 HTTPS ミラーフェイルオーバー（`openface.co`、`us`、`nl`、`se`）、ゼロ DNS の Tor v3 `.onion` ミラー、BEP-44 DHT ＋ カタログトレント（`openface sync --dht`）、RSS 2.0（`/feed.xml?org=`）、JSON Feed 1.1（`/feed.json`）、Torznab（`/api/v1/torznab`）、Nostr NIP-35（`kind:2003`）、ActivityPub（`@archive@openface.co`）、ATProto（`did:web`）、決定論的 Git／Codeberg／Radicle ミラー（`openface syndicate git-mirror`）、DNSSEC `TXT`（`_openface.openface.co`）、IPNS（`openface resolve --ipns`）、および HMAC-SHA256 Webhook を内蔵しています。詳細は **[docs/syndication.md](../syndication.md)** と **[docs/ecosystem-activation.md](../ecosystem-activation.md)** を参照してください。
+- **100% フォーク可能なマルチプロトコル・ディスカバリネットワーク（`13` のオープンチャネル）:** マルチ TLD 自動 HTTPS ミラーフェイルオーバー（`openface.co`、`openface.fi`、`openface.cx`、`us`/`nl`/`se`）、ゼロ DNS の Tor v3 `.onion` ミラー、BEP-44 DHT ＋ カタログトレント（`openface sync --dht`）、RSS 2.0（`/feed.xml?org=`）、JSON Feed 1.1（`/feed.json`）、Torznab（`/api/v1/torznab`）、Nostr NIP-35（`kind:2003`）、ActivityPub（`@archive@openface.co`）、ATProto（`did:web`）、決定論的 Git／Codeberg／Radicle ミラー（`openface syndicate git-mirror`）、DNSSEC `TXT`（`_openface.openface.{co,fi,cx}`）、IPNS（`openface resolve --ipns`）、および HMAC-SHA256 Webhook を内蔵しています。詳細は **[docs/syndication.md](../syndication.md)** と **[docs/ecosystem-activation.md](../ecosystem-activation.md)** を参照してください。
 
 ---
 
@@ -285,9 +285,9 @@ openface worker --api https://your-gateway.example --sign-key witness.key --witn
 OpenFace の CLI とシーダーは、ゲートウェイに到達できない場合、公式ミラー間で自動的にフェイルオーバーします：
 
 - **プライマリ（ヘルシンキ、FI）:** `https://openface.co`
-- **ミラー（シカゴ、US）:** `https://us.mirror.openface.co`
-- **ミラー（アムステルダム、NL）:** `https://nl.mirror.openface.co`
-- **ミラー（ストックホルム、SE）:** `https://se.mirror.openface.co`
+- **独立フォールバックドメイン（Njalla + deSEC DNSSEC）:** `https://openface.fi`（ストックホルム、SE） · `https://openface.cx`（シカゴ、US）
+- **リージョナルミラー:** `https://us.mirror.openface.{co,fi,cx}`（シカゴ、US） · `https://nl.mirror.openface.{co,fi,cx}`（アムステルダム、NL） · `https://se.mirror.openface.{co,fi,cx}`（ストックホルム、SE）
+- **ソース・リリース・カタログミラー:** [GitHub](https://github.com/openface-ai/openface) · [Codeberg](https://codeberg.org/openface-ai/openface) · [Codeberg カタログ](https://codeberg.org/openface-ai/openface-catalog-mirror) · **Radicle P2P:** `rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n`（シード: `z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776`）
 - **Tor v3 ミラー（EU、ゼロ DNS）:** `http://khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion`
 - **独立 UDP トラッカー（BEP-15）:** `udp://tracker.openface.co:6969/announce`
 

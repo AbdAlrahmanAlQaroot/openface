@@ -10,15 +10,15 @@ OpenFace distributes verified AI archive metadata across **13 independent, proto
 | :- | :--- | :--- | :--- | :--- | :--- |
 | **1** | **HTTPS Catalog Snapshot** | `GET /api/v1/snapshot/catalog.jsonl` (`?slim=1`) | Yes | Ed25519 manifest attestations (fail-closed) | Fast sync, read-only mirrors, offline backups, CI |
 | **2** | **Tor v3 `.onion` Mirror** | `http://khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion` | **No** | Pinned Ed25519 witness keys | Censorship-resistant browsing & API access without DNS |
-| **3** | **Mainline DHT (BEP-44) + Catalog Torrent** | UDP Mainline DHT (`of1:` per-repo + `openface:catalog:latest` bundle) | **No** | Ed25519 mutable DHT envelopes + BEP-52 Merkle tree | Pure serverless `openface sync --dht` & `openface pull --dht` |
+| **3** | **Mainline DHT (BEP-44) + Catalog Torrent** | UDP Mainline DHT (`of1:` per-repo + live `openface:catalog:latest` via `/api/v1/dht/catalog` & `/api/v1/snapshot/catalog.torrent`) | **No** | Ed25519 mutable DHT envelopes + BEP-52 Merkle tree | Pure serverless `openface sync --dht` & `openface pull --dht` |
 | **4** | **RSS 2.0 Feed** | `GET /feed.xml`, `/api/v1/feed.xml`, `/api/v1/rss` (`?org=`) | Optional (works over `.onion`) | Verified-only `.torrent` enclosures (BEP-52 hashes) | qBittorrent RSS Auto-Downloader, feed readers, archival bots |
 | **5** | **JSON Feed 1.1** | `GET /feed.json`, `/api/v1/feed.json` (`?org=`) | Optional (works over `.onion`) | Verified-only `.torrent` attachments & commit metadata | Modern feed readers, bots, Discord/Matrix/Slack relays |
 | **6** | **Torznab API** | `GET /api/v1/torznab` (`caps`, `search`, `tvsearch`) | Optional (works over `.onion`) | Verified-only `.torrent` + `infohash_v2` attributes | Prowlarr, Jackett, automated homelab / NAS indexers |
 | **7** | **Nostr NIP-35 (`kind:2003`)** | Public `wss://` relays + `/.well-known/nostr.json` + `/api/v1/nostr/events` | Optional | **Dual-Crypto Trust Bridge**: BIP-340 Schnorr **+** Ed25519 BEP-44 witness | Decentralized gossip, zero-key mirror rebroadcast |
 | **8** | **ActivityPub / Fediverse** | `@archive@openface.co` (`/.well-known/webfinger`, `/ap/actor`, `/ap/outbox`) | Yes | Read-only signed actor & canonical archive links | Mastodon, Misskey, Pleroma, and Fediverse followers |
 | **9** | **ATProto / Bluesky (`did:web`)** | `/.well-known/did.json` (`did:web:openface.co`) + XRPC posts | Yes | W3C `did:web` + Multikey verification method | Bluesky archival feed & open AT Protocol indexers |
-| **10** | **Git / Codeberg / Radicle Mirror** | `openface syndicate git-mirror` (`catalog.jsonl`, `manifests/`, `SHA256SUMS.txt`) | Optional (`rad` P2P) | Ed25519 attestations + sorted `SHA256SUMS.txt` | Permanent Git-native mirrors on GitHub, Codeberg, Radicle |
-| **11** | **DNSSEC `TXT` Bootstrap** | `_openface.openface.co` (`v=of1;k=...;m=...;cat=...;dht=...`) | DNSSEC / DoH | DNSSEC `AD=true` + canonical Ed25519 key fingerprints | Zero-config witness key, mirror & DHT root discovery |
+| **10** | **Git / Codeberg / Radicle Mirror** | [Codeberg Catalog Mirror](https://codeberg.org/openface-ai/openface-catalog-mirror), [Codeberg Source](https://codeberg.org/openface-ai/openface), Radicle `rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n` | Optional (`rad` P2P) | Ed25519 attestations + sorted `SHA256SUMS.txt` | Permanent Git-native & P2P mirrors on GitHub, Codeberg, Radicle |
+| **11** | **DNSSEC `TXT` Bootstrap** | `_openface.openface.{co,fi,cx}` (all live `AD=true`: `v=of1;k=...;m=...;cat=...;dht=...`) | DNSSEC / DoH | DNSSEC `AD=true` + canonical Ed25519 key fingerprints | Zero-config witness key, multi-TLD mirror & DHT root discovery |
 | **12** | **IPFS / IPNS Snapshot** | `/ipns/openface.co/catalog.jsonl.gz` (`openface resolve --ipns`) | Optional (CID) | Content-addressed CID + pinned Ed25519 witness checks | Censorship-resistant IPFS gateway & pinning networks |
 | **13** | **HMAC-SHA256 Webhooks** | Push HTTP `POST` (`X-OpenFace-Signature-256: sha256=<hmac>`) | Yes | Constant-time HMAC-SHA256 + idempotent delivery IDs | Lab automation, mirror triggers, alerting & chat bots |
 
@@ -47,11 +47,10 @@ docker run -d --name openface-mirror --restart unless-stopped \
   ghcr.io/openface-ai/openface-api:v0.5.0
 ```
 
-Built-in multi-region gateways (automatic CLI failover via `openface pull`):
-- Primary (Helsinki): `https://openface.co`
-- US Chicago: `https://us.mirror.openface.co`
-- NL Amsterdam: `https://nl.mirror.openface.co`
-- SE Stockholm: `https://se.mirror.openface.co`
+Built-in multi-TLD, multi-region gateways (automatic CLI failover via `openface pull`):
+- Primary (Helsinki, FI): `https://openface.co`
+- Independent Fallback Domains (Njalla + deSEC DNSSEC `AD=true`): `https://openface.fi` (Stockholm, SE), `https://openface.cx` (Chicago, US)
+- Regional Mirrors: `https://us.mirror.openface.{co,fi,cx}` (US Chicago), `https://nl.mirror.openface.{co,fi,cx}` (NL Amsterdam), `https://se.mirror.openface.{co,fi,cx}` (SE Stockholm)
 
 ---
 
@@ -85,8 +84,12 @@ OpenFace publishes **two** complementary BEP-44 mutable DHT layers signed by Ope
    openface resolve Qwen/Qwen3-0.6B-FP8 --dht
    openface pull Qwen/Qwen3-0.6B-FP8 --dht --p2p
    ```
-2. **Whole-Catalog Snapshot Torrent (`openface:catalog:latest` salt):** Packs the deterministic verified `catalog.jsonl.gz` into a Hybrid BEP-52 `.torrent` (`openface-catalog-snapshot`) and signs a BEP-44 pointer advertising its `infohash_v2`, `infohash_v1`, entry count, and timestamp. Clients enforce strict anti-zip-bomb limits (**32 MiB** compressed wire cap, **64 MiB** uncompressed cap) and verify every entry's Ed25519 v2 witness signature before caching:
+2. **Live Signed Whole-Catalog Snapshot Torrent (`openface:catalog:latest` salt):** Packs the deterministic verified `catalog.jsonl.gz` into a Hybrid BEP-52 `.torrent` (`openface-catalog-snapshot`) and signs a BEP-44 pointer advertising its `infohash_v2`, `infohash_v1`, entry count, and timestamp. Both live endpoints are served on every gateway (`GET /api/v1/dht/catalog` for the signed BEP-44 envelope and `GET /api/v1/snapshot/catalog.torrent` for the `.torrent` blob) and auto-seeded by `openface-seeder` (`SEED_CATALOG=true`). Clients enforce strict anti-zip-bomb limits (**32 MiB** compressed wire cap, **64 MiB** uncompressed cap) and verify every entry's Ed25519 v2 witness signature before caching:
    ```bash
+   # Inspect the live signed BEP-44 catalog pointer and fetch its .torrent
+   curl -fsSL https://openface.co/api/v1/dht/catalog | jq .
+   curl -fsSL https://openface.co/api/v1/snapshot/catalog.torrent -o catalog.torrent
+
    # Sync the entire verified catalog strictly over BitTorrent Mainline DHT (zero DNS / zero HTTP gateways)
    openface sync --dht
    ```
@@ -220,16 +223,24 @@ Generated layout:
 - `README.md` — live archival counts, Tier-0/RESCUED totals, and offline verification instructions
 - `SHA256SUMS.txt` — sorted SHA-256 checksums covering every exported file (verify offline with `sha256sum -c SHA256SUMS.txt`)
 
-Automated daily syncing to GitHub (and optional Codeberg mirror) is provided in [`.github/workflows/catalog-mirror.yml`](../.github/workflows/catalog-mirror.yml). For peer-to-peer Git replication with zero central forge, initialize the exported folder with [Radicle](https://radicle.xyz/) (`rad init && rad sync`).
+### Live Official Multi-Forge & P2P Mirrors (`v0.5.0`)
+- **Codeberg Static Catalog Mirror:** `https://codeberg.org/openface-ai/openface-catalog-mirror` (direct gzipped snapshot: `https://codeberg.org/openface-ai/openface-catalog-mirror/raw/branch/main/catalog.jsonl.gz`)
+- **Codeberg Source & Signed Releases (35 assets):** `https://codeberg.org/openface-ai/openface` ([`v0.5.0`](https://codeberg.org/openface-ai/openface/releases/tag/v0.5.0))
+- **Radicle P2P Source Repository:** RID `rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n` via seed `z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776`:
+  ```bash
+  rad clone rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n --seed z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776
+  ```
+
+Automated daily syncing to GitHub and Codeberg is provided in [`.github/workflows/catalog-mirror.yml`](../.github/workflows/catalog-mirror.yml). For peer-to-peer Git replication of your own exported catalog mirror with zero central forge, initialize the exported folder with [Radicle](https://radicle.xyz/) (`rad init && rad sync`).
 
 ---
 
-## 10. DNSSEC `TXT` Bootstrap (`_openface.openface.co`)
+## 10. DNSSEC `TXT` Bootstrap (`_openface.openface.{co,fi,cx}`)
 
-Operators can publish cryptographically authenticated bootstrap pointers directly in DNS under `_openface.<domain>` using deterministic, order-independent, RFC 1035 `<= 255`-byte chunks:
+OpenFace publishes live DNSSEC-signed (`AD=true`) bootstrap pointers across three independent TLDs and authoritative DNS setups (`_openface.openface.co`, `_openface.openface.fi`, and `_openface.openface.cx` on Njalla + deSEC) using deterministic, order-independent, RFC 1035 `<= 255`-byte chunks:
 
 ```text
-_openface.openface.co.  300  IN  TXT  "v=of1;k=<ed25519-witness-hex>;m=https://openface.co,https://us.mirror.openface.co;cat=<catalog-infohash-v2>;dht=<dht-pubkey-hex>"
+_openface.openface.co.  300  IN  TXT  "v=of1;k=<ed25519-witness-hex>;m=https://openface.co,https://openface.fi,https://openface.cx,...;cat=<catalog-infohash-v2>;dht=<dht-pubkey-hex>"
 ```
 
 Fields:
@@ -240,15 +251,15 @@ Fields:
 - `dht=` — canonical 64-char hex Ed25519 key publishing `openface:catalog:latest` on BEP-44 DHT
 - `ts=` — optional Unix timestamp
 
-Verify over DNSSEC or DNS-over-HTTPS (`AD=true` Authenticated Data):
+Verify over DNSSEC or DNS-over-HTTPS (`AD=true` Authenticated Data) on all three TLDs:
 
 ```bash
 # Generate RFC 1035 _openface.<domain> TXT records from your live catalog
 openface syndicate dns-txt --api https://openface.co --domain openface.co
 
-# Verify over DNSSEC or DNS-over-HTTPS (AD=true Authenticated Data)
-dig +dnssec TXT _openface.openface.co
-openface resolve --dns openface.co --doh https://cloudflare-dns.com/dns-query --require-dnssec
+# Verify live DNSSEC AD=true bootstrap across all three independent TLDs
+dig +dnssec TXT _openface.openface.co _openface.openface.fi _openface.openface.cx
+openface resolve --dns openface.fi --doh https://cloudflare-dns.com/dns-query --require-dnssec
 ```
 
 ---

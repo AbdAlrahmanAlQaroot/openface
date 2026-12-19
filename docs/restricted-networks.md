@@ -84,7 +84,7 @@ openface doctor \
 ```
 
 Checks performed:
-- **Gateway & mirror failover** (`/healthz` across primary + failover mirrors)
+- **Gateway & multi-TLD mirror failover** (`/healthz` across `openface.co`, `openface.fi`, `openface.cx`, and regional mirrors)
 - **Proxy health & local Tor detection** (redacted validation + TCP reachability + `127.0.0.1:9050`/`9150` detection)
 - **Hugging Face & `--hf-mirrors` reachability**
 - **UDP (BEP-15 connect) & HTTPS tracker reachability** with latency
@@ -92,3 +92,29 @@ Checks performed:
 - **NAT / incoming port reachability**, witness pinning, disk space, and local runners.
 
 Pass `--offline` to skip all live network probes.
+
+---
+
+## 5. Multi-TLD Failover, Sovereign Forge Mirrors & Offline Local App (`openface ui --offline`)
+
+Even when `openface.co` or `github.com` is blocked or degraded on your network, OpenFace clients fail over automatically across independent TLDs, DNSSEC bootstrap records, sovereign forges, and offline caches:
+
+- **Multi-TLD Gateway Failover (`openface.co` -> `openface.fi` -> `openface.cx`):**
+  - Primary: `https://openface.co` (Helsinki, FI)
+  - Independent Fallback Domains (Njalla + deSEC DNSSEC `AD=true`): `https://openface.fi` (Stockholm, SE) and `https://openface.cx` (Chicago, US)
+  - Regional Mirrors: `us`/`nl`/`se.mirror.openface.{co,fi,cx}`
+  - DNSSEC TXT Bootstrap (all live `AD=true`): `_openface.openface.co`, `_openface.openface.fi`, `_openface.openface.cx`
+  - Tor v3 `.onion`: `http://khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion`
+- **Codeberg Releases & Static Catalog Mirror Fallback:**
+  - **Signed Binaries (`v0.5.0`, 35 signed assets):** `https://codeberg.org/openface-ai/openface/releases/tag/v0.5.0` (`openface update` and installers fail over to Codeberg and `openface.fi`/`openface.cx` automatically while verifying `SHA256SUMS.txt.sig`)
+  - **Static Catalog Mirror (`catalog.jsonl.gz`):** `https://codeberg.org/openface-ai/openface-catalog-mirror` (raw snapshot: `https://codeberg.org/openface-ai/openface-catalog-mirror/raw/branch/main/catalog.jsonl.gz`)
+- **Radicle P2P Source Mirror (Zero Central Forge):**
+  ```bash
+  rad clone rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n --seed z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776
+  ```
+- **Offline Desktop App (`openface ui --offline`):**
+  ```bash
+  # Browse, search, verify, run locally, and pull (--offline --p2p) strictly from your verified local snapshot cache
+  openface ui --offline
+  ```
+  Even without `--offline`, `openface ui` automatically falls back to your verified local snapshot cache whenever the upstream gateway is unreachable or returns HTTP `5xx`, `403`, `429`, or `451`.

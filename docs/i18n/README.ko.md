@@ -23,7 +23,7 @@ OpenFace는 MIT 라이선스로 제공되는 아카이브 프로토콜, CLI, 자
 - **서버리스 BEP-44 서명 DHT 폴백 (`v0.3.6`):** 개인 키를 보관하지 않는 미러와 시더가 사전 서명된 Ed25519 BEP-44 가변 포인터를 Mainline BitTorrent DHT에서 지속적으로 갱신하므로, 모든 도메인·미러·`.onion`이 오프라인이 되어도 `openface pull`과 `openface resolve --dht`로 검증된 아카이브를 찾을 수 있습니다.
 - **강화된 제로 트러스트 보안 (`v0.3.0`–`v0.4.1`):** 내장 Ed25519 위트니스 공개 키 고정(페일 클로즈드), 비표준 인코딩 및 소위수 키를 거부하는 도메인 분리 v2 증명, 독립 다중 위트니스 공동 서명(`openface co-sign`), 자동 `trust_remote_code`(`.py`) 및 Pickle 가중치 감사, 공식 조직(Official Org) 허용 목록 배지, 타이포스쿼팅 차단, SLSA 빌드 프로비넌스, 선택적 실시간 `--verify-hf` 교차 검증을 제공합니다.
 - **업스트림 삭제 카나리 (`RESCUED`), 로컬 데스크톱 앱 (`openface ui`), 하드웨어 적합성 및 검증된 로컬 러너 (`v0.4.0`–`v0.5.0`):** 히스테리시스 보호 기능이 적용된 업스트림 생존 모니터가 삭제되거나 접근 제한된 저장소를 구출 최우선 순위로 승격하고, 업스트림 변경(`Update Available`)을 감지하며, 구출된 아카이브를 퇴출로부터 보호합니다. `openface run`은 Ed25519 + SHA-256을 검증하고, 보조 MTP/draft/imatrix 사이드카 GGUF를 자동 제외하며, VLM `mmproj` 프로젝터를 자동 페어링해 보유 VRAM(`8`–`128 GB`)에 최적인 양자화를 선택하고 `llama-server`, `llama-cli`, `strata`, `koboldcpp`, `mlx_lm.server`, `ollama`, `sglang` 또는 `vllm`을 엄격하게 `127.0.0.1`에서만 실행합니다. `openface ui`는 내장 로컬호스트 전용(`127.0.0.1:8787`) 데스크톱 앱을 실행하며, `openface list`/`rm`, `openface archive`, 설정 불필요 `openface verify <path>`로 로컬 검증 가중치를 관리합니다.
-- **100% 포크 가능한 다중 프로토콜 탐색 네트워크 (`13`개 오픈 채널):** 내장 자동 HTTPS 미러 페일오버(`openface.co`, `us`, `nl`, `se`), 무 DNS Tor v3 `.onion` 미러, BEP-44 DHT + 카탈로그 토렌트(`openface sync --dht`), RSS 2.0(`/feed.xml?org=`), JSON Feed 1.1(`/feed.json`), Torznab(`/api/v1/torznab`), Nostr NIP-35(`kind:2003`), ActivityPub(`@archive@openface.co`), ATProto(`did:web`), 결정론적 Git/Codeberg/Radicle 미러(`openface syndicate git-mirror`), DNSSEC `TXT`(`_openface.openface.co`), IPNS(`openface resolve --ipns`), 그리고 HMAC-SHA256 웹훅을 지원합니다. 자세한 내용은 **[docs/syndication.md](../syndication.md)** 및 **[docs/ecosystem-activation.md](../ecosystem-activation.md)**를 참고하세요.
+- **100% 포크 가능한 다중 프로토콜 탐색 네트워크 (`13`개 오픈 채널):** 내장 멀티 TLD 자동 HTTPS 미러 페일오버(`openface.co`, `openface.fi`, `openface.cx`, `us`/`nl`/`se`), 무 DNS Tor v3 `.onion` 미러, BEP-44 DHT + 카탈로그 토렌트(`openface sync --dht`), RSS 2.0(`/feed.xml?org=`), JSON Feed 1.1(`/feed.json`), Torznab(`/api/v1/torznab`), Nostr NIP-35(`kind:2003`), ActivityPub(`@archive@openface.co`), ATProto(`did:web`), 결정론적 Git/Codeberg/Radicle 미러(`openface syndicate git-mirror`), DNSSEC `TXT`(`_openface.openface.{co,fi,cx}`), IPNS(`openface resolve --ipns`), 그리고 HMAC-SHA256 웹훅을 지원합니다. 자세한 내용은 **[docs/syndication.md](../syndication.md)** 및 **[docs/ecosystem-activation.md](../ecosystem-activation.md)**를 참고하세요.
 
 ---
 
@@ -285,9 +285,9 @@ openface worker --api https://your-gateway.example --sign-key witness.key --witn
 OpenFace CLI와 시더는 게이트웨이에 접속할 수 없을 때 공식 미러 간에 자동으로 페일오버합니다:
 
 - **기본 (핀란드 헬싱키):** `https://openface.co`
-- **미러 (미국 시카고):** `https://us.mirror.openface.co`
-- **미러 (네덜란드 암스테르담):** `https://nl.mirror.openface.co`
-- **미러 (스웨덴 스톡홀름):** `https://se.mirror.openface.co`
+- **독립 폴백 도메인 (Njalla + deSEC DNSSEC):** `https://openface.fi` (스웨덴 스톡홀름) · `https://openface.cx` (미국 시카고)
+- **지역 미러:** `https://us.mirror.openface.{co,fi,cx}` (미국 시카고) · `https://nl.mirror.openface.{co,fi,cx}` (네덜란드 암스테르담) · `https://se.mirror.openface.{co,fi,cx}` (스웨덴 스톡홀름)
+- **소스, 릴리스 및 카탈로그 미러:** [GitHub](https://github.com/openface-ai/openface) · [Codeberg](https://codeberg.org/openface-ai/openface) · [Codeberg 카탈로그](https://codeberg.org/openface-ai/openface-catalog-mirror) · **Radicle P2P:** `rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n` (시드: `z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776`)
 - **Tor v3 미러 (EU, 무 DNS):** `http://khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion`
 - **독립 UDP 트래커 (BEP-15):** `udp://tracker.openface.co:6969/announce`
 

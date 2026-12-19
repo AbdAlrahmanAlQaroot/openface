@@ -8,8 +8,19 @@
 #
 # Canonical Git-Auditable Doc (full git commit history):
 #   https://github.com/openface-ai/openface/blob/main/docs/node-setup.md
-# Repository (MIT):
-#   https://github.com/openface-ai/openface
+# Source & Release Mirrors (MIT):
+#   GitHub:           https://github.com/openface-ai/openface
+#   Codeberg Source:  https://codeberg.org/openface-ai/openface
+#   Codeberg Releases (35 signed assets): https://codeberg.org/openface-ai/openface/releases/latest
+#   Codeberg Static Catalog Mirror (catalog.jsonl.gz): https://codeberg.org/openface-ai/openface-catalog-mirror
+#   Radicle P2P RID:  rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n
+#   Radicle Seed:     z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776
+#   Radicle Clone:    rad clone rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n --seed z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776
+# Public Gateways & Independent Fallback Domains (Njalla + deSEC DNSSEC AD=true):
+#   Primary:          https://openface.co (Helsinki, FI)
+#   Fallback TLDs:    https://openface.fi (Stockholm, SE) · https://openface.cx (Chicago, US)
+#   Regional Mirrors: https://{us,nl,se}.mirror.openface.{co,fi,cx}
+#   DNSSEC TXT:       _openface.openface.co · _openface.openface.fi · _openface.openface.cx
 
 ===============================================================================
 OVERVIEW & HOST PREREQUISITES
@@ -71,15 +82,18 @@ PATH A: DOCKER AUTO-HEALING SEEDER
        -e OPENFACE_REGION=global \
        -e ENABLE_P2P=true \
        -e ENABLE_REBALANCE=true \
+       -e SEED_CATALOG=true \
        -e MIN_FREE_DISK=10GB \
        -e OPENFACE_METRICS_ADDR=:9090 \
        ghcr.io/openface-ai/openface-seeder:v0.5.0
 
    Optional environment variables & seeder controls (v0.5.0):
+   - OPENFACE_API: primary catalog URL (default https://openface.co; automatic failover across https://openface.fi, https://openface.cx & {us,nl,se}.mirror.openface.{co,fi,cx})
    - STORAGE_BUDGET: 50GB, 100GB, 250GB, 500GB, 2TB, 20TB
    - STRATEGY: endangered-first (default) or tier0-only
    - OPENFACE_REGION: us-east, us-west, eu-central, eu-north, ap-southeast, global
    - OPENFACE_PEER_ID: optional custom node name
+   - SEED_CATALOG: true (default) to automatically fetch & seed OpenFace's P2P catalog snapshot torrent (opt-out with false / --seed-catalog=false)
    - MAX_UPLOAD_RATE: optional upload cap (e.g. 10MB; CLI: --max-upload)
    - MAX_DOWNLOAD_RATE: optional download cap (e.g. 25MB; CLI: --max-download)
    - BANDWIDTH_SCHEDULE: Quiet Hours time-of-day caps (e.g. 23:00-07:00=unlimited,07:00-23:00=5MB or 09:00-18:00=up:2MB/down:10MB; CLI: --schedule)
@@ -91,11 +105,17 @@ PATH A: DOCKER AUTO-HEALING SEEDER
    - ENABLE_UPNP: true (default) for automatic UPnP port mapping on TORRENT_PORT (CLI: --upnp)
    - LATENCY_PAD_MS: optional P2P/DHT RTT padding range behind a VPN (e.g. 50-200)
    - ENABLE_REBALANCE: true (default) or false
+   - OPENFACE_HF_MIRRORS: comma-separated untrusted HTTPS Hugging Face mirrors (e.g. https://hf-mirror.com; CLI: --hf-mirrors; full Ed25519 + SHA-256/BEP-52 verification still enforced)
+   - OPENFACE_EXTRA_TRACKERS / OPENFACE_TRACKERS / OPENFACE_TRACKERS_FILE: append or override public UDP/HTTPS trackers (CLI: --extra-trackers, --trackers, --trackers-file)
+   - OPENFACE_PROXY / OPENFACE_CATALOG_PROXY / OPENFACE_WEBSEED_PROXY / OPENFACE_P2P_PROXY: global or split per-component HTTP/HTTPS/SOCKS5/SOCKS5h proxies (CLI: --proxy, --catalog-proxy, --webseed-proxy, --p2p-proxy; prefer socks5h:// to avoid local DNS leaks)
    - OPENFACE_METRICS_ADDR: optional local HTML/JSON/Prometheus dashboard + NAT status (empty = off)
    - TORRENT_PORT: default 6881 (TCP + UDP) for openface-seeder Docker/NAS (CLI `openface seed` background daemon defaults to port 6883; verify reachability via `openface doctor` or NAT status on :9090)
 
    Build from tagged source instead of pulling a prebuilt image:
      git clone --branch v0.5.0 --depth 1 https://github.com/openface-ai/openface.git
+     # Or sovereign mirrors:
+     #   git clone --branch v0.5.0 --depth 1 https://codeberg.org/openface-ai/openface.git
+     #   rad clone rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n --seed z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776
      cd openface
      docker build -f deploy/Dockerfile.seeder -t openface-seeder:v0.5.0 .
 
@@ -106,20 +126,25 @@ PATH B: NATIVE STATIC BINARY (NO DOCKER)
 ===============================================================================
 Option 1 — Build from tagged source (Go 1.27+, pure Go, zero CGO):
   git clone --branch v0.5.0 --depth 1 https://github.com/openface-ai/openface.git
+  # Or Codeberg / Radicle P2P mirror:
+  #   git clone --branch v0.5.0 --depth 1 https://codeberg.org/openface-ai/openface.git
+  #   rad clone rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n --seed z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776
   cd openface
   CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/openface ./cmd/openface
   CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/openface-seeder ./cmd/openface-seeder
 
-Option 2 — Download, inspect, and run pinned SHA-256 verified installer:
+Option 2 — Download, inspect, and run pinned Ed25519 + SHA-256 verified installer:
+  # Multi-forge release fallback: GitHub → Codeberg (https://codeberg.org/openface-ai/openface/releases/latest) → openface.fi / openface.cx
   # macOS / Linux:
   curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.5.0/web/install.sh -o install.sh
-  less install.sh
+  less install.sh   # or fallback: curl -fsSL https://openface.fi/install.sh -o install.sh
   OPENFACE_VERSION=v0.5.0 OPENFACE_BINS="openface openface-seeder" sh install.sh
   openface version
-  # Windows PowerShell:
+  # Windows PowerShell (fallbacks: https://openface.fi/install.ps1 · https://openface.cx/install.ps1):
   irm https://openface.co/install.ps1 | iex
-  # Interactive local desktop dashboard (embedded, loopback-only):
+  # Interactive local desktop dashboard (embedded, loopback-only; supports --offline verified snapshot mode):
   openface ui
+  openface ui --offline
 
 Option 3 — Python / PyPI (bundled static binary + optional huggingface_hub P2P hook):
   pip install openface-ai
@@ -182,8 +207,25 @@ PATH C: CROSS-SEEDING, HUGGING FACE CACHE & PULL SEEDING (0 EXTRA DISK)
      openface rm Qwen/Qwen3-32B-GGUF                     # reclaim disk cleanly (never deletes active seeded files unless confirmed)
      openface pull --verify-hf Qwen/Qwen3-0.6B-FP8       # cross-check live against HF
      openface pull --dht Qwen/Qwen3-0.6B-FP8             # serverless BEP-44 DHT fallback
-     openface dedupe                                      # preview duplicate blobs in HF cache (--apply to hardlink)
+     openface revisions Qwen/Qwen3-0.6B-FP8              # inspect immutable archived revision history & file diffs (--offline supported)
+     openface pull Qwen/Qwen3-0.6B-FP8 --rev <commit-sha> # pull a specific pinned historical revision
+     openface trust list                                 # view pinned + user-trusted Ed25519 witness keys (~/.openface/witnesses.json)
+     openface trust add <64-char-ed25519-pubkey-hex> --label my-lab
+     openface trust rm <64-char-ed25519-pubkey-hex>
+     openface dedupe                                     # preview duplicate blobs in HF cache (--apply to hardlink)
      openface seed off   # stop anytime
+
+4. Restricted networks — untrusted HF mirrors, custom trackers & split proxies (v0.5.0):
+     # Route catalog + WebSeeds through separate proxies while keeping BitTorrent P2P direct (or proxy P2P with --p2p-proxy):
+     openface pull Qwen/Qwen3-0.6B-FP8 --p2p \
+       --hf-mirrors https://hf-mirror.com \
+       --extra-trackers "https://tracker.example.org/announce,udp://tracker2.example.org:6969/announce" \
+       --catalog-proxy socks5h://127.0.0.1:1080 \
+       --webseed-proxy http://127.0.0.1:7890
+     # Or route all components through a single proxy (prefer socks5h:// to avoid local DNS leaks):
+     openface pull Qwen/Qwen3-0.6B-FP8 --p2p --proxy socks5h://127.0.0.1:1080
+     # Route BitTorrent TCP peer dials + HTTPS trackers separately via SOCKS5h:
+     openface pull Qwen/Qwen3-0.6B-FP8 --p2p --p2p-proxy socks5h://127.0.0.1:1080
 
 ===============================================================================
 PATH D: EXTERNAL BIT-TORRENT CLIENT WATCH-DIR HANDOFF
@@ -229,19 +271,37 @@ PATH E: ZERO-DISK INDEXING, LOCAL HF_ENDPOINT, AND MIRRORING
     docker run -d --name openface-mirror --restart unless-stopped \
       --security-opt no-new-privileges:true \
       -p 8080:8080 -v openface-mirror:/data \
+      -e OPENFACE_READ_ONLY=true \
       -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
       -e OPENFACE_DHT_REPUBLISH=true \
       ghcr.io/openface-ai/openface-api:v0.5.0
 
+- 1-command community HTTPS + Tor v3 .onion mirror kit (Caddy + optional Tor profile):
+    git clone https://codeberg.org/openface-ai/openface.git && cd openface/deploy/community-mirror
+    cp .env.example .env && docker compose --profile tor up -d
+
+- Zero-backend static site export (IPFS / IPNS, Codeberg/GitHub/Cloudflare Pages, Tor .onion):
+    openface build-static --out ./static-site
+    openface build-static --offline --out ./static-site   # strictly from local verified snapshot
+
 - Protocol-Agnostic Discovery & Wave-2 Syndication:
+    # Independent fallback domains (Njalla + deSEC DNSSEC AD=true):
+    #   https://openface.fi (Stockholm, SE) · https://openface.cx (Chicago, US)
+    #   Regional mirrors: https://{us,nl,se}.mirror.openface.{co,fi,cx}
     # Sync full catalog snapshot strictly over Mainline DHT + Catalog Torrent (zero DNS/HTTP):
     openface sync --dht
     # Resolve signed catalog snapshot from IPFS / IPNS:
     openface resolve --ipns openface.co
     # Deterministic Git / Codeberg / Radicle catalog mirror export (+ SHA256SUMS.txt):
     openface syndicate git-mirror --api https://openface.co --out ./openface-catalog-mirror
-    # DNSSEC TXT bootstrap record:
+    # Live sovereign mirrors:
+    #   Codeberg Source:  https://codeberg.org/openface-ai/openface (releases: /releases/latest)
+    #   Codeberg Catalog: https://codeberg.org/openface-ai/openface-catalog-mirror (catalog.jsonl.gz)
+    #   Radicle P2P:      rad clone rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n --seed z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776
+    # DNSSEC TXT bootstrap records (_openface.openface.co, _openface.openface.fi, _openface.openface.cx):
     openface resolve --dns openface.co --doh https://cloudflare-dns.com/dns-query --require-dnssec
+    openface resolve --dns openface.fi --doh https://cloudflare-dns.com/dns-query --require-dnssec
+    openface resolve --dns openface.cx --doh https://cloudflare-dns.com/dns-query --require-dnssec
     # Feeds & federation endpoints:
     #   JSON Feed 1.1: https://openface.co/feed.json?tier=0&official=1&org=Qwen
     #   RSS 2.0:       https://openface.co/feed.xml?tier=0&official=1&org=Qwen
@@ -253,12 +313,15 @@ PATH E: ZERO-DISK INDEXING, LOCAL HF_ENDPOINT, AND MIRRORING
 ===============================================================================
 POST-SETUP HEALTH CHECKS & MANAGEMENT
 ===============================================================================
-- Diagnostics:   openface doctor   (checks UPnP/NAT reachability — default port 6883 for openface seed, 6881 for openface-seeder — sparse FS, pinned witnesses)
+- Diagnostics:   openface doctor   (probes mirror failover across openface.{co,fi,cx}, proxies & local Tor, --hf-mirrors, --extra-trackers, UDP/HTTPS trackers, Mainline DHT, UPnP/NAT port 6883/6881, sparse FS & pinned witnesses; add --offline to skip live probes)
+                 openface doctor --hf-mirrors https://hf-mirror.com --catalog-proxy socks5h://127.0.0.1:1080 --extra-trackers https://tracker.example.org/announce
 - Local impact:  openface status   (or --markdown / --json; optional http://127.0.0.1:9090/ dashboard)
-- Local models:  openface list     (and `openface verify <path>` / `openface rm <repo>`)
+- Local UI:      openface ui       (or `openface ui --offline` for air-gapped verified snapshot browsing)
+- Local models:  openface list     (plus `openface verify <path>`, `openface revisions <repo>`, `openface trust list`, `openface rm <repo>`)
+- Static export: openface build-static --out ./static-site
 - Logs:          docker logs --tail 30 openface-seeder
-- Live stats:    curl -fsSL https://openface.co/api/v1/stats
+- Live stats:    curl -fsSL https://openface.co/api/v1/stats   (fallbacks: https://openface.fi/api/v1/stats · https://openface.cx/api/v1/stats)
 - Disk check:    df -h
-- CLI updates:   openface update --check
+- CLI updates:   openface update --check   (multi-forge signed failover: GitHub → Codeberg → openface.fi / openface.cx)
 - Stop / remove: docker stop openface-seeder && docker rm openface-seeder
                  (and optionally: docker volume rm openface_seeder_data)

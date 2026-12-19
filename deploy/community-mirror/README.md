@@ -49,3 +49,21 @@ openface pull Qwen/Qwen3-0.6B-FP8 --api https://mirror.yourdomain.org
 # or add it to automatic failover:
 export OPENFACE_MIRRORS="https://mirror.yourdomain.org"
 ```
+
+## Upstream Failover Domains, Static Export & Sovereign Mirrors (`v0.5.0`)
+
+- **Upstream Failover Gateways:** If `https://openface.co` (Helsinki, FI) is unreachable from your host, point `OPENFACE_UPSTREAM_MIRROR` in `.env` at either independent fallback domain (`https://openface.fi` in Stockholm, SE or `https://openface.cx` in Chicago, US — both live with Njalla + deSEC DNSSEC `AD=true`), regional mirrors `us`/`nl`/`se.mirror.openface.{co,fi,cx}`, or the Tor v3 `.onion` (`http://khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion`).
+- **Zero-Backend Static Mirror (`openface build-static`):** Don't want to run Docker? Export a completely static, searchable catalog site (ready for Codeberg Pages, Cloudflare Pages, IPFS, Nginx, or Tor `.onion`) directly from any gateway or local snapshot:
+  ```bash
+  openface build-static --api https://openface.co --out ./static-site
+  # Or offline from the Codeberg Static Catalog Mirror:
+  curl -fsSL https://codeberg.org/openface-ai/openface-catalog-mirror/raw/branch/main/catalog.jsonl.gz -o catalog.jsonl.gz
+  openface build-static --snapshot ./catalog.jsonl.gz --web-dir ./web --out ./static-site
+  ```
+- **Official Sovereign Source & Catalog Mirrors:**
+  - **Codeberg Static Catalog Mirror:** `https://codeberg.org/openface-ai/openface-catalog-mirror` (`https://codeberg.org/openface-ai/openface-catalog-mirror/raw/branch/main/catalog.jsonl.gz`)
+  - **Codeberg Source & Releases (`v0.5.0`, 35 signed assets):** `https://codeberg.org/openface-ai/openface` ([`v0.5.0`](https://codeberg.org/openface-ai/openface/releases/tag/v0.5.0))
+  - **Radicle P2P Source Mirror (`rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n`):**
+    ```bash
+    rad clone rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n --seed z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776
+    ```

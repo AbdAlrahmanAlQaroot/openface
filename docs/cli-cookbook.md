@@ -49,6 +49,17 @@ openface resolve Qwen/Qwen3-0.6B-FP8 --dht
 openface sync --dht
 ```
 
+### Immutable Revisions & Pinned Pulls (`openface revisions`, `--rev`)
+Inspect every Ed25519-witnessed historical commit archived for a repo (including drift classification) and pull an exact commit SHA, unique prefix, or `infohash_v2`:
+```bash
+# List archived immutable revisions (add --offline to read strictly from local verified snapshot cache)
+openface revisions Qwen/Qwen3-0.6B-FP8
+openface revisions Qwen/Qwen3-0.6B-FP8 --offline --json
+
+# Pull a specific pinned revision (fails closed if any file or witness signature mismatches)
+openface pull Qwen/Qwen3-0.6B-FP8 --rev <commit-sha-or-prefix> --p2p --hf-cache
+```
+
 ### Cross-Check Against Live Upstream Hugging Face Commit Before Downloading
 ```bash
 openface pull Qwen/Qwen3-0.6B-FP8 --p2p --verify-hf
@@ -149,9 +160,10 @@ openface seed on --autostart \
 ```
 
 ### Diagnose Host Readiness (`openface doctor`)
-Checks gateway/mirror reachability, pinned Ed25519 witness keys, Hugging Face cache and seed-home free disk space, background seed daemon state, UPnP/NAT port `6883` reachability, optional `ollama` CLI availability, and symlink/hardlink filesystem support:
+Checks gateway and multi-TLD mirror failover (`openface.co`, `openface.fi`, `openface.cx`), proxy health and local Tor (`127.0.0.1:9050`/`9150`) detection, Hugging Face and `--hf-mirrors` reachability, UDP (BEP-15) and HTTPS tracker latency, Mainline DHT KRPC bootstrap reachability, pinned Ed25519 witness keys, Hugging Face cache and seed-home free disk space, background seed daemon state, UPnP/NAT port `6883` reachability, local inference runners, and symlink/hardlink filesystem support:
 ```bash
 openface doctor
+openface doctor --hf-mirrors https://hf-mirror.com --catalog-proxy socks5h://127.0.0.1:1080
 openface doctor --offline --json
 ```
 
@@ -228,9 +240,23 @@ openface co-sign Qwen/Qwen3-0.6B-FP8 --from-hf --sign-key ./witness.key --witnes
 openface co-sign Qwen/Qwen3-0.6B-FP8 --dir ./Qwen--Qwen3-0.6B-FP8 --sign-key ./witness.key --witness-id my-lab
 ```
 
+### User-Extensible Witness Trust (`openface trust`)
+Trust independent lab or community co-signers immediately without waiting for a binary release. Keys are validated as canonical non-small-order Ed25519 points and persisted atomically to `~/.openface/witnesses.json` (mode `0600`), merged with OpenFace's pinned built-in witnesses:
+```bash
+# List pinned built-in + user-added trusted Ed25519 witness keys
+openface trust list
+openface trust list --json
+
+# Add an independent witness public key (64-char hex) with a readable label
+openface trust add <64-char-ed25519-pubkey-hex> --label my-lab-witness
+
+# Remove a user-added witness by key or label (built-in pinned keys cannot be removed)
+openface trust rm my-lab-witness
+```
+
 ### Multi-Protocol Discovery & Syndication (`openface sync --dht`, `openface syndicate`)
 ```bash
-# Sync the full signed catalog.jsonl.gz torrent strictly over Mainline BitTorrent DHT
+# Sync the full signed catalog.jsonl.gz torrent strictly over Mainline BitTorrent DHT (openface:catalog:latest)
 openface sync --dht
 
 # Resolve via Nostr NIP-35 (uses pinned official OpenFace pubkey & relays by default)
@@ -254,7 +280,7 @@ openface status --json
 ```
 
 ### Check & Apply Signed Self-Upgrades (`openface update` / `openface upgrade`)
-Verifies the tag-bound Ed25519 release signature (`SHA256SUMS.txt.sig`) against the pinned release public key and checks the binary SHA-256 before replacing any file (`openface upgrade` is accepted as an alias for `openface update` in `v0.4.2+`):
+Verifies the tag-bound Ed25519 release signature (`SHA256SUMS.txt.sig`) against the pinned release public key and checks the binary SHA-256 before replacing any file — automatically failing over across GitHub Releases, [Codeberg Releases](https://codeberg.org/openface-ai/openface/releases/tag/v0.5.0), and `openface.co`/`openface.fi`/`openface.cx` (`openface upgrade` is accepted as an alias for `openface update`):
 ```bash
 openface update --check
 openface update
@@ -262,7 +288,60 @@ openface update
 
 ---
 
-## 7. Operator Hardening (`openface-api`)
+## 7. Restricted Networks (`--hf-mirrors`, Custom Trackers & Split Proxies)
+
+Full reference in [`docs/restricted-networks.md`](restricted-networks.md). Every byte downloaded through mirrors or proxies is still verified against Ed25519-signed manifest SHA-256 checksums and BEP-52 Merkle piece hashes:
+```bash
+# Pull or run via an untrusted Hugging Face HTTPS mirror (env: OPENFACE_HF_MIRRORS)
+openface pull Qwen/Qwen3-0.6B-FP8 --hf-mirrors https://hf-mirror.com
+openface run unsloth/Qwen3-4B-GGUF --hf-mirrors https://hf-mirror.com
+
+# Append extra trackers or load a tracker list file (env: OPENFACE_EXTRA_TRACKERS / OPENFACE_TRACKERS / OPENFACE_TRACKERS_FILE)
+openface pull Qwen/Qwen3-0.6B-FP8 --p2p \
+  --extra-trackers "https://tracker.example.org/announce,udp://tracker2.example.org:6969/announce"
+openface pull Qwen/Qwen3-0.6B-FP8 --p2p --trackers-file /etc/openface/trackers.txt
+
+# Route catalog & WebSeeds through proxies while keeping P2P direct (or use --proxy / --p2p-proxy)
+openface pull Qwen/Qwen3-0.6B-FP8 --p2p \
+  --catalog-proxy socks5h://127.0.0.1:1080 \
+  --webseed-proxy http://127.0.0.1:7890
+openface pull Qwen/Qwen3-0.6B-FP8 --p2p --proxy socks5h://127.0.0.1:9050
+```
+
+---
+
+## 8. Zero-Backend Static Mirror, Offline Local App & Sovereign Mirrors
+
+### Zero-Backend Static Catalog Mirror (`openface build-static`)
+Export a self-contained static HTML/JS/JSON mirror ready for IPFS, Codeberg Pages, Cloudflare Pages, S3, or Tor `.onion`:
+```bash
+# Build directly from the live verified catalog (or add --offline / --snapshot <file> for zero-network builds)
+openface build-static --out ./static-site
+openface build-static --offline --out ./static-site
+```
+
+### Offline Local Desktop App (`openface ui --offline`)
+Launch the loopback-only web app strictly against your verified local snapshot cache (zero outbound catalog traffic; `openface ui` also falls back to the cached snapshot automatically on unreachable gateways or HTTP `5xx`/`403`/`429`/`451`):
+```bash
+openface ui --offline
+openface ui --offline --addr 127.0.0.1:8787 --no-open
+```
+
+### Multi-Forge & Sovereign Mirrors
+OpenFace automatically fails over across independent TLDs, DNSSEC bootstrap records, and forges:
+- **Primary & Independent Fallback Domains (Njalla + deSEC DNSSEC `AD=true`):** `https://openface.co` (Helsinki, FI), `https://openface.fi` (Stockholm, SE), `https://openface.cx` (Chicago, US), plus regional mirrors `us`/`nl`/`se.mirror.openface.{co,fi,cx}`
+- **DNSSEC TXT Bootstrap (`AD=true`):** `_openface.openface.co`, `_openface.openface.fi`, `_openface.openface.cx`
+- **Tor v3 `.onion`:** `http://khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion`
+- **Codeberg Source & Signed Releases (35 assets):** `https://codeberg.org/openface-ai/openface` ([`v0.5.0`](https://codeberg.org/openface-ai/openface/releases/tag/v0.5.0))
+- **Codeberg Static Catalog Mirror:** `https://codeberg.org/openface-ai/openface-catalog-mirror` (`catalog.jsonl.gz`)
+- **Radicle P2P Source Mirror (`rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n`):**
+  ```bash
+  rad clone rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n --seed z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776
+  ```
+
+---
+
+## 9. Operator Hardening (`openface-api`)
 
 See [`docs/node-setup.md`](node-setup.md) and [`SECURITY.md`](../SECURITY.md) for full mirror/seeder deployment steps. Key `v0.4.1`+ operator flags & env vars:
 - `OPENFACE_ADMIN_TOKEN`: Distinct bearer token required for admin `PATCH` / `DELETE` endpoints (kept disabled/fail-closed when unset; never reuse `OPENFACE_PUBLISH_TOKEN`).
