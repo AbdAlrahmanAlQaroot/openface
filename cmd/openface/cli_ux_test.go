@@ -50,17 +50,26 @@ func TestParseFlagsFlexibleAutoDetectsBoolAndAliases(t *testing.T) {
 }
 
 func TestResolvePullModeMatrix(t *testing.T) {
-	withSeeders := &catalog.Entry{HasTorrentBlob: true, SeederCount: 3, UpstreamStatus: catalog.UpstreamAlive}
-	noSeeders := &catalog.Entry{HasTorrentBlob: true, SeederCount: 0, UpstreamStatus: catalog.UpstreamAlive}
-	deleted := &catalog.Entry{HasTorrentBlob: true, SeederCount: 0, UpstreamStatus: catalog.UpstreamDeleted}
-	gated := &catalog.Entry{HasTorrentBlob: true, SeederCount: 0, UpstreamStatus: catalog.UpstreamGated}
-	gatedWithSeeders := &catalog.Entry{HasTorrentBlob: true, SeederCount: 2, UpstreamStatus: catalog.UpstreamGated}
+	hfWebSeeds := []string{"https://huggingface.co/org/repo/resolve/main/"}
+	withSeeders := &catalog.Entry{HasTorrentBlob: true, SeederCount: 3, UpstreamStatus: catalog.UpstreamAlive, Manifest: manifest.Manifest{WebSeeds: hfWebSeeds}}
+	noSeeders := &catalog.Entry{HasTorrentBlob: true, SeederCount: 0, UpstreamStatus: catalog.UpstreamAlive, Manifest: manifest.Manifest{WebSeeds: hfWebSeeds}}
+	deleted := &catalog.Entry{HasTorrentBlob: true, SeederCount: 0, UpstreamStatus: catalog.UpstreamDeleted, Manifest: manifest.Manifest{WebSeeds: hfWebSeeds}}
+	gated := &catalog.Entry{HasTorrentBlob: true, SeederCount: 0, UpstreamStatus: catalog.UpstreamGated, Manifest: manifest.Manifest{WebSeeds: hfWebSeeds}}
+	gatedWithSeeders := &catalog.Entry{HasTorrentBlob: true, SeederCount: 2, UpstreamStatus: catalog.UpstreamGated, Manifest: manifest.Manifest{WebSeeds: hfWebSeeds}}
+	noWebSeeds := &catalog.Entry{HasTorrentBlob: true, SeederCount: 0, UpstreamStatus: catalog.UpstreamAlive}
+	btNative := &catalog.Entry{HasTorrentBlob: true, SeederCount: 0, UpstreamStatus: catalog.UpstreamBitTorrentNative, Manifest: manifest.Manifest{Tags: []string{"bittorrent-native"}}}
 
 	if _, useP2P, autoSw, err := resolvePullMode("auto", false, false, false, false, false, withSeeders); err != nil || !useP2P || !autoSw {
 		t.Fatalf("auto with seeders should choose P2P, got useP2P=%v auto=%v err=%v", useP2P, autoSw, err)
 	}
 	if _, useP2P, _, err := resolvePullMode("auto", false, false, false, false, false, noSeeders); err != nil || useP2P {
-		t.Fatalf("auto with 0 seeders alive should choose HTTP, got useP2P=%v err=%v", useP2P, err)
+		t.Fatalf("auto with 0 seeders alive and WebSeeds should choose HTTP, got useP2P=%v err=%v", useP2P, err)
+	}
+	if _, useP2P, autoSw, err := resolvePullMode("auto", false, false, false, false, false, noWebSeeds); err != nil || !useP2P || !autoSw {
+		t.Fatalf("auto with HasTorrentBlob and len(WebSeeds)==0 must auto-switch to P2P, got useP2P=%v auto=%v err=%v", useP2P, autoSw, err)
+	}
+	if _, useP2P, autoSw, err := resolvePullMode("auto", false, false, false, false, true, btNative); err != nil || !useP2P || !autoSw {
+		t.Fatalf("auto with BitTorrent-native entry must auto-switch to P2P even with HF_TOKEN, got useP2P=%v auto=%v err=%v", useP2P, autoSw, err)
 	}
 	if _, useP2P, _, err := resolvePullMode("auto", false, false, false, false, false, deleted); err != nil || !useP2P {
 		t.Fatalf("auto with deleted upstream should choose P2P, got useP2P=%v err=%v", useP2P, err)
@@ -532,7 +541,7 @@ func TestPullHFCacheEmitsRevisionMarker(t *testing.T) {
 }
 
 func TestDoctorChecksAndCompletionScripts(t *testing.T) {
-	// 1. Offline doctor check succeeds and covers all 8 sections (including disk_space & nat_reachability).
+	// 1. Offline doctor check succeeds and covers all 12 sections (including proxy, hf_mirrors, trackers, dht, disk_space, and nat_reachability).
 	rep := runDoctorChecks(context.Background(), doctorOptions{
 		APIURL:           "https://openface.co",
 		SeedHome:         t.TempDir(),
@@ -543,8 +552,8 @@ func TestDoctorChecksAndCompletionScripts(t *testing.T) {
 	if !rep.Passed {
 		t.Fatalf("expected offline doctor check to pass, got:\n%s", renderDoctorReport(rep))
 	}
-	if len(rep.Checks) != 8 {
-		t.Fatalf("expected 8 doctor checks, got %d", len(rep.Checks))
+	if len(rep.Checks) != 12 {
+		t.Fatalf("expected 12 doctor checks, got %d", len(rep.Checks))
 	}
 
 	// 2. Online doctor check with mocked HTTP 200 gateway & NAT reachability probes!
@@ -649,3 +658,15 @@ func TestDoctorChecksAndCompletionScripts(t *testing.T) {
 type rateLimitFunc func(up, down int64)
 
 func (f rateLimitFunc) SetRateLimits(up, down int64) { f(up, down) }
+
+func TestArgsHaveHelpFlag(t *testing.T) {
+	if !argsHaveHelpFlag([]string{"--help"}) || !argsHaveHelpFlag([]string{"Qwen/Qwen3", "-h"}) || !argsHaveHelpFlag([]string{"-help"}) {
+		t.Fatal("expected -h/--help/-help to be detected")
+	}
+	if argsHaveHelpFlag([]string{"Qwen/Qwen3", "--p2p"}) {
+		t.Fatal("did not expect normal flags to match help")
+	}
+	if argsHaveHelpFlag([]string{"--", "--help"}) {
+		t.Fatal("did not expect --help after -- separator to match help")
+	}
+}

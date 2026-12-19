@@ -3,7 +3,7 @@ package syndicate
 import (
 	"testing"
 
-	"github.com/openface-ai/openface/pkg/mirror"
+	"github.com/openface-ai/openface/pkg/manifest"
 )
 
 // [R8 Finding 1] Syndicate host checks delegate to fastfetch and reject non-canonical IPv6
@@ -60,7 +60,7 @@ func TestR8_SyndicateRejectsNonCanonicalIPv6AndIPv4Hosts(t *testing.T) {
 	for _, u := range []string{
 		"https://[2001:4860:4860::8888]/ws/",
 		"https://openface.co/ws/",
-		mirror.DefaultTorOnionURL + "/ws/",
+		"http://" + manifest.DefaultTorOnionHost + "/ws/",
 		"https://khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion/ws/",
 	} {
 		if !isSafePublicWebSeedURL(u) {

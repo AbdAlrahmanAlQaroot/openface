@@ -844,10 +844,10 @@ func TestWave2RunStartGPULayersBoundsAndManifestV1JSONAndNoMMProj(t *testing.T) 
 	srv.runBinOverride = fakeRunner
 	h := srv.Handler()
 
-	// Default server version bumped to 0.4.6.
+	// Default server version bumped to 0.5.0.
 	recStatus := getLoopback(h, "/api/local/status")
-	if recStatus.Code != http.StatusOK || !strings.Contains(recStatus.Body.String(), `"version":"0.4.6"`) {
-		t.Fatalf("expected default version 0.4.6 in /api/local/status, got %d (%s)", recStatus.Code, recStatus.Body.String())
+	if recStatus.Code != http.StatusOK || !strings.Contains(recStatus.Body.String(), `"version":"0.5.0"`) {
+		t.Fatalf("expected default version 0.5.0 in /api/local/status, got %d (%s)", recStatus.Code, recStatus.Body.String())
 	}
 
 	// 1. Out-of-range gpu_layers must return 400 Bad Request.

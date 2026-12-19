@@ -649,8 +649,8 @@ func TestRelaySSRFBlocking(t *testing.T) {
 		resp.Body.Close()
 		t.Fatalf("SECURITY: safe relay transport dialed loopback server %s when AllowInsecureRelay=false", srv.URL)
 	}
-	if !strings.Contains(err.Error(), "blocked connection") {
-		t.Fatalf("expected fastfetch post-DNS socket block error, got: %v", err)
+	if !strings.Contains(err.Error(), "blocked connection") && !strings.Contains(err.Error(), "blocked request to local/private host") {
+		t.Fatalf("expected fastfetch SSRF block error, got: %v", err)
 	}
 }
 

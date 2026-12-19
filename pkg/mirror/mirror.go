@@ -24,6 +24,11 @@ const PrimaryURL = "https://openface.co"
 // Once response headers arrive, the body read continues under the caller's original context.
 var DefaultPerAttemptTimeout = 8 * time.Second
 
+// minDynamicAttemptTimeout floors dynamic per-attempt deadline shares so slow TLS
+// handshakes are not prematurely aborted when many mirrors exist, while still bounded
+// by half the remaining caller budget on tight contexts.
+var minDynamicAttemptTimeout = 1500 * time.Millisecond
+
 // Mirror describes a public OpenFace catalog gateway / read-only mirror.
 type Mirror struct {
 	ID      string `json:"id"`
@@ -37,7 +42,58 @@ type Mirror struct {
 // DefaultTorOnionURL is the built-in zero-DNS EU Tor v3 hidden service mirror.
 const DefaultTorOnionURL = "http://khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion"
 
-// DefaultMirrors is the built-in multi-continent HTTPS + Tor mirror roster.
+// DefaultStaticSnapshotURLs lists public Git-mirror static catalog snapshot URLs
+// used as Tier 3 failover when openface.co HTTPS gateways are unavailable or blocked.
+// Every downloaded snapshot is strictly Ed25519 witness-verified before use.
+var DefaultStaticSnapshotURLs = []string{
+	"https://raw.githubusercontent.com/openface-ai/openface-catalog-mirror/main/catalog.jsonl.gz",
+	"https://codeberg.org/openface-ai/openface-catalog-mirror/raw/branch/main/catalog.jsonl.gz",
+	"https://raw.githubusercontent.com/openface-ai/openface-catalog-mirror/main/catalog.jsonl",
+	"https://codeberg.org/openface-ai/openface-catalog-mirror/raw/branch/main/catalog.jsonl",
+}
+
+// StaticSnapshotURLs returns an ordered, deduplicated list of static catalog snapshot URLs,
+// combining extraCSV, OPENFACE_STATIC_SNAPSHOT_URLS, and DefaultStaticSnapshotURLs.
+func StaticSnapshotURLs(extraCSV string) []string {
+	out := make([]string, 0, len(DefaultStaticSnapshotURLs)+4)
+	seen := make(map[string]bool, len(DefaultStaticSnapshotURLs)+4)
+	add := func(raw string) {
+		u := strings.TrimSpace(raw)
+		if u == "" {
+			return
+		}
+		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+			return
+		}
+		if seen[u] {
+			return
+		}
+		seen[u] = true
+		out = append(out, u)
+	}
+	for _, part := range strings.Split(extraCSV, ",") {
+		add(part)
+	}
+	if envURLs := strings.TrimSpace(os.Getenv("OPENFACE_STATIC_SNAPSHOT_URLS")); envURLs != "" {
+		for _, part := range strings.Split(envURLs, ",") {
+			add(part)
+		}
+	}
+	for _, u := range DefaultStaticSnapshotURLs {
+		add(u)
+	}
+	return out
+}
+
+// DefaultDNSDomains lists OpenFace's independent DNSSEC-signed domains queried for
+// `_openface.<domain>` TXT mirror bootstrap records (across independent TLDs & DNS providers).
+var DefaultDNSDomains = []string{
+	"openface.co",
+	"openface.fi",
+	"openface.cx",
+}
+
+// DefaultMirrors is the built-in multi-continent, multi-TLD HTTPS + Tor mirror roster.
 var DefaultMirrors = []Mirror{
 	{
 		ID:      "primary-eu-fi",
@@ -46,6 +102,20 @@ var DefaultMirrors = []Mirror{
 		Network: "https",
 		URL:     PrimaryURL,
 		Primary: true,
+	},
+	{
+		ID:      "mirror-fi-se",
+		Name:    "OpenFace Fallback Domain (.fi · SE Stockholm)",
+		Region:  "eu-north-se",
+		Network: "https",
+		URL:     "https://openface.fi",
+	},
+	{
+		ID:      "mirror-cx-us",
+		Name:    "OpenFace Fallback Domain (.cx · US Chicago)",
+		Region:  "us-central-il",
+		Network: "https",
+		URL:     "https://openface.cx",
 	},
 	{
 		ID:      "mirror-us-il",
@@ -60,6 +130,13 @@ var DefaultMirrors = []Mirror{
 		Region:  "eu-west-nl",
 		Network: "https",
 		URL:     "https://nl.mirror.openface.co",
+	},
+	{
+		ID:      "mirror-eu-nl-fi",
+		Name:    "OpenFace Mirror (NL Amsterdam · .fi)",
+		Region:  "eu-west-nl",
+		Network: "https",
+		URL:     "https://nl.mirror.openface.fi",
 	},
 	{
 		ID:      "mirror-eu-se",
@@ -111,9 +188,10 @@ func ListMirrors(extraCSV string) []Mirror {
 
 // BuildCandidateList builds an ordered, deduplicated list of candidate API base URLs.
 // Always tries primary first, followed by any explicit extraMirrors (or OPENFACE_MIRRORS).
-// When primary is empty or equals PrimaryURL ("https://openface.co"), the built-in global
-// HTTPS mirrors are automatically appended as failover endpoints. Custom non-default
-// primaries (such as localhost or private mirrors) are respected without leaking traffic
+// When primary is empty or is an official clearnet HTTPS OpenFace gateway (openface.co,
+// openface.fi, openface.cx, or their official subdomains), the built-in global HTTPS mirrors
+// are automatically appended as failover endpoints. Custom non-default primaries (such as
+// localhost, cleartext http://, or private mirrors) are respected without leaking traffic
 // to public gateways unless extraMirrors are explicitly supplied.
 func BuildCandidateList(primary string, extraMirrors []string) []string {
 	p := normalizeBaseURL(primary)
@@ -124,10 +202,11 @@ func BuildCandidateList(primary string, extraMirrors []string) []string {
 	seen := make(map[string]bool, 8)
 	add := func(raw string) {
 		u := normalizeBaseURL(raw)
-		if u == "" || seen[u] {
+		key := strings.ToLower(u)
+		if u == "" || seen[key] {
 			return
 		}
-		seen[u] = true
+		seen[key] = true
 		out = append(out, u)
 	}
 
@@ -142,7 +221,7 @@ func BuildCandidateList(primary string, extraMirrors []string) []string {
 			add(part)
 		}
 	}
-	if strings.EqualFold(p, PrimaryURL) {
+	if isOfficialClearnetAPI(p) {
 		for _, m := range DefaultMirrors {
 			if m.Network == "tor" || strings.Contains(strings.ToLower(m.URL), ".onion") {
 				continue
@@ -151,6 +230,46 @@ func BuildCandidateList(primary string, extraMirrors []string) []string {
 		}
 	}
 	return out
+}
+
+func computeAttemptTimeout(ctx context.Context, remainingCandidates int, hasMoreWorkAfter bool) time.Duration {
+	if remainingCandidates <= 1 && !hasMoreWorkAfter {
+		return 0
+	}
+	perAttempt := DefaultPerAttemptTimeout
+	if perAttempt <= 0 {
+		return 0
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return perAttempt
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return perAttempt
+	}
+	slots := remainingCandidates
+	if hasMoreWorkAfter {
+		slots++
+	}
+	if slots <= 1 {
+		return perAttempt
+	}
+	share := remaining / time.Duration(slots)
+	floor := minDynamicAttemptTimeout
+	if half := remaining / 2; half < floor {
+		floor = half
+	}
+	if perAttempt < floor {
+		floor = perAttempt
+	}
+	if share < floor {
+		share = floor
+	}
+	if share > perAttempt {
+		share = perAttempt
+	}
+	return share
 }
 
 // cancelOnCloseReadCloser ensures an attempt's context cancel function is released once
@@ -256,10 +375,7 @@ func GetWithHeadersFailover(ctx context.Context, client *http.Client, bases []st
 				req.Header.Set(hk, hv)
 			}
 		}
-		var attemptTimeout time.Duration
-		if i < len(validBases)-1 {
-			attemptTimeout = DefaultPerAttemptTimeout
-		}
+		attemptTimeout := computeAttemptTimeout(ctx, len(validBases)-i, false)
 		resp, err := doWithHeaderTimeout(ctx, client, req, attemptTimeout)
 		if err != nil {
 			lastErr = err
@@ -311,10 +427,7 @@ func PostJSONWithFailover(ctx context.Context, client *http.Client, bases []stri
 			continue
 		}
 		req.Header.Set("Content-Type", "application/json")
-		var attemptTimeout time.Duration
-		if i < len(validBases)-1 {
-			attemptTimeout = DefaultPerAttemptTimeout
-		}
+		attemptTimeout := computeAttemptTimeout(ctx, len(validBases)-i, false)
 		resp, err := doWithHeaderTimeout(ctx, client, req, attemptTimeout)
 		if err != nil {
 			lastErr = err

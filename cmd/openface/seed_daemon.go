@@ -34,6 +34,7 @@ import (
 
 	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/crossseed"
+	"github.com/openface-ai/openface/pkg/fastfetch"
 	"github.com/openface-ai/openface/pkg/manifest"
 	"github.com/openface-ai/openface/pkg/mirror"
 	"github.com/openface-ai/openface/pkg/p2p"
@@ -63,8 +64,15 @@ type seedConfig struct {
 	MinFreeDiskBytes      int64    `json:"min_free_disk_bytes,omitempty"`
 	MinFreeDiskConfigured bool     `json:"min_free_disk_configured,omitempty"`
 	DisableUPnP           bool     `json:"disable_upnp,omitempty"`
-	LatencyPad           string   `json:"latency_pad,omitempty"`
-	Autostart            bool     `json:"autostart,omitempty"`
+	LatencyPad            string   `json:"latency_pad,omitempty"`
+	Autostart             bool     `json:"autostart,omitempty"`
+	HFMirrors             []string `json:"hf_mirrors,omitempty"`
+	ExtraTrackers         []string `json:"extra_trackers,omitempty"`
+	Trackers              []string `json:"trackers,omitempty"`
+	ProxyURL              string   `json:"proxy_url,omitempty"`
+	CatalogProxyURL       string   `json:"catalog_proxy_url,omitempty"`
+	WebSeedProxyURL       string   `json:"webseed_proxy_url,omitempty"`
+	P2PProxyURL           string   `json:"p2p_proxy_url,omitempty"`
 }
 
 type seedRegistryEntry struct {
@@ -328,6 +336,14 @@ Flags for "openface seed on":
   --port <port>           BitTorrent TCP/UDP listen port (default: 6883, 0=ephemeral)
   --api <url>             OpenFace catalog API URL (default: https://openface.co)
   --region <label>        Optional region tag for heartbeats (default: global)
+  --hf-mirrors <csv>      Optional HTTPS Hugging Face mirror base URLs (e.g. https://hf-mirror.com; 'off' clears)
+  --extra-trackers <csv>  Optional extra udp:// or https:// BitTorrent trackers ('off' clears)
+  --trackers <csv>        Optional custom tracker list replacing defaults ('off' clears)
+  --trackers-file <path>  Optional trackerslist.com newline-delimited tracker file
+  --proxy <url>           Optional global proxy URL (http/https/socks5/socks5h; 'off' clears)
+  --catalog-proxy <url>   Optional catalog API proxy URL ('off' clears)
+  --webseed-proxy <url>   Optional BEP-19 WebSeed proxy URL ('off' clears)
+  --p2p-proxy <url>       Optional P2P TCP peer/tracker proxy URL ('off' clears)
   --autostart             Install user login autostart (macOS launchd / Linux systemd / Windows Startup)
   --home <dir>            State directory (default: ~/.openface/seed)
 
@@ -395,6 +411,7 @@ func cmdSeedOn(args []string) error {
 	upnp := fs.Bool("upnp", true, "Enable automatic UPnP port forwarding (--upnp=false disables)")
 	latencyPad := fs.String("latency-pad", "", "Optional P2P/DHT outbound RTT padding (e.g. 50ms-200ms, 0=off)")
 	autostart := fs.Bool("autostart", false, "Install user login autostart (macOS launchd / Linux systemd)")
+	nf := bindNetworkFlags(fs)
 	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
@@ -409,6 +426,9 @@ func cmdSeedOn(args []string) error {
 	prevCfg.PinnedRepos = append([]string(nil), cfg.PinnedRepos...)
 	prevCfg.OnlyOrgs = append([]string(nil), cfg.OnlyOrgs...)
 	prevCfg.ExcludePatterns = append([]string(nil), cfg.ExcludePatterns...)
+	prevCfg.HFMirrors = append([]string(nil), cfg.HFMirrors...)
+	prevCfg.ExtraTrackers = append([]string(nil), cfg.ExtraTrackers...)
+	prevCfg.Trackers = append([]string(nil), cfg.Trackers...)
 	cfg.Enabled = true
 	cfg.Prompted = true
 	if strings.TrimSpace(*api) != "" {
@@ -487,6 +507,9 @@ func cmdSeedOn(args []string) error {
 	autostartExplicit := visited["autostart"]
 	if autostartExplicit {
 		cfg.Autostart = *autostart
+	}
+	if err := applyNetworkFlagsToSeedConfig(&cfg, nf, visited); err != nil {
+		return err
 	}
 	if err := saveSeedConfig(*home, cfg); err != nil {
 		return err
@@ -712,6 +735,25 @@ func cmdSeedStatus(args []string) error {
 		padLabel = cfg.LatencyPad
 	}
 	fmt.Printf("  Latency padding   : %s\n", padLabel)
+	if effNet, nErr := resolveSeedNetworkConfig(cfg, nil); nErr == nil {
+		if ps := effNet.redactedProxySummary(); ps != "" {
+			fmt.Printf("  Proxy routing     : %s\n", ps)
+		}
+		if len(effNet.HFMirrors) > 0 {
+			fmt.Printf("  HF mirrors        : %s\n", strings.Join(effNet.HFMirrors, ", "))
+		}
+		if len(effNet.Trackers) > 0 || len(effNet.ExtraTrackers) > 0 {
+			effTr := effNet.effectiveTrackers()
+			mode := fmt.Sprintf("default + %d extra", len(effNet.ExtraTrackers))
+			if len(effNet.Trackers) > 0 {
+				mode = fmt.Sprintf("%d custom", len(effNet.Trackers))
+				if len(effNet.ExtraTrackers) > 0 {
+					mode += fmt.Sprintf(" + %d extra", len(effNet.ExtraTrackers))
+				}
+			}
+			fmt.Printf("  Trackers          : %d configured (%s)\n", len(effTr), mode)
+		}
+	}
 	fmt.Printf("  Registered repos  : %d (%s zero-copy)\n", len(reg), formatSeedBytes(totalBytes))
 	fmt.Printf("  Log file          : %s\n", seedLogPath(*home))
 
@@ -1225,6 +1267,7 @@ func applySeedBandwidthSchedule(eng rateLimitSetter, cfg seedConfig, sched *seed
 func cmdSeedRun(args []string) error {
 	fs := flag.NewFlagSet("seed run", flag.ExitOnError)
 	home := fs.String("home", defaultSeedHome(), "State directory for background seeder")
+	nf := bindNetworkFlags(fs)
 	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
@@ -1262,6 +1305,10 @@ func cmdSeedRun(args []string) error {
 	}
 
 	padMin, padMax, _ := p2p.ParseLatencyPad(cfg.LatencyPad)
+	netCfg, netErr := resolveSeedNetworkConfig(cfg, nf)
+	if netErr != nil {
+		return fmt.Errorf("invalid seed network config: %w", netErr)
+	}
 	var bwSched *seeder.BandwidthSchedule
 	if strings.TrimSpace(cfg.BandwidthSchedule) != "" {
 		parsedSched, sErr := seeder.ParseBandwidthSchedule(cfg.BandwidthSchedule)
@@ -1274,7 +1321,7 @@ func cmdSeedRun(args []string) error {
 	initUp, initDown, initRule := applySeedBandwidthSchedule(nil, cfg, bwSched, time.Now())
 
 	listenPort := cfg.ListenPort
-	eng, err := p2p.NewEngine(p2p.Config{
+	p2pCfg := p2p.Config{
 		DataDir:                seedDataDir(*home),
 		ListenPort:             listenPort,
 		Seed:                   true,
@@ -1283,20 +1330,14 @@ func cmdSeedRun(args []string) error {
 		MaxDownloadBytesPerSec: initDown,
 		LatencyPadMin:          padMin,
 		LatencyPadMax:          padMax,
-	})
+	}
+	netCfg.applyToP2PConfig(&p2pCfg)
+	eng, err := p2p.NewEngine(p2pCfg)
 	if err != nil && listenPort != 0 {
 		log.Printf("[openface-seed] port %d unavailable (%v); falling back to ephemeral port", listenPort, err)
 		listenPort = 0
-		eng, err = p2p.NewEngine(p2p.Config{
-			DataDir:                seedDataDir(*home),
-			ListenPort:             0,
-			Seed:                   true,
-			DisableUPnP:            cfg.DisableUPnP,
-			MaxUploadBytesPerSec:   initUp,
-			MaxDownloadBytesPerSec: initDown,
-			LatencyPadMin:          padMin,
-			LatencyPadMax:          padMax,
-		})
+		p2pCfg.ListenPort = 0
+		eng, err = p2p.NewEngine(p2pCfg)
 	}
 	if err != nil {
 		return fmt.Errorf("start p2p seed engine: %w", err)
@@ -1325,10 +1366,19 @@ func cmdSeedRun(args []string) error {
 
 	log.Printf("[openface-seed] daemon started pid=%d peer=%s port=%d max_upload=%d B/s api=%s",
 		os.Getpid(), cfg.PeerID, listenPort, cfg.MaxUploadBytesPerS, cfg.CatalogAPI)
+	if ps := netCfg.redactedProxySummary(); ps != "" {
+		log.Printf("[openface-seed] proxy routing active: %s", ps)
+	}
+	if len(netCfg.Trackers) > 0 || len(netCfg.ExtraTrackers) > 0 {
+		log.Printf("[openface-seed] custom/extra trackers active (%d total)", len(netCfg.effectiveTrackers()))
+	}
 
-	active := make(map[string]seedRegistryEntry)   // infohash_v2 -> active entry
+	active := make(map[string]seedRegistryEntry)        // infohash_v2 -> active entry
 	activeTorrents := make(map[string]*torrent.Torrent) // infohash_v2 -> attached torrent
-	httpClient := &http.Client{Timeout: 20 * time.Second}
+	httpClient, hcErr := netCfg.catalogHTTPClient(20*time.Second, cfg.CatalogAPI)
+	if hcErr != nil {
+		return fmt.Errorf("configure seed catalog HTTP client: %w", hcErr)
+	}
 	statsStore := seeder.OpenStatsStore(*home)
 	sampleStats := func() {
 		var seededBytes int64
@@ -1526,7 +1576,7 @@ func cmdSeedRun(args []string) error {
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := httpClient.Do(req)
 		if err != nil {
-			log.Printf("[openface-seed] heartbeat warning: %v", err)
+			log.Printf("[openface-seed] heartbeat warning: %v", fastfetch.RedactURLError(err))
 			return
 		}
 		resp.Body.Close()
@@ -1576,10 +1626,18 @@ func cmdSeedRun(args []string) error {
 // maybeRegisterPulledArchive handles opt-in background seeding right after `openface pull` finishes.
 // Never silently starts a daemon without consent; never blocks non-TTY scripts/CI.
 func maybeRegisterPulledArchive(ctx context.Context, apiBase string, entry *catalog.Entry, downloadDir string, forceSeed, noSeed bool) {
-	maybeRegisterPulledArchiveInHome(ctx, defaultSeedHome(), apiBase, entry, downloadDir, forceSeed, noSeed, os.Stderr)
+	maybeRegisterPulledArchiveInHomeWithNetwork(ctx, defaultSeedHome(), apiBase, entry, downloadDir, forceSeed, noSeed, resolvedNetworkConfig{}, os.Stderr)
+}
+
+func maybeRegisterPulledArchiveWithNetwork(ctx context.Context, apiBase string, entry *catalog.Entry, downloadDir string, forceSeed, noSeed bool, netCfg resolvedNetworkConfig) {
+	maybeRegisterPulledArchiveInHomeWithNetwork(ctx, defaultSeedHome(), apiBase, entry, downloadDir, forceSeed, noSeed, netCfg, os.Stderr)
 }
 
 func maybeRegisterPulledArchiveInHome(ctx context.Context, home, apiBase string, entry *catalog.Entry, downloadDir string, forceSeed, noSeed bool, warnOut io.Writer) {
+	maybeRegisterPulledArchiveInHomeWithNetwork(ctx, home, apiBase, entry, downloadDir, forceSeed, noSeed, resolvedNetworkConfig{}, warnOut)
+}
+
+func maybeRegisterPulledArchiveInHomeWithNetwork(ctx context.Context, home, apiBase string, entry *catalog.Entry, downloadDir string, forceSeed, noSeed bool, netCfg resolvedNetworkConfig, warnOut io.Writer) {
 	if noSeed || entry == nil || !entry.HasTorrentBlob {
 		return
 	}
@@ -1607,6 +1665,7 @@ func maybeRegisterPulledArchiveInHome(ctx context.Context, home, apiBase string,
 			cfg.Enabled = true
 			cfg.Prompted = true
 			cfg.CatalogAPI = strings.TrimRight(apiBase, "/")
+			applyResolvedNetworkToSeedConfigIfUnset(&cfg, netCfg)
 			_ = saveSeedConfig(home, cfg)
 		}
 	} else if !cfg.Prompted {
@@ -1627,6 +1686,7 @@ func maybeRegisterPulledArchiveInHome(ctx context.Context, home, apiBase string,
 				if cfg.MaxUploadBytesPerS == 0 {
 					cfg.MaxUploadBytesPerS = defaultPullSeedUploadCap
 				}
+				applyResolvedNetworkToSeedConfigIfUnset(&cfg, netCfg)
 				shouldSeed = true
 			}
 			_ = saveSeedConfig(home, cfg)
@@ -1715,7 +1775,10 @@ func registerPulledRepoForSeeding(ctx context.Context, home, apiBase string, ent
 	tPath := filepath.Join(seedTorrentsDir(home), ih+".torrent")
 	tBytes, err := os.ReadFile(tPath)
 	if err != nil || len(tBytes) == 0 {
-		client := &http.Client{Timeout: 30 * time.Second}
+		client, cerr := seedCatalogHTTPClient(30*time.Second, apiBase, cfg)
+		if cerr != nil {
+			return cerr
+		}
 		candidates := mirror.BuildCandidateList(apiBase, nil)
 		resp, _, err := mirror.GetWithFailover(ctx, client, candidates, "/api/v1/torrents/"+ih+".torrent")
 		if err != nil {
@@ -1870,7 +1933,10 @@ func registerPartialPulledFileMapForSeeding(ctx context.Context, home, apiBase s
 	tPath := filepath.Join(seedTorrentsDir(home), ih+".torrent")
 	tBytes, err := os.ReadFile(tPath)
 	if err != nil || len(tBytes) == 0 {
-		client := &http.Client{Timeout: 30 * time.Second}
+		client, cerr := seedCatalogHTTPClient(30*time.Second, apiBase, cfg)
+		if cerr != nil {
+			return cerr
+		}
 		candidates := mirror.BuildCandidateList(apiBase, nil)
 		resp, _, err := mirror.GetWithFailover(ctx, client, candidates, "/api/v1/torrents/"+ih+".torrent")
 		if err != nil {
@@ -2479,9 +2545,222 @@ func seedSettingsChanged(prev, cur seedConfig) bool {
 		cur.LatencyPad != prev.LatencyPad ||
 		cur.ModelsOnly != prev.ModelsOnly ||
 		cur.MinFreeDiskBytes != prev.MinFreeDiskBytes ||
+		cur.ProxyURL != prev.ProxyURL ||
+		cur.CatalogProxyURL != prev.CatalogProxyURL ||
+		cur.WebSeedProxyURL != prev.WebSeedProxyURL ||
+		cur.P2PProxyURL != prev.P2PProxyURL ||
 		!slices.Equal(cur.PinnedRepos, prev.PinnedRepos) ||
 		!slices.Equal(cur.OnlyOrgs, prev.OnlyOrgs) ||
-		!slices.Equal(cur.ExcludePatterns, prev.ExcludePatterns)
+		!slices.Equal(cur.ExcludePatterns, prev.ExcludePatterns) ||
+		!slices.Equal(cur.HFMirrors, prev.HFMirrors) ||
+		!slices.Equal(cur.ExtraTrackers, prev.ExtraTrackers) ||
+		!slices.Equal(cur.Trackers, prev.Trackers)
+}
+
+func isClearSentinel(s string) bool {
+	v := strings.TrimSpace(s)
+	return v == "" || strings.EqualFold(v, "off") || strings.EqualFold(v, "none")
+}
+
+func applyNetworkFlagsToSeedConfig(cfg *seedConfig, nf *networkFlags, visited map[string]bool) error {
+	if cfg == nil || nf == nil {
+		return nil
+	}
+	if visited["hf-mirrors"] {
+		if isClearSentinel(nf.hfMirrors) {
+			cfg.HFMirrors = nil
+		} else {
+			parsed, err := fastfetch.ParseHFMirrors(nf.hfMirrors)
+			if err != nil {
+				return fmt.Errorf("invalid --hf-mirrors: %w", err)
+			}
+			cfg.HFMirrors = parsed
+		}
+	}
+	if visited["trackers"] {
+		if isClearSentinel(nf.trackers) {
+			cfg.Trackers = nil
+		} else {
+			validated, err := p2p.ValidateTrackers(splitCSVNonEmpty(nf.trackers), false)
+			if err != nil {
+				return fmt.Errorf("invalid --trackers: %w", err)
+			}
+			cfg.Trackers = validated
+		}
+	}
+	if visited["extra-trackers"] || visited["trackers-file"] {
+		var combined []string
+		if visited["extra-trackers"] {
+			if !isClearSentinel(nf.extraTrackers) {
+				combined = append(combined, splitCSVNonEmpty(nf.extraTrackers)...)
+			}
+		} else {
+			combined = append(combined, cfg.ExtraTrackers...)
+		}
+		if visited["trackers-file"] && !isClearSentinel(nf.trackersFile) {
+			fileTrackers, err := p2p.LoadTrackersFile(strings.TrimSpace(nf.trackersFile))
+			if err != nil {
+				return fmt.Errorf("invalid --trackers-file: %w", err)
+			}
+			combined = append(combined, fileTrackers...)
+		}
+		if len(combined) == 0 {
+			cfg.ExtraTrackers = nil
+		} else {
+			validated, err := p2p.ValidateTrackers(combined, false)
+			if err != nil {
+				return fmt.Errorf("invalid extra trackers: %w", err)
+			}
+			cfg.ExtraTrackers = validated
+		}
+	}
+	setProxyField := func(flagName, raw string, dst *string) error {
+		if !visited[flagName] {
+			return nil
+		}
+		if isClearSentinel(raw) {
+			*dst = ""
+			return nil
+		}
+		if _, err := fastfetch.ValidateProxyURL(raw); err != nil {
+			return fmt.Errorf("invalid --%s: %w", flagName, err)
+		}
+		*dst = strings.TrimSpace(raw)
+		return nil
+	}
+	if err := setProxyField("proxy", nf.proxy, &cfg.ProxyURL); err != nil {
+		return err
+	}
+	if err := setProxyField("catalog-proxy", nf.catalogProxy, &cfg.CatalogProxyURL); err != nil {
+		return err
+	}
+	if err := setProxyField("webseed-proxy", nf.webSeedProxy, &cfg.WebSeedProxyURL); err != nil {
+		return err
+	}
+	if err := setProxyField("p2p-proxy", nf.p2pProxy, &cfg.P2PProxyURL); err != nil {
+		return err
+	}
+	return nil
+}
+
+func applyResolvedNetworkToSeedConfigIfUnset(cfg *seedConfig, netCfg resolvedNetworkConfig) {
+	if cfg == nil {
+		return
+	}
+	if len(cfg.HFMirrors) == 0 && len(netCfg.HFMirrors) > 0 && netCfg.ExplicitFlags["hf-mirrors"] {
+		cfg.HFMirrors = append([]string(nil), netCfg.HFMirrors...)
+	}
+	if len(cfg.Trackers) == 0 && len(netCfg.Trackers) > 0 && netCfg.ExplicitFlags["trackers"] {
+		cfg.Trackers = append([]string(nil), netCfg.Trackers...)
+	}
+	if len(cfg.ExtraTrackers) == 0 && len(netCfg.ExtraTrackers) > 0 &&
+		(netCfg.ExplicitFlags["extra-trackers"] || netCfg.ExplicitFlags["trackers-file"]) {
+		cfg.ExtraTrackers = append([]string(nil), netCfg.ExtraTrackers...)
+	}
+	// Never silently persist ambient OPENFACE_*_PROXY environment credentials into
+	// ~/.openface/seed/config.json; persist only proxy flags explicitly passed on the CLI.
+	if cfg.ProxyURL == "" && netCfg.ExplicitFlags["proxy"] && strings.TrimSpace(netCfg.ExplicitProxies.Global) != "" {
+		cfg.ProxyURL = strings.TrimSpace(netCfg.ExplicitProxies.Global)
+	}
+	if cfg.CatalogProxyURL == "" && netCfg.ExplicitFlags["catalog-proxy"] && strings.TrimSpace(netCfg.ExplicitProxies.Catalog) != "" && strings.TrimSpace(netCfg.ExplicitProxies.Catalog) != cfg.ProxyURL {
+		cfg.CatalogProxyURL = strings.TrimSpace(netCfg.ExplicitProxies.Catalog)
+	}
+	if cfg.WebSeedProxyURL == "" && netCfg.ExplicitFlags["webseed-proxy"] && strings.TrimSpace(netCfg.ExplicitProxies.WebSeed) != "" && strings.TrimSpace(netCfg.ExplicitProxies.WebSeed) != cfg.ProxyURL {
+		cfg.WebSeedProxyURL = strings.TrimSpace(netCfg.ExplicitProxies.WebSeed)
+	}
+	if cfg.P2PProxyURL == "" && netCfg.ExplicitFlags["p2p-proxy"] && strings.TrimSpace(netCfg.ExplicitProxies.P2P) != "" && strings.TrimSpace(netCfg.ExplicitProxies.P2P) != cfg.ProxyURL {
+		cfg.P2PProxyURL = strings.TrimSpace(netCfg.ExplicitProxies.P2P)
+	}
+}
+
+// resolveSeedNetworkConfig merges explicit CLI flags (when nf != nil) > persisted seedConfig >
+// OPENFACE_* environment variables, returning validated proxy/mirror/tracker configuration.
+func resolveSeedNetworkConfig(cfg seedConfig, nf *networkFlags) (resolvedNetworkConfig, error) {
+	merged := cfg
+	merged.HFMirrors = append([]string(nil), cfg.HFMirrors...)
+	merged.ExtraTrackers = append([]string(nil), cfg.ExtraTrackers...)
+	merged.Trackers = append([]string(nil), cfg.Trackers...)
+
+	var visited map[string]bool
+	if nf != nil {
+		visited = nf.visitedFlags()
+		if err := applyNetworkFlagsToSeedConfig(&merged, nf, visited); err != nil {
+			return resolvedNetworkConfig{}, err
+		}
+	}
+
+	proxies := fastfetch.ResolveProxyConfig(merged.ProxyURL, merged.CatalogProxyURL, merged.WebSeedProxyURL, merged.P2PProxyURL)
+	if err := proxies.Validate(); err != nil {
+		return resolvedNetworkConfig{}, err
+	}
+
+	hfMirrors := merged.HFMirrors
+	if len(hfMirrors) == 0 && !visited["hf-mirrors"] {
+		var err error
+		hfMirrors, err = fastfetch.ResolveHFMirrors("")
+		if err != nil {
+			return resolvedNetworkConfig{}, err
+		}
+	} else if len(hfMirrors) > 0 {
+		var err error
+		hfMirrors, err = fastfetch.ParseHFMirrors(strings.Join(hfMirrors, ","))
+		if err != nil {
+			return resolvedNetworkConfig{}, err
+		}
+	}
+
+	trackers := merged.Trackers
+	if len(trackers) == 0 && !visited["trackers"] {
+		if env := strings.TrimSpace(os.Getenv("OPENFACE_TRACKERS")); env != "" {
+			trackers = splitCSVNonEmpty(env)
+		}
+	}
+	if len(trackers) > 0 {
+		var err error
+		trackers, err = p2p.ValidateTrackers(trackers, false)
+		if err != nil {
+			return resolvedNetworkConfig{}, err
+		}
+	}
+
+	extraTrackers := append([]string(nil), merged.ExtraTrackers...)
+	if len(extraTrackers) == 0 && !visited["extra-trackers"] && !visited["trackers-file"] {
+		if env := strings.TrimSpace(os.Getenv("OPENFACE_EXTRA_TRACKERS")); env != "" {
+			extraTrackers = append(extraTrackers, splitCSVNonEmpty(env)...)
+		}
+		if envFile := strings.TrimSpace(os.Getenv("OPENFACE_TRACKERS_FILE")); envFile != "" {
+			ft, err := p2p.LoadTrackersFile(envFile)
+			if err != nil {
+				return resolvedNetworkConfig{}, err
+			}
+			extraTrackers = append(extraTrackers, ft...)
+		}
+	}
+	if len(extraTrackers) > 0 {
+		var err error
+		extraTrackers, err = p2p.ValidateTrackers(extraTrackers, false)
+		if err != nil {
+			return resolvedNetworkConfig{}, err
+		}
+	}
+
+	return resolvedNetworkConfig{
+		HFMirrors:     hfMirrors,
+		ExtraTrackers: extraTrackers,
+		Trackers:      trackers,
+		Proxies:       proxies,
+	}, nil
+}
+
+func seedCatalogHTTPClient(timeout time.Duration, apiBase string, cfg seedConfig) (*http.Client, error) {
+	proxies := fastfetch.ResolveProxyConfig(cfg.ProxyURL, cfg.CatalogProxyURL, cfg.WebSeedProxyURL, cfg.P2PProxyURL)
+	if strings.TrimSpace(proxies.Catalog) == "" {
+		return &http.Client{Timeout: timeout}, nil
+	}
+	if err := proxies.Validate(); err != nil {
+		return nil, err
+	}
+	return resolvedNetworkConfig{Proxies: proxies}.catalogHTTPClient(timeout, apiBase)
 }
 
 func normalizeSeedRepoType(rt string) string {

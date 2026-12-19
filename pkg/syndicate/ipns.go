@@ -21,7 +21,7 @@ import (
 
 const (
 	// MaxIPNSWireBytes caps raw compressed catalog.jsonl.gz fetches from IPFS/IPNS gateways (32 MiB).
-	MaxIPNSWireBytes int64 = 32 * 1024 * 1024
+	MaxIPNSWireBytes int64 = 128 * 1024 * 1024
 
 	// DefaultIPNSTimeout bounds IPFS/IPNS HTTP gateway snapshot fetches.
 	DefaultIPNSTimeout = 15 * time.Second
@@ -179,7 +179,7 @@ func FetchCatalogFromIPNS(ctx context.Context, gatewayURL, nameOrCID string, tru
 	}
 	req.Header.Set("Accept", "application/gzip, application/octet-stream")
 	// Prevent Go's Transport from transparently auto-decompressing .gz responses so
-	// both wire (32 MiB) and decompressed (64 MiB) anti-zip-bomb bounds are enforced strictly.
+	// both wire (128 MiB) and decompressed (512 MiB) anti-zip-bomb bounds are enforced strictly.
 	req.Header.Set("Accept-Encoding", "identity")
 	req.Header.Set("User-Agent", "openface-ipns/0.4 (+https://openface.co)")
 

@@ -66,6 +66,7 @@ type runCommandOptions struct {
 	SkipSeedDaemonStart bool // Test hook: register seed files without spawning external daemon
 	CacheDir            string
 	HTTPClient          *http.Client
+	Network             resolvedNetworkConfig
 	Stdin               io.Reader
 	Out                 io.Writer
 	ErrOut              io.Writer
@@ -138,11 +139,16 @@ func cmdRun(args []string) error {
 	ollamaName := fs.String("ollama-name", "", "Optional Ollama model name when using --runner ollama")
 	forceSeed := fs.Bool("seed", false, "Share the downloaded verified weights back on the OpenFace P2P swarm with 0 extra disk")
 	noSeed := fs.Bool("no-seed", false, "Do not register downloaded weights for background seeding even if `openface seed on` is enabled")
+	nf := bindNetworkFlags(fs)
 	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
 	if *forceSeed && *noSeed {
 		return fmt.Errorf("--seed and --no-seed are mutually exclusive")
+	}
+	netCfg, netErr := nf.resolveNetworkConfig()
+	if netErr != nil {
+		return netErr
 	}
 
 	ctxSize, err := parseContextSize(ctxSizeRaw)
@@ -196,6 +202,7 @@ func cmdRun(args []string) error {
 		OllamaModelName:  *ollamaName,
 		Seed:             *forceSeed,
 		NoSeed:           *noSeed,
+		Network:          netCfg,
 		Stdin:            os.Stdin,
 		Out:              os.Stdout,
 		ErrOut:           os.Stderr,
@@ -449,17 +456,26 @@ func runVerifiedLocalModel(ctx context.Context, opts runCommandOptions) error {
 		apiBase = "https://openface.co"
 	}
 
+	catalogClient := opts.HTTPClient
+	if catalogClient == nil && strings.TrimSpace(opts.Network.Proxies.Catalog) != "" {
+		var cErr error
+		catalogClient, cErr = opts.Network.catalogHTTPClient(30*time.Second, apiBase)
+		if cErr != nil {
+			return cErr
+		}
+	}
+
 	// 1. Fetch & cryptographically witness-verify manifest (or resolve --family shorthand
 	// to the best verified matching repository in the OpenFace catalog / snapshot cache).
 	var entry *catalog.Entry
 	var winnerAPI string
 	if repoTarget != "" {
-		entry, winnerAPI, err = fetchVerifiedEntryForRun(ctx, apiBase, repoType, repoTarget, opts.Subset, opts.TrustedWitnesses, opts.AllowUnverified, opts.CacheDir, opts.HTTPClient, errOut)
+		entry, winnerAPI, err = fetchVerifiedEntryForRun(ctx, apiBase, repoType, repoTarget, opts.Subset, opts.TrustedWitnesses, opts.AllowUnverified, opts.CacheDir, catalogClient, errOut)
 		// If a 1-segment positional shorthand (e.g. "qwen4-35b-a3b") isn't an exact repo ID,
 		// automatically fall back to family resolution so both exact 1-segment HF repos ("gpt2")
 		// and friendly model family names work seamlessly.
 		if err != nil && !strings.Contains(repoTarget, "/") && errors.Is(err, errCatalogNotFound) && familyTarget == "" {
-			if famEntry, famWin, famErr := resolveFamilyEntryForRun(ctx, apiBase, repoType, repoTarget, opts.Quant, runnerKind, opts.VRAMGB, opts.TrustedWitnesses, opts.AllowUnverified, opts.CacheDir, opts.HTTPClient, errOut); famErr == nil && famEntry != nil {
+			if famEntry, famWin, famErr := resolveFamilyEntryForRun(ctx, apiBase, repoType, repoTarget, opts.Quant, runnerKind, opts.VRAMGB, opts.TrustedWitnesses, opts.AllowUnverified, opts.CacheDir, catalogClient, errOut); famErr == nil && famEntry != nil {
 				entry = famEntry
 				winnerAPI = famWin
 				err = nil
@@ -468,7 +484,7 @@ func runVerifiedLocalModel(ctx context.Context, opts runCommandOptions) error {
 			}
 		}
 	} else {
-		entry, winnerAPI, err = resolveFamilyEntryForRun(ctx, apiBase, repoType, familyTarget, opts.Quant, runnerKind, opts.VRAMGB, opts.TrustedWitnesses, opts.AllowUnverified, opts.CacheDir, opts.HTTPClient, errOut)
+		entry, winnerAPI, err = resolveFamilyEntryForRun(ctx, apiBase, repoType, familyTarget, opts.Quant, runnerKind, opts.VRAMGB, opts.TrustedWitnesses, opts.AllowUnverified, opts.CacheDir, catalogClient, errOut)
 		if err == nil && entry != nil {
 			fmt.Fprintf(out, "[openface] resolved family %q -> %s @ %s\n", familyTarget, entry.Manifest.RepoID, entry.Manifest.Revision[:min(12, len(entry.Manifest.Revision))])
 		}
@@ -612,7 +628,7 @@ func runVerifiedLocalModel(ctx context.Context, opts runCommandOptions) error {
 		if err := os.MkdirAll(localDir, 0o755); err != nil {
 			return fmt.Errorf("create model directory %s: %w", localDir, err)
 		}
-		if err := pullSelectedFilesForRun(ctx, entry, apiBase, localDir, missingFiles, opts.HFToken, opts.HTTPClient, out); err != nil {
+		if err := pullSelectedFilesForRunWithNetwork(ctx, entry, apiBase, localDir, missingFiles, opts.HFToken, opts.HTTPClient, opts.Network, out); err != nil {
 			return err
 		}
 	}
@@ -661,7 +677,7 @@ func runVerifiedLocalModel(ctx context.Context, opts runCommandOptions) error {
 		if !opts.AllowUnverified && errors.Is(err, localrun.ErrNoRunnerAvailable) && len(missingFiles) > 0 {
 			if localrun.VerifyRepoFilesOnDisk(ctx, m, localDir, selectedFiles) == nil {
 				_ = persistVerifiedRunManifest(localDir, m)
-				maybeRegisterRunForSeeding(ctx, opts.SeedHome, apiBase, entry, localDir, selectedFiles, opts.Seed, opts.NoSeed, opts.SkipSeedDaemonStart, out, errOut)
+				maybeRegisterRunForSeedingWithNetwork(ctx, opts.SeedHome, apiBase, entry, localDir, selectedFiles, opts.Seed, opts.NoSeed, opts.SkipSeedDaemonStart, opts.Network, out, errOut)
 			}
 		}
 		return err
@@ -670,7 +686,7 @@ func runVerifiedLocalModel(ctx context.Context, opts runCommandOptions) error {
 		if pErr := persistVerifiedRunManifest(localDir, m); pErr != nil {
 			fmt.Fprintf(errOut, "[openface] warning: could not save local manifest in %s: %v\n", localDir, pErr)
 		}
-		maybeRegisterRunForSeeding(ctx, opts.SeedHome, apiBase, entry, localDir, selectedFiles, opts.Seed, opts.NoSeed, opts.SkipSeedDaemonStart, out, errOut)
+		maybeRegisterRunForSeedingWithNetwork(ctx, opts.SeedHome, apiBase, entry, localDir, selectedFiles, opts.Seed, opts.NoSeed, opts.SkipSeedDaemonStart, opts.Network, out, errOut)
 	}
 	plan := proc.Plan()
 	switch {
@@ -1068,6 +1084,19 @@ func maybeRegisterRunForSeeding(
 	forceSeed, noSeed, skipDaemonStart bool,
 	out, warnOut io.Writer,
 ) {
+	maybeRegisterRunForSeedingWithNetwork(ctx, seedHomeOverride, apiBase, entry, localDir, selectedFiles, forceSeed, noSeed, skipDaemonStart, resolvedNetworkConfig{}, out, warnOut)
+}
+
+func maybeRegisterRunForSeedingWithNetwork(
+	ctx context.Context,
+	seedHomeOverride, apiBase string,
+	entry *catalog.Entry,
+	localDir string,
+	selectedFiles []string,
+	forceSeed, noSeed, skipDaemonStart bool,
+	netCfg resolvedNetworkConfig,
+	out, warnOut io.Writer,
+) {
 	if noSeed || entry == nil || !entry.HasTorrentBlob || len(entry.Manifest.Files) == 0 {
 		if forceSeed && !noSeed && (entry == nil || !entry.HasTorrentBlob) && warnOut != nil {
 			fmt.Fprintf(warnOut, "[openface] note: --seed skipped because this repository has no verified canonical .torrent archive.\n")
@@ -1099,6 +1128,7 @@ func maybeRegisterRunForSeeding(
 		if cfg.MaxUploadBytesPerS == 0 {
 			cfg.MaxUploadBytesPerS = defaultPullSeedUploadCap
 		}
+		applyResolvedNetworkToSeedConfigIfUnset(&cfg, netCfg)
 		_ = saveSeedConfig(home, cfg)
 	}
 
@@ -1454,6 +1484,8 @@ func filterMissingRunFiles(m *manifest.Manifest, localDir string, selectedPaths 
 	return missing
 }
 
+type runNetworkCtxKey struct{}
+
 var (
 	runP2PMetaHTTPClient      *http.Client
 	runP2PSelectiveDownloadFn = func(
@@ -1464,7 +1496,11 @@ var (
 		wantSet map[string]bool,
 		out io.Writer,
 	) (string, error) {
-		eng, err := p2p.NewEngine(p2p.Config{DataDir: stageDir, Seed: false})
+		p2pCfg := p2p.Config{DataDir: stageDir, Seed: false}
+		if netCfg, ok := ctx.Value(runNetworkCtxKey{}).(resolvedNetworkConfig); ok {
+			netCfg.applyToP2PConfig(&p2pCfg)
+		}
+		eng, err := p2p.NewEngine(p2pCfg)
 		if err != nil {
 			return "", err
 		}
@@ -1475,7 +1511,20 @@ var (
 			}
 		}()
 		prog := newProgressRenderer(out, entry.Manifest.RepoID)
-		tor, err := eng.DownloadRepoMatching(ctx, tBytes, entry.Manifest.MagnetURI, func(rel string) bool {
+		magnetURI := strings.TrimSpace(entry.Manifest.MagnetURI)
+		if magnetURI == "" && (entry.Manifest.InfoHashV1 != "" || entry.Manifest.InfoHashV2 != "") {
+			canonName := torrentpack.CanonicalSubsetName(entry.Manifest.RepoID, entry.Manifest.Subset, entry.Manifest.Revision)
+			tr := entry.Manifest.Trackers
+			if len(tr) == 0 {
+				tr = torrentpack.DefaultTrackers
+			}
+			ihV2ForMagnet := entry.Manifest.InfoHashV2
+			if entry.Manifest.InfoHashV1 != "" && ((len(tBytes) > 0 && torrentpack.IsPureV1Torrent(tBytes)) || catalog.IsBitTorrentNativeEntry(entry)) {
+				ihV2ForMagnet = ""
+			}
+			magnetURI = torrentpack.BuildMagnetURI(entry.Manifest.InfoHashV1, ihV2ForMagnet, canonName, tr, nil)
+		}
+		tor, err := eng.DownloadRepoMatching(ctx, tBytes, magnetURI, func(rel string) bool {
 			return wantSet[strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(rel)), "/")]
 		}, "run selection", func(done, total int64, peers int) {
 			prog.Update(done, total, formatP2PModeLabel(peers, true))
@@ -1500,16 +1549,30 @@ func pullSelectedFilesForRun(
 	httpClient *http.Client,
 	out io.Writer,
 ) error {
+	return pullSelectedFilesForRunWithNetwork(ctx, entry, apiBase, localDir, selectedPaths, hfToken, httpClient, resolvedNetworkConfig{}, out)
+}
+
+func pullSelectedFilesForRunWithNetwork(
+	ctx context.Context,
+	entry *catalog.Entry,
+	apiBase, localDir string,
+	selectedPaths []string,
+	hfToken string,
+	httpClient *http.Client,
+	netCfg resolvedNetworkConfig,
+	out io.Writer,
+) error {
 	wantSet := make(map[string]bool, len(selectedPaths))
 	for _, p := range selectedPaths {
 		wantSet[strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(p)), "/")] = true
 	}
 
-	// If repo is deleted/rescued upstream with active torrent, use P2P swarm selective pull
-	// staged in a hidden temp directory inside absLocalDir (same filesystem/volume, works even
-	// on mount roots or read-only parent directories) so .torrent.db / .pad artifacts never
-	// pollute localDir and eng.Close() releases all file handles before moving files.
-	if entry.HasTorrentBlob && catalog.IsRescuedUpstream(entry.UpstreamStatus) && httpClient == nil {
+	// If repo is deleted/rescued upstream, BitTorrent-native, or has no HTTP WebSeeds
+	// with an active torrent, use P2P swarm selective pull staged in a hidden temp directory
+	// inside absLocalDir (same filesystem/volume, works even on mount roots or read-only
+	// parent directories) so .torrent.db / .pad artifacts never pollute localDir and
+	// eng.Close() releases all file handles before moving files.
+	if entry.HasTorrentBlob && (catalog.IsRescuedUpstream(entry.UpstreamStatus) || catalog.IsBitTorrentNativeEntry(entry) || len(entry.Manifest.WebSeeds) == 0) && httpClient == nil {
 		absLocalDir, err := filepath.Abs(localDir)
 		if err != nil {
 			return fmt.Errorf("resolve model directory %s: %w", localDir, err)
@@ -1529,7 +1592,11 @@ func pullSelectedFilesForRun(
 		var tBytes []byte
 		metaClient := runP2PMetaHTTPClient
 		if metaClient == nil {
-			metaClient = &http.Client{Timeout: 30 * time.Second}
+			var mcErr error
+			metaClient, mcErr = netCfg.catalogHTTPClient(30*time.Second, apiBase)
+			if mcErr != nil {
+				return mcErr
+			}
 		}
 		if r, _, gerr := mirror.GetWithFailover(ctx, metaClient, mirror.BuildCandidateList(apiBase, nil), fmt.Sprintf("/api/v1/torrents/%s.torrent", entry.Manifest.InfoHashV2)); gerr == nil {
 			if r.StatusCode == http.StatusOK {
@@ -1541,7 +1608,8 @@ func pullSelectedFilesForRun(
 			r.Body.Close()
 		}
 
-		torName, err := runP2PSelectiveDownloadFn(ctx, stageDir, tBytes, entry, wantSet, out)
+		p2pCtx := context.WithValue(ctx, runNetworkCtxKey{}, netCfg)
+		torName, err := runP2PSelectiveDownloadFn(p2pCtx, stageDir, tBytes, entry, wantSet, out)
 		if err != nil {
 			return err
 		}
@@ -1592,7 +1660,7 @@ func pullSelectedFilesForRun(
 
 	hf := hfclient.NewClient(hfToken)
 	allowLocal, allowedLocalOrigin, allowedLocalHost := catalogAllowsLocalOrigin(apiBase)
-	allPull := buildManifestPullFiles(entry, entry.Manifest.RepoType, entry.Manifest.RepoID, hf, allowLocal, allowedLocalOrigin)
+	allPull := buildManifestPullFilesWithOptions(entry, entry.Manifest.RepoType, entry.Manifest.RepoID, hf, allowLocal, allowedLocalOrigin, netCfg.HFMirrors, netCfg.Proxies.WebSeed)
 	var files []pullFile
 	for _, pf := range allPull {
 		norm := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(pf.path)), "/")
@@ -1610,6 +1678,8 @@ func pullSelectedFilesForRun(
 		AuthToken:        hfToken,
 		AllowLocal:       allowLocal,
 		AllowedLocalHost: allowedLocalHost,
+		ProxyURL:         netCfg.Proxies.WebSeed,
+		HFMirrors:        netCfg.HFMirrors,
 		HTTPClient:       httpClient,
 		Out:              out,
 	})

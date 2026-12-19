@@ -48,10 +48,11 @@ const (
 	HealthVulnerable HealthStatus = "vulnerable" // 3-9 active seeders
 	HealthImmortal   HealthStatus = "immortal"   // 10+ active seeders
 
-	UpstreamAlive    = "alive"
-	UpstreamDeleted  = "deleted"
-	UpstreamGated    = "gated"
-	UpstreamModified = "modified"
+	UpstreamAlive            = "alive"
+	UpstreamDeleted          = "deleted"
+	UpstreamGated            = "gated"
+	UpstreamModified         = "modified"
+	UpstreamBitTorrentNative = "bittorrent_native"
 
 	// Canary hysteresis thresholds prevent transient upstream blips from triggering RESCUED status.
 	CanaryMinConfirmations = 3
@@ -64,6 +65,22 @@ func IsRescuedUpstream(status string) bool {
 	return s == UpstreamDeleted || s == UpstreamGated
 }
 
+// IsBitTorrentNativeManifest reports whether m is tagged as an official BitTorrent-native release.
+func IsBitTorrentNativeManifest(m manifest.Manifest) bool {
+	for _, tag := range m.Tags {
+		if strings.EqualFold(strings.TrimSpace(tag), "bittorrent-native") {
+			return true
+		}
+	}
+	return false
+}
+
+// IsBitTorrentNativeEntry reports whether e represents an official BitTorrent-native release
+// (distributed natively via BitTorrent rather than mirrored from Hugging Face).
+func IsBitTorrentNativeEntry(e *Entry) bool {
+	return e != nil && (e.UpstreamStatus == UpstreamBitTorrentNative || IsBitTorrentNativeManifest(e.Manifest))
+}
+
 func sanitizeUpstreamStatus(status string) string {
 	switch strings.ToLower(strings.TrimSpace(status)) {
 	case UpstreamAlive:
@@ -74,6 +91,8 @@ func sanitizeUpstreamStatus(status string) string {
 		return UpstreamGated
 	case UpstreamModified:
 		return UpstreamModified
+	case UpstreamBitTorrentNative:
+		return UpstreamBitTorrentNative
 	default:
 		return ""
 	}
@@ -133,9 +152,12 @@ type Entry struct {
 	UpstreamCommitSHA   string            `json:"upstream_commit_sha,omitempty"`
 	UpstreamAhead       bool              `json:"upstream_ahead,omitempty"`
 	UpstreamFailStreak  int               `json:"upstream_fail_streak,omitempty"`
-	UpstreamFirstFailAt time.Time         `json:"upstream_first_fail_at,omitzero"`
-	UpstreamPendingKind string            `json:"upstream_pending_kind,omitempty"`
-	UpdatedAt           time.Time         `json:"updated_at"`
+	UpstreamFirstFailAt time.Time          `json:"upstream_first_fail_at,omitzero"`
+	UpstreamPendingKind string             `json:"upstream_pending_kind,omitempty"`
+	Revisions           []ArchivedRevision `json:"revisions,omitempty"`
+	RevisionCount       int                `json:"revision_count,omitempty"`
+	Drift               *DriftSummary      `json:"drift,omitempty"`
+	UpdatedAt           time.Time          `json:"updated_at"`
 
 	// Precomputed read-only search/clone/slice metadata (never persisted to catalog.json).
 	cachedSecurity      manifest.SecurityAudit `json:"-"`
@@ -363,8 +385,9 @@ type Stats struct {
 	TotalDatasets       int   `json:"total_datasets"`
 	TotalBytes          int64 `json:"total_bytes"`
 	VerifiedBytes       int64 `json:"verified_bytes"`
-	EndangeredCount     int   `json:"endangered_count"`
-	VulnerableCount     int   `json:"vulnerable_count"`
+	EndangeredCount      int   `json:"endangered_count"`
+	PartialSliceRepos    int   `json:"partial_slice_repos"`
+	VulnerableCount      int   `json:"vulnerable_count"`
 	ImmortalCount       int   `json:"immortal_count"`
 	RescuedCount         int   `json:"rescued_count"`
 	ActiveSeedNodes      int   `json:"active_seed_nodes"`
@@ -487,6 +510,7 @@ type Store struct {
 
 	// Maintained infohash, repo-key, family-key & snapshot caches (protected by mu / snapMu).
 	byInfoHashV2          map[string]*Entry
+	byArchivedHashV2      map[string]*Entry   // O(1) secondary index: archived revision infohash_v2 -> owning entry
 	byRepoKey             map[string][]*Entry // O(1) secondary index: lower(repoType)+"\x00"+lower(trim(repoID,"/")) -> entries
 	byFamilyKey           map[string][]*Entry // O(1) secondary index: lower(repoType)+"\x00"+family -> entries
 	snapVersion           uint64              // Bumped ONLY on catalog content mutations (protected by mu)
@@ -730,8 +754,13 @@ func (s *Store) SeedFromFile(seedJSONPath string) (int, error) {
 				existing.Manifest.License = item.License
 				existing.Manifest.Tier = item.Tier
 				existing.Manifest.Tags = item.Tags
-				if item.WebSeedBase != "" {
-					existing.Manifest.WebSeeds = []string{item.WebSeedBase}
+				if ws := strings.TrimSpace(item.WebSeedBase); ws != "" {
+					existing.Manifest.WebSeeds = []string{ws}
+				} else {
+					existing.Manifest.WebSeeds = nil
+				}
+				if IsBitTorrentNativeManifest(existing.Manifest) && existing.UpstreamStatus == "" {
+					existing.UpstreamStatus = UpstreamBitTorrentNative
 				}
 				existing.UpdatedAt = now
 				existing.cachedDigestReady = false
@@ -752,12 +781,25 @@ func (s *Store) SeedFromFile(seedJSONPath string) (int, error) {
 		v1Hex := hex.EncodeToString(v1Sum[:])
 		v2Hex := hex.EncodeToString(v2Sum[:])
 
-		webSeeds := []string{item.WebSeedBase}
+		var webSeeds []string
+		if ws := strings.TrimSpace(item.WebSeedBase); ws != "" {
+			webSeeds = []string{ws}
+		}
 		magnet := torrentpack.BuildMagnetURI(v1Hex, v2Hex, canonicalName, torrentpack.DefaultTrackers, webSeeds)
 
-		upstream := "https://huggingface.co/" + item.RepoID
-		if item.RepoType == "dataset" {
-			upstream = "https://huggingface.co/datasets/" + item.RepoID
+		isBTNative := false
+		for _, tag := range item.Tags {
+			if strings.EqualFold(strings.TrimSpace(tag), "bittorrent-native") {
+				isBTNative = true
+				break
+			}
+		}
+		upstream := ""
+		if !isBTNative || len(webSeeds) > 0 {
+			upstream = "https://huggingface.co/" + item.RepoID
+			if item.RepoType == "dataset" {
+				upstream = "https://huggingface.co/datasets/" + item.RepoID
+			}
 		}
 
 		m := manifest.Manifest{
@@ -786,12 +828,17 @@ func (s *Store) SeedFromFile(seedJSONPath string) (int, error) {
 			CreatedAt: now,
 		}
 
+		upstreamStatus := ""
+		if isBTNative {
+			upstreamStatus = UpstreamBitTorrentNative
+		}
 		entry := &Entry{
 			Manifest:        m,
 			SeederCount:     item.InitialSeeders,
 			Health:          ClassifyHealth(item.InitialSeeders),
 			VerifiedWitness: 0,
 			HasTorrentBlob:  false,
+			UpstreamStatus:  upstreamStatus,
 			UpdatedAt:       now,
 		}
 		entry.refreshCachedMeta()
@@ -843,11 +890,19 @@ func (s *Store) UpsertManifest(m manifest.Manifest, torrentBytes []byte) (*Entry
 		m.CreatedAt = time.Now().UTC().Truncate(time.Second)
 	}
 	uploadedTorrent := len(torrentBytes) > 0
+	isPureV1 := uploadedTorrent && torrentpack.IsPureV1Torrent(torrentBytes)
+	isPureV1Blob := isPureV1
 	var rawAttestations []manifest.Attestation
 	if !uploadedTorrent && strings.TrimSpace(m.InfoHashV1) == "" && len(m.Attestations) > 0 {
 		rawAttestations = append([]manifest.Attestation(nil), m.Attestations...)
 	}
-	if err := validateAndSanitizeManifest(&m, uploadedTorrent); err != nil {
+	allowPureV1 := false
+	if uploadedTorrent {
+		allowPureV1 = isPureV1
+	} else {
+		allowPureV1 = IsBitTorrentNativeManifest(m) && strings.TrimSpace(m.InfoHashV1) != ""
+	}
+	if err := validateAndSanitizeManifestWithPureV1(&m, uploadedTorrent, allowPureV1); err != nil {
 		return nil, err
 	}
 
@@ -864,7 +919,10 @@ func (s *Store) UpsertManifest(m manifest.Manifest, torrentBytes []byte) (*Entry
 		if !strings.EqualFold(v2, m.InfoHashV2) || (m.InfoHashV1 != "" && !strings.EqualFold(blobV1, m.InfoHashV1)) {
 			return nil, fmt.Errorf("catalog: torrent infohash mismatch (blob=%s manifest=%s)", v2, m.InfoHashV2)
 		}
-		if blobV1 != "" && m.MagnetURI != "" && !magnetMatchesInfoHashV2(m.MagnetURI, m.InfoHashV2, blobV1) {
+		if blobV1 != "" && m.MagnetURI != "" && !magnetMatchesInfoHash(m.MagnetURI, m.InfoHashV2, blobV1, isPureV1) {
+			if isPureV1 {
+				return nil, errors.New("catalog: magnet_uri infohash_v1 does not match pure-v1 torrent blob")
+			}
 			return nil, errors.New("catalog: magnet_uri infohash_v1 does not match hybrid torrent blob")
 		}
 	}
@@ -873,8 +931,8 @@ func (s *Store) UpsertManifest(m manifest.Manifest, torrentBytes []byte) (*Entry
 
 	k := entrySubsetKey(m.RepoType, m.RepoID, m.Subset)
 	existing, exists := s.entries[k]
-	var replacedOldHash string
 	hasTorrent := uploadedTorrent
+	sameHash := false
 	if exists {
 		// Preserve existing editorial summary and curation tier without invalidating Ed25519
 		// attestations (Summary and Tier are excluded from CanonicalDigest; editorial edits
@@ -887,7 +945,7 @@ func (s *Store) UpsertManifest(m manifest.Manifest, torrentBytes []byte) (*Entry
 		} else if existing.Manifest.Tier == 0 && m.Tier > 0 {
 			m.Tier = 0
 		}
-		sameHash := strings.EqualFold(strings.TrimSpace(existing.Manifest.InfoHashV2), strings.TrimSpace(m.InfoHashV2))
+		sameHash = strings.EqualFold(strings.TrimSpace(existing.Manifest.InfoHashV2), strings.TrimSpace(m.InfoHashV2))
 		existingV1 := strings.ToLower(strings.TrimSpace(existing.Manifest.InfoHashV1))
 		incomingV1 := strings.ToLower(strings.TrimSpace(m.InfoHashV1))
 		if uploadedTorrent && existing.HasTorrentBlob && sameHash && existingV1 != "" && incomingV1 == "" {
@@ -919,7 +977,15 @@ func (s *Store) UpsertManifest(m manifest.Manifest, torrentBytes []byte) (*Entry
 				return nil, errors.New("catalog: cannot attach infohash_v1 to existing verified archive without uploading matching .torrent blob")
 			}
 			hasTorrent = true
-			if err := validateAndSanitizeManifest(&m, true); err != nil {
+			repubAllowPureV1 := IsBitTorrentNativeManifest(m) && strings.TrimSpace(m.InfoHashV1) != ""
+			if rawDisk, rerr := os.ReadFile(s.torrentPath(m.InfoHashV2)); rerr == nil {
+				diskPureV1 := torrentpack.IsPureV1Torrent(rawDisk)
+				repubAllowPureV1 = diskPureV1
+				if diskPureV1 {
+					isPureV1Blob = true
+				}
+			}
+			if err := validateAndSanitizeManifestWithPureV1(&m, true, repubAllowPureV1); err != nil {
 				s.mu.Unlock()
 				return nil, err
 			}
@@ -934,9 +1000,6 @@ func (s *Store) UpsertManifest(m manifest.Manifest, torrentBytes []byte) (*Entry
 		if existing.HasTorrentBlob && existing.VerifiedWitness > 0 && sameHash && m.VerifiedWitnessCount() == 0 {
 			s.mu.Unlock()
 			return nil, errors.New("catalog: cannot overwrite a witnessed archive with a manifest that drops verified witness count to zero")
-		}
-		if existing.HasTorrentBlob && !sameHash && existing.Manifest.InfoHashV2 != "" {
-			replacedOldHash = strings.ToLower(strings.TrimSpace(existing.Manifest.InfoHashV2))
 		}
 	} else if m.Subset != "" {
 		parentKey := entryKey(m.RepoType, m.RepoID)
@@ -968,13 +1031,62 @@ func (s *Store) UpsertManifest(m manifest.Manifest, torrentBytes []byte) (*Entry
 	}
 
 	now := time.Now().UTC()
+	var (
+		carriedRevisions []ArchivedRevision
+		evictedHashes    []string
+		carriedDrift     *DriftSummary
+	)
+	if exists {
+		if existing.HasTorrentBlob && hasTorrent && !sameHash {
+			// Immutable append-only revision preservation: archive the superseded verified snapshot
+			// and keep its .torrent blob and heartbeats alive. Only middle revisions evicted beyond
+			// MaxArchivedRevisions (while preserving Genesis at index 0) are eligible for GC.
+			archivedAt := existing.Manifest.CreatedAt
+			if archivedAt.IsZero() {
+				archivedAt = existing.UpdatedAt
+			}
+			if archivedAt.IsZero() {
+				archivedAt = now.Truncate(time.Second)
+			}
+			driftClass, diff := ComputeManifestDiff(existing.Manifest, m)
+			displaced := ArchivedRevision{
+				Manifest:        cloneManifest(existing.Manifest),
+				HasTorrentBlob:  true,
+				VerifiedWitness: existing.VerifiedWitness,
+				SeederCount:     existing.SeederCount,
+				ArchivedAt:      archivedAt.UTC().Truncate(time.Second),
+				SupersededAt:    now.Truncate(time.Second),
+				DriftClass:      driftClass,
+				Diff:            &diff,
+			}
+			carriedRevisions, evictedHashes = appendArchivedRevisionDeduplicated(existing.Revisions, displaced, m.InfoHashV2)
+			if existing.Drift != nil {
+				if strings.EqualFold(existing.Drift.UpstreamCommitSHA, m.Revision) {
+					carriedDrift = nil
+				} else if strings.EqualFold(existing.Manifest.Revision, m.Revision) {
+					carriedDrift = cloneDriftSummary(existing.Drift)
+				}
+			}
+		} else {
+			carriedRevisions = cloneArchivedRevisions(existing.Revisions)
+			if sameHash && existing.Drift != nil && !strings.EqualFold(existing.Drift.UpstreamCommitSHA, m.Revision) {
+				carriedDrift = cloneDriftSummary(existing.Drift)
+			}
+		}
+	}
+
 	entry := &Entry{
 		Manifest:        m,
 		SeederCount:     0,
 		Health:          HealthEndangered,
 		VerifiedWitness: m.VerifiedWitnessCount(),
 		HasTorrentBlob:  hasTorrent,
+		Revisions:       carriedRevisions,
+		Drift:           carriedDrift,
 		UpdatedAt:       now.Truncate(time.Second),
+	}
+	if len(carriedRevisions) > 0 {
+		entry.RevisionCount = 1 + len(carriedRevisions)
 	}
 	if exists && existing.HasTorrentBlob && hasTorrent &&
 		existing.Manifest.InfoHashV1 != "" && strings.EqualFold(existing.Manifest.InfoHashV1, m.InfoHashV1) {
@@ -1002,6 +1114,20 @@ func (s *Store) UpsertManifest(m manifest.Manifest, torrentBytes []byte) (*Entry
 		entry.UpstreamFirstFailAt = existing.UpstreamFirstFailAt
 		entry.UpstreamPendingKind = existing.UpstreamPendingKind
 	}
+	if exists && !sameHash && existing.Drift != nil && strings.EqualFold(existing.Drift.UpstreamCommitSHA, m.Revision) {
+		entry.Drift = nil
+		entry.UpstreamAhead = false
+	}
+	if IsBitTorrentNativeManifest(m) || isPureV1Blob {
+		entry.UpstreamStatus = UpstreamBitTorrentNative
+		entry.UpstreamAhead = false
+		entry.UpstreamCommitSHA = ""
+		entry.UpstreamLatestRev = ""
+		entry.UpstreamFailStreak = 0
+		entry.UpstreamFirstFailAt = time.Time{}
+		entry.UpstreamPendingKind = ""
+		entry.Drift = nil
+	}
 	entry.refreshCachedMeta()
 	if hasTorrent {
 		if d, derr := entry.Manifest.CanonicalDigest(); derr == nil {
@@ -1015,8 +1141,8 @@ func (s *Store) UpsertManifest(m manifest.Manifest, torrentBytes []byte) (*Entry
 	s.indexPutFamilyLocked(existing, entry)
 	s.indexPutInfoHashLocked(existing, entry)
 	s.invalidateEntryIndexesLocked()
-	if replacedOldHash != "" {
-		s.gcUnreferencedInfoHashLocked(replacedOldHash)
+	for _, eh := range evictedHashes {
+		s.gcUnreferencedInfoHashLocked(eh)
 	}
 
 	res := cloneEntry(entry)
@@ -1325,6 +1451,11 @@ func (s *Store) gcUnreferencedInfoHashLocked(ih string) {
 		if strings.EqualFold(other.Manifest.InfoHashV2, ih) {
 			return
 		}
+		for i := range other.Revisions {
+			if strings.EqualFold(other.Revisions[i].Manifest.InfoHashV2, ih) {
+				return
+			}
+		}
 	}
 	s.hbMu.Lock()
 	delete(s.heartbeats, ih)
@@ -1446,13 +1577,24 @@ func (s *Store) MaxPadLengthForRepo(repoType, repoID, rev string) (int64, bool) 
 	found := false
 	var maxPiece int64
 	for _, e := range entries {
-		if !e.HasTorrentBlob {
-			continue
+		if e.HasTorrentBlob {
+			if wantRev == "" || strings.EqualFold(e.Manifest.Revision, wantRev) {
+				found = true
+				if e.Manifest.PieceLength > maxPiece {
+					maxPiece = e.Manifest.PieceLength
+				}
+			}
 		}
-		if wantRev == "" || strings.EqualFold(e.Manifest.Revision, wantRev) {
-			found = true
-			if e.Manifest.PieceLength > maxPiece {
-				maxPiece = e.Manifest.PieceLength
+		for i := range e.Revisions {
+			rev := &e.Revisions[i]
+			if !rev.HasTorrentBlob {
+				continue
+			}
+			if wantRev == "" || strings.EqualFold(rev.Manifest.Revision, wantRev) {
+				found = true
+				if rev.Manifest.PieceLength > maxPiece {
+					maxPiece = rev.Manifest.PieceLength
+				}
 			}
 		}
 	}
@@ -1507,9 +1649,9 @@ func (s *Store) UpdateMetadata(repoType, repoID, subset string, tier *int, summa
 	return res, nil
 }
 
-// Delete removes a catalog entry, its heartbeat tracking, and its local .torrent metadata blob
-// (if unreferenced by any other entry). Only affects this gateway's editorial index; independent
-// P2P swarms and volunteer disks are unaffected.
+// Delete removes a catalog entry, its heartbeat tracking, and its local .torrent metadata blobs
+// (both active and historical revisions, if unreferenced by any other entry). Only affects this
+// gateway's editorial index; independent P2P swarms and volunteer disks are unaffected.
 func (s *Store) Delete(repoType, repoID, subset string) (bool, error) {
 	s.mu.Lock()
 	k := entrySubsetKey(repoType, repoID, subset)
@@ -1518,13 +1660,13 @@ func (s *Store) Delete(repoType, repoID, subset string) (bool, error) {
 		s.mu.Unlock()
 		return false, nil
 	}
-	ih := strings.ToLower(strings.TrimSpace(e.Manifest.InfoHashV2))
+	hashesToGC := entryInfoHashesV2(e)
 	delete(s.entries, k)
 	s.indexDeleteRepoKeyLocked(e)
 	s.indexDeleteFamilyLocked(e)
 	s.indexDeleteInfoHashLocked(e)
 	s.invalidateEntryIndexesLocked()
-	if ih != "" {
+	for _, ih := range hashesToGC {
 		s.gcUnreferencedInfoHashLocked(ih)
 	}
 
@@ -1536,17 +1678,59 @@ func (s *Store) Delete(repoType, repoID, subset string) (bool, error) {
 	return true, nil
 }
 
-// GetByInfoHash finds a catalog entry by infohash_v2 or infohash_v1.
+// GetByInfoHash finds a catalog entry by infohash_v2 or infohash_v1, checking active
+// entries first and falling back to archived historical revisions (returning a synthesized
+// Entry view for that exact revision).
 func (s *Store) GetByInfoHash(infoHash string) (*Entry, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	h := strings.ToLower(strings.TrimSpace(infoHash))
+	if h == "" {
+		return nil, false
+	}
+	if s.byInfoHashV2 != nil {
+		if e, ok := s.byInfoHashV2[h]; ok {
+			return cloneEntry(e), true
+		}
+	}
 	for _, e := range s.entries {
 		if strings.ToLower(e.Manifest.InfoHashV2) == h || strings.ToLower(e.Manifest.InfoHashV1) == h {
 			return cloneEntry(e), true
 		}
 	}
+	if s.byArchivedHashV2 != nil {
+		if e, ok := s.byArchivedHashV2[h]; ok {
+			for i := range e.Revisions {
+				if strings.EqualFold(e.Revisions[i].Manifest.InfoHashV2, h) {
+					return s.synthesizeRevisionEntryLocked(e, &e.Revisions[i]), true
+				}
+			}
+		}
+	}
+	for _, e := range s.entries {
+		for i := range e.Revisions {
+			rm := &e.Revisions[i].Manifest
+			if strings.ToLower(rm.InfoHashV2) == h || (rm.InfoHashV1 != "" && strings.ToLower(rm.InfoHashV1) == h) {
+				return s.synthesizeRevisionEntryLocked(e, &e.Revisions[i]), true
+			}
+		}
+	}
 	return nil, false
+}
+
+// HasTorrent reports whether a non-empty .torrent blob for infoHashV2 exists on disk.
+func (s *Store) HasTorrent(infoHashV2 string) bool {
+	ih := strings.ToLower(strings.TrimSpace(infoHashV2))
+	if !isHex64Lower(ih) {
+		return false
+	}
+	fi, err := os.Stat(s.torrentPath(ih))
+	return err == nil && fi.Mode().IsRegular() && fi.Size() > 0
+}
+
+// TorrentBytes returns the stored .torrent file for infoHashV2 if available.
+func (s *Store) TorrentBytes(infoHashV2 string) ([]byte, error) {
+	return s.ReadTorrentBytes(infoHashV2)
 }
 
 // ReadTorrentBytes returns the stored .torrent file for infoHashV2 if available.
@@ -1555,7 +1739,8 @@ func (s *Store) ReadTorrentBytes(infoHashV2 string) ([]byte, error) {
 }
 
 // MissingTorrentInfoHashes returns the lowercase infohash_v2 values of catalog entries
-// that claim a verified .torrent blob (HasTorrentBlob) whose raw file is not yet on disk.
+// and archived historical revisions that claim a verified .torrent blob (HasTorrentBlob)
+// whose raw file is not yet on disk.
 // Used by independent mirrors to fetch and cryptographically verify missing .torrent blobs.
 func (s *Store) MissingTorrentInfoHashes() []string {
 	s.mu.RLock()
@@ -1563,17 +1748,24 @@ func (s *Store) MissingTorrentInfoHashes() []string {
 
 	seen := make(map[string]bool)
 	var missing []string
-	for _, e := range s.entries {
-		if !e.HasTorrentBlob {
-			continue
-		}
-		ih := strings.ToLower(strings.TrimSpace(e.Manifest.InfoHashV2))
+	checkHash := func(raw string) {
+		ih := strings.ToLower(strings.TrimSpace(raw))
 		if len(ih) != 64 || seen[ih] {
-			continue
+			return
 		}
 		seen[ih] = true
 		if fi, err := os.Stat(s.torrentPath(ih)); err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
 			missing = append(missing, ih)
+		}
+	}
+	for _, e := range s.entries {
+		if e.HasTorrentBlob {
+			checkHash(e.Manifest.InfoHashV2)
+		}
+		for i := range e.Revisions {
+			if e.Revisions[i].HasTorrentBlob {
+				checkHash(e.Revisions[i].Manifest.InfoHashV2)
+			}
 		}
 	}
 	sort.Strings(missing)
@@ -1605,11 +1797,33 @@ func (s *Store) SaveTorrentBlob(expectedInfoHashV2 string, raw []byte) error {
 		return err
 	}
 	changed := false
+	isPureV1 := torrentpack.IsPureV1Torrent(raw)
 	for _, e := range s.entries {
-		if strings.EqualFold(e.Manifest.InfoHashV2, want) && !e.HasTorrentBlob {
-			e.HasTorrentBlob = true
-			s.refreshCachedSlicesLocked(e)
-			changed = true
+		if strings.EqualFold(e.Manifest.InfoHashV2, want) {
+			if !e.HasTorrentBlob {
+				e.HasTorrentBlob = true
+				s.refreshCachedSlicesLocked(e)
+				changed = true
+			}
+			if isPureV1 && (e.UpstreamStatus != UpstreamBitTorrentNative || e.Drift != nil || e.UpstreamAhead) {
+				e.UpstreamStatus = UpstreamBitTorrentNative
+				e.UpstreamAhead = false
+				e.UpstreamCommitSHA = ""
+				e.UpstreamLatestRev = ""
+				e.UpstreamFailStreak = 0
+				e.UpstreamFirstFailAt = time.Time{}
+				e.UpstreamPendingKind = ""
+				e.Drift = nil
+				changed = true
+			}
+		}
+		for i := range e.Revisions {
+			if strings.EqualFold(e.Revisions[i].Manifest.InfoHashV2, want) && !e.Revisions[i].HasTorrentBlob {
+				nextRevs := append([]ArchivedRevision(nil), e.Revisions...)
+				nextRevs[i].HasTorrentBlob = true
+				e.Revisions = nextRevs
+				changed = true
+			}
 		}
 	}
 	if changed {
@@ -2386,6 +2600,7 @@ func (s *Store) RecordHeartbeatV3(peerID, region, sourceIP string, infoHashes []
 	type hbEntryMeta struct {
 		entryKey         string
 		entry            *Entry
+		isArchived       bool
 		totalSizeBytes   int64
 		slices           []SliceSpec
 		sliceTarget      int64
@@ -2443,20 +2658,55 @@ func (s *Store) RecordHeartbeatV3(peerID, region, sourceIP string, infoHashes []
 			prevSliceSig:     captureSliceHealthSig(e.SliceHealth),
 		}
 	}
+	captureArchived := func(h string, e *Entry, rev *ArchivedRevision) {
+		if e == nil || rev == nil || !rev.HasTorrentBlob {
+			return
+		}
+		metas[h] = &hbEntryMeta{
+			entryKey:        entrySubsetKey(e.Manifest.RepoType, e.Manifest.RepoID, e.Manifest.Subset),
+			entry:           e,
+			isArchived:      true,
+			totalSizeBytes:  rev.Manifest.TotalSizeBytes,
+			prevSeederCount: rev.SeederCount,
+			prevHealth:      ClassifyHealth(rev.SeederCount),
+		}
+	}
 	if s.byInfoHashV2 != nil {
 		for h := range candidateHashes {
 			if e, ok := s.byInfoHashV2[h]; ok {
 				captureEntry(h, e)
+				continue
+			}
+			if s.byArchivedHashV2 != nil {
+				if e, ok := s.byArchivedHashV2[h]; ok {
+					for i := range e.Revisions {
+						if e.Revisions[i].HasTorrentBlob && strings.EqualFold(e.Revisions[i].Manifest.InfoHashV2, h) {
+							captureArchived(h, e, &e.Revisions[i])
+							break
+						}
+					}
+				}
 			}
 		}
 	} else {
 		for _, e := range s.entries {
-			if !e.HasTorrentBlob || e.Manifest.InfoHashV2 == "" {
-				continue
+			if e.HasTorrentBlob && e.Manifest.InfoHashV2 != "" {
+				h := strings.ToLower(strings.TrimSpace(e.Manifest.InfoHashV2))
+				if _, wanted := candidateHashes[h]; wanted {
+					captureEntry(h, e)
+				}
 			}
-			h := strings.ToLower(strings.TrimSpace(e.Manifest.InfoHashV2))
-			if _, wanted := candidateHashes[h]; wanted {
-				captureEntry(h, e)
+			for i := range e.Revisions {
+				rev := &e.Revisions[i]
+				if !rev.HasTorrentBlob || rev.Manifest.InfoHashV2 == "" {
+					continue
+				}
+				h := strings.ToLower(strings.TrimSpace(rev.Manifest.InfoHashV2))
+				if _, wanted := candidateHashes[h]; wanted {
+					if _, already := metas[h]; !already {
+						captureArchived(h, e, rev)
+					}
+				}
 			}
 		}
 	}
@@ -2622,7 +2872,11 @@ func (s *Store) RecordHeartbeatV3(peerID, region, sourceIP string, infoHashes []
 				h, meta.totalSizeBytes, meta.slices, meta.sliceTarget,
 				meta.trackerSeeders, meta.trackerLeechers, peerTTL, now,
 			)
-			if sc != meta.prevSeederCount ||
+			if meta.isArchived {
+				if sc != meta.prevSeederCount {
+					anyEntryChanged = true
+				}
+			} else if sc != meta.prevSeederCount ||
 				syncC != meta.prevSyncingCount ||
 				health != meta.prevHealth ||
 				meta.trackerExpired ||
@@ -2688,7 +2942,56 @@ func (s *Store) RecordHeartbeatV3(peerID, region, sourceIP string, infoHashes []
 	s.mu.Lock()
 	for _, res := range results {
 		cur, ok := s.entries[res.meta.entryKey]
-		if !ok || cur != res.meta.entry || !cur.HasTorrentBlob {
+		if !ok {
+			s.gcUnreferencedInfoHashLocked(res.hash)
+			continue
+		}
+		if res.meta.isArchived {
+			// If this archived revision was concurrently promoted to active, refresh active health cleanly.
+			if cur.HasTorrentBlob && strings.EqualFold(cur.Manifest.InfoHashV2, res.hash) {
+				s.recomputeEntryHealthLocked(cur, now)
+				continue
+			}
+			revIdx := -1
+			for i := range cur.Revisions {
+				if cur.Revisions[i].HasTorrentBlob && strings.EqualFold(cur.Revisions[i].Manifest.InfoHashV2, res.hash) {
+					revIdx = i
+					break
+				}
+			}
+			if revIdx < 0 {
+				s.gcUnreferencedInfoHashLocked(res.hash)
+				continue
+			}
+			if res.hbSeq <= cur.Revisions[revIdx].hbAppliedSeq {
+				continue
+			}
+			nextRevs := append([]ArchivedRevision(nil), cur.Revisions...)
+			nextRevs[revIdx].SeederCount = res.seederCount
+			nextRevs[revIdx].hbAppliedSeq = res.hbSeq
+			cur.Revisions = nextRevs
+			continue
+		}
+		if cur != res.meta.entry || !cur.HasTorrentBlob {
+			// If the previously active revision was concurrently archived into cur.Revisions,
+			// update its archived seeder count without touching the newly active revision's health.
+			revIdx := -1
+			for i := range cur.Revisions {
+				if cur.Revisions[i].HasTorrentBlob && strings.EqualFold(cur.Revisions[i].Manifest.InfoHashV2, res.hash) {
+					revIdx = i
+					break
+				}
+			}
+			if revIdx >= 0 {
+				if res.hbSeq <= cur.Revisions[revIdx].hbAppliedSeq {
+					continue
+				}
+				nextRevs := append([]ArchivedRevision(nil), cur.Revisions...)
+				nextRevs[revIdx].SeederCount = res.seederCount
+				nextRevs[revIdx].hbAppliedSeq = res.hbSeq
+				cur.Revisions = nextRevs
+				continue
+			}
 			s.gcUnreferencedInfoHashLocked(res.hash)
 			continue
 		}
@@ -2766,21 +3069,54 @@ func (s *Store) LookupHeldMeta(hashes []string) map[string]HeldMeta {
 			DHTRecord:      dhtCopy,
 		}
 	}
+	fillArchived := func(h string, e *Entry, rev *ArchivedRevision) {
+		if e == nil || rev == nil || !rev.HasTorrentBlob {
+			return
+		}
+		out[h] = HeldMeta{
+			SeederCount:    rev.SeederCount,
+			Tier:           e.Manifest.Tier,
+			Health:         ClassifyHealth(rev.SeederCount),
+			UpstreamStatus: e.UpstreamStatus,
+		}
+	}
 	if s.byInfoHashV2 != nil {
 		for h := range want {
 			if e, ok := s.byInfoHashV2[h]; ok {
 				fill(h, e)
+				continue
+			}
+			if s.byArchivedHashV2 != nil {
+				if e, ok := s.byArchivedHashV2[h]; ok {
+					for i := range e.Revisions {
+						if e.Revisions[i].HasTorrentBlob && strings.EqualFold(e.Revisions[i].Manifest.InfoHashV2, h) {
+							fillArchived(h, e, &e.Revisions[i])
+							break
+						}
+					}
+				}
 			}
 		}
 		return out
 	}
 	for _, e := range s.entries {
-		if !e.HasTorrentBlob {
-			continue
+		if e.HasTorrentBlob {
+			h := strings.ToLower(strings.TrimSpace(e.Manifest.InfoHashV2))
+			if _, needed := want[h]; needed {
+				fill(h, e)
+			}
 		}
-		h := strings.ToLower(strings.TrimSpace(e.Manifest.InfoHashV2))
-		if _, needed := want[h]; needed {
-			fill(h, e)
+		for i := range e.Revisions {
+			rev := &e.Revisions[i]
+			if !rev.HasTorrentBlob {
+				continue
+			}
+			h := strings.ToLower(strings.TrimSpace(rev.Manifest.InfoHashV2))
+			if _, needed := want[h]; needed {
+				if _, already := out[h]; !already {
+					fillArchived(h, e, rev)
+				}
+			}
 		}
 	}
 	return out
@@ -2877,8 +3213,26 @@ func (s *Store) invalidateEntryIndexesLocked() {
 	s.snapVersion++
 }
 
+func (s *Store) isInfoHashReferencedLocked(ih string, skip *Entry) bool {
+	for _, other := range s.entries {
+		if other == nil || other == skip {
+			continue
+		}
+		if other.HasTorrentBlob && strings.EqualFold(strings.TrimSpace(other.Manifest.InfoHashV2), ih) {
+			return true
+		}
+		for i := range other.Revisions {
+			if other.Revisions[i].HasTorrentBlob && strings.EqualFold(strings.TrimSpace(other.Revisions[i].Manifest.InfoHashV2), ih) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *Store) rebuildInfoHashIndexLocked() {
 	idx := make(map[string]*Entry, len(s.entries))
+	archIdx := make(map[string]*Entry)
 	for _, e := range s.entries {
 		if e == nil {
 			continue
@@ -2892,56 +3246,91 @@ func (s *Store) rebuildInfoHashIndexLocked() {
 			e.Health = ClassifyHealth(0)
 			if e.Manifest.InfoHashV2 != "" {
 				lh := strings.ToLower(strings.TrimSpace(e.Manifest.InfoHashV2))
-				s.hbMu.Lock()
-				delete(s.heartbeats, lh)
-				delete(s.sliceHeartbeats, lh)
-				delete(s.syncingHeartbeats, lh)
-				s.hbMu.Unlock()
+				if !s.isInfoHashReferencedLocked(lh, e) {
+					s.hbMu.Lock()
+					delete(s.heartbeats, lh)
+					delete(s.sliceHeartbeats, lh)
+					delete(s.syncingHeartbeats, lh)
+					s.hbMu.Unlock()
+				}
+			}
+		}
+		for i := range e.Revisions {
+			rev := &e.Revisions[i]
+			if rev.HasTorrentBlob && rev.Manifest.InfoHashV2 != "" {
+				archIdx[strings.ToLower(strings.TrimSpace(rev.Manifest.InfoHashV2))] = e
 			}
 		}
 	}
 	s.byInfoHashV2 = idx
+	s.byArchivedHashV2 = archIdx
 }
 
 func (s *Store) indexPutInfoHashLocked(oldEntry, newEntry *Entry) {
-	if s.byInfoHashV2 == nil {
+	if s.byInfoHashV2 == nil || s.byArchivedHashV2 == nil {
 		s.rebuildInfoHashIndexLocked()
 		return
 	}
-	if oldEntry != nil && oldEntry != newEntry && oldEntry.HasTorrentBlob && oldEntry.Manifest.InfoHashV2 != "" {
-		oldH := strings.ToLower(strings.TrimSpace(oldEntry.Manifest.InfoHashV2))
-		if s.byInfoHashV2[oldH] == oldEntry {
-			delete(s.byInfoHashV2, oldH)
-			for _, other := range s.entries {
-				if other != nil && other != oldEntry && other.HasTorrentBlob &&
-					strings.EqualFold(strings.TrimSpace(other.Manifest.InfoHashV2), oldH) {
-					s.byInfoHashV2[oldH] = other
-					break
+	if oldEntry != nil && oldEntry != newEntry {
+		if oldEntry.HasTorrentBlob && oldEntry.Manifest.InfoHashV2 != "" {
+			oldH := strings.ToLower(strings.TrimSpace(oldEntry.Manifest.InfoHashV2))
+			if s.byInfoHashV2[oldH] == oldEntry {
+				delete(s.byInfoHashV2, oldH)
+				for _, other := range s.entries {
+					if other != nil && other != oldEntry && other.HasTorrentBlob &&
+						strings.EqualFold(strings.TrimSpace(other.Manifest.InfoHashV2), oldH) {
+						s.byInfoHashV2[oldH] = other
+						break
+					}
+				}
+			}
+		}
+		for i := range oldEntry.Revisions {
+			rev := &oldEntry.Revisions[i]
+			if !rev.HasTorrentBlob || rev.Manifest.InfoHashV2 == "" {
+				continue
+			}
+			archH := strings.ToLower(strings.TrimSpace(rev.Manifest.InfoHashV2))
+			if s.byArchivedHashV2[archH] == oldEntry {
+				delete(s.byArchivedHashV2, archH)
+				for _, other := range s.entries {
+					if other == nil || other == oldEntry {
+						continue
+					}
+					found := false
+					for j := range other.Revisions {
+						if other.Revisions[j].HasTorrentBlob &&
+							strings.EqualFold(strings.TrimSpace(other.Revisions[j].Manifest.InfoHashV2), archH) {
+							s.byArchivedHashV2[archH] = other
+							found = true
+							break
+						}
+					}
+					if found {
+						break
+					}
 				}
 			}
 		}
 	}
-	if newEntry != nil && newEntry.HasTorrentBlob && newEntry.Manifest.InfoHashV2 != "" {
-		s.byInfoHashV2[strings.ToLower(strings.TrimSpace(newEntry.Manifest.InfoHashV2))] = newEntry
+	if newEntry != nil {
+		if newEntry.HasTorrentBlob && newEntry.Manifest.InfoHashV2 != "" {
+			s.byInfoHashV2[strings.ToLower(strings.TrimSpace(newEntry.Manifest.InfoHashV2))] = newEntry
+		}
+		for i := range newEntry.Revisions {
+			rev := &newEntry.Revisions[i]
+			if rev.HasTorrentBlob && rev.Manifest.InfoHashV2 != "" {
+				s.byArchivedHashV2[strings.ToLower(strings.TrimSpace(rev.Manifest.InfoHashV2))] = newEntry
+			}
+		}
 	}
 }
 
 func (s *Store) indexDeleteInfoHashLocked(e *Entry) {
-	if e == nil || s.byInfoHashV2 == nil || !e.HasTorrentBlob || e.Manifest.InfoHashV2 == "" {
+	if e == nil || s.byInfoHashV2 == nil {
 		return
 	}
-	ih := strings.ToLower(strings.TrimSpace(e.Manifest.InfoHashV2))
-	if s.byInfoHashV2[ih] != e {
-		return
-	}
-	delete(s.byInfoHashV2, ih)
-	for _, other := range s.entries {
-		if other != nil && other != e && other.HasTorrentBlob &&
-			strings.EqualFold(strings.TrimSpace(other.Manifest.InfoHashV2), ih) {
-			s.byInfoHashV2[ih] = other
-			break
-		}
-	}
+	s.indexPutInfoHashLocked(e, nil)
 }
 
 func (s *Store) refreshCachedSlicesLocked(e *Entry) ([]SliceSpec, int64) {
@@ -2993,6 +3382,49 @@ func (s *Store) recomputeEntryHealthLocked(e *Entry, now time.Time) {
 	seederCount, syncingCount, health, sh := s.computeHealthFromHeartbeatsHBLocked(
 		h, e.Manifest.TotalSizeBytes, slices, sliceTarget, ts, tl, s.peerTTL, now,
 	)
+	var revCounts []int
+	if len(e.Revisions) > 0 {
+		cutoff := now.Add(-s.peerTTL)
+		for i := range e.Revisions {
+			rh := strings.ToLower(strings.TrimSpace(e.Revisions[i].Manifest.InfoHashV2))
+			if rh == "" || !e.Revisions[i].HasTorrentBlob {
+				continue
+			}
+			peers := s.heartbeats[rh]
+			if len(peers) == 0 {
+				if e.Revisions[i].SeederCount != 0 {
+					if revCounts == nil {
+						revCounts = make([]int, len(e.Revisions))
+						for j := range e.Revisions {
+							revCounts[j] = e.Revisions[j].SeederCount
+						}
+					}
+					revCounts[i] = 0
+				}
+				continue
+			}
+			uniq := make(map[string]bool, len(peers))
+			for pid, rec := range peers {
+				if rec.LastSeen.Before(cutoff) {
+					delete(peers, pid)
+				} else {
+					uniq[peerCountKey(pid, rec)] = true
+				}
+			}
+			if len(peers) == 0 {
+				delete(s.heartbeats, rh)
+			}
+			if len(uniq) != e.Revisions[i].SeederCount {
+				if revCounts == nil {
+					revCounts = make([]int, len(e.Revisions))
+					for j := range e.Revisions {
+						revCounts[j] = e.Revisions[j].SeederCount
+					}
+				}
+				revCounts[i] = len(uniq)
+			}
+		}
+	}
 	seq := s.hbSeq
 	s.hbMu.Unlock()
 
@@ -3001,6 +3433,22 @@ func (s *Store) recomputeEntryHealthLocked(e *Entry, now time.Time) {
 	e.Health = health
 	e.SliceHealth = sh
 	e.hbAppliedSeq = seq
+	if revCounts != nil {
+		nextRevs := append([]ArchivedRevision(nil), e.Revisions...)
+		for i := range nextRevs {
+			nextRevs[i].SeederCount = revCounts[i]
+			nextRevs[i].hbAppliedSeq = seq
+		}
+		e.Revisions = nextRevs
+	} else if len(e.Revisions) > 0 && seq > 0 {
+		nextRevs := append([]ArchivedRevision(nil), e.Revisions...)
+		for i := range nextRevs {
+			if seq > nextRevs[i].hbAppliedSeq {
+				nextRevs[i].hbAppliedSeq = seq
+			}
+		}
+		e.Revisions = nextRevs
+	}
 }
 
 // computeHealthFromHeartbeatsHBLocked prunes expired peers for infohash h and computes updated
@@ -3426,11 +3874,24 @@ func (s *Store) Stats() Stats {
 				}
 			}
 			ts, tl := s.freshTrackerCountsLocked(e, now)
-			if ts > st.MaxSwarmSeeders {
-				st.MaxSwarmSeeders = ts
+			effSeeders := ts
+			if e.SliceHealth != nil {
+				if e.SliceHealth.MinSliceSeeders > effSeeders {
+					effSeeders = e.SliceHealth.MinSliceSeeders
+				}
+			} else if e.SeederCount > effSeeders && (e.TrackerSeeders == 0 || ts == e.TrackerSeeders) {
+				// Mirror/snapshot fallback when SliceHealth is absent and SeederCount came from heartbeats
+				// (or when tracker scrape has not expired).
+				effSeeders = e.SeederCount
 			}
-			st.ActiveSwarmSeeders += ts
+			if effSeeders > st.MaxSwarmSeeders {
+				st.MaxSwarmSeeders = effSeeders
+			}
+			st.ActiveSwarmSeeders += effSeeders
 			st.ActiveSwarmLeechers += tl
+			if effSeeders == 0 && e.SliceHealth != nil && (e.SliceHealth.CoveredSlices > 0 || e.SliceHealth.PartialSeeders > 0) {
+				st.PartialSliceRepos++
+			}
 		} else {
 			st.PendingTargets++
 		}
@@ -3690,8 +4151,8 @@ func (s *Store) ImportSnapshotJSONL(jsonlData []byte) (int, error) {
 }
 
 const (
-	maxSnapshotJSONLLineBytes = 4 << 20 // 4 MiB per JSONL line
-	maxSnapshotJSONLEntries   = 100_000 // hard cap on non-empty entries per snapshot
+	maxSnapshotJSONLLineBytes = 32 << 20 // 32 MiB per JSONL line (matches snapshotcache cap)
+	maxSnapshotJSONLEntries   = 100_000  // hard cap on non-empty entries per snapshot
 )
 
 // readBoundedJSONLLine streams a single '\n'-delimited line from br with a hard memory cap
@@ -3834,9 +4295,13 @@ func (s *Store) ImportSnapshotJSONLVerified(jsonlData []byte, trustedWitnesses m
 	nonEmptyCount := 0
 	truncated := false
 
-	var dhtTrusted map[string]bool
+	var (
+		dhtTrusted    map[string]bool
+		parsedTrusted map[[32]byte]string
+	)
 	if enforceWitness {
 		dhtTrusted = trustedWitnesses
+		parsedTrusted = manifest.PreparseTrustedKeys(trustedWitnesses)
 	}
 
 	for {
@@ -3880,26 +4345,18 @@ func (s *Store) ImportSnapshotJSONLVerified(jsonlData []byte, trustedWitnesses m
 						if incoming.Manifest.SchemaVersion == "" {
 							incoming.Manifest.SchemaVersion = manifest.SchemaVersion
 						}
-						valid := true
-						if enforceWitness && incoming.HasTorrentBlob && incoming.Manifest.HasInvalidAttestation() {
-							valid = false
-						}
-						var (
-							digest    [32]byte
-							hasDigest bool
-						)
-						if valid {
-							var verr error
-							digest, hasDigest, verr = validateAndSanitizeManifestWithDigest(&incoming.Manifest, incoming.HasTorrentBlob)
-							if verr != nil {
-								valid = false
+						rejectInvalid := enforceWitness && incoming.HasTorrentBlob
+						diskPureV1 := false
+						if incoming.HasTorrentBlob {
+							if ih := strings.ToLower(strings.TrimSpace(incoming.Manifest.InfoHashV2)); isHex64Lower(ih) {
+								if rawDisk, rerr := os.ReadFile(s.torrentPath(ih)); rerr == nil && torrentpack.IsPureV1Torrent(rawDisk) {
+									diskPureV1 = true
+								}
 							}
 						}
-						if valid && enforceWitness && incoming.HasTorrentBlob {
-							if _, ok := incoming.Manifest.VerifyTrustedWitness(trustedWitnesses); !ok {
-								valid = false
-							}
-						}
+						allowPureV1 := diskPureV1 || (IsBitTorrentNativeManifest(incoming.Manifest) && strings.TrimSpace(incoming.Manifest.InfoHashV1) != "")
+						digest, hasDigest, trustedOK, verr := validateAndSanitizeManifestCoreWithPureV1(&incoming.Manifest, incoming.HasTorrentBlob, rejectInvalid, parsedTrusted, allowPureV1)
+						valid := verr == nil && (!rejectInvalid || trustedOK)
 						if valid {
 							k := entrySubsetKey(incoming.Manifest.RepoType, incoming.Manifest.RepoID, incoming.Manifest.Subset)
 							seenKeys[k] = true
@@ -3942,8 +4399,99 @@ func (s *Store) ImportSnapshotJSONLVerified(jsonlData []byte, trustedWitnesses m
 									incoming.UpstreamCommitSHA = ""
 									incoming.UpstreamAhead = false
 								}
+								if incoming.Drift != nil {
+									if cleanDrift, ok := sanitizeDriftSummary(*incoming.Drift); ok {
+										incoming.Drift = &cleanDrift
+									} else {
+										incoming.Drift = nil
+									}
+								}
+								if IsBitTorrentNativeManifest(incoming.Manifest) || diskPureV1 || incoming.UpstreamStatus == UpstreamBitTorrentNative {
+									incoming.UpstreamStatus = UpstreamBitTorrentNative
+									incoming.UpstreamAhead = false
+									incoming.UpstreamCommitSHA = ""
+									incoming.UpstreamLatestRev = ""
+									incoming.UpstreamFailStreak = 0
+									incoming.UpstreamFirstFailAt = time.Time{}
+									incoming.UpstreamPendingKind = ""
+									incoming.Drift = nil
+								}
+								if len(incoming.Revisions) > 0 {
+									maxInspect := MaxArchivedRevisions * 2
+									inspectLen := len(incoming.Revisions)
+									if inspectLen > maxInspect {
+										inspectLen = maxInspect
+									}
+									validRevs := make([]ArchivedRevision, 0, min(inspectLen, MaxArchivedRevisions))
+									seenRevHash := map[string]bool{
+										strings.ToLower(strings.TrimSpace(incoming.Manifest.InfoHashV2)): true,
+									}
+									totalRevFiles := 0
+									for i := 0; i < inspectLen && len(validRevs) < MaxArchivedRevisions; i++ {
+										rev := incoming.Revisions[i]
+										if !rev.HasTorrentBlob || strings.TrimSpace(rev.Manifest.InfoHashV2) == "" {
+											continue
+										}
+										if rev.Manifest.RepoType == "" {
+											rev.Manifest.RepoType = "model"
+										}
+										if rev.Manifest.SchemaVersion == "" {
+											rev.Manifest.SchemaVersion = manifest.SchemaVersion
+										}
+										if !strings.EqualFold(rev.Manifest.RepoType, incoming.Manifest.RepoType) ||
+											!strings.EqualFold(strings.Trim(strings.TrimSpace(rev.Manifest.RepoID), "/"), incoming.Manifest.RepoID) ||
+											!strings.EqualFold(torrentpack.SanitizeSubsetLabel(rev.Manifest.Subset), incoming.Manifest.Subset) {
+											continue
+										}
+										rh := strings.ToLower(strings.TrimSpace(rev.Manifest.InfoHashV2))
+										if seenRevHash[rh] {
+											continue
+										}
+										if totalRevFiles+len(rev.Manifest.Files) > MaxArchivedRevisionTotalFiles {
+											continue
+										}
+										// Single-pass structural validation + CanonicalDigest + Ed25519 verification
+										// using pre-parsed trusted witness keys.
+										_, _, revTrustedOK, rerr := validateAndSanitizeManifestCore(&rev.Manifest, true, enforceWitness, parsedTrusted)
+										if rerr != nil {
+											continue
+										}
+										if enforceWitness && !revTrustedOK {
+											continue
+										}
+										rh = strings.ToLower(strings.TrimSpace(rev.Manifest.InfoHashV2))
+										if seenRevHash[rh] {
+											continue
+										}
+										seenRevHash[rh] = true
+										totalRevFiles += len(rev.Manifest.Files)
+										if rev.SeederCount < 0 {
+											rev.SeederCount = 0
+										}
+										rev.VerifiedWitness = len(rev.Manifest.Attestations)
+										rev.DriftClass = sanitizeDriftClass(rev.DriftClass)
+										if rev.Diff != nil {
+											diffCopy := cloneRevisionDiff(rev.Diff)
+											diffCopy.SampleChanged = sanitizeDriftStringSlice(diffCopy.SampleChanged, 10, 256)
+											diffCopy.Summary = sanitizeDriftString(diffCopy.Summary, 300)
+											rev.Diff = diffCopy
+										}
+										validRevs = append(validRevs, rev)
+									}
+									incoming.Revisions = validRevs
+								}
+								if len(incoming.Revisions) > 0 {
+									incoming.RevisionCount = 1 + len(incoming.Revisions)
+								} else {
+									incoming.Revisions = nil
+									incoming.RevisionCount = 0
+								}
 							} else {
-								incoming.UpstreamStatus = ""
+								if IsBitTorrentNativeManifest(incoming.Manifest) {
+									incoming.UpstreamStatus = UpstreamBitTorrentNative
+								} else {
+									incoming.UpstreamStatus = ""
+								}
 								incoming.UpstreamCheckedAt = time.Time{}
 								incoming.UpstreamLatestRev = ""
 								incoming.UpstreamCommitSHA = ""
@@ -3951,6 +4499,9 @@ func (s *Store) ImportSnapshotJSONLVerified(jsonlData []byte, trustedWitnesses m
 								incoming.UpstreamFailStreak = 0
 								incoming.UpstreamFirstFailAt = time.Time{}
 								incoming.UpstreamPendingKind = ""
+								incoming.Revisions = nil
+								incoming.RevisionCount = 0
+								incoming.Drift = nil
 							}
 							if incoming.DHTRecord != nil {
 								payload, _, derr := incoming.DHTRecord.VerifyForRepo(
@@ -3986,7 +4537,7 @@ func (s *Store) ImportSnapshotJSONLVerified(jsonlData []byte, trustedWitnesses m
 		k := item.key
 		incoming := item.entry
 
-		var replacedOldHash string
+		var replacedOldHashes []string
 		if existing, ok := s.entries[k]; ok {
 			// Never let an unverified placeholder overwrite a locally verified entry.
 			if existing.HasTorrentBlob && !incoming.HasTorrentBlob {
@@ -4029,8 +4580,11 @@ func (s *Store) ImportSnapshotJSONLVerified(jsonlData []byte, trustedWitnesses m
 					cpDHT := *existing.DHTRecord
 					incoming.DHTRecord = &cpDHT
 				}
+				if len(existing.Revisions) > 0 {
+					replacedOldHashes = diffEntryInfoHashesV2(existing, &incoming)
+				}
 			} else if existing.HasTorrentBlob && !sameHash {
-				replacedOldHash = strings.ToLower(strings.TrimSpace(existing.Manifest.InfoHashV2))
+				replacedOldHashes = diffEntryInfoHashesV2(existing, &incoming)
 			}
 		}
 
@@ -4047,8 +4601,8 @@ func (s *Store) ImportSnapshotJSONLVerified(jsonlData []byte, trustedWitnesses m
 		s.entries[k] = &cp
 		s.indexPutRepoKeyLocked(prevEntry, &cp)
 		s.indexPutFamilyLocked(prevEntry, &cp)
-		if replacedOldHash != "" {
-			s.gcUnreferencedInfoHashLocked(replacedOldHash)
+		for _, oldH := range replacedOldHashes {
+			s.gcUnreferencedInfoHashLocked(oldH)
 		}
 		imported++
 	}
@@ -4070,11 +4624,11 @@ func (s *Store) ImportSnapshotJSONLVerified(jsonlData []byte, trustedWitnesses m
 		}
 		for _, k := range toRemove {
 			e := s.entries[k]
-			ih := strings.ToLower(strings.TrimSpace(e.Manifest.InfoHashV2))
+			hashesToGC := entryInfoHashesV2(e)
 			delete(s.entries, k)
 			s.indexDeleteRepoKeyLocked(e)
 			s.indexDeleteFamilyLocked(e)
-			if ih != "" {
+			for _, ih := range hashesToGC {
 				s.gcUnreferencedInfoHashLocked(ih)
 			}
 			removed++
@@ -4306,7 +4860,7 @@ func (s *Store) NextCanaryTarget(now time.Time, minAge time.Duration, skipUntil 
 	}
 	byRepo := make(map[string]cand)
 	for _, e := range s.entries {
-		if !e.HasTorrentBlob || e.Manifest.RepoID == "" {
+		if !e.HasTorrentBlob || e.Manifest.RepoID == "" || IsBitTorrentNativeEntry(e) {
 			continue
 		}
 		rt := strings.ToLower(strings.TrimSpace(e.Manifest.RepoType))
@@ -4374,7 +4928,7 @@ func (s *Store) RecordUpstreamCheck(repoType, repoID, observedStatus, latestRev 
 	s.mu.Lock()
 	var matching []*Entry
 	for _, e := range s.byRepoKey[repoLookupKey(wantType, wantRepo)] {
-		if !e.HasTorrentBlob {
+		if !e.HasTorrentBlob || IsBitTorrentNativeEntry(e) {
 			continue
 		}
 		matching = append(matching, e)
@@ -4413,6 +4967,7 @@ func (s *Store) RecordUpstreamCheck(repoType, repoID, observedStatus, latestRev 
 		prevStatus := e.UpstreamStatus
 		prevCommit := e.UpstreamCommitSHA
 		prevAhead := e.UpstreamAhead
+		prevHadDrift := e.Drift != nil
 		e.UpstreamCheckedAt = now
 
 		switch obs {
@@ -4426,8 +4981,12 @@ func (s *Store) RecordUpstreamCheck(repoType, repoID, observedStatus, latestRev 
 			if isHex40Lower(latestRev) {
 				e.UpstreamCommitSHA = latestRev
 				e.UpstreamAhead = e.Manifest.Revision != "" && !strings.EqualFold(latestRev, e.Manifest.Revision)
+				if !e.UpstreamAhead || (e.Drift != nil && strings.ToLower(strings.TrimSpace(e.Drift.UpstreamCommitSHA)) != latestRev) {
+					e.Drift = nil
+				}
 			} else if latestRev != "" && strings.EqualFold(latestRev, e.Manifest.Revision) {
 				e.UpstreamAhead = false
+				e.Drift = nil
 			}
 			if latestRev != "" && e.Manifest.Revision != "" && !strings.EqualFold(latestRev, e.Manifest.Revision) {
 				e.UpstreamStatus = UpstreamModified
@@ -4442,10 +5001,11 @@ func (s *Store) RecordUpstreamCheck(repoType, repoID, observedStatus, latestRev 
 				(maxStreak >= CanaryMinConfirmations && now.Sub(earliestFail) >= CanaryMinConfirmSpan) {
 				e.UpstreamStatus = obs
 				e.UpstreamAhead = false
+				e.Drift = nil
 			}
 		}
 
-		if e.UpstreamStatus != prevStatus || e.UpstreamCommitSHA != prevCommit || e.UpstreamAhead != prevAhead {
+		if e.UpstreamStatus != prevStatus || e.UpstreamCommitSHA != prevCommit || e.UpstreamAhead != prevAhead || (prevHadDrift && e.Drift == nil) {
 			statusChanged = true
 			e.UpdatedAt = now
 		}
@@ -4484,7 +5044,7 @@ func (s *Store) RecordUpstreamDrift(repoType, repoID, latestCommitSHA string, ch
 		ts := checkedAt.UTC().Truncate(time.Second)
 		s.mu.Lock()
 		for _, e := range s.byRepoKey[repoLookupKey(wantType, wantRepo)] {
-			if e.HasTorrentBlob {
+			if e.HasTorrentBlob && !IsBitTorrentNativeEntry(e) {
 				e.UpstreamCheckedAt = ts
 			}
 		}
@@ -4645,20 +5205,56 @@ func (s *Store) load() error {
 	now := time.Now().UTC()
 	// Build repo-key index first so hasVerifiedSubsetLocked is O(1) during load.
 	s.rebuildRepoKeyIndexLocked()
-	prunedPlaceholder := false
+	stateChanged := false
 	for k, e := range s.entries {
 		if !e.HasTorrentBlob && e.Manifest.Subset == "" && s.hasVerifiedSubsetLocked(e.Manifest.RepoType, e.Manifest.RepoID) {
 			delete(s.entries, k)
 			s.indexDeleteRepoKeyLocked(e)
-			prunedPlaceholder = true
+			stateChanged = true
 			continue
 		}
 		if e.Manifest.RepoType == "" {
 			e.Manifest.RepoType = "model"
 		}
 		e.VerifiedWitness = e.Manifest.VerifiedWitnessCount()
+		for i := range e.Revisions {
+			if e.Revisions[i].Manifest.RepoType == "" {
+				e.Revisions[i].Manifest.RepoType = e.Manifest.RepoType
+			}
+			e.Revisions[i].VerifiedWitness = e.Revisions[i].Manifest.VerifiedWitnessCount()
+		}
+		if len(e.Revisions) > 0 {
+			e.RevisionCount = 1 + len(e.Revisions)
+		} else {
+			e.RevisionCount = 0
+		}
 		e.refreshCachedMeta()
 		if e.HasTorrentBlob {
+			if e.UpstreamStatus != UpstreamBitTorrentNative {
+				isBTNative := IsBitTorrentNativeManifest(e.Manifest)
+				if !isBTNative {
+					if ih := strings.ToLower(strings.TrimSpace(e.Manifest.InfoHashV2)); isHex64Lower(ih) {
+						if rawDisk, rerr := os.ReadFile(s.torrentPath(ih)); rerr == nil && torrentpack.IsPureV1Torrent(rawDisk) {
+							isBTNative = true
+						}
+					}
+				}
+				if isBTNative {
+					e.UpstreamStatus = UpstreamBitTorrentNative
+					e.UpstreamAhead = false
+					e.UpstreamCommitSHA = ""
+					e.UpstreamLatestRev = ""
+					e.UpstreamFailStreak = 0
+					e.UpstreamFirstFailAt = time.Time{}
+					e.UpstreamPendingKind = ""
+					e.Drift = nil
+					stateChanged = true
+				}
+			} else if e.Drift != nil || e.UpstreamAhead {
+				e.UpstreamAhead = false
+				e.Drift = nil
+				stateChanged = true
+			}
 			if d, derr := e.Manifest.CanonicalDigest(); derr == nil {
 				e.cachedDigest = d
 				e.cachedDigestReady = true
@@ -4688,7 +5284,7 @@ func (s *Store) load() error {
 	if len(s.entries) > 0 {
 		s.rebuildInfoHashIndexLocked()
 	}
-	if prunedPlaceholder {
+	if stateChanged {
 		seq, snap := s.prepareSaveLocked(true)
 		_ = s.persistSnapshot(seq, snap)
 	}
@@ -4775,6 +5371,14 @@ func (s *Store) snapshotPersistedStateLocked() persistedState {
 			continue
 		}
 		cp := *e
+		if len(e.Revisions) > 0 {
+			cp.Revisions = cloneArchivedRevisions(e.Revisions)
+			cp.RevisionCount = 1 + len(cp.Revisions)
+		} else {
+			cp.Revisions = nil
+			cp.RevisionCount = 0
+		}
+		cp.Drift = cloneDriftSummary(e.Drift)
 		entries[k] = &cp
 	}
 
@@ -4944,8 +5548,15 @@ func cloneEntryForSearch(e *Entry, slim, includeSlices bool) *Entry {
 	} else {
 		cp.PythonFiles = nil
 	}
+	cp.Drift = cloneDriftSummary(e.Drift)
+	if len(e.Revisions) > 0 {
+		cp.RevisionCount = 1 + len(e.Revisions)
+	} else {
+		cp.RevisionCount = 0
+	}
 	if slim {
 		cp.Manifest.Files = nil
+		cp.Revisions = nil
 		cp.DHTRecord = nil
 		if e.SliceHealth != nil {
 			if includeSlices {
@@ -4957,6 +5568,7 @@ func cloneEntryForSearch(e *Entry, slim, includeSlices bool) *Entry {
 			}
 		}
 	} else {
+		cp.Revisions = cloneArchivedRevisions(e.Revisions)
 		cp.SliceHealth = cloneSliceHealth(e.SliceHealth)
 		if e.DHTRecord != nil {
 			d := *e.DHTRecord
@@ -5028,108 +5640,147 @@ func validateAndSanitizeManifest(m *manifest.Manifest, hasTorrent bool) error {
 	return err
 }
 
+func validateAndSanitizeManifestWithPureV1(m *manifest.Manifest, hasTorrent, allowPureV1 bool) error {
+	_, _, _, err := validateAndSanitizeManifestCoreWithPureV1(m, hasTorrent, false, nil, allowPureV1)
+	return err
+}
+
 func validateAndSanitizeManifestWithDigest(m *manifest.Manifest, hasTorrent bool) ([32]byte, bool, error) {
+	digest, hasDigest, _, err := validateAndSanitizeManifestCore(m, hasTorrent, false, nil)
+	return digest, hasDigest, err
+}
+
+func validateAndSanitizeManifestCore(
+	m *manifest.Manifest,
+	hasTorrent bool,
+	rejectInvalidAtt bool,
+	parsedTrusted map[[32]byte]string,
+) ([32]byte, bool, bool, error) {
+	allowPureV1 := IsBitTorrentNativeManifest(*m) && strings.TrimSpace(m.InfoHashV1) != ""
+	return validateAndSanitizeManifestCoreWithPureV1(m, hasTorrent, rejectInvalidAtt, parsedTrusted, allowPureV1)
+}
+
+func validateAndSanitizeManifestCoreWithPureV1(
+	m *manifest.Manifest,
+	hasTorrent bool,
+	rejectInvalidAtt bool,
+	parsedTrusted map[[32]byte]string,
+	allowPureV1 bool,
+) ([32]byte, bool, bool, error) {
 	var zero [32]byte
 	cleanID, ok := normalizeAndValidateRepoID(m.RepoID)
 	if !ok {
-		return zero, false, fmt.Errorf("catalog: invalid repo_id %q (must be name or org/name using [A-Za-z0-9._-])", m.RepoID)
+		return zero, false, false, fmt.Errorf("catalog: invalid repo_id %q (must be name or org/name using [A-Za-z0-9._-])", m.RepoID)
 	}
 	m.RepoID = cleanID
 	if m.RepoType != "" && m.RepoType != "model" && m.RepoType != "dataset" {
-		return zero, false, fmt.Errorf("catalog: invalid repo_type %q", m.RepoType)
+		return zero, false, false, fmt.Errorf("catalog: invalid repo_type %q", m.RepoType)
 	}
 	if m.Subset != "" {
 		cleanSub := torrentpack.SanitizeSubsetLabel(m.Subset)
 		if cleanSub == "" || len(cleanSub) > 80 {
-			return zero, false, errors.New("catalog: invalid subset label")
+			return zero, false, false, errors.New("catalog: invalid subset label")
 		}
 		m.Subset = cleanSub
 	}
 	if len(m.Files) > 250_000 {
-		return zero, false, errors.New("catalog: manifest exceeds maximum 250,000 files")
+		return zero, false, false, errors.New("catalog: manifest exceeds maximum 250,000 files")
 	}
 	if len(m.Attestations) > manifest.MaxAttestations {
-		return zero, false, fmt.Errorf("catalog: manifest exceeds maximum %d attestations", manifest.MaxAttestations)
+		return zero, false, false, fmt.Errorf("catalog: manifest exceeds maximum %d attestations", manifest.MaxAttestations)
 	}
 	if m.TotalSizeBytes < 0 {
-		return zero, false, errors.New("catalog: negative total_size_bytes")
+		return zero, false, false, errors.New("catalog: negative total_size_bytes")
 	}
 	if !torrentpack.IsCanonicalManifestPackingVersion(m.PackingVersion) {
-		return zero, false, fmt.Errorf("catalog: non-canonical packing_version %q (expected \"\", %q, or %q)", m.PackingVersion, torrentpack.PackProfileV1, torrentpack.PackProfileV1_1)
+		return zero, false, false, fmt.Errorf("catalog: non-canonical packing_version %q (expected \"\", %q, or %q)", m.PackingVersion, torrentpack.PackProfileV1, torrentpack.PackProfileV1_1)
 	}
 	if (hasTorrent || m.PieceLength != 0) && !torrentpack.IsValidPieceLength(m.PieceLength) {
-		return zero, false, fmt.Errorf("catalog: invalid piece_length %d (must be a power of 2 in [%d, %d])", m.PieceLength, torrentpack.BlockSize, torrentpack.MaxPieceLength)
+		return zero, false, false, fmt.Errorf("catalog: invalid piece_length %d (must be a power of 2 in [%d, %d])", m.PieceLength, torrentpack.BlockSize, torrentpack.MaxPieceLength)
 	}
 	m.InfoHashV1 = strings.ToLower(strings.TrimSpace(m.InfoHashV1))
 	if m.InfoHashV1 != "" && !isHex40Lower(m.InfoHashV1) {
-		return zero, false, errors.New("catalog: invalid infohash_v1 (expected 40-hex string)")
+		return zero, false, false, errors.New("catalog: invalid infohash_v1 (expected 40-hex string)")
 	}
 	if hasTorrent {
 		ih := strings.ToLower(strings.TrimSpace(m.InfoHashV2))
 		if !isHex64Lower(ih) {
-			return zero, false, errors.New("catalog: verified manifest requires 64-hex infohash_v2")
+			return zero, false, false, errors.New("catalog: verified manifest requires 64-hex infohash_v2")
 		}
 		m.InfoHashV2 = ih
 		if m.MagnetURI != "" {
-			if !magnetMatchesInfoHashV2(m.MagnetURI, ih, m.InfoHashV1) {
-				return zero, false, errors.New("catalog: magnet_uri is invalid, unsafe, or does not match manifest infohash_v2")
+			if !magnetMatchesInfoHash(m.MagnetURI, ih, m.InfoHashV1, allowPureV1) {
+				if allowPureV1 {
+					return zero, false, false, errors.New("catalog: magnet_uri is invalid, unsafe, or does not match manifest infohash")
+				}
+				return zero, false, false, errors.New("catalog: magnet_uri is invalid, unsafe, or does not match manifest infohash_v2")
 			}
 		}
 	} else if m.MagnetURI != "" {
 		if !magnetParamsAreSafe(m.MagnetURI) {
-			return zero, false, errors.New("catalog: magnet_uri contains unsafe tracker/webseed parameters or control characters")
+			return zero, false, false, errors.New("catalog: magnet_uri contains unsafe tracker/webseed parameters or control characters")
 		}
 	}
 	if len(m.WebSeeds) > 16 {
-		return zero, false, errors.New("catalog: manifest exceeds maximum 16 webseeds")
+		return zero, false, false, errors.New("catalog: manifest exceeds maximum 16 webseeds")
 	}
 	for _, ws := range m.WebSeeds {
 		if !isSafePublicWebSeedURL(ws) {
-			return zero, false, fmt.Errorf("catalog: unsafe or non-HTTPS webseed URL %q", ws)
+			return zero, false, false, fmt.Errorf("catalog: unsafe or non-HTTPS webseed URL %q", ws)
 		}
 	}
 	if len(m.Trackers) > 32 {
-		return zero, false, errors.New("catalog: manifest exceeds maximum 32 trackers")
+		return zero, false, false, errors.New("catalog: manifest exceeds maximum 32 trackers")
 	}
 	for _, tr := range m.Trackers {
 		if !isSafePublicTrackerURL(tr) {
-			return zero, false, fmt.Errorf("catalog: unsafe or unsupported tracker URL %q", tr)
+			return zero, false, false, fmt.Errorf("catalog: unsafe or unsupported tracker URL %q", tr)
 		}
 	}
 	for _, f := range m.Files {
 		if f.Path == "" || strings.HasPrefix(f.Path, "/") || strings.Contains(f.Path, "..") || strings.ContainsAny(f.Path, "\\\r\n\x00") {
-			return zero, false, fmt.Errorf("catalog: unsafe file path %q", f.Path)
+			return zero, false, false, fmt.Errorf("catalog: unsafe file path %q", f.Path)
 		}
 		if f.SizeBytes < 0 {
-			return zero, false, fmt.Errorf("catalog: negative size for file %q", f.Path)
+			return zero, false, false, fmt.Errorf("catalog: negative size for file %q", f.Path)
 		}
 		if f.SHA256 != "" && !isHex64Lower(strings.ToLower(f.SHA256)) {
-			return zero, false, fmt.Errorf("catalog: invalid SHA-256 digest for file %q", f.Path)
+			return zero, false, false, fmt.Errorf("catalog: invalid SHA-256 digest for file %q", f.Path)
 		}
 	}
-	// Strip forged, non-canonical, small-order, or duplicate Ed25519 attestations with a single CanonicalDigest calculation.
+	// Strip forged, non-canonical, small-order, or duplicate Ed25519 attestations with a single
+	// CanonicalDigest calculation; optionally fail closed on any invalid attestation and check
+	// membership in parsedTrusted in the same pass.
 	if len(m.Attestations) > 0 {
 		digest, err := m.CanonicalDigest()
 		if err != nil {
-			return zero, false, fmt.Errorf("catalog: manifest digest error: %w", err)
+			return zero, false, false, fmt.Errorf("catalog: manifest digest error: %w", err)
 		}
 		valid := make([]manifest.Attestation, 0, len(m.Attestations))
 		seen := make(map[[32]byte]bool, len(m.Attestations))
+		trustedOK := false
 		for _, att := range m.Attestations {
 			pk, ok := manifest.ParseCanonicalEd25519PublicKey(att.PublicKeyHex)
-			if !ok || seen[pk] {
+			if !ok || !manifest.VerifyAttestationWithDigest(att, digest) {
+				if rejectInvalidAtt {
+					return zero, false, false, errors.New("catalog: manifest contains invalid witness attestation")
+				}
 				continue
 			}
-			if manifest.VerifyAttestationWithDigest(att, digest) {
-				seen[pk] = true
-				att.PublicKeyHex = hex.EncodeToString(pk[:])
-				valid = append(valid, att)
+			if _, allowed := parsedTrusted[pk]; allowed {
+				trustedOK = true
 			}
+			if seen[pk] {
+				continue
+			}
+			seen[pk] = true
+			att.PublicKeyHex = hex.EncodeToString(pk[:])
+			valid = append(valid, att)
 		}
 		m.Attestations = valid
-		return digest, true, nil
+		return digest, true, trustedOK, nil
 	}
-	return zero, false, nil
+	return zero, false, false, nil
 }
 
 // validateTorrentOuterDict inspects outer .torrent metadata (url-list, httpseeds, announce,
@@ -5387,6 +6038,10 @@ func magnetParamsAreSafe(magnetURI string) bool {
 }
 
 func magnetMatchesInfoHashV2(magnetURI, ihV2Lower, ihV1Lower string) bool {
+	return magnetMatchesInfoHash(magnetURI, ihV2Lower, ihV1Lower, false)
+}
+
+func magnetMatchesInfoHash(magnetURI, ihV2Lower, ihV1Lower string, allowPureV1 bool) bool {
 	if len(magnetURI) > maxMagnetURIBytes || hasASCIIControl(magnetURI) {
 		return false
 	}
@@ -5397,12 +6052,16 @@ func magnetMatchesInfoHashV2(magnetURI, ihV2Lower, ihV1Lower string) bool {
 	if err != nil {
 		return false
 	}
-	wantV2 := "urn:btmh:1220" + ihV2Lower
+	wantV2 := ""
+	if ihV2Lower != "" {
+		wantV2 = "urn:btmh:1220" + ihV2Lower
+	}
 	wantV1 := ""
 	if ihV1Lower != "" {
 		wantV1 = "urn:btih:" + ihV1Lower
 	}
 	hasV2 := false
+	hasV1 := false
 	for k, vals := range q {
 		switch k {
 		case "xt":
@@ -5412,10 +6071,10 @@ func magnetMatchesInfoHashV2(magnetURI, ihV2Lower, ihV1Lower string) bool {
 				}
 				norm := strings.ToLower(strings.TrimSpace(xt))
 				switch {
-				case norm == wantV2:
+				case wantV2 != "" && norm == wantV2:
 					hasV2 = true
 				case wantV1 != "" && norm == wantV1:
-					// Matching v1 hybrid hash is permitted alongside v2 ONLY when manifest records InfoHashV1.
+					hasV1 = true
 				default:
 					return false
 				}
@@ -5449,7 +6108,10 @@ func magnetMatchesInfoHashV2(magnetURI, ihV2Lower, ihV1Lower string) bool {
 			return false
 		}
 	}
-	return hasV2
+	if hasV2 {
+		return true
+	}
+	return allowPureV1 && wantV1 != "" && hasV1
 }
 
 func isHex40Lower(s string) bool {

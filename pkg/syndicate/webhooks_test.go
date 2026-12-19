@@ -117,8 +117,8 @@ func TestWebhookSSRFBlockingAndSafeDial(t *testing.T) {
 	if resp, err := client.Get("https://127.0.0.1:1/"); err == nil {
 		resp.Body.Close()
 		t.Fatal("SECURITY: default outbound HTTP client connected to loopback")
-	} else if !strings.Contains(err.Error(), "blocked connection") {
-		t.Fatalf("expected fastfetch post-DNS socket block error, got: %v", err)
+	} else if !strings.Contains(err.Error(), "blocked connection") && !strings.Contains(err.Error(), "blocked request to local/private host") {
+		t.Fatalf("expected fastfetch SSRF block error, got: %v", err)
 	}
 }
 

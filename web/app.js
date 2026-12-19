@@ -66,6 +66,11 @@ const state = {
   previewSeq: 0,
   previewAbort: null,
   previewState: null,
+  staticMode: false,
+  staticConfig: null,
+  staticCatalog: null,
+  staticCatalogPromise: null,
+  staticConfigPromise: null,
   siteConfig: {
     github_repo: "openface-ai/openface",
     docker_image: "ghcr.io/openface-ai/openface-seeder:latest",
@@ -161,7 +166,21 @@ function isValidCleanRepoSegment(seg) {
   return s.length > 0 && s.length <= 120 && !s.startsWith(".") && !s.includes("..") && /^[A-Za-z0-9._-]+$/.test(s);
 }
 
+function hasStaticMetaTag() {
+  return document.querySelector('meta[name="openface-static"]')?.content === "1";
+}
+
+function isStaticMode() {
+  return Boolean(state.staticMode || hasStaticMetaTag());
+}
+
+function effectiveAPIOrigin() {
+  if (isStaticMode()) return "https://openface.co";
+  return window.location.origin || "https://openface.co";
+}
+
 function supportsCleanPaths() {
+  if (isStaticMode()) return false;
   const p = String(window.location?.pathname || "/");
   return p === "/" || p.startsWith("/models/") || p.startsWith("/datasets/");
 }
@@ -221,6 +240,7 @@ function buildRepoHref(m) {
 }
 
 function buildBadgePath(m) {
+  if (isStaticMode()) return "";
   const rType = m?.repo_type === "dataset" ? "dataset" : "model";
   const raw = String(m?.repo_id || "");
   if (!raw || raw.startsWith("/") || raw.endsWith("/") || raw.includes("//")) return "";
@@ -874,7 +894,8 @@ window.__openfaceJumpFilter = function (f) {
 /* ==================== SITE CONFIG & FUNDING ==================== */
 async function loadSiteConfig() {
   try {
-    const res = await fetch("/site-config.json");
+    const cfgPath = isStaticMode() ? "./site-config.json" : "/site-config.json";
+    const res = await fetch(cfgPath);
     if (res.ok) {
       const cfg = await res.json();
       state.siteConfig = { ...state.siteConfig, ...cfg };
@@ -884,7 +905,7 @@ async function loadSiteConfig() {
   renderOpenProtocols();
   renderNodeRole();
   renderRescuePlanner();
-  const origin = window.location.origin;
+  const origin = effectiveAPIOrigin();
   const snip = $("#home-mirror-snippet");
   const copyBtn = $("#home-mirror-copy");
   const mCmd = `openface-api --upstream-mirror ${origin}`;
@@ -893,7 +914,7 @@ async function loadSiteConfig() {
 }
 
 function renderOpenProtocols() {
-  const origin = window.location.origin || "https://openface.co";
+  const origin = effectiveAPIOrigin();
   const onionURL = String(state.siteConfig.onion_url || DEFAULT_ONION_URL).trim() || DEFAULT_ONION_URL;
   const witnesses = Number(state.stats?.verified_witness_count) || 0;
   const witnessChip = witnesses > 0
@@ -1102,14 +1123,562 @@ function closeCryptoModal() {
   }
 }
 
+/* ==================== STATIC SNAPSHOT MODE (ZERO-BACKEND) ==================== */
+const STATIC_NOISY_TAGS = new Set([
+  "safetensors", "llm", "apache-2.0", "mit", "endpoints_compatible",
+  "transformers", "pytorch", "text-generation", "conversational",
+  "custom_code", "autotrain_compatible",
+]);
+
+function isSafeStaticDetailPath(p) {
+  if (typeof p !== "string") return false;
+  if (!p.startsWith("data/repos/") || !p.endsWith(".json")) return false;
+  if (p.includes("..") || p.includes("\\") || /[\x00-\x1f\x7f?#]/.test(p)) return false;
+  return /^data\/repos\/[0-9a-f]{2}\/[0-9a-f]{16,64}\.json$/.test(p);
+}
+
+function formatStaticTimestamp(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  const d = new Date(s);
+  if (Number.isNaN(d.getTime())) return s;
+  return d.toISOString().replace("T", " ").replace(/:\d{2}\.\d+Z$/, " UTC");
+}
+
+function canonicalStaticLicense(raw) {
+  const s = String(raw || "").trim();
+  switch (s.toLowerCase()) {
+    case "mit": return "MIT";
+    case "apache-2.0": return "Apache-2.0";
+    case "odc-by": return "ODC-BY";
+    case "cc-by-4.0": return "CC-BY-4.0";
+    case "cc-by-sa-4.0": return "CC-BY-SA-4.0";
+    case "cc0-1.0": return "CC0-1.0";
+    case "bsd-3-clause": return "BSD-3-Clause";
+    case "gpl-3.0": return "GPL-3.0";
+    case "lgpl-3.0": return "LGPL-3.0";
+    default: return s;
+  }
+}
+
+function normalizeStaticEntry(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const rm = raw.manifest && typeof raw.manifest === "object" ? raw.manifest : {};
+  const repoID = String(rm.repo_id || "").trim();
+  if (!repoID) return null;
+  const repoType = String(rm.repo_type || "").toLowerCase() === "dataset" ? "dataset" : "model";
+  const totalBytes = Number(rm.total_size_bytes ?? rm.total_bytes ?? 0) || 0;
+  const seeders = Number(raw.seeder_count ?? raw.active_seeders ?? 0) || 0;
+  const tier = Number.isFinite(Number(rm.tier ?? raw.tier)) ? Number(rm.tier ?? raw.tier) : 1;
+  const verifiedOrg = Boolean(raw.verified_org ?? raw.official_org);
+  const hasTorrent = raw.has_torrent_blob !== undefined ? Boolean(raw.has_torrent_blob) : (raw.status === "verified");
+  const minQuant = Number(raw.min_quant_bytes ?? raw.min_gguf_bytes ?? 0) || 0;
+  const fileCount = Number(raw.file_count ?? rm.file_count ?? (Array.isArray(rm.files) ? rm.files.length : 0)) || 0;
+  const health = raw.health || (seeders >= 10 ? "immortal" : seeders >= 3 ? "vulnerable" : "endangered");
+  const sec = rm.security && typeof rm.security === "object" ? rm.security : { status: "unknown" };
+  const formats = Array.isArray(raw.formats)
+    ? raw.formats.map((f) => String(f || "").toLowerCase()).filter(Boolean)
+    : [];
+  const detailPath = isSafeStaticDetailPath(raw.detail_path) ? raw.detail_path : "";
+  const repoKey = String(raw.repo_key || `${repoType}/${repoID.toLowerCase()}${rm.subset ? "::" + String(rm.subset).toLowerCase() : ""}`);
+
+  return {
+    ...raw,
+    status: hasTorrent ? "verified" : (raw.status || "target"),
+    has_torrent_blob: hasTorrent,
+    verified_org: verifiedOrg,
+    official_org: verifiedOrg,
+    seeder_count: seeders,
+    active_seeders: seeders,
+    syncing_count: Number(raw.syncing_count) || 0,
+    tracker_leechers: Number(raw.tracker_leechers) || 0,
+    health,
+    tier,
+    file_count: fileCount,
+    min_quant_bytes: minQuant,
+    min_gguf_bytes: minQuant,
+    verified_witnesses: Number(raw.verified_witnesses) || 0,
+    has_pickle_files: Boolean(raw.has_pickle_files || sec.has_pickle_files),
+    has_python_code: Boolean(raw.has_python_code || sec.has_python_code),
+    upstream_status: String(raw.upstream_status || ""),
+    revision_count: Number(raw.revision_count) || (Array.isArray(raw.revisions) && raw.revisions.length > 0 ? 1 + raw.revisions.length : 0),
+    formats,
+    repo_key: repoKey,
+    detail_path: detailPath,
+    manifest: {
+      ...rm,
+      repo_id: repoID,
+      repo_type: repoType,
+      revision: String(rm.revision || rm.commit_sha || ""),
+      commit_sha: String(rm.commit_sha || rm.revision || ""),
+      subset: String(rm.subset || ""),
+      tier,
+      license: String(rm.license || ""),
+      tags: Array.isArray(rm.tags) ? rm.tags : [],
+      summary: String(rm.summary || ""),
+      total_size_bytes: totalBytes,
+      total_bytes: totalBytes,
+      file_count: fileCount,
+      infohash_v1: String(rm.infohash_v1 || ""),
+      infohash_v2: String(rm.infohash_v2 || ""),
+      magnet_uri: String(rm.magnet_uri || ""),
+      security: sec,
+    },
+  };
+}
+
+function renderStaticSnapshotBanner() {
+  if (!isStaticMode()) return;
+  let banner = $("#static-snapshot-banner");
+  const mainEl = document.querySelector("main");
+  if (!mainEl) return;
+  if (!banner) {
+    banner = document.createElement("div");
+    banner.id = "static-snapshot-banner";
+    banner.setAttribute("role", "status");
+    banner.style.cssText = "border-bottom:1px solid var(--border, #27272a);background:var(--bg-elevated, rgba(255,255,255,0.03));padding:8px 16px;font-size:0.82rem;color:var(--text-secondary, #a1a1aa);";
+    mainEl.insertBefore(banner, mainEl.firstChild);
+  }
+  clearElement(banner);
+  const inner = document.createElement("div");
+  inner.className = "shell";
+  inner.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;";
+
+  const left = document.createElement("div");
+  left.style.cssText = "display:flex;align-items:center;gap:8px;flex-wrap:wrap;";
+  const badge = document.createElement("span");
+  badge.className = "chip chip-safe";
+  badge.textContent = "Read-Only Static Snapshot";
+  left.appendChild(badge);
+
+  const ts = formatStaticTimestamp(state.staticConfig?.generated_at || state.stats?.generated_at);
+  const text = document.createElement("span");
+  text.textContent = ts
+    ? `Snapshot built ${ts} · Zero-backend mode (search, filter, magnet URIs, and openface CLI commands work offline).`
+    : "Zero-backend static snapshot mode (search, filter, magnet URIs, and openface CLI commands work offline).";
+  left.appendChild(text);
+
+  inner.appendChild(left);
+  banner.appendChild(inner);
+  updateArchiveFormStaticState();
+}
+
+function updateArchiveFormStaticState() {
+  if (!isStaticMode()) return;
+  const form = $("#archive-form");
+  if (!form) return;
+  const submitBtn = form.querySelector('button[type="submit"]');
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.title = "Archive submissions require a live OpenFace API server";
+  }
+  const fb = $("#archive-feedback");
+  if (fb) {
+    const ts = formatStaticTimestamp(state.staticConfig?.generated_at || state.stats?.generated_at);
+    fb.style.color = "var(--text-secondary)";
+    fb.textContent = ts
+      ? `Read-only static snapshot (${ts}) — live archive submissions are unavailable without a backend API.`
+      : "Read-only static snapshot — live archive submissions are unavailable without a backend API.";
+  }
+}
+
+async function loadStaticConfig() {
+  if (state.staticConfig) return state.staticConfig;
+  if (!state.staticConfigPromise) {
+    state.staticConfigPromise = fetch("./data/static-config.json")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((cfg) => {
+        if (cfg && typeof cfg === "object") {
+          state.staticConfig = cfg;
+          if (cfg.static_mode === true) {
+            state.staticMode = true;
+          }
+        }
+        return state.staticConfig;
+      })
+      .catch(() => null);
+  }
+  const cfg = await state.staticConfigPromise;
+  if (isStaticMode()) renderStaticSnapshotBanner();
+  return cfg;
+}
+
+async function activateStaticFallback() {
+  const cfg = await loadStaticConfig();
+  if (!cfg || cfg.static_mode !== true) return false;
+  state.staticMode = true;
+  renderStaticSnapshotBanner();
+  return true;
+}
+
+async function ensureStaticCatalog() {
+  if (Array.isArray(state.staticCatalog)) return state.staticCatalog;
+  if (!state.staticCatalogPromise) {
+    state.staticCatalogPromise = fetch("./data/catalog-slim.json")
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+      })
+      .then((raw) => {
+        const list = Array.isArray(raw) ? raw : (Array.isArray(raw?.items) ? raw.items : []);
+        const normalized = [];
+        for (const item of list) {
+          const norm = normalizeStaticEntry(item);
+          if (norm) normalized.push(norm);
+        }
+        state.staticCatalog = normalized;
+        return normalized;
+      })
+      .catch((err) => {
+        state.staticCatalogPromise = null;
+        throw err;
+      });
+  }
+  return state.staticCatalogPromise;
+}
+
+function staticEntryMatchesFormat(entry, fmt) {
+  const f = String(fmt || "").toLowerCase().trim();
+  if (!f) return true;
+  if (Array.isArray(entry.formats) && entry.formats.includes(f)) return true;
+  const m = entry.manifest || {};
+  const repoLower = String(m.repo_id || "").toLowerCase();
+  const sumLower = String(m.summary || "").toLowerCase();
+  const tags = new Set((m.tags || []).map((tg) => String(tg || "").toLowerCase().trim()));
+  if (f === "gguf") return repoLower.includes("gguf") || tags.has("gguf");
+  if (f === "safetensors") return tags.has("safetensors");
+  if (f === "parquet") return m.repo_type === "dataset" && tags.has("parquet");
+  if (f === "multimodal") {
+    const mmTags = ["multimodal", "vision", "image-to-text", "text-to-image", "text-to-video", "image-to-video", "audio", "speech", "automatic-speech-recognition", "text-to-speech", "diffusion", "ocr", "vlm", "video"];
+    if (mmTags.some((kw) => tags.has(kw))) return true;
+    const mmKws = ["-vl-", "vl-", "vision", "flux", "wan2", "whisper", "kokoro", "chatterbox", "sam2", "stable-diffusion", "ocr", "qwen-image", "molmo"];
+    return mmKws.some((kw) => repoLower.includes(kw) || sumLower.includes(kw));
+  }
+  return true;
+}
+
+function staticSizeBounds(sizeBucket) {
+  switch (String(sizeBucket || "").toLowerCase()) {
+    case "lt10g": return [0, 10e9];
+    case "10g-50g": return [10e9, 50e9];
+    case "50g-250g": return [50e9, 250e9];
+    case "gt250g": return [250e9, 0];
+    default: return [0, 0];
+  }
+}
+
+function scoreStaticSearchTokens(entry, tokens) {
+  const m = entry.manifest || {};
+  const repoLower = String(m.repo_id || "").toLowerCase();
+  const slash = repoLower.indexOf("/");
+  const orgLower = slash > 0 ? repoLower.slice(0, slash) : "";
+  const repoName = slash >= 0 ? repoLower.slice(slash + 1) : repoLower;
+  const subLower = String(m.subset || "").toLowerCase();
+  const sumLower = String(m.summary || "").toLowerCase();
+  const licLower = String(m.license || "").toLowerCase();
+  const typeLower = String(m.repo_type || "").toLowerCase();
+  const ih2Lower = String(m.infohash_v2 || "").toLowerCase();
+  const ih1Lower = String(m.infohash_v1 || "").toLowerCase();
+  const tagsLower = (m.tags || []).map((tg) => String(tg || "").toLowerCase());
+
+  let total = 0;
+  for (const tok of tokens) {
+    let sc = 0;
+    if (repoLower === tok || repoName === tok) sc += 200;
+    else if (repoName.startsWith(tok) || repoLower.startsWith(tok)) sc += 100;
+    else if (repoLower.includes(tok)) sc += 60;
+    if (orgLower && orgLower === tok) sc += 60;
+    if (subLower) {
+      if (subLower === tok) sc += 70;
+      else if (subLower.includes(tok)) sc += 45;
+    }
+    for (const tg of tagsLower) {
+      if (tg === tok) { sc += 45; break; }
+      if (tg.includes(tok)) { sc += 25; break; }
+    }
+    if (sumLower.includes(tok)) sc += 20;
+    if (licLower.includes(tok)) sc += 15;
+    if (typeLower === tok) sc += 10;
+    if (tok.length >= 8 && ((ih2Lower && ih2Lower.startsWith(tok)) || (ih1Lower && ih1Lower.startsWith(tok)))) {
+      sc += 180;
+    }
+    if (sc === 0) return { score: 0, matched: false };
+    total += sc;
+  }
+  return { score: total, matched: true };
+}
+
+function queryStaticCatalog(entries, opts = {}) {
+  const q = String(opts.q || "").trim();
+  const tokens = q ? q.toLowerCase().split(/\s+/).filter(Boolean).slice(0, 12) : [];
+  const repoType = String(opts.type || "").toLowerCase().trim();
+  const status = String(opts.status || "").toLowerCase().trim();
+  const official = opts.official === "1" || opts.official === true;
+  const tierNum = (opts.tier !== undefined && opts.tier !== "" && opts.tier !== "-1") ? Number(opts.tier) : -1;
+  const lic = String(opts.license || "").toLowerCase().trim();
+  const health = String(opts.health || "").toLowerCase().trim();
+  const tag = String(opts.tag || "").toLowerCase().trim();
+  const orgRaw = String(opts.org || "").trim();
+  const orgSet = orgRaw
+    ? new Set(orgRaw.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean).slice(0, 25))
+    : null;
+  const format = String(opts.format || "").toLowerCase().trim();
+  const [bucketMin, bucketMax] = staticSizeBounds(opts.size);
+  const minBytes = Number(opts.min_bytes) > 0 ? Number(opts.min_bytes) : bucketMin;
+  const maxBytes = Number(opts.max_bytes) > 0 ? Number(opts.max_bytes) : bucketMax;
+  const vramGB = Number(opts.vramGB) > 0 ? Number(opts.vramGB) : 0;
+  const dedupe = Boolean(opts.dedupe);
+
+  const licenseCounts = new Map();
+  const licenseLabels = new Map();
+  const tagCounts = new Map();
+  const matched = [];
+
+  for (const e of entries) {
+    const m = e.manifest || {};
+    if (repoType && m.repo_type !== repoType) continue;
+
+    // Facets scoped to requested repoType (matches pkg/catalog/store.go)
+    const rawLic = String(m.license || "").trim();
+    if (rawLic) {
+      const lk = rawLic.toLowerCase();
+      licenseCounts.set(lk, (licenseCounts.get(lk) || 0) + 1);
+      const canon = canonicalStaticLicense(rawLic);
+      if (!licenseLabels.has(lk) || (licenseLabels.get(lk) === lk && canon !== lk)) {
+        licenseLabels.set(lk, canon);
+      }
+    }
+    for (const tg of m.tags || []) {
+      const tl = String(tg || "").toLowerCase().trim();
+      if (!tl || tl.includes(":") || STATIC_NOISY_TAGS.has(tl)) continue;
+      tagCounts.set(tl, (tagCounts.get(tl) || 0) + 1);
+    }
+
+    if (status === "verified" && !e.has_torrent_blob) continue;
+    if (status === "target" && e.has_torrent_blob) continue;
+    if (official && !e.verified_org) continue;
+    if (tierNum >= 0 && m.tier !== tierNum) continue;
+    if (health) {
+      if (health === "rescued") {
+        if (!e.has_torrent_blob || (e.upstream_status !== "deleted" && e.upstream_status !== "gated")) continue;
+      } else if (String(e.health || "").toLowerCase() !== health) {
+        continue;
+      }
+    }
+    if (lic && !String(m.license || "").toLowerCase().includes(lic)) continue;
+    if (tag && !(m.tags || []).some((tg) => String(tg || "").toLowerCase().trim() === tag)) continue;
+    if (orgSet) {
+      const rid = String(m.repo_id || "");
+      const org = rid.includes("/") ? rid.slice(0, rid.indexOf("/")).toLowerCase() : "";
+      if (!orgSet.has(org)) continue;
+    }
+    if (format && !staticEntryMatchesFormat(e, format)) continue;
+    const sz = Number(m.total_size_bytes) || 0;
+    if (minBytes > 0 && sz < minBytes) continue;
+    if (maxBytes > 0 && sz > maxBytes) continue;
+    if (vramGB > 0 && m.repo_type !== "dataset") {
+      const fitBytes = cardFitWeightBytes(e, vramGB);
+      if (fitBytes > 0 && classifyHardwareFit(estimateMemoryBytes(fitBytes), vramGB) === "wont_fit") {
+        continue;
+      }
+    }
+
+    let score = 0;
+    if (tokens.length > 0) {
+      const res = scoreStaticSearchTokens(e, tokens);
+      if (!res.matched) continue;
+      score = res.score;
+    }
+    matched.push({ entry: e, score, subsetCount: 0 });
+  }
+
+  let sortMode = String(opts.sort || "").toLowerCase().trim();
+  if (!sortMode && tokens.length > 0) sortMode = "relevance";
+  if (sortMode === "newest") sortMode = "recent";
+  else if (sortMode === "largest") sortMode = "size_desc";
+  else if (sortMode === "smallest") sortMode = "size_asc";
+  else if (sortMode === "seeders") sortMode = "seeders_desc";
+
+  const cmpTie = (a, b) => {
+    if (Boolean(a.has_torrent_blob) !== Boolean(b.has_torrent_blob)) return a.has_torrent_blob ? -1 : 1;
+    if (Boolean(a.verified_org) !== Boolean(b.verified_org)) return a.verified_org ? -1 : 1;
+    const aSafe = a.manifest?.security?.status === "safe";
+    const bSafe = b.manifest?.security?.status === "safe";
+    if (aSafe !== bSafe) return aSafe ? -1 : 1;
+    if ((a.manifest?.tier ?? 1) !== (b.manifest?.tier ?? 1)) return (a.manifest?.tier ?? 1) - (b.manifest?.tier ?? 1);
+    if ((a.seeder_count || 0) !== (b.seeder_count || 0)) return (b.seeder_count || 0) - (a.seeder_count || 0);
+    const aid = String(a.manifest?.repo_id || "").toLowerCase();
+    const bid = String(b.manifest?.repo_id || "").toLowerCase();
+    if (aid !== bid) return aid < bid ? -1 : 1;
+    const asub = String(a.manifest?.subset || "").toLowerCase();
+    const bsub = String(b.manifest?.subset || "").toLowerCase();
+    return asub < bsub ? -1 : (asub > bsub ? 1 : 0);
+  };
+
+  const entryUpdatedMs = (e) => {
+    const raw = e.updated_at || e.manifest?.created_at || "";
+    const ms = raw ? Date.parse(raw) : 0;
+    return Number.isFinite(ms) ? ms : 0;
+  };
+  const coveragePct = (e) => {
+    const sh = e.slice_health;
+    if (sh && sh.total_slices > 1) return Number(sh.coverage_pct) || 0;
+    return (e.seeder_count || 0) > 0 ? 100 : 0;
+  };
+
+  if (sortMode === "relevance") {
+    matched.sort((x, y) => (y.score - x.score) || cmpTie(x.entry, y.entry));
+  } else if (sortMode === "size_desc") {
+    matched.sort((x, y) => ((y.entry.manifest?.total_size_bytes || 0) - (x.entry.manifest?.total_size_bytes || 0)) || cmpTie(x.entry, y.entry));
+  } else if (sortMode === "size_asc") {
+    matched.sort((x, y) => ((x.entry.manifest?.total_size_bytes || 0) - (y.entry.manifest?.total_size_bytes || 0)) || cmpTie(x.entry, y.entry));
+  } else if (sortMode === "seeders_desc") {
+    matched.sort((x, y) => ((y.entry.seeder_count || 0) - (x.entry.seeder_count || 0)) || cmpTie(x.entry, y.entry));
+  } else if (sortMode === "recent") {
+    matched.sort((x, y) => (entryUpdatedMs(y.entry) - entryUpdatedMs(x.entry)) || cmpTie(x.entry, y.entry));
+  } else if (sortMode === "name_asc") {
+    matched.sort((x, y) => {
+      const aid = String(x.entry.manifest?.repo_id || "").toLowerCase();
+      const bid = String(y.entry.manifest?.repo_id || "").toLowerCase();
+      if (aid !== bid) return aid < bid ? -1 : 1;
+      const asub = String(x.entry.manifest?.subset || "").toLowerCase();
+      const bsub = String(y.entry.manifest?.subset || "").toLowerCase();
+      return asub < bsub ? -1 : (asub > bsub ? 1 : 0);
+    });
+  } else {
+    matched.sort((x, y) => {
+      const a = x.entry;
+      const b = y.entry;
+      if (Boolean(a.has_torrent_blob) !== Boolean(b.has_torrent_blob)) return a.has_torrent_blob ? -1 : 1;
+      const aRes = (a.upstream_status === "deleted" || a.upstream_status === "gated") && (a.seeder_count || 0) < 10;
+      const bRes = (b.upstream_status === "deleted" || b.upstream_status === "gated") && (b.seeder_count || 0) < 10;
+      if (aRes !== bRes) return aRes ? -1 : 1;
+      if ((a.manifest?.tier ?? 1) !== (b.manifest?.tier ?? 1)) return (a.manifest?.tier ?? 1) - (b.manifest?.tier ?? 1);
+      if ((a.seeder_count || 0) !== (b.seeder_count || 0)) return (a.seeder_count || 0) - (b.seeder_count || 0);
+      const ca = coveragePct(a);
+      const cb = coveragePct(b);
+      if (ca !== cb) return ca - cb;
+      const aModel = a.manifest?.repo_type !== "dataset";
+      const bModel = b.manifest?.repo_type !== "dataset";
+      if (aModel !== bModel) return aModel ? -1 : 1;
+      const aid = String(a.manifest?.repo_id || "");
+      const bid = String(b.manifest?.repo_id || "");
+      if (aid !== bid) return aid < bid ? -1 : 1;
+      const asub = String(a.manifest?.subset || "");
+      const bsub = String(b.manifest?.subset || "");
+      return asub < bsub ? -1 : (asub > bsub ? 1 : 0);
+    });
+  }
+
+  let rows = matched;
+  if (dedupe && rows.length > 1) {
+    const seen = new Map();
+    const deduped = [];
+    for (const r of rows) {
+      const m = r.entry.manifest || {};
+      const rk = `${m.repo_type || "model"}:${String(m.repo_id || "").toLowerCase()}`;
+      if (seen.has(rk)) {
+        deduped[seen.get(rk)].subsetCount++;
+        continue;
+      }
+      r.subsetCount = 1;
+      seen.set(rk, deduped.length);
+      deduped.push(r);
+    }
+    rows = deduped;
+  }
+
+  const total = rows.length;
+  const limit = Number(opts.limit) > 0 ? Number(opts.limit) : Math.max(25, total);
+  const page = Math.max(1, Number(opts.page) || 1);
+  const totalPages = total > 0 ? Math.max(1, Math.ceil(total / limit)) : 1;
+  const offset = (page - 1) * limit;
+  const slice = rows.slice(offset, offset + limit).map((r) => (
+    dedupe && r.subsetCount > 1 ? { ...r.entry, subset_count: r.subsetCount } : r.entry
+  ));
+
+  const topFacetList = (map, labelMap, maxItems) => Array.from(map.entries())
+    .map(([k, count]) => ({ value: labelMap ? (labelMap.get(k) || k) : k, count }))
+    .sort((a, b) => (b.count - a.count) || a.value.localeCompare(b.value))
+    .slice(0, maxItems);
+
+  return {
+    items: slice,
+    count: slice.length,
+    total,
+    page,
+    limit,
+    total_pages: totalPages,
+    offset,
+    facets: {
+      licenses: topFacetList(licenseCounts, licenseLabels, 20),
+      tags: topFacetList(tagCounts, null, 16),
+    },
+  };
+}
+
+async function fetchStaticRepoDetail(entryOrSpec, signal) {
+  let detailPath = isSafeStaticDetailPath(entryOrSpec?.detail_path) ? entryOrSpec.detail_path : "";
+  if (!detailPath) {
+    const catalog = await ensureStaticCatalog();
+    const wantType = entryOrSpec?.repo_type === "dataset" ? "dataset" : "model";
+    const wantID = String(entryOrSpec?.repo_id || "").toLowerCase();
+    const wantSub = String(entryOrSpec?.subset || "").toLowerCase();
+    let match = catalog.find((e) =>
+      e.manifest?.repo_type === wantType &&
+      String(e.manifest?.repo_id || "").toLowerCase() === wantID &&
+      String(e.manifest?.subset || "").toLowerCase() === wantSub
+    );
+    if (!match && !wantSub) {
+      match = catalog.find((e) =>
+        e.manifest?.repo_type === wantType &&
+        String(e.manifest?.repo_id || "").toLowerCase() === wantID
+      );
+    }
+    if (match && isSafeStaticDetailPath(match.detail_path)) {
+      detailPath = match.detail_path;
+    }
+  }
+  if (!isSafeStaticDetailPath(detailPath)) return null;
+  const res = await fetch(`./${detailPath}`, signal ? { signal } : undefined);
+  if (!res.ok) return null;
+  const full = await res.json();
+  if (!full || !full.manifest) return null;
+  const norm = normalizeStaticEntry({ ...full, detail_path: detailPath });
+  if (norm) norm.__hydrated = true;
+  return norm;
+}
+
 /* ==================== LIVE DATA FETCHING ==================== */
 async function fetchStats() {
+  if (isStaticMode()) {
+    try {
+      await loadStaticConfig();
+      const res = await fetch("./data/stats.json");
+      if (!res.ok) return;
+      state.stats = await res.json();
+      renderStats(state.stats);
+      renderStaticSnapshotBanner();
+    } catch (err) {
+      console.error("static stats error", err);
+    }
+    return;
+  }
   try {
     const res = await fetch("/api/v1/stats");
-    if (!res.ok) return;
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     state.stats = await res.json();
     renderStats(state.stats);
   } catch (err) {
+    if (await activateStaticFallback()) {
+      await fetchStats();
+      fetchHomeShelves();
+      fetchArchiveJobs();
+      if (isExploreView(state.view)) fetchRepos(false, true, false);
+      else if (state.view === "repo") openRepoFromURL();
+      else if (state.view === "swarm") ensurePlannerEntries();
+      return;
+    }
     console.error("stats error", err);
   }
 }
@@ -1137,7 +1706,9 @@ function renderStats(st) {
   const displaySeeders = Math.max(swarmSeeders, autoNodes);
   $("#stat-seeders").textContent = displaySeeders.toLocaleString();
   const seedParts = [];
-  seedParts.push(autoNodes === 1 ? t("stats.uniqueNodeOne", { count: autoNodes }) : t("stats.uniqueNodes", { count: autoNodes }));
+  if (!(isStaticMode() && autoNodes === 0 && maxSeeders > 0)) {
+    seedParts.push(autoNodes === 1 ? t("stats.uniqueNodeOne", { count: autoNodes }) : t("stats.uniqueNodes", { count: autoNodes }));
+  }
   if (maxSeeders > 0) seedParts.push(t("stats.peakPerSwarm", { count: maxSeeders }));
   $("#stat-seeders-sub").textContent = seedParts.join(" · ");
 
@@ -1193,10 +1764,21 @@ function renderStats(st) {
   const imm = Number(st.immortal_count) || 0;
   const vul = Number(st.vulnerable_count) || 0;
   const end = Number(st.endangered_count) || 0;
+  const partialSlices = Number(st.partial_slice_repos) || 0;
   const sum = Math.max(1, imm + vul + end);
   $("#swarm-cnt-immortal").textContent = imm;
   $("#swarm-cnt-vulnerable").textContent = vul;
   $("#swarm-cnt-endangered").textContent = end;
+  const partialEl = $("#swarm-cnt-partial");
+  if (partialEl) {
+    if (partialSlices > 0) {
+      partialEl.textContent = `(${t("swarm.partialSlices", { count: partialSlices.toLocaleString() })})`;
+      partialEl.hidden = false;
+    } else {
+      partialEl.textContent = "";
+      partialEl.hidden = true;
+    }
+  }
   $("#sbar-immortal").style.width = `${Math.max(imm ? 3 : 0, Math.round((imm / sum) * 100))}%`;
   $("#sbar-vulnerable").style.width = `${Math.max(vul ? 3 : 0, Math.round((vul / sum) * 100))}%`;
   $("#sbar-endangered").style.width = `${Math.max(end ? 3 : 0, Math.round((end / sum) * 100))}%`;
@@ -1218,6 +1800,33 @@ function renderHomeShelves() {
 }
 
 async function fetchHomeShelves() {
+  if (isStaticMode()) {
+    try {
+      const catalog = await ensureStaticCatalog();
+      let featPage = queryStaticCatalog(catalog, {
+        status: "verified", type: "model", official: "1",
+        min_bytes: 1_000_000_000, sort: "seeders_desc", dedupe: true, limit: 4,
+      });
+      if (!featPage.items.length) {
+        featPage = queryStaticCatalog(catalog, {
+          status: "verified", type: "model", sort: "seeders_desc", dedupe: true, limit: 4,
+        });
+      }
+      state.homeFeatured = featPage.items;
+      const featKeys = new Set(state.homeFeatured.map((e) => `${e.manifest?.repo_type || "model"}:${String(e.manifest?.repo_id || "").toLowerCase()}`));
+      const endPage = queryStaticCatalog(catalog, {
+        status: "verified", tier: "0", sort: "endangered", dedupe: true, limit: 8,
+      });
+      const raw = endPage.items || [];
+      const uniqueEnd = raw.filter((e) => !featKeys.has(`${e.manifest?.repo_type || "model"}:${String(e.manifest?.repo_id || "").toLowerCase()}`));
+      state.homeEndangered = (uniqueEnd.length >= 4 ? uniqueEnd : raw).slice(0, 4);
+    } catch (err) {
+      console.error("static home shelves error", err);
+    } finally {
+      renderHomeShelves();
+    }
+    return;
+  }
   try {
     const [featRes, endRes] = await Promise.all([
       fetch("/api/v1/repos?status=verified&type=model&official=1&min_bytes=1000000000&sort=seeders_desc&dedupe=1&limit=4&slim=1"),
@@ -1253,6 +1862,15 @@ async function ensurePlannerEntries() {
   state.plannerLoading = true;
   state.plannerFailed = false;
   try {
+    if (isStaticMode()) {
+      const catalog = await ensureStaticCatalog();
+      const page = queryStaticCatalog(catalog, {
+        status: "verified", sort: "endangered", limit: 500,
+      });
+      state.allEntries = page.items || [];
+      state.plannerLoaded = true;
+      return;
+    }
     const res = await fetch("/api/v1/swarm/endangered?limit=500&verified=true&slim=1&include_slices=1");
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
@@ -1288,7 +1906,8 @@ async function fetchRepos(scrollToTop = false, allowPageClamp = true, pushHistor
   if (state.format) params.set("format", state.format);
   if (state.size) params.set("size", state.size);
   if (state.sort) params.set("sort", state.sort);
-  if (state.type === "dataset" && !state.q && !state.tag && !state.org) params.set("dedupe", "1");
+  const useDedupe = state.type === "dataset" && !state.q && !state.tag && !state.org;
+  if (useDedupe) params.set("dedupe", "1");
   params.set("page", String(state.page));
   params.set("limit", String(state.limit));
   params.set("slim", "1");
@@ -1296,10 +1915,33 @@ async function fetchRepos(scrollToTop = false, allowPageClamp = true, pushHistor
   writeURLState(pushHistory);
 
   try {
-    const res = await fetch(`/api/v1/repos?${params.toString()}`, controller ? { signal: controller.signal } : undefined);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    if (seq !== state.fetchSeq) return;
+    let data;
+    if (isStaticMode()) {
+      const catalog = await ensureStaticCatalog();
+      if (seq !== state.fetchSeq) return;
+      data = queryStaticCatalog(catalog, {
+        q: state.q,
+        status: state.status,
+        official: state.official,
+        type: state.type,
+        tier: state.tier,
+        license: state.license,
+        health: state.health,
+        tag: state.tag,
+        org: state.org,
+        format: state.format,
+        size: state.size,
+        sort: state.sort,
+        dedupe: useDedupe,
+        page: state.page,
+        limit: state.limit,
+      });
+    } else {
+      const res = await fetch(`/api/v1/repos?${params.toString()}`, controller ? { signal: controller.signal } : undefined);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      data = await res.json();
+      if (seq !== state.fetchSeq) return;
+    }
 
     const total = Number(data.total ?? (data.items || []).length);
     const totalPages = Math.max(1, Number(data.total_pages ?? 1));
@@ -1327,6 +1969,9 @@ async function fetchRepos(scrollToTop = false, allowPageClamp = true, pushHistor
   } catch (err) {
     if (err && err.name === "AbortError") return;
     if (seq !== state.fetchSeq) return;
+    if (!isStaticMode() && await activateStaticFallback()) {
+      return fetchRepos(scrollToTop, allowPageClamp, false);
+    }
     state.catalogError = err.message;
     renderCatalog();
   }
@@ -1486,7 +2131,8 @@ function buildPullCommand(m, origin, seedOrOpts = true, withHFCache = false) {
     ? " --comfyui"
     : "";
   const seedFlag = opts.seed ? " --seed" : "";
-  const catFlag = origin && origin !== "https://openface.co" ? ` --catalog ${shellQuote(origin)}` : "";
+  const apiOrigin = isStaticMode() ? effectiveAPIOrigin() : (origin || effectiveAPIOrigin());
+  const catFlag = apiOrigin && apiOrigin !== "https://openface.co" ? ` --catalog ${shellQuote(apiOrigin)}` : "";
   return `openface pull ${p2pFlag}${hfFlag}${typeFlag}${shellQuote(m?.repo_id || "")}${subFlag}${fileFlag}${targetFlag}${seedFlag}${catFlag}`;
 }
 
@@ -1528,7 +2174,8 @@ function buildRunCommand(m, origin, opts = {}) {
       }
     }
   }
-  const catFlag = origin && origin !== "https://openface.co" ? ` --catalog ${shellQuote(origin)}` : "";
+  const apiOrigin = isStaticMode() ? effectiveAPIOrigin() : (origin || effectiveAPIOrigin());
+  const catFlag = apiOrigin && apiOrigin !== "https://openface.co" ? ` --catalog ${shellQuote(apiOrigin)}` : "";
   return `openface run ${shellQuote(m?.repo_id || "")}${subFlag}${vramFlag}${fileFlag}${catFlag}`;
 }
 
@@ -1537,7 +2184,8 @@ function buildCLIIndexCommand(m, origin) {
   const tierNum = Number.isInteger(Number(m?.tier)) && Number(m.tier) >= 0 && Number(m.tier) <= 2 ? Number(m.tier) : 1;
   const tokenPrefix = isHFGated(m) ? "HF_TOKEN=<your-hf-token> " : "";
   const chunkFlag = isOversizedForPublicWorker(m) ? " --max-archive-size 250GB" : "";
-  return `${tokenPrefix}openface index-hf --type ${rType} --repo ${shellQuote(m?.repo_id || "")} --tier ${tierNum}${chunkFlag} --out ./indexed\n# Authorized witness nodes can also append: --publish ${shellQuote(origin)} --sign-key witness.key`;
+  const apiOrigin = isStaticMode() ? effectiveAPIOrigin() : (origin || effectiveAPIOrigin());
+  return `${tokenPrefix}openface index-hf --type ${rType} --repo ${shellQuote(m?.repo_id || "")} --tier ${tierNum}${chunkFlag} --out ./indexed\n# Authorized witness nodes can also append: --publish ${shellQuote(apiOrigin)} --sign-key witness.key`;
 }
 
 function renderRepoName(entry, asLink = false) {
@@ -1605,24 +2253,428 @@ function formatEntrySummary(entry) {
   return parts.join(" · ");
 }
 
+function formatSignedBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || Math.abs(n) < 1) return "";
+  return `${n > 0 ? "+" : "-"}${formatBytes(Math.abs(n))}`;
+}
+
+function formatShortDate(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  const d = new Date(s);
+  if (Number.isNaN(d.getTime()) || d.getUTCFullYear() < 1971) return "";
+  return d.toISOString().slice(0, 10);
+}
+
+function getRevisionCount(entry) {
+  if (!entry || typeof entry !== "object") return 0;
+  const explicit = Number(entry.revision_count) || 0;
+  const histLen = Array.isArray(entry.revisions) ? entry.revisions.length : 0;
+  const inferred = histLen > 0 ? 1 + histLen : 0;
+  return Math.max(explicit, inferred);
+}
+
+const DEFAULT_PUBLIC_TRACKERS = [
+  "udp://tracker.openface.co:6969/announce",
+  "udp://tracker.opentrackr.org:1337/announce",
+  "udp://open.stealth.si:80/announce",
+  "udp://tracker.torrent.eu.org:451/announce",
+  "udp://exodus.desync.com:6969/announce",
+  "udp://open.demonii.com:1337/announce",
+];
+
+function isBitTorrentNativeEntry(e) {
+  if (!e || typeof e !== "object") return false;
+  if (String(e.upstream_status || "").trim().toLowerCase() === "bittorrent_native") return true;
+  const tags = Array.isArray(e?.manifest?.tags) ? e.manifest.tags : [];
+  return tags.some((tag) => String(tag).trim().toLowerCase() === "bittorrent-native");
+}
+
+function hasManifestWebSeeds(m) {
+  const ws = Array.isArray(m?.webseeds) ? m.webseeds : (Array.isArray(m?.web_seeds) ? m.web_seeds : []);
+  return ws.some((u) => String(u || "").trim().length > 0);
+}
+
+function effectiveMagnetURI(m) {
+  if (!m || typeof m !== "object") return "";
+  const raw = String(m.magnet_uri || "").trim();
+  if (raw) return raw;
+  const v1 = String(m.infohash_v1 || "").trim().toLowerCase();
+  if (!/^[0-9a-f]{40}$/.test(v1)) return "";
+  const parts = [`xt=urn:btih:${v1}`];
+  const dn = String(m.repo_id || "").trim();
+  if (dn) parts.push(`dn=${encodeURIComponent(dn)}`);
+  const manifestTrackers = Array.isArray(m.trackers)
+    ? m.trackers.map((tr) => String(tr || "").trim()).filter((tr) => /^(?:udp|https):\/\//i.test(tr))
+    : [];
+  const trackers = manifestTrackers.length > 0 ? manifestTrackers : DEFAULT_PUBLIC_TRACKERS;
+  for (const tr of trackers) {
+    parts.push(`tr=${encodeURIComponent(tr)}`);
+  }
+  return `magnet:?${parts.join("&")}`;
+}
+
+function buildHFCommitLink(entryOrManifest, sha, displayLen = 7) {
+  const isEntry = Boolean(entryOrManifest && typeof entryOrManifest === "object" && entryOrManifest.manifest);
+  const e = isEntry ? entryOrManifest : { manifest: entryOrManifest };
+  const m = e.manifest || {};
+  const clean = String(sha || "").trim();
+  const shortSHA = clean ? clean.slice(0, displayLen) : "HEAD";
+  if (isBitTorrentNativeEntry(e) && !hasManifestWebSeeds(m)) {
+    return `<code title="${escapeHTML(clean || shortSHA)}">${escapeHTML(shortSHA)}</code>`;
+  }
+  const validSHA = /^[0-9a-f]{7,40}$/i.test(clean);
+  const encRepo = encodeRepoPath(m?.repo_id);
+  if (validSHA && encRepo) {
+    const prefix = m?.repo_type === "dataset" ? "datasets/" : "";
+    return `<a class="drift-commit-link" href="https://huggingface.co/${prefix}${encRepo}/commit/${encodeURIComponent(clean)}" target="_blank" rel="noopener noreferrer" data-stop-open="1" title="${escapeHTML(clean)}"><code>${escapeHTML(shortSHA)}</code></a>`;
+  }
+  return `<code title="${escapeHTML(clean || shortSHA)}">${escapeHTML(shortSHA)}</code>`;
+}
+
+function buildRevisionPullCommand(m, revSHA, origin) {
+  const rType = m?.repo_type === "dataset" ? "dataset" : "model";
+  const typeFlag = rType !== "model" ? `--type ${rType} ` : "";
+  const subFlag = m?.subset ? ` --subset ${shellQuote(m.subset)}` : "";
+  const revFlag = revSHA ? ` --rev ${shellQuote(revSHA)}` : "";
+  const apiOrigin = isStaticMode() ? effectiveAPIOrigin() : (origin || effectiveAPIOrigin());
+  const catFlag = apiOrigin && apiOrigin !== "https://openface.co" ? ` --catalog ${shellQuote(apiOrigin)}` : "";
+  return `openface pull ${typeFlag}${shellQuote(m?.repo_id || "")}${subFlag}${revFlag}${catFlag}`;
+}
+
+function getDriftPresentation(drift, sha7) {
+  switch (drift?.class) {
+    case "docs_only":
+      return {
+        tone: "info",
+        bannerClass: "drift-info",
+        chipClass: "chip-drift-info",
+        chipLabel: t("card.driftDocs"),
+        headline: t("drift.docsBanner", { sha: sha7 }),
+      };
+    case "config_fix":
+      return {
+        tone: "accent",
+        bannerClass: "drift-accent",
+        chipClass: "chip-drift-accent",
+        chipLabel: t("card.driftConfig"),
+        headline: t("drift.configBanner", { sha: sha7 }),
+      };
+    case "weights_added":
+      return {
+        tone: "accent",
+        bannerClass: "drift-accent",
+        chipClass: "chip-drift-accent",
+        chipLabel: t("card.driftWeightsAdded"),
+        headline: t("drift.weightsAddedBanner", { sha: sha7 }),
+      };
+    case "weights_modified":
+      return {
+        tone: "warn",
+        bannerClass: "drift-warn",
+        chipClass: "chip-drift-warn",
+        chipLabel: t("card.driftWeightsModified"),
+        headline: t("drift.weightsModifiedBanner", { sha: sha7 }),
+      };
+    case "destructive_or_unsafe":
+      return {
+        tone: "danger",
+        bannerClass: "drift-danger",
+        chipClass: "chip-drift-danger",
+        chipLabel: `⚠ ${t("card.driftDanger")}`,
+        headline: t("drift.dangerBanner"),
+      };
+    default:
+      return null;
+  }
+}
+
+function getActiveSemanticDrift(e) {
+  if (!e || e.upstream_ahead !== true || !e.drift || typeof e.drift !== "object") {
+    return null;
+  }
+  const entryUpSHA = String(e.upstream_commit_sha || "").trim().toLowerCase();
+  const driftUpSHA = String(e.drift.upstream_commit_sha || "").trim().toLowerCase();
+  if (entryUpSHA && driftUpSHA && entryUpSHA !== driftUpSHA) {
+    return null;
+  }
+  return e.drift;
+}
+
+function renderSemanticDriftBanner(e) {
+  const m = e?.manifest || {};
+  const drift = getActiveSemanticDrift(e);
+  if (!drift) return "";
+  const upSHA = String(drift.upstream_commit_sha || e.upstream_commit_sha || e.upstream_latest_rev || "").trim();
+  const sha7 = upSHA ? upSHA.slice(0, 7) : "HEAD";
+  const meta = getDriftPresentation(drift, sha7);
+  if (!meta) return "";
+
+  const commitLink = buildHFCommitLink(e, upSHA, 7);
+  const commitDate = formatShortDate(drift.commit_date);
+  const commitTitle = String(drift.commit_title || "").trim();
+  const pinnedShort = String(m.revision || "").slice(0, 12);
+
+  const metaBits = [];
+  if (commitTitle) metaBits.push(`<span class="drift-commit-title">${escapeHTML(commitTitle)}</span>`);
+  metaBits.push(commitLink);
+  if (commitDate) metaBits.push(`<span class="mono-sm">${escapeHTML(commitDate)}</span>`);
+
+  const detailLines = [];
+  const unsafeFiles = Array.isArray(drift.new_unsafe_files) ? drift.new_unsafe_files.filter(Boolean) : [];
+  const remWeights = Number(drift.removed_weights) || 0;
+  const modWeights = Number(drift.modified_weights) || 0;
+  const addWeights = Number(drift.added_weights) || 0;
+  const calloutParts = [];
+  if (unsafeFiles.length > 0) {
+    const shown = unsafeFiles.slice(0, 6).map((f) => `<code class="drift-file-code drift-file-unsafe">${escapeHTML(f)}</code>`).join(" ");
+    const extra = unsafeFiles.length > 6 ? ` <span class="mono-sm">+${unsafeFiles.length - 6}</span>` : "";
+    calloutParts.push(`<span><strong>${ht("drift.unsafeFiles")}</strong> ${shown}${extra}</span>`);
+  }
+  if (remWeights > 0) {
+    calloutParts.push(`<span class="drift-stat-pill drift-stat-danger">${escapeHTML(remWeights === 1 ? t("drift.removedWeightsOne", { count: remWeights }) : t("drift.removedWeights", { count: remWeights }))}</span>`);
+  }
+  if (modWeights > 0) {
+    calloutParts.push(`<span class="drift-stat-pill drift-stat-warn">${escapeHTML(modWeights === 1 ? t("drift.modifiedWeightsOne", { count: modWeights }) : t("drift.modifiedWeights", { count: modWeights }))}</span>`);
+  }
+  if (addWeights > 0) {
+    calloutParts.push(`<span class="drift-stat-pill drift-stat-accent">${escapeHTML(addWeights === 1 ? t("drift.addedWeightsOne", { count: addWeights }) : t("drift.addedWeights", { count: addWeights }))}</span>`);
+  }
+  if (drift.soft_delete_suspected) {
+    calloutParts.push(`<span class="drift-stat-pill drift-stat-danger">${ht("drift.softDelete")}</span>`);
+  }
+  if (calloutParts.length > 0) {
+    detailLines.push(`<div class="drift-callouts">${calloutParts.join(" ")}</div>`);
+  }
+
+  const sampleFiles = Array.isArray(drift.sample_changed) ? drift.sample_changed.filter(Boolean) : [];
+  const added = Number(drift.added_files) || 0;
+  const modified = Number(drift.modified_files) || 0;
+  const removed = Number(drift.removed_files) || 0;
+  const totalChanged = added + modified + removed;
+  const deltaStr = formatSignedBytes(drift.size_delta_bytes);
+
+  const footParts = [];
+  if (sampleFiles.length > 0) {
+    const shown = sampleFiles.slice(0, 6).map((f) => `<code class="drift-file-code">${escapeHTML(f)}</code>`).join(" ");
+    const extra = totalChanged > sampleFiles.slice(0, 6).length ? ` <span class="mono-sm">+${totalChanged - sampleFiles.slice(0, 6).length}</span>` : "";
+    footParts.push(`<span>${ht("drift.changedFiles")} ${shown}${extra}</span>`);
+  } else if (drift.summary) {
+    footParts.push(`<span>${escapeHTML(drift.summary)}</span>`);
+  }
+  if (totalChanged > 0) {
+    footParts.push(`<span class="rev-diff-counts"><span class="rev-diff-add">+${added}</span> <span class="rev-diff-mod">~${modified}</span> <span class="rev-diff-rem">-${removed}</span>${deltaStr ? ` <span class="drift-delta">(${escapeHTML(deltaStr)})</span>` : ""}</span>`);
+  } else if (deltaStr) {
+    footParts.push(`<span class="mono-sm">${escapeHTML(deltaStr)}</span>`);
+  }
+  if (pinnedShort) {
+    footParts.push(`<span class="drift-pinned">${ht("drift.pinnedSnapshot", { rev: pinnedShort })}</span>`);
+  }
+  if (footParts.length > 0) {
+    detailLines.push(`<div class="drift-foot">${footParts.join(`<span class="drift-sep" aria-hidden="true">·</span>`)}</div>`);
+  }
+
+  return `
+    <div class="alert-box drift-banner ${meta.bannerClass}" role="status">
+      <div class="drift-banner-head">
+        <strong>${escapeHTML(meta.headline)}</strong>
+      </div>
+      ${metaBits.length ? `<div class="drift-banner-meta">${metaBits.join(`<span class="drift-sep" aria-hidden="true">·</span>`)}</div>` : ""}
+      ${detailLines.join("")}
+    </div>
+  `;
+}
+
+function renderRevisionsPanel(e, apiOrigin, wasOpen = false, repoKey = "") {
+  if (!e || !Array.isArray(e.revisions) || e.revisions.length === 0) return "";
+  const m = e.manifest || {};
+  const totalCount = 1 + e.revisions.length;
+  const repoID = String(m.repo_id || "");
+  const hideHFLinks = isBitTorrentNativeEntry(e) && !hasManifestWebSeeds(m);
+
+  const renderRow = (opts) => {
+    const revFull = String(opts.revision || "").trim();
+    const shaTarget = revFull || String(opts.infohashV2 || "").trim();
+    const shaLink = hideHFLinks
+      ? `<code title="${escapeHTML(revFull || shaTarget || "HEAD")}">${escapeHTML((revFull || shaTarget || "HEAD").slice(0, 12))}</code>`
+      : buildHFCommitLink(e, revFull || shaTarget, 12);
+    const pullCmd = buildRevisionPullCommand(m, shaTarget, apiOrigin);
+    const witnesses = Number(opts.verifiedWitnesses) || 0;
+    const witnessTxt = witnesses === 1 ? t("stats.witnessOne", { count: witnesses }) : t("stats.witnesses", { count: witnesses });
+    const seeders = Number(opts.seederCount) || 0;
+    const seederTxt = seederLabel(seeders);
+    const sizeTxt = formatBytes(Number(opts.totalSizeBytes) || 0);
+
+    const dateBits = [];
+    const archivedDate = formatShortDate(opts.archivedAt);
+    const supersededDate = formatShortDate(opts.supersededAt);
+    if (archivedDate) {
+      dateBits.push(opts.isCurrent ? escapeHTML(archivedDate) : ht("rev.archived", { date: archivedDate }));
+    }
+    if (!opts.isCurrent && supersededDate) {
+      dateBits.push(ht("rev.superseded", { date: supersededDate }));
+    }
+
+    const badges = [];
+    if (opts.isCurrent) {
+      badges.push(`<span class="rev-badge rev-badge-current">${ht("rev.current")}</span>`);
+    }
+    if (opts.isGenesis) {
+      badges.push(`<span class="rev-badge rev-badge-genesis">${ht("rev.genesis")}</span>`);
+    }
+
+    const actions = [];
+    if (shaTarget) {
+      actions.push(`<button type="button" class="copy-inline" data-copy="${escapeHTML(pullCmd)}" data-copy-toast="${ht("toast.pull", { repo: repoID })}" title="${escapeHTML(pullCmd)}">${ht("rev.copyPull")}</button>`);
+    }
+    const magnetURI = String(opts.magnetURI || "").trim();
+    if (magnetURI) {
+      actions.push(`<button type="button" class="copy-inline" data-copy="${escapeHTML(magnetURI)}" data-copy-toast="${ht("toast.magnet", { repo: repoID })}">${ht("card.magnet")}</button>`);
+    }
+    const ih2 = String(opts.infohashV2 || "").trim();
+    if (!isStaticMode() && opts.hasTorrentBlob && ih2) {
+      actions.push(`<a class="copy-inline rev-torrent-link" href="/api/v1/torrents/${encodeURIComponent(ih2)}.torrent" download data-stop-open="1" title="${ht("card.torrent")}">.torrent</a>`);
+    }
+
+    let diffHTML = "";
+    if (!opts.isCurrent && opts.diff && typeof opts.diff === "object") {
+      const a = Number(opts.diff.added_files) || 0;
+      const mod = Number(opts.diff.modified_files) || 0;
+      const rem = Number(opts.diff.removed_files) || 0;
+      const summary = String(opts.diff.summary || "").trim();
+      const dClass = getDriftPresentation({ class: opts.driftClass }, "");
+      const toneCls = dClass ? ` rev-diff-${dClass.tone}` : "";
+      if (a > 0 || mod > 0 || rem > 0 || summary) {
+        diffHTML = `
+          <div class="rev-row-diff${toneCls}">
+            ${(a > 0 || mod > 0 || rem > 0) ? `<span class="rev-diff-counts"><span class="rev-diff-add">+${a}</span> <span class="rev-diff-mod">~${mod}</span> <span class="rev-diff-rem">-${rem}</span></span>` : ""}
+            ${summary ? `<span class="rev-diff-summary">${escapeHTML(summary)}</span>` : ""}
+          </div>
+        `;
+      }
+    }
+
+    return `
+      <div class="rev-row${opts.isCurrent ? " rev-row-current" : ""}" role="listitem">
+        <div class="rev-row-main">
+          <div class="rev-row-id">
+            ${badges.join("")}
+            <span class="rev-sha">${shaLink}</span>
+            ${dateBits.length ? `<span class="rev-dates">${dateBits.join(" · ")}</span>` : ""}
+          </div>
+          <div class="rev-row-actions">${actions.join("")}</div>
+        </div>
+        <div class="rev-row-meta">
+          <span>${sizeTxt}</span>
+          <span class="drift-sep" aria-hidden="true">·</span>
+          <span>${escapeHTML(witnessTxt)}</span>
+          <span class="drift-sep" aria-hidden="true">·</span>
+          <span>${escapeHTML(seederTxt)}</span>
+        </div>
+        ${diffHTML}
+      </div>
+    `;
+  };
+
+  const rows = [];
+  rows.push(renderRow({
+    isCurrent: true,
+    isGenesis: false,
+    revision: m.revision,
+    infohashV2: m.infohash_v2,
+    magnetURI: effectiveMagnetURI(m),
+    totalSizeBytes: m.total_size_bytes,
+    verifiedWitnesses: e.verified_witnesses,
+    seederCount: e.seeder_count,
+    hasTorrentBlob: e.has_torrent_blob,
+    archivedAt: m.created_at || e.updated_at,
+  }));
+
+  for (let i = e.revisions.length - 1; i >= 0; i--) {
+    const rev = e.revisions[i];
+    if (!rev || typeof rev !== "object") continue;
+    const rm = rev.manifest && typeof rev.manifest === "object" ? rev.manifest : {};
+    rows.push(renderRow({
+      isCurrent: false,
+      isGenesis: i === 0,
+      revision: rm.revision || rm.commit_sha,
+      infohashV2: rm.infohash_v2,
+      magnetURI: effectiveMagnetURI({ ...rm, repo_id: rm.repo_id || m.repo_id, trackers: rm.trackers || m.trackers }),
+      totalSizeBytes: rm.total_size_bytes ?? rm.total_bytes,
+      verifiedWitnesses: rev.verified_witnesses,
+      seederCount: rev.seeder_count,
+      hasTorrentBlob: Boolean(rev.has_torrent_blob),
+      archivedAt: rev.archived_at || rm.created_at,
+      supersededAt: rev.superseded_at,
+      driftClass: rev.drift_class,
+      diff: rev.diff,
+    }));
+  }
+
+  const rTypeFlag = m.repo_type === "dataset" ? "--type dataset " : "";
+  const subFlag = m.subset ? ` --subset ${shellQuote(m.subset)}` : "";
+  const catFlag = apiOrigin && apiOrigin !== "https://openface.co" ? ` --catalog ${shellQuote(apiOrigin)}` : "";
+  const cliRevCmd = `openface revisions ${rTypeFlag}${shellQuote(repoID)}${subFlag}${catFlag}`;
+
+  return `
+    <details class="panel revisions-panel" id="repo-revisions-panel" data-repo-key="${escapeHTML(repoKey)}"${wasOpen ? " open" : ""}>
+      <summary class="revisions-summary">
+        <span class="revisions-summary-left">
+          <span class="revisions-chevron" aria-hidden="true">▸</span>
+          <span class="revisions-title">${ht("rev.title", { count: totalCount })}</span>
+          <span class="rev-badge rev-badge-genesis">${ht("rev.genesis")}</span>
+        </span>
+        <span class="mono-sm muted">${escapeHTML(String(m.revision || "").slice(0, 12))}</span>
+      </summary>
+      <div class="revisions-body">
+        <p class="muted revisions-sub">${ht("rev.subtitle")}</p>
+        <div class="rev-table" role="list">
+          ${rows.join("")}
+        </div>
+        <div class="rev-cli-foot">
+          <span class="muted">${ht("rev.cliHint")}</span>
+          <code class="mono-sm">${escapeHTML(cliRevCmd)}</code>
+          <button type="button" class="copy-inline" data-copy="${escapeHTML(cliRevCmd)}">${ht("start.copy")}</button>
+        </div>
+      </div>
+    </details>
+  `;
+}
+
 function renderOutlierChips(entry, includeFit = true) {
   const m = entry.manifest;
   const out = [];
+  const drift = getActiveSemanticDrift(entry);
+  const driftUpSHA = String(drift?.upstream_commit_sha || entry.upstream_commit_sha || entry.upstream_latest_rev || "").trim();
+  const driftSha7 = driftUpSHA ? driftUpSHA.slice(0, 7) : "HEAD";
+  const driftMeta = drift ? getDriftPresentation(drift, driftSha7) : null;
   if (entry.upstream_status === "deleted") {
     out.push(`<span class="chip chip-rescued" title="${ht("card.rescuedDeletedTip")}">${ht("card.rescuedDeleted")}</span>`);
   } else if (entry.upstream_status === "gated") {
     out.push(`<span class="chip chip-rescued" title="${ht("card.rescuedGatedTip")}">${ht("card.rescuedGated")}</span>`);
+  } else if (driftMeta) {
+    const tipParts = [driftMeta.headline];
+    if (drift.commit_title) tipParts.push(String(drift.commit_title));
+    out.push(`<span class="chip ${driftMeta.chipClass}" title="${escapeHTML(tipParts.join(" — "))}">${escapeHTML(driftMeta.chipLabel)}</span>`);
   } else if (entry.upstream_ahead === true) {
     const latest = String(entry.upstream_commit_sha || entry.upstream_latest_rev || "").slice(0, 12);
     out.push(`<span class="chip chip-update" title="${ht("card.updateAvailableTip", { latest: latest || "HEAD", rev: (m.revision || "").slice(0, 12) })}">${ht("card.updateAvailable")}</span>`);
   } else if (entry.upstream_status === "modified") {
     out.push(`<span class="chip chip-modified" title="${ht("card.modifiedTip", { rev: (m.revision || "").slice(0, 12) })}">${ht("card.modified")}</span>`);
   }
+  if (isBitTorrentNativeEntry(entry)) {
+    out.push(`<span class="chip chip-bt-native" title="${ht("card.btNativeTip")}">${ht("card.btNative")}</span>`);
+  }
   if (includeFit) {
     const fitChip = renderCardFitChip(entry);
     if (fitChip) out.push(fitChip);
   }
   if (m.tier === 0) out.push(`<span class="chip chip-tier0">Tier 0</span>`);
+  const revCount = getRevisionCount(entry);
+  if (revCount > 1) {
+    out.push(`<span class="chip chip-revisions" title="${ht("card.revisionsTip", { count: revCount })}">${ht("card.revisions", { count: revCount })}</span>`);
+  }
   const subCount = Number(entry.subset_count) || 0;
   if (subCount > 1) {
     out.push(`<button type="button" class="chip chip-subset chip-subset-btn" data-expand-repo="${escapeHTML(m.repo_id)}" data-expand-type="${escapeHTML(m.repo_type || "model")}" title="${ht("card.viewAll", { count: subCount })}">${subCount} ${ht("card.subsets")} →</button>`);
@@ -1652,6 +2704,7 @@ function swarmStatusText(entry) {
   const dlSuffix = dl > 0 ? ` · ${dl} ${t("card.downloading")}` : "";
   const syncing = entry.syncing_count || 0;
   const rescued = entry.upstream_status === "deleted" || entry.upstream_status === "gated";
+  const btNativeNoWS = isBitTorrentNativeEntry(entry) && !hasManifestWebSeeds(entry.manifest);
   const sh = entry.slice_health;
   if (sh && sh.total_slices > 1) {
     const effFull = Math.max(sh.full_seeders || 0, entry.seeder_count || 0);
@@ -1665,6 +2718,11 @@ function swarmStatusText(entry) {
         ? `0 P2P · ${syncing} ${t("card.syncing")}${dlSuffix}`
         : `0 P2P · ${t("card.needsRescue")}${dlSuffix}`;
     }
+    if (btNativeNoWS) {
+      return syncing > 0
+        ? `0 P2P · ${syncing} ${t("card.syncing")}${dlSuffix}`
+        : `0 P2P${dlSuffix}`;
+    }
     return syncing > 0
       ? `0 P2P · ${syncing} ${t("card.syncing")} · ${t("card.webseedActive")}${dlSuffix}`
       : `0 P2P · ${t("card.webseedActive")}${dlSuffix}`;
@@ -1676,10 +2734,13 @@ function renderActionButtons(entry, source, idx, includePull = false) {
   const m = entry.manifest;
   if (entry.has_torrent_blob) {
     const tHref = `/api/v1/torrents/${encodeURIComponent(m.infohash_v2)}.torrent`;
+    const torrentLink = isStaticMode()
+      ? ""
+      : `<a class="act-btn" href="${tHref}" download data-stop-open="1" title="${ht("card.torrent")}">.torrent</a>`;
     return `
-      <a class="act-btn" href="${tHref}" download data-stop-open="1" title="${ht("card.torrent")}">.torrent</a>
+      ${torrentLink}
       <button type="button" class="act-btn" data-act="magnet" data-src="${source}" data-idx="${idx}">${ht("card.magnet")}</button>
-      ${includePull ? `<button type="button" class="act-btn" data-act="pull" data-src="${source}" data-idx="${idx}">${ht("card.pull")}</button>` : ""}
+      ${includePull || isStaticMode() ? `<button type="button" class="act-btn" data-act="pull" data-src="${source}" data-idx="${idx}">${ht("card.pull")}</button>` : ""}
     `;
   }
   if (isHFGated(m) || isOversizedForPublicWorker(m)) {
@@ -1933,11 +2994,18 @@ function openEntryDetail(entry, syncURL = true) {
   // Lazily hydrate full files[], variants[], slice_health.slices[], and subsets[] when opened from a slim list entry
   if (!entry.__hydrated) {
     const m = entry.manifest;
-    const subQS = m.subset ? `?subset=${encodeURIComponent(m.subset)}` : "";
     const wantRepo = state.openRepo;
     const wantSub = state.openSubset;
-    fetch(`/api/v1/repos/${encodeURIComponent(m.repo_type || "model")}/${encodeRepoPath(m.repo_id)}${subQS}`)
-      .then((r) => (r.ok ? r.json() : null))
+    const hydratePromise = isStaticMode()
+      ? fetchStaticRepoDetail({
+          detail_path: entry.detail_path,
+          repo_type: m.repo_type,
+          repo_id: m.repo_id,
+          subset: m.subset,
+        })
+      : fetch(`/api/v1/repos/${encodeURIComponent(m.repo_type || "model")}/${encodeRepoPath(m.repo_id)}${m.subset ? `?subset=${encodeURIComponent(m.subset)}` : ""}`)
+          .then((r) => (r.ok ? r.json() : null));
+    hydratePromise
       .then((full) => {
         if (!full || !full.manifest) return;
         full.__hydrated = true;
@@ -1996,15 +3064,26 @@ async function openRepoFromURL() {
   renderRepoDetail();
   updateDocumentTitle();
   try {
-    const res = await fetch(`/api/v1/repos/${repoType}/${encodeRepoPath(repoID)}${subQS}`, { signal: ac.signal });
-    if (seq !== state.repoFetchSeq) return;
-    if (!res.ok) {
-      state.repoMessage = () => t("repo.notFound");
-      renderRepoDetail();
-      return;
+    let entry = null;
+    if (isStaticMode()) {
+      entry = await fetchStaticRepoDetail({ repo_type: repoType, repo_id: repoID, subset: state.openSubset }, ac.signal);
+      if (seq !== state.repoFetchSeq) return;
+      if (!entry) {
+        state.repoMessage = () => t("repo.notFound");
+        renderRepoDetail();
+        return;
+      }
+    } else {
+      const res = await fetch(`/api/v1/repos/${repoType}/${encodeRepoPath(repoID)}${subQS}`, { signal: ac.signal });
+      if (seq !== state.repoFetchSeq) return;
+      if (!res.ok) {
+        state.repoMessage = () => t("repo.notFound");
+        renderRepoDetail();
+        return;
+      }
+      entry = await res.json();
+      if (seq !== state.repoFetchSeq) return;
     }
-    const entry = await res.json();
-    if (seq !== state.repoFetchSeq) return;
     if (!entry?.manifest?.repo_id) {
       state.repoMessage = () => t("repo.notFound");
     } else {
@@ -2021,6 +3100,9 @@ async function openRepoFromURL() {
   } catch (err) {
     if (err && err.name === "AbortError") return;
     if (seq !== state.repoFetchSeq) return;
+    if (!isStaticMode() && await activateStaticFallback()) {
+      return openRepoFromURL();
+    }
     state.repoMessage = () => t("repo.error") + err.message;
   }
   if (state.view === "repo") {
@@ -2029,7 +3111,11 @@ async function openRepoFromURL() {
   }
 }
 
-function buildFileDownloadURL(m, filePath) {
+function buildFileDownloadURL(entryOrManifest, filePath) {
+  const isEntry = Boolean(entryOrManifest && typeof entryOrManifest === "object" && entryOrManifest.manifest);
+  const e = isEntry ? entryOrManifest : { manifest: entryOrManifest };
+  const m = e.manifest || {};
+  if (isBitTorrentNativeEntry(e) && !hasManifestWebSeeds(m)) return "";
   const clean = String(filePath || "").replace(/^\/+/, "");
   if (!clean || clean.includes("..")) return "";
   const encoded = clean.split("/").map((s) => encodeURIComponent(s)).join("/");
@@ -2628,6 +3714,13 @@ function renderPreviewModalState() {
       t("preview.onionDesc"),
       [buildExpectedHashBoxDOM(ps.expectedHex), cmdNode]
     );
+  } else if (ps.kind === "static") {
+    renderPreviewNoticeDOM(
+      "warn",
+      "Static Snapshot Mode",
+      "In-browser file streaming requires a live OpenFace API backend. Use the verified openface pull command below to download and SHA-256 verify this file locally.",
+      [buildExpectedHashBoxDOM(ps.expectedHex), cmdNode]
+    );
   } else if (ps.kind === "nocrypto") {
     renderPreviewNoticeDOM(
       "warn",
@@ -2703,13 +3796,20 @@ async function openFilePreview(entry, filePath, opts = {}) {
   modal.classList.remove("hidden");
   $("#preview-close-btn")?.focus();
 
-  const origin = window.location.origin || "https://openface.co";
+  const origin = effectiveAPIOrigin();
   const canCopyPull = isCrossShellSafePath(m.repo_id) && isCrossShellSafePath(file.path) && (!m.subset || isCrossShellSafePath(m.subset));
   const pullFileCmd = canCopyPull ? buildPullCommand(m, origin, { p2p: true, seed: false, hfCache: false, exactFile: file.path }) : "";
 
   // Tor .onion privacy guard: NEVER issue clearnet-correlated /api/v1/preview fetches on .onion (including trailing-dot .onion.).
   if (isOnionHostname()) {
     state.previewState = { kind: "onion", entry, file, expectedHex, pullFileCmd, canCopyPull, pyFiles };
+    renderPreviewModalState();
+    return;
+  }
+
+  // Static snapshot mode has no /api/v1/preview backend endpoint.
+  if (isStaticMode()) {
+    state.previewState = { kind: "static", entry, file, expectedHex, pullFileCmd, canCopyPull, pyFiles };
     renderPreviewModalState();
     return;
   }
@@ -2850,8 +3950,9 @@ function renderRepoFilesTable(m, files, query, showAll, upstreamStatus = "") {
     : files;
   const limit = showAll ? matched.length : 60;
   const slice = matched.slice(0, limit);
-  const hideUpstreamDL = upstreamStatus === "deleted";
-  const origin = window.location.origin;
+  const entryRef = { upstream_status: upstreamStatus, manifest: m };
+  const hideUpstreamDL = upstreamStatus === "deleted" || (isBitTorrentNativeEntry(entryRef) && !hasManifestWebSeeds(m));
+  const origin = effectiveAPIOrigin();
   const repoSafe = isCrossShellSafePath(m?.repo_id) && (!m?.subset || isCrossShellSafePath(m.subset));
 
   // Map every GGUF file path to its quant fit metadata when VRAM picker is active.
@@ -2866,7 +3967,7 @@ function renderRepoFilesTable(m, files, query, showAll, upstreamStatus = "") {
 
   const rows = slice.map((f) => {
     const sha = String(f.sha256 || "");
-    const dl = hideUpstreamDL ? "" : buildFileDownloadURL(m, f.path);
+    const dl = hideUpstreamDL ? "" : buildFileDownloadURL(entryRef, f.path);
     const canCopyPull = repoSafe && isCrossShellSafePath(f.path);
     const pullFileCmd = canCopyPull ? buildPullCommand(m, origin, { p2p: true, seed: false, hfCache: false, exactFile: f.path }) : "";
     const canPreview = isPreviewableFile(f);
@@ -2926,7 +4027,7 @@ function currentRepoPullCommand(e) {
   let target = state.repoPullTarget;
   if (e.manifest.repo_type === "dataset") target = "";
   if (target === "ollama" && !ollamaAllowed) target = "";
-  return buildPullCommand(e.manifest, window.location.origin, {
+  return buildPullCommand(e.manifest, effectiveAPIOrigin(), {
     p2p: state.repoPullP2P,
     hfCache: state.repoPullHFCache,
     seed: state.repoPullSeed,
@@ -2939,7 +4040,7 @@ function currentRepoPullCommand(e) {
 function currentRepoRunCommand(e) {
   if (!e?.manifest) return "";
   const { selectedQuant, activeMMProj } = selectedQuantAndMMProj(e);
-  return buildRunCommand(e.manifest, window.location.origin, {
+  return buildRunCommand(e.manifest, effectiveAPIOrigin(), {
     vramGB: state.vramGB,
     quant: state.repoPullQuant,
     mmproj: selectedQuant && activeMMProj ? activeMMProj.path : "",
@@ -2988,7 +4089,8 @@ function renderRepoDetail(fileFilter = "") {
   const e = state.selectedEntry;
   if (!e) return;
   const m = e.manifest;
-  const origin = window.location.origin || "https://openface.co";
+  const pageOrigin = window.location.origin || "https://openface.co";
+  const apiOrigin = effectiveAPIOrigin();
   const isModel = m.repo_type !== "dataset";
 
   const files = Array.isArray(m.files) ? m.files : [];
@@ -3006,29 +4108,38 @@ function renderRepoDetail(fileFilter = "") {
   const pullCmd = currentRepoPullCommand(e);
   const runCmd = currentRepoRunCommand(e);
   const dhtCmd = `openface pull --dht ${m.repo_type === "dataset" ? "--type dataset " : ""}${shellQuote(m.repo_id || "")}${m.subset ? " --subset " + shellQuote(m.subset) : ""}`;
-  const hfCmd = `# 1. Start local P2P + WebSeed proxy\nopenface serve --p2p --addr 127.0.0.1:8081 --catalog ${shellQuote(origin)}\n# 2. Point transformers / vllm / diffusers at your proxy\nexport HF_ENDPOINT=http://127.0.0.1:8081`;
-  const indexCmd = buildCLIIndexCommand(m, origin);
+  const hfCmd = `# 1. Start local P2P + WebSeed proxy\nopenface serve --p2p --addr 127.0.0.1:8081 --catalog ${shellQuote(apiOrigin)}\n# 2. Point transformers / vllm / diffusers at your proxy\nexport HF_ENDPOINT=http://127.0.0.1:8081`;
+  const indexCmd = buildCLIIndexCommand(m, apiOrigin);
   const repoHref = buildRepoHref(m);
-  const shareURL = repoHref.startsWith("/") ? `${origin}${repoHref}` : `${origin}/${repoHref}`;
+  const shareURL = repoHref.startsWith("/") ? `${pageOrigin}${repoHref}` : `${pageOrigin}/${repoHref}`;
   const badgePath = buildBadgePath(m);
-  const badgeFullURL = badgePath ? `${origin}${badgePath}` : "";
+  const badgeFullURL = badgePath ? `${apiOrigin}${badgePath}` : "";
   const badgeMarkdown = badgeFullURL ? `[![OpenFace Verified](${badgeFullURL})](${shareURL})` : "";
+
+  const revPanelEl = $("#repo-revisions-panel");
+  const revPanelKey = `${m.repo_type || "model"}/${m.repo_id || ""}::${m.subset || ""}`;
+  const revPanelWasOpen = Boolean(revPanelEl && revPanelEl.dataset?.repoKey === revPanelKey && revPanelEl.open);
 
   const alerts = [];
   if (e.upstream_status === "deleted" || e.upstream_status === "gated") {
     const reason = e.upstream_status === "deleted" ? t("repo.removedUpstream") : t("repo.gatedUpstream");
     alerts.push(`<div class="alert-box alert-rescued">${richText("repo.rescuedAlert", { reason, rev: (m.revision || "").slice(0, 12) })}</div>`);
-  } else if (e.upstream_ahead === true) {
-    const upSHA = String(e.upstream_commit_sha || e.upstream_latest_rev || "").trim();
-    const shortUp = upSHA ? upSHA.slice(0, 12) : "HEAD";
-    const pinnedShort = String(m.revision || "").slice(0, 12);
-    const validSHA = /^[0-9a-f]{7,40}$/i.test(upSHA);
-    const commitLink = validSHA && encodeRepoPath(m.repo_id)
-      ? `<a href="https://huggingface.co/${m.repo_type === "dataset" ? "datasets/" : ""}${encodeRepoPath(m.repo_id)}/commit/${encodeURIComponent(upSHA)}" target="_blank" rel="noopener noreferrer"><code>${escapeHTML(shortUp)}</code></a>`
-      : `<code>${escapeHTML(shortUp)}</code>`;
-    alerts.push(`<div class="alert-box alert-update"><strong>${ht("repo.updateAvailableTitle")}</strong> ${ht("repo.updateAvailableLead")} ${commitLink} ${richText("repo.updateAvailableTail", { rev: pinnedShort })}</div>`);
-  } else if (e.upstream_status === "modified" && e.upstream_latest_rev) {
-    alerts.push(`<div class="alert-box alert-info">${richText("repo.modifiedAlert", { latest: String(e.upstream_latest_rev).slice(0, 12), rev: (m.revision || "").slice(0, 12) })}</div>`);
+  } else {
+    const driftBannerHTML = renderSemanticDriftBanner(e);
+    if (driftBannerHTML) {
+      alerts.push(driftBannerHTML);
+    } else if (e.upstream_ahead === true) {
+      const upSHA = String(e.upstream_commit_sha || e.upstream_latest_rev || "").trim();
+      const shortUp = upSHA ? upSHA.slice(0, 12) : "HEAD";
+      const pinnedShort = String(m.revision || "").slice(0, 12);
+      const validSHA = /^[0-9a-f]{7,40}$/i.test(upSHA);
+      const commitLink = validSHA && encodeRepoPath(m.repo_id) && !(isBitTorrentNativeEntry(e) && !hasManifestWebSeeds(m))
+        ? `<a href="https://huggingface.co/${m.repo_type === "dataset" ? "datasets/" : ""}${encodeRepoPath(m.repo_id)}/commit/${encodeURIComponent(upSHA)}" target="_blank" rel="noopener noreferrer"><code>${escapeHTML(shortUp)}</code></a>`
+        : `<code>${escapeHTML(shortUp)}</code>`;
+      alerts.push(`<div class="alert-box alert-update"><strong>${ht("repo.updateAvailableTitle")}</strong> ${ht("repo.updateAvailableLead")} ${commitLink} ${richText("repo.updateAvailableTail", { rev: pinnedShort })}</div>`);
+    } else if (e.upstream_status === "modified" && e.upstream_latest_rev) {
+      alerts.push(`<div class="alert-box alert-info">${richText("repo.modifiedAlert", { latest: String(e.upstream_latest_rev).slice(0, 12), rev: (m.revision || "").slice(0, 12) })}</div>`);
+    }
   }
   if (!e.verified_org) {
     alerts.push(`<div class="alert-box alert-warn"><strong>${ht("repo.unverified")}</strong> ${ht("repo.warnOrg")}</div>`);
@@ -3089,14 +4200,15 @@ function renderRepoDetail(fileFilter = "") {
       } else if (state.repoPullSubtab === "hf") {
         boxHTML = `<div class="code-box"><div class="code-box-head"><span>${ht("repo.proxy")}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(hfCmd)}">${ht("start.copy")}</button></div><pre>${escapeHTML(hfCmd)}</pre></div>`;
       } else if (state.repoPullSubtab === "bt") {
+        const effMagnet = effectiveMagnetURI(m);
         boxHTML = `
           <div class="code-box">
-            <div class="code-box-head"><span>${ht("repo.hybrid")}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(m.magnet_uri || "")}">${ht("repo.copyMagnet")}</button></div>
-            <pre>${escapeHTML(m.magnet_uri || "")}</pre>
+            <div class="code-box-head"><span>${ht("repo.hybrid")}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(effMagnet)}">${ht("repo.copyMagnet")}</button></div>
+            <pre>${escapeHTML(effMagnet)}</pre>
           </div>
-          <div style="margin-top:12px;display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+          ${isStaticMode() ? "" : `<div style="margin-top:12px;display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
             <a class="btn-outline" href="/api/v1/torrents/${encodeURIComponent(m.infohash_v2)}.torrent" download>${ht("repo.torrent")}</a>
-          </div>
+          </div>`}
           <p class="muted" style="font-size:0.78rem;margin:10px 0 0;">${richText("repo.recommend")}</p>
         `;
       } else {
@@ -3178,6 +4290,8 @@ function renderRepoDetail(fileFilter = "") {
       </div>
     ` : "";
 
+    const revisionsHTML = renderRevisionsPanel(e, apiOrigin, revPanelWasOpen, revPanelKey);
+
     tabBody = `
       <div class="repo-overview-grid">
         <div>
@@ -3190,13 +4304,14 @@ function renderRepoDetail(fileFilter = "") {
             <p class="muted" style="margin:0;">${escapeHTML(formatEntrySummary(e))}</p>
           </div>
           ${downloadCard}
+          ${revisionsHTML}
         </div>
 
         <div class="panel">
           <h3>${ht("repo.provenance")}</h3>
           <table class="kv-table">
             <tr><td>${ht("filter.status")}</td><td><i class="dot ${healthDotClass(e)}"></i> ${escapeHTML(swarmStatusText(e))}</td></tr>
-            ${e.has_torrent_blob ? `<tr><td>${ht("repo.downloadSource")}</td><td>${(e.upstream_status === "deleted" || e.upstream_status === "gated") ? ht("repo.sourceRescued") : ((e.seeder_count || 0) > 0 ? ht("repo.sourceP2PWebSeed") : ht("repo.sourceWebSeedNow"))}</td></tr>` : ""}
+            ${e.has_torrent_blob ? `<tr><td>${ht("repo.downloadSource")}</td><td>${(e.upstream_status === "deleted" || e.upstream_status === "gated") ? ht("repo.sourceRescued") : ((isBitTorrentNativeEntry(e) && !hasManifestWebSeeds(m)) ? ht("card.btNative") : ((e.seeder_count || 0) > 0 ? ht("repo.sourceP2PWebSeed") : ht("repo.sourceWebSeedNow")))}</td></tr>` : ""}
             ${(Number(e.syncing_count) || 0) > 0 ? `<tr><td>${ht("repo.syncing")}</td><td>${Number(e.syncing_count) || 0}${ht("repo.activeDownload")}</td></tr>` : ""}
             <tr><td>${ht("filter.size")}</td><td>${formatBytes(m.total_size_bytes)}</td></tr>
             <tr><td>${ht("filter.license")}</td><td>${escapeHTML(m.license || t("card.unknown"))}</td></tr>
@@ -3270,7 +4385,7 @@ function renderRepoDetail(fileFilter = "") {
       </div>
     `;
   } else {
-    const cosignCmd = `openface co-sign ${m.repo_type === "dataset" ? "--type dataset " : ""}${shellQuote(m.repo_id || "")}${m.subset ? " --subset " + shellQuote(m.subset) : ""} --from-hf --sign-key witness.key --witness-id my-org --api ${shellQuote(origin)}`;
+    const cosignCmd = `openface co-sign ${m.repo_type === "dataset" ? "--type dataset " : ""}${shellQuote(m.repo_id || "")}${m.subset ? " --subset " + shellQuote(m.subset) : ""} --from-hf --sign-key witness.key --witness-id my-org --api ${shellQuote(apiOrigin)}`;
     tabBody = `
       <div class="panel">
         <h2>${ht("repo.json")}</h2>
@@ -3377,7 +4492,7 @@ function renderRepoDetail(fileFilter = "") {
         </div>
       </div>
       <div class="repo-head-actions">
-        ${e.has_torrent_blob ? `<a class="btn-primary" href="/api/v1/torrents/${encodeURIComponent(m.infohash_v2)}.torrent" download>${ht("repo.download")}</a><button type="button" class="btn-outline" data-copy="${escapeHTML(m.magnet_uri || "")}">${ht("repo.copyMagnet")}</button>` : ""}
+        ${e.has_torrent_blob ? `${isStaticMode() ? "" : `<a class="btn-primary" href="/api/v1/torrents/${encodeURIComponent(m.infohash_v2)}.torrent" download>${ht("repo.download")}</a>`}<button type="button" class="${isStaticMode() ? "btn-primary" : "btn-outline"}" data-copy="${escapeHTML(effectiveMagnetURI(m))}">${ht("repo.copyMagnet")}</button>` : ""}
         ${modelCardFile ? `<button type="button" class="btn-outline" data-preview-path="${escapeHTML(modelCardFile.path)}">${ht("preview.modelCard")}</button>` : ""}
         <button type="button" class="btn-outline" data-copy="${escapeHTML(shareURL)}">${ht("repo.share")}</button>
       </div>
@@ -3405,7 +4520,7 @@ function buildSeederCommand(budgetLabel, runtime, region = "global") {
   const budget = normalizeBudgetLabel(budgetLabel);
   const budgetBytes = parseBudgetBytes(budget) || 500e9;
   const strategy = budgetBytes >= 15e12 ? "tier0-only" : "endangered-first";
-  const api = shellQuote(window.location.origin);
+  const api = shellQuote(effectiveAPIOrigin());
   const reg = shellQuote(/^[a-z0-9-]+$/i.test(String(region || "")) ? region : "global");
   const image = shellQuote(state.siteConfig.docker_image || "ghcr.io/openface-ai/openface-seeder:latest");
 
@@ -3529,6 +4644,10 @@ function archiveType(type) {
 }
 
 async function queueRepoForIndexing(entry) {
+  if (isStaticMode()) {
+    showToast("Read-only static snapshot — live archive submissions require an OpenFace API server.");
+    return;
+  }
   const m = entry.manifest;
   try {
     const res = await fetch("/api/v1/archive/jobs", {
@@ -3547,6 +4666,12 @@ async function queueRepoForIndexing(entry) {
 }
 
 async function fetchArchiveJobs() {
+  if (isStaticMode()) {
+    state.archiveJobs = [];
+    renderArchiveJobs();
+    updateArchiveFormStaticState();
+    return;
+  }
   try {
     const res = await fetch("/api/v1/archive/jobs");
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -3563,6 +4688,12 @@ function renderArchiveJobs() {
   const items = state.archiveJobs;
   if (items === null) return;
   const list = $("#archive-queue-list");
+  if (isStaticMode()) {
+    const ts = formatStaticTimestamp(state.staticConfig?.generated_at || state.stats?.generated_at);
+    $("#queue-count").textContent = "Read-only snapshot";
+    list.innerHTML = `<div class="muted" style="padding:18px 0;text-align:center;">${escapeHTML(ts ? `Static snapshot built ${ts} — live archival queue is disabled in read-only mode.` : "Static snapshot mode — live archival queue is disabled in read-only mode.")}</div>`;
+    return;
+  }
   $("#queue-count").textContent = items ? (items.length === 1 ? t("archive.countOne", { count: items.length }) : t("archive.count", { count: items.length })) : "—";
   if (!items.length) {
     const msg = items ? t("archive.empty") : t("archive.loadError");
@@ -3586,7 +4717,7 @@ function renderNodeRole() {
   $$("#node-role-tabs .role-tab").forEach((b) => b.classList.toggle("active", b.dataset.role === state.nodeRole));
   const panel = $("#node-role-panel");
   if (!panel) return;
-  const origin = shellQuote(window.location.origin);
+  const origin = shellQuote(effectiveAPIOrigin());
   const apiImg = shellQuote(state.siteConfig.api_docker_image || "ghcr.io/openface-ai/openface-api:latest");
   const r = state.nodeRole;
 
@@ -3625,18 +4756,18 @@ function renderNodeRole() {
     let cmd = `# macOS / Linux (Homebrew):\nbrew install openface-ai/tap/openface\n# Python / uvx (includes huggingface_hub P2P hook):\npip install openface-ai\nuvx openface-ai pull Qwen/Qwen3-0.6B-FP8 --hf-cache\n# Windows (Scoop):\nscoop bucket add openface https://github.com/openface-ai/scoop-bucket\nscoop install openface`;
     let lbl = t("node.installPkgLbl");
     let auditLbl = t("node.installAuditUnix");
-    let auditCmd = `VER=v0.4.6\nBASE=https://github.com/${ghRepo}/releases/download/$VER\ncurl -fsSLO $BASE/openface-linux-amd64\ncurl -fsSLO $BASE/SHA256SUMS.txt && curl -fsSLO $BASE/SHA256SUMS.txt.sig\nsha256sum -c --ignore-missing SHA256SUMS.txt`;
+    let auditCmd = `VER=v0.5.0\nBASE=https://github.com/${ghRepo}/releases/download/$VER\ncurl -fsSLO $BASE/openface-linux-amd64\ncurl -fsSLO $BASE/SHA256SUMS.txt && curl -fsSLO $BASE/SHA256SUMS.txt.sig\nsha256sum -c --ignore-missing SHA256SUMS.txt`;
 
     if (state.installMode === "cli") {
       lbl = t("node.installQuickUnix");
       cmd = `curl -fsSL ${origin}/install.sh | sh`;
       auditLbl = t("node.installAuditUnix");
-      auditCmd = `curl -fsSL https://raw.githubusercontent.com/${ghRepo}/v0.4.6/web/install.sh -o install.sh\nless install.sh   # review before running (verifies Ed25519 SHA256SUMS.txt.sig)\nOPENFACE_VERSION=v0.4.6 sh install.sh`;
+      auditCmd = `curl -fsSL https://raw.githubusercontent.com/${ghRepo}/v0.5.0/web/install.sh -o install.sh\nless install.sh   # review before running (verifies Ed25519 SHA256SUMS.txt.sig)\nOPENFACE_VERSION=v0.5.0 sh install.sh`;
     } else if (state.installMode === "windows") {
       lbl = t("node.installQuickWin");
       cmd = `# Scoop (verifiable package manager):\nscoop bucket add openface https://github.com/openface-ai/scoop-bucket\nscoop install openface\n# Or PowerShell quick installer (verifies SHA256SUMS.txt + .sig):\nirm ${origin}/install.ps1 | iex`;
       auditLbl = t("node.installAuditWin");
-      auditCmd = `irm https://raw.githubusercontent.com/${ghRepo}/v0.4.6/web/install.ps1 -OutFile install.ps1\nnotepad install.ps1   # review before running (verifies Ed25519 SHA256SUMS.txt.sig)\n$env:OPENFACE_VERSION="v0.4.6"; .\\install.ps1`;
+      auditCmd = `irm https://raw.githubusercontent.com/${ghRepo}/v0.5.0/web/install.ps1 -OutFile install.ps1\nnotepad install.ps1   # review before running (verifies Ed25519 SHA256SUMS.txt.sig)\n$env:OPENFACE_VERSION="v0.5.0"; .\\install.ps1`;
     } else if (state.installMode === "python") {
       lbl = t("node.installPythonLbl");
       cmd = `pip install openface-ai\n# Or run without installing:\nuvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8`;
@@ -3646,7 +4777,7 @@ function renderNodeRole() {
       lbl = t("node.installQuickAll");
       cmd = `curl -fsSL ${origin}/install.sh | OPENFACE_INSTALL_ALL=1 sh`;
       auditLbl = t("node.installAuditAll");
-      auditCmd = `curl -fsSL https://raw.githubusercontent.com/${ghRepo}/v0.4.6/web/install.sh -o install.sh\nless install.sh   # review before running (verifies Ed25519 SHA256SUMS.txt.sig)\nOPENFACE_VERSION=v0.4.6 OPENFACE_INSTALL_ALL=1 sh install.sh`;
+      auditCmd = `curl -fsSL https://raw.githubusercontent.com/${ghRepo}/v0.5.0/web/install.sh -o install.sh\nless install.sh   # review before running (verifies Ed25519 SHA256SUMS.txt.sig)\nOPENFACE_VERSION=v0.5.0 OPENFACE_INSTALL_ALL=1 sh install.sh`;
     }
     const auditBox = auditCmd
       ? `<div class="code-box" style="margin-top:12px;"><div class="code-box-head"><span>${escapeHTML(auditLbl)}</span><button type="button" class="copy-btn" data-copy="${escapeHTML(auditCmd)}">${ht("start.copy")}</button></div><pre>${escapeHTML(auditCmd)}</pre></div>`
@@ -3976,6 +5107,10 @@ function wireEvents() {
   $("#archive-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const fb = $("#archive-feedback");
+    if (isStaticMode()) {
+      updateArchiveFormStaticState();
+      return;
+    }
     const repoInput = ($("#archive-input")?.value || "").trim();
     const repoType = $("#archive-type")?.value || "model";
     const rev = ($("#archive-rev")?.value || "").trim() || "main";
@@ -4118,10 +5253,10 @@ function wireEvents() {
       const entry = lookupEntry(actBtn.dataset.src, actBtn.dataset.idx);
       if (!entry) return;
       const act = actBtn.dataset.act;
-      if (act === "magnet") copyText(entry.manifest.magnet_uri || "", t("toast.magnet", { repo: entry.manifest.repo_id }));
-      else if (act === "pull") copyText(buildPullCommand(entry.manifest, window.location.origin, true), t("toast.pull", { repo: entry.manifest.repo_id }));
+      if (act === "magnet") copyText(effectiveMagnetURI(entry.manifest), t("toast.magnet", { repo: entry.manifest.repo_id }));
+      else if (act === "pull") copyText(buildPullCommand(entry.manifest, effectiveAPIOrigin(), true), t("toast.pull", { repo: entry.manifest.repo_id }));
       else if (act === "queue") queueRepoForIndexing(entry);
-      else if (act === "cli-index") copyText(buildCLIIndexCommand(entry.manifest, window.location.origin), t("toast.cli", { repo: entry.manifest.repo_id }));
+      else if (act === "cli-index") copyText(buildCLIIndexCommand(entry.manifest, effectiveAPIOrigin()), t("toast.cli", { repo: entry.manifest.repo_id }));
       return;
     }
     const openEl = e.target.closest("[data-open-idx]");
@@ -4290,6 +5425,12 @@ document.addEventListener("DOMContentLoaded", async () => {
     navigate(state.view, { skipURL: true });
     if (state.view === "repo") openRepoFromURL();
   });
+
+  if (hasStaticMetaTag()) {
+    state.staticMode = true;
+    renderStaticSnapshotBanner();
+    loadStaticConfig();
+  }
 
   renderOpenProtocols();
   loadSiteConfig();

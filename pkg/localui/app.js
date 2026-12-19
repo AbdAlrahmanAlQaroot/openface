@@ -34,6 +34,9 @@
     localStatus: {},
     daemonRunning: false,
     catalogAPI: "https://openface.co",
+    offlineMode: false,
+    offlineCache: false,
+    cacheFetchedAt: "",
     appVersion: "",
     latestUpdateVer: "",
 
@@ -509,6 +512,52 @@
     }
   }
 
+  // --- Offline Catalog Mode Banner (safe DOM only, zero innerHTML) ---
+
+  function formatCacheTimestamp(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return "";
+    const d = new Date(s);
+    if (Number.isNaN(d.getTime())) return s;
+    return d.toISOString().replace("T", " ").replace(/:\d{2}\.\d+Z$/, " UTC");
+  }
+
+  function renderOfflineBanner() {
+    const show = Boolean(state.offlineMode || state.offlineCache);
+    let banner = $("#offline-catalog-banner");
+    if (!show) {
+      banner?.classList.add("hidden");
+      return;
+    }
+    const shell = document.querySelector("main.shell");
+    if (!shell) return;
+    if (!banner) {
+      banner = el("div", {
+        class: "update-banner",
+        id: "offline-catalog-banner",
+        role: "status",
+      });
+      const updateBanner = $("#update-banner");
+      if (updateBanner && updateBanner.parentNode === shell) {
+        shell.insertBefore(banner, updateBanner.nextSibling);
+      } else {
+        shell.insertBefore(banner, shell.firstChild);
+      }
+    }
+    clearEl(banner);
+    banner.classList.remove("hidden");
+    const ts = formatCacheTimestamp(state.cacheFetchedAt);
+    const msg = ts
+      ? `Offline Catalog Mode — browsing verified local snapshot (${ts}); search, verify, run, and seed still work offline.`
+      : "Offline Catalog Mode — browsing verified local snapshot; search, verify, run, and seed still work offline.";
+    banner.appendChild(
+      el("div", { class: "update-banner-left" },
+        el("span", { class: "badge badge-safe", text: "Offline Snapshot" }),
+        el("span", { id: "offline-banner-text", text: msg })
+      )
+    );
+  }
+
   // --- Discover & Catalog Grid ---
 
   function syncDiscoverPills() {
@@ -623,14 +672,18 @@
     if (state.rescued) params.set("health", "rescued");
     try {
       const data = await apiGet("/api/catalog/search?" + params.toString());
+      state.offlineCache = Boolean(data.offline_cache);
+      if (data.cache_fetched_at) state.cacheFetchedAt = String(data.cache_fetched_at);
+      renderOfflineBanner();
       state.items = data.items || [];
       state.total = Number(data.total ?? state.items.length) || 0;
       const start = state.total > 0 ? state.offset + 1 : 0;
       const end = state.offset + state.items.length;
       if (status) {
+        const suffix = state.offlineCache ? " (verified local snapshot)" : "";
         status.textContent = state.total > 0
-          ? `Showing ${start}–${end} of ${state.total.toLocaleString()} hash-indexed archives`
-          : "0 matching hash-indexed archives";
+          ? `Showing ${start}–${end} of ${state.total.toLocaleString()} hash-indexed archives${suffix}`
+          : `0 matching hash-indexed archives${suffix}`;
       }
       renderCatalogGrid();
       if (pager) {
@@ -930,6 +983,11 @@
       if (subset) urlPath += `&subset=${encodeURIComponent(subset)}`;
       const full = await apiGet(urlPath);
       if (seq !== state.modalSeq) return;
+      if (full.offline_cache) {
+        state.offlineCache = true;
+        if (full.cache_fetched_at) state.cacheFetchedAt = String(full.cache_fetched_at);
+        renderOfflineBanner();
+      }
       const m = full.manifest || {};
       const files = Array.isArray(m.files) ? m.files : [];
       state.selectedRepo.files = files;
@@ -2047,6 +2105,10 @@
       state.localStatus = st;
       if (payload.catalog_api) state.catalogAPI = payload.catalog_api;
       if (payload.version) state.appVersion = payload.version;
+      if (payload.offline) {
+        state.offlineMode = true;
+        renderOfflineBanner();
+      }
       state.daemonRunning = Boolean(st.daemon_running);
       if (payload.seed_config) {
         state.seedConfig = payload.seed_config;

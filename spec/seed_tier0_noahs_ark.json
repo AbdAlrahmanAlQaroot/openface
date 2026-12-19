@@ -351,6 +351,32 @@
     "webseed_base": "https://huggingface.co/mistralai/Mistral-Large-4-1T-A52B/resolve/main/"
   },
   {
+    "repo_id": "mistralai/NemoChonk-2026-Nano-95BA7B-MXFP4",
+    "repo_type": "model",
+    "revision": "main",
+    "license": "Open-Weights",
+    "tier": 0,
+    "tags": ["llm", "moe", "mxfp4", "european", "bittorrent-native", "safetensors"],
+    "summary": "Mistral AI official BitTorrent-native 95B MoE (7B active) MXFP4 open-weight release distributed directly over BitTorrent.",
+    "total_size_bytes": 54000000000,
+    "security_status": "safe",
+    "initial_seeders": 0,
+    "webseed_base": ""
+  },
+  {
+    "repo_id": "mistralai/NemoChonk-2026-Flash-422BA24B-MXFP4",
+    "repo_type": "model",
+    "revision": "main",
+    "license": "Open-Weights",
+    "tier": 0,
+    "tags": ["llm", "frontier", "moe", "mxfp4", "european", "bittorrent-native", "safetensors"],
+    "summary": "Mistral AI official BitTorrent-native 422B MoE (24B active) MXFP4 frontier open-weight release distributed directly over BitTorrent.",
+    "total_size_bytes": 235000000000,
+    "security_status": "safe",
+    "initial_seeders": 0,
+    "webseed_base": ""
+  },
+  {
     "repo_id": "Qwen/Qwen3-Coder-Next",
     "repo_type": "model",
     "revision": "main",

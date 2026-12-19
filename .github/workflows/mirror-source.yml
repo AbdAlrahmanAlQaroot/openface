@@ -1,0 +1,206 @@
+name: Mirror OpenFace Source (Codeberg & Radicle)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  schedule:
+    # Daily mirror reconciliation at 04:00 UTC
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: openface-source-mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror-codeberg:
+    name: Mirror Source & Tags to Codeberg
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout full source history and tags
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Push main branch and tags to Codeberg
+        shell: bash
+        env:
+          CODEBERG_MIRROR_TOKEN: ${{ secrets.CODEBERG_MIRROR_TOKEN || secrets.CODEBERG_TOKEN }}
+          CODEBERG_REPO: ${{ vars.CODEBERG_REPO }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CODEBERG_MIRROR_TOKEN:-}" ]; then
+            echo "::notice::CODEBERG_MIRROR_TOKEN secret is not set; skipping Codeberg source mirror."
+            exit 0
+          fi
+
+          TARGET_REPO="${CODEBERG_REPO:-openface-ai/openface}"
+          if ! [[ "${TARGET_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || [[ "${TARGET_REPO}" == *..* ]]; then
+            echo "::error::Invalid CODEBERG_REPO format: ${TARGET_REPO}"
+            exit 1
+          fi
+
+          CLEAN_TOKEN="$(printf '%s' "${CODEBERG_MIRROR_TOKEN}" | tr -d '\r\n')"
+          B64_AUTH="$(printf 'oauth2:%s' "${CLEAN_TOKEN}" | base64 -w0)"
+          echo "::add-mask::${B64_AUTH}"
+          AUTH_HEADER="AUTHORIZATION: basic ${B64_AUTH}"
+
+          # Ensure refs/heads/main exists locally even when triggered from a detached tag ref.
+          if ! git show-ref --verify --quiet refs/heads/main; then
+            if git show-ref --verify --quiet refs/remotes/origin/main; then
+              git branch -f main refs/remotes/origin/main
+            else
+              git fetch --no-tags origin refs/heads/main:refs/heads/main
+            fi
+          fi
+
+          REMOTE_URL="https://codeberg.org/${TARGET_REPO}.git"
+          echo "Mirroring refs/heads/main and tags to ${REMOTE_URL}..."
+          git -c "http.https://codeberg.org/.extraheader=${AUTH_HEADER}" push "${REMOTE_URL}" refs/heads/main:refs/heads/main
+          git -c "http.https://codeberg.org/.extraheader=${AUTH_HEADER}" push "${REMOTE_URL}" --tags
+          echo "Successfully mirrored source and tags to Codeberg (${TARGET_REPO})."
+
+  mirror-radicle:
+    name: Mirror Source & Tags to Radicle Seed
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout full source history and tags
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Push main branch and tags to Radicle seed node
+        shell: bash
+        env:
+          RADICLE_KEY: ${{ secrets.RADICLE_KEY }}
+          RADICLE_SEED_URL: ${{ secrets.RADICLE_SEED_URL }}
+          RADICLE_PASSPHRASE: ${{ secrets.RADICLE_PASSPHRASE }}
+          RADICLE_VERSION: ${{ vars.RADICLE_VERSION }}
+          RADICLE_TARBALL_SHA256: ${{ vars.RADICLE_TARBALL_SHA256 }}
+          RADICLE_SSH_KNOWN_HOSTS: ${{ vars.RADICLE_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RADICLE_KEY:-}" ] || [ -z "${RADICLE_SEED_URL:-}" ]; then
+            echo "::notice::RADICLE_KEY and/or RADICLE_SEED_URL secrets are not set; skipping Radicle source mirror."
+            exit 0
+          fi
+
+          SEED_URL="$(printf '%s' "${RADICLE_SEED_URL}" | tr -d '\r\n')"
+          case "${SEED_URL}" in
+            rad://*|https://*|ssh://*) ;;
+            *)
+              echo "::error::Invalid RADICLE_SEED_URL scheme (expected rad://, https://, or ssh://)"
+              exit 1
+              ;;
+          esac
+          case "${SEED_URL}" in
+            *" "*|*"	"*|*..*)
+              echo "::error::Invalid RADICLE_SEED_URL characters"
+              exit 1
+              ;;
+          esac
+
+          WORKDIR="$(mktemp -d)"
+          RAD_HOME="${WORKDIR}/radicle-home"
+          mkdir -p "${RAD_HOME}/keys" "${WORKDIR}/bin"
+          chmod 0700 "${WORKDIR}" "${RAD_HOME}" "${RAD_HOME}/keys"
+          cleanup() {
+            if [ -n "${SSH_AGENT_PID:-}" ]; then
+              kill "${SSH_AGENT_PID}" 2>/dev/null || true
+            fi
+            rm -rf "${WORKDIR}"
+          }
+          trap cleanup EXIT
+
+          # Configure Radicle private key with strict 0600 permissions (never logged).
+          KEY_PATH="${RAD_HOME}/keys/radicle"
+          umask 077
+          printf '%s\n' "${RADICLE_KEY}" > "${KEY_PATH}"
+          chmod 0600 "${KEY_PATH}"
+          ssh-keygen -y -P "${RADICLE_PASSPHRASE:-}" -f "${KEY_PATH}" > "${KEY_PATH}.pub"
+          chmod 0644 "${KEY_PATH}.pub"
+
+          # Ensure refs/heads/main exists locally even when triggered from a detached tag ref.
+          if ! git show-ref --verify --quiet refs/heads/main; then
+            if git show-ref --verify --quiet refs/remotes/origin/main; then
+              git branch -f main refs/remotes/origin/main
+            else
+              git fetch --no-tags origin refs/heads/main:refs/heads/main
+            fi
+          fi
+
+          if [[ "${SEED_URL}" == rad://* ]]; then
+            # Install Radicle CLI only when rad:// is requested, requiring an out-of-band pinned
+            # RADICLE_TARBALL_SHA256 digest (fail closed; never trust a self-asserted .sha256 from
+            # the download host).
+            if ! command -v rad >/dev/null 2>&1; then
+              PINNED_SHA="$(printf '%s' "${RADICLE_TARBALL_SHA256:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+              if ! [[ "${PINNED_SHA}" =~ ^[0-9a-f]{64}$ ]]; then
+                echo "::error::rad:// mirror push requires vars.RADICLE_TARBALL_SHA256 pinned to a 64-char hex SHA-256 digest"
+                exit 1
+              fi
+              RAD_VER="${RADICLE_VERSION:-1.10.3}"
+              if ! [[ "${RAD_VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                echo "::error::Invalid RADICLE_VERSION: ${RAD_VER}"
+                exit 1
+              fi
+              TARBALL="radicle-${RAD_VER}-x86_64-unknown-linux-musl.tar.xz"
+              RAD_URL="https://files.radicle.dev/releases/${RAD_VER}/${TARBALL}"
+              echo "Installing Radicle CLI v${RAD_VER} from ${RAD_URL} (pinned SHA-256)..."
+              curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 "${RAD_URL}" -o "${WORKDIR}/${TARBALL}"
+              GOT_SHA="$(sha256sum "${WORKDIR}/${TARBALL}" | awk '{ print $1 }')"
+              if [ "${GOT_SHA}" != "${PINNED_SHA}" ]; then
+                echo "::error::Pinned SHA-256 verification failed for ${TARBALL} (got=${GOT_SHA} want=${PINNED_SHA})"
+                exit 1
+              fi
+              tar -xJf "${WORKDIR}/${TARBALL}" -C "${WORKDIR}" --strip-components=1
+              test -x "${WORKDIR}/bin/rad" && test -x "${WORKDIR}/bin/git-remote-rad"
+              export PATH="${WORKDIR}/bin:${PATH}"
+            fi
+            rad --version
+
+            export RAD_HOME
+            export RAD_PASSPHRASE="${RADICLE_PASSPHRASE:-}"
+            git push "${SEED_URL}" refs/heads/main:refs/heads/main
+            git push "${SEED_URL}" --tags
+            rad sync --announce || true
+          elif [[ "${SEED_URL}" == ssh://* ]]; then
+            # Direct ssh:// push does not require the rad CLI; require pinned SSH host keys.
+            if [ -z "${RADICLE_SSH_KNOWN_HOSTS:-}" ]; then
+              echo "::error::ssh:// mirror push requires vars.RADICLE_SSH_KNOWN_HOSTS with pinned host keys"
+              exit 1
+            fi
+            KNOWN_HOSTS_PATH="${WORKDIR}/known_hosts"
+            printf '%s\n' "${RADICLE_SSH_KNOWN_HOSTS}" > "${KNOWN_HOSTS_PATH}"
+            chmod 0600 "${KNOWN_HOSTS_PATH}"
+
+            if [ -n "${RADICLE_PASSPHRASE:-}" ]; then
+              eval "$(ssh-agent -s)" >/dev/null
+              ASKPASS_SCRIPT="${WORKDIR}/askpass.sh"
+              cat <<'EOF' > "${ASKPASS_SCRIPT}"
+          #!/usr/bin/env bash
+          printf '%s\n' "${RADICLE_PASSPHRASE}"
+          EOF
+              chmod 0700 "${ASKPASS_SCRIPT}"
+              DISPLAY=none SSH_ASKPASS="${ASKPASS_SCRIPT}" SSH_ASKPASS_REQUIRE=force ssh-add "${KEY_PATH}" </dev/null
+              rm -f "${ASKPASS_SCRIPT}"
+            fi
+
+            SSH_CMD="ssh -i ${KEY_PATH} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${KNOWN_HOSTS_PATH}"
+            GIT_SSH_COMMAND="${SSH_CMD}" git push "${SEED_URL}" refs/heads/main:refs/heads/main
+            GIT_SSH_COMMAND="${SSH_CMD}" git push "${SEED_URL}" --tags
+          else
+            git push "${SEED_URL}" refs/heads/main:refs/heads/main
+            git push "${SEED_URL}" --tags
+          fi
+          echo "Successfully mirrored source and tags to Radicle seed."

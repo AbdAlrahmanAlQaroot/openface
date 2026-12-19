@@ -64,7 +64,9 @@ type Options struct {
 	ReadIdleTimeout time.Duration // Optional per-read body stall timeout (0 defaults to DefaultReadIdleTimeout; <0 disables)
 	Resume          bool          // Enables chunk-level resume via <DestPath>.part + <DestPath>.part.meta (active by default for parallel downloads unless DisableResume is true)
 	DisableResume   bool   // Disables resumable .part/.part.meta persistence and uses ephemeral temp files
-	AuthToken       string // Optional Bearer token (e.g. HF_TOKEN)
+	AuthToken       string   // Optional Bearer token (e.g. HF_TOKEN)
+	ProxyURL        string   // Optional explicit proxy URL (http/https/socks5/socks5h); empty falls back to env
+	HFMirrors       []string // Optional Hugging Face mirror base URLs appended for huggingface.co/hf.co URLs
 	HTTPClient      *http.Client
 	OnProgress      func(ProgressUpdate)
 }
@@ -437,11 +439,33 @@ func ParseHostIP(host string) net.IP {
 	return nil
 }
 
-// isLocalOrPrivateHost reports whether host is localhost, a non-canonical numeric IPv4 literal,
+// isAlwaysBlockedMetadataHost reports whether host is a known cloud metadata DNS name
+// (e.g. GCP's metadata.google.internal or metadata.goog) that must NEVER be contacted
+// even when allowExplicitLocal is true or when traffic is routed through a proxy.
+func isAlwaysBlockedMetadataHost(host string) bool {
+	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(strings.Trim(host, "[]"))), ".")
+	return h == "metadata.google.internal" ||
+		strings.HasSuffix(h, ".metadata.google.internal") ||
+		h == "metadata.goog" ||
+		strings.HasSuffix(h, ".metadata.goog")
+}
+
+// isPrivateSuffixHost reports whether host uses a private/internal-only DNS suffix
+// (.internal, .local, .home.arpa) that must be blocked whenever allowExplicitLocal is false.
+func isPrivateSuffixHost(host string) bool {
+	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(strings.Trim(host, "[]"))), ".")
+	return h == "internal" || strings.HasSuffix(h, ".internal") ||
+		h == "local" || strings.HasSuffix(h, ".local") ||
+		h == "home.arpa" || strings.HasSuffix(h, ".home.arpa")
+}
+
+// isLocalOrPrivateHost reports whether host is localhost, a cloud metadata hostname,
+// a private/internal DNS suffix (.internal/.local/.home.arpa), a non-canonical numeric IPv4 literal,
 // or any blocked non-public/reserved IP literal.
 func isLocalOrPrivateHost(host string) bool {
 	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(strings.Trim(host, "[]"))), ".")
-	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") {
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") ||
+		isAlwaysBlockedMetadataHost(h) || isPrivateSuffixHost(h) {
 		return true
 	}
 	if IsNonCanonicalIPv4Literal(host) {
@@ -1016,6 +1040,18 @@ func isBlockedResolvedIP(ip net.IP, allowExplicitLocal bool) bool {
 // (such as a Docker Compose CatalogAPI hostname) may resolve to private/loopback IPs while
 // link-local/metadata/unspecified IPs remain unconditionally blocked.
 func SafeDialContext(allowExplicitLocal bool, allowedLocalHosts ...string) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return safeDialContext(allowExplicitLocal, true, allowedLocalHosts...)
+}
+
+// SafeDialContextDirect returns a net.Dialer DialContext identical to SafeDialContext EXCEPT
+// it never exempts operator-configured env proxy endpoints (HTTP_PROXY/HTTPS_PROXY/ALL_PROXY).
+// Use this for direct dialers that do not route through an HTTP/SOCKS env proxy so setting
+// HTTP_PROXY=http://127.0.0.1:<port> cannot be abused for direct SSRF to that endpoint.
+func SafeDialContextDirect(allowExplicitLocal bool, allowedLocalHosts ...string) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return safeDialContext(allowExplicitLocal, false, allowedLocalHosts...)
+}
+
+func safeDialContext(allowExplicitLocal bool, allowEnvProxy bool, allowedLocalHosts ...string) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	allowedSet := make(map[string]bool, len(allowedLocalHosts))
 	for _, h := range allowedLocalHosts {
 		if norm := strings.TrimRight(strings.ToLower(strings.TrimSpace(strings.Trim(h, "[]"))), "."); norm != "" {
@@ -1028,7 +1064,10 @@ func SafeDialContext(allowExplicitLocal bool, allowedLocalHosts ...string) func(
 			reqHost = h
 		}
 		normHost := strings.TrimRight(strings.ToLower(strings.TrimSpace(strings.Trim(reqHost, "[]"))), ".")
-		isEnvProxy := isConfiguredEnvProxyAddr(addr)
+		if isAlwaysBlockedMetadataHost(normHost) {
+			return nil, fmt.Errorf("fastfetch: blocked dial to cloud metadata host %q", reqHost)
+		}
+		isEnvProxy := allowEnvProxy && isConfiguredEnvProxyAddr(addr)
 		if !isEnvProxy {
 			if normHost == "onion" || strings.HasSuffix(normHost, ".onion") {
 				return nil, fmt.Errorf("fastfetch: blocked direct clearnet dial to .onion host %q (configure ALL_PROXY=socks5h://...)", reqHost)
@@ -1037,7 +1076,7 @@ func SafeDialContext(allowExplicitLocal bool, allowedLocalHosts ...string) func(
 				return nil, fmt.Errorf("fastfetch: blocked dial to non-canonical IP literal %q", reqHost)
 			}
 		}
-		hostPermitsLocal := (allowExplicitLocal && !IsNonCanonicalIPv4Literal(normHost) && isLocalOrPrivateHost(normHost)) ||
+		hostPermitsLocal := (allowExplicitLocal && !IsNonCanonicalIPv4Literal(normHost) && !isAlwaysBlockedMetadataHost(normHost) && isLocalOrPrivateHost(normHost)) ||
 			allowedSet[normHost] ||
 			isEnvProxy
 		dialer := &net.Dialer{
@@ -1061,8 +1100,12 @@ func SafeDialContext(allowExplicitLocal bool, allowedLocalHosts ...string) func(
 
 // NewSafeTransport constructs an *http.Transport tuned for high-throughput HTTP/1.1
 // multi-socket parallelism (avoiding HTTP/2 single-connection head-of-line blocking),
-// with HTTP_PROXY/HTTPS_PROXY support and post-DNS IP filtering via net.Dialer.Control.
+// with SSRF-guarded HTTP_PROXY/HTTPS_PROXY/ALL_PROXY support and post-DNS IP filtering
+// via net.Dialer.Control.
 func NewSafeTransport(allowExplicitLocal bool, concurrency int, allowedLocalHosts ...string) *http.Transport {
+	if tr, err := NewSafeTransportWithProxyOptions(allowExplicitLocal, concurrency, "", allowedLocalHosts...); err == nil && tr != nil {
+		return tr
+	}
 	if concurrency <= 0 {
 		concurrency = DefaultConcurrency
 	}
@@ -1072,7 +1115,7 @@ func NewSafeTransport(allowExplicitLocal bool, concurrency int, allowedLocalHost
 	}
 	return &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           SafeDialContext(allowExplicitLocal, allowedLocalHosts...),
+		DialContext:           SafeDialContextDirect(allowExplicitLocal, allowedLocalHosts...),
 		ForceAttemptHTTP2:     false,
 		TLSNextProto:          make(map[string]func(string, *tls.Conn) http.RoundTripper),
 		MaxIdleConns:          maxConns,
@@ -1109,13 +1152,16 @@ func SafeCheckRedirect(req *http.Request, via []*http.Request) error {
 	}
 	rawHost := req.URL.Hostname()
 	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(rawHost)), ".")
+	if isAlwaysBlockedMetadataHost(rawHost) {
+		return fmt.Errorf("fastfetch: blocked redirect to cloud metadata host %q", host)
+	}
 	if ip := ParseHostIP(rawHost); ip != nil && IsBlockedIP(ip, true) {
 		return fmt.Errorf("fastfetch: blocked redirect to reserved/metadata IP %s", ip)
 	}
 	if IsNonCanonicalIPv4Literal(rawHost) {
 		return fmt.Errorf("fastfetch: blocked redirect to non-canonical IPv4 literal %q", host)
 	}
-	initialLocal := len(via) > 0 && !IsNonCanonicalIPv4Literal(via[0].URL.Hostname()) && isLocalOrPrivateHost(via[0].URL.Hostname())
+	initialLocal := len(via) > 0 && !IsNonCanonicalIPv4Literal(via[0].URL.Hostname()) && !isAlwaysBlockedMetadataHost(via[0].URL.Hostname()) && isLocalOrPrivateHost(via[0].URL.Hostname())
 	if !initialLocal && isLocalOrPrivateHost(rawHost) {
 		return fmt.Errorf("fastfetch: blocked redirect to local/private host %q", host)
 	}
@@ -1153,18 +1199,36 @@ func Download(ctx context.Context, opts Options) (*Result, error) {
 	if opts.MaxRetries <= 0 {
 		opts.MaxRetries = DefaultMaxRetries
 	}
+	effectiveURLs := opts.URLs
+	// Untrusted Hugging Face mirrors must NEVER serve unhashed bytes without a pinned SHA-256.
+	if len(opts.HFMirrors) > 0 && strings.TrimSpace(opts.ExpectedSHA256) != "" {
+		effectiveURLs = ExpandURLsWithHFMirrors(opts.URLs, opts.HFMirrors)
+	}
 	client := opts.HTTPClient
 	if client == nil {
 		allowLocal := false
 		for _, rawURL := range opts.URLs {
-			if u, err := url.Parse(rawURL); err == nil && !IsNonCanonicalIPv4Literal(u.Hostname()) && isLocalOrPrivateHost(u.Hostname()) {
+			if u, err := url.Parse(rawURL); err == nil && !IsNonCanonicalIPv4Literal(u.Hostname()) && !isAlwaysBlockedMetadataHost(u.Hostname()) && isLocalOrPrivateHost(u.Hostname()) {
 				allowLocal = true
 				break
 			}
 		}
-		client = NewSafeClient(allowLocal, opts.Concurrency)
-		if tr, ok := client.Transport.(*http.Transport); ok {
+		if strings.TrimSpace(opts.ProxyURL) != "" {
+			tr, err := NewSafeTransportWithProxyOptions(allowLocal, opts.Concurrency, opts.ProxyURL)
+			if err != nil {
+				return nil, err
+			}
 			defer tr.CloseIdleConnections()
+			client = &http.Client{
+				Transport:     tr,
+				Timeout:       0,
+				CheckRedirect: SafeCheckRedirect,
+			}
+		} else {
+			client = NewSafeClient(allowLocal, opts.Concurrency)
+			if tr, ok := client.Transport.(*http.Transport); ok {
+				defer tr.CloseIdleConnections()
+			}
 		}
 	} else if client.CheckRedirect == nil {
 		cp := *client
@@ -1177,9 +1241,9 @@ func Download(ctx context.Context, opts Options) (*Result, error) {
 	}
 
 	start := time.Now()
-	probes := probeMirrors(ctx, client, opts.URLs, opts.AuthToken)
-	mirrors := make([]*mirrorTarget, 0, len(opts.URLs))
-	rangeMirrors := make([]*mirrorTarget, 0, len(opts.URLs))
+	probes := probeMirrors(ctx, client, effectiveURLs, opts.AuthToken)
+	mirrors := make([]*mirrorTarget, 0, len(effectiveURLs))
+	rangeMirrors := make([]*mirrorTarget, 0, len(effectiveURLs))
 	var best *probeInfo
 	for i := range probes {
 		p := &probes[i]
@@ -1201,7 +1265,7 @@ func Download(ctx context.Context, opts Options) (*Result, error) {
 	}
 	if len(mirrors) == 0 {
 		// Probe failed (e.g. HEAD blocked); fall back to trying original URLs directly via GET.
-		for _, u := range opts.URLs {
+		for _, u := range effectiveURLs {
 			mirrors = append(mirrors, &mirrorTarget{origURL: u})
 		}
 	}

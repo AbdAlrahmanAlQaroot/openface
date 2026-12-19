@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/openface-ai/openface/pkg/manifest"
-	"github.com/openface-ai/openface/pkg/mirror"
 )
 
 // [P1-2] Strict Magnet URI parameter allowlist & urn:btih: enforcement.
@@ -573,7 +572,7 @@ func TestR7_WebSeedOnionValidationCatalog(t *testing.T) {
 	}
 
 	goodURLs := []string{
-		mirror.DefaultTorOnionURL + "/ws/",
+		"http://" + manifest.DefaultTorOnionHost + "/ws/",
 		"http://khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion/ws/model/gpt2/rev1/",
 		"https://khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion/ws/",
 		"https://openface.co/ws/model/gpt2/rev1/",
@@ -600,7 +599,7 @@ func TestR7_WebSeedOnionValidationCatalog(t *testing.T) {
 		PieceLength:    pack.PieceLength,
 		InfoHashV1:     pack.InfoHashV1,
 		InfoHashV2:     pack.InfoHashV2,
-		WebSeeds:       []string{mirror.DefaultTorOnionURL + "/ws/"},
+		WebSeeds:       []string{"http://" + manifest.DefaultTorOnionHost + "/ws/"},
 	}, pack.TorrentBytes); err != nil {
 		t.Fatalf("expected valid Tor .onion http WebSeed to be accepted by UpsertManifest, got %v", err)
 	}

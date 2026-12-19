@@ -63,10 +63,10 @@ jobs:
           # Build real Windows binaries, package win_amd64 wheel, install + test real huggingface_hub hook
           New-Item -ItemType Directory -Force -Path dist-win, wheels-win | Out-Null
           $env:CGO_ENABLED = "0"
-          go build -trimpath -ldflags="-s -w" -o dist-win/openface-windows-amd64.exe ./cmd/openface
-          go build -trimpath -ldflags="-s -w" -o dist-win/openface-seeder-windows-amd64.exe ./cmd/openface-seeder
-          go build -trimpath -ldflags="-s -w" -o dist-win/openface-api-windows-amd64.exe ./cmd/openface-api
-          python python/scripts/build_wheels.py --version v0.4.6 --dist-dir dist-win --out-dir wheels-win
+          go build -trimpath -buildvcs=false -ldflags="-s -w" -o dist-win/openface-windows-amd64.exe ./cmd/openface
+          go build -trimpath -buildvcs=false -ldflags="-s -w" -o dist-win/openface-seeder-windows-amd64.exe ./cmd/openface-seeder
+          go build -trimpath -buildvcs=false -ldflags="-s -w" -o dist-win/openface-api-windows-amd64.exe ./cmd/openface-api
+          python python/scripts/build_wheels.py --version v0.5.0 --dist-dir dist-win --out-dir wheels-win
           python -m venv .win-venv
           & .\.win-venv\Scripts\pip.exe install (Get-ChildItem wheels-win\*.whl)[0].FullName huggingface_hub
           & .\.win-venv\Scripts\openface.exe version
@@ -153,9 +153,9 @@ jobs:
             set -- $pair
             ext=""
             [ "$1" = "windows" ] && ext=".exe"
-            CGO_ENABLED=0 GOOS=$1 GOARCH=$2 go build -trimpath -ldflags="-s -w -X main.version=${VER}" -o "dist/openface-$1-$2$ext" ./cmd/openface
-            CGO_ENABLED=0 GOOS=$1 GOARCH=$2 go build -trimpath -ldflags="-s -w -X main.version=${VER}" -o "dist/openface-seeder-$1-$2$ext" ./cmd/openface-seeder
-            CGO_ENABLED=0 GOOS=$1 GOARCH=$2 go build -trimpath -ldflags="-s -w -X main.version=${VER}" -o "dist/openface-api-$1-$2$ext" ./cmd/openface-api
+            CGO_ENABLED=0 GOOS=$1 GOARCH=$2 go build -trimpath -buildvcs=false -ldflags="-s -w -X main.version=${VER}" -o "dist/openface-$1-$2$ext" ./cmd/openface
+            CGO_ENABLED=0 GOOS=$1 GOARCH=$2 go build -trimpath -buildvcs=false -ldflags="-s -w -X main.version=${VER}" -o "dist/openface-seeder-$1-$2$ext" ./cmd/openface-seeder
+            CGO_ENABLED=0 GOOS=$1 GOARCH=$2 go build -trimpath -buildvcs=false -ldflags="-s -w -X main.version=${VER}" -o "dist/openface-api-$1-$2$ext" ./cmd/openface-api
           done
           (cd dist && sha256sum openface-* > SHA256SUMS.txt)
       - name: Build openface-ai PyPI platform wheels & package manager manifests (Homebrew, Scoop, WinGet)
@@ -174,6 +174,24 @@ jobs:
             exit 1
           fi
           go run ./scripts/sign-release --tag "${GITHUB_REF_NAME}" --sums dist/SHA256SUMS.txt --out dist/SHA256SUMS.txt.sig
+      - name: Generate Mirror latest.json and P2P Release Torrent
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '{"tag_name":"%s"}\n' "${GITHUB_REF_NAME}" > dist/latest.json
+          RELEASE_STAGE="$(mktemp -d)"
+          trap 'rm -rf "${RELEASE_STAGE}"' EXIT
+          cp dist/openface-* dist/SHA256SUMS.txt dist/SHA256SUMS.txt.sig "${RELEASE_STAGE}/"
+          TORRENT_STAGE="$(mktemp -d)"
+          trap 'rm -rf "${RELEASE_STAGE}" "${TORRENT_STAGE}"' EXIT
+          ./dist/openface-linux-amd64 pack \
+            --dir "${RELEASE_STAGE}" \
+            --repo "openface-ai/openface" \
+            --revision "${GITHUB_REF_NAME}" \
+            --out "${TORRENT_STAGE}"
+          TORRENT_FILE="$(find "${TORRENT_STAGE}" -maxdepth 1 -name '*.torrent' | head -n 1)"
+          test -s "${TORRENT_FILE}"
+          cp "${TORRENT_FILE}" "dist/openface-${GITHUB_REF_NAME}-release.torrent"
       - name: Upload wheel artifacts for isolated PyPI publish job
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -227,6 +245,15 @@ jobs:
             echo "body_path=" >> "$GITHUB_OUTPUT"
             echo "title=OpenFace ${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           fi
+      - name: Upload release assets for optional Codeberg release mirror
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: openface-release-assets
+          path: |
+            dist/*
+            build-meta/RELEASE_NOTES.md
+            build-meta/RELEASE_TITLE.txt
+          retention-days: 7
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
@@ -235,6 +262,164 @@ jobs:
           generate_release_notes: ${{ steps.notes.outputs.has_notes != 'true' }}
           files: dist/*
           prerelease: ${{ contains(github.ref_name, '-') }}
+
+  mirror-codeberg-release:
+    needs: release-binaries
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Validate release tag format
+        shell: bash
+        run: |
+          if [[ ! "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag format: ${GITHUB_REF_NAME}"
+            exit 1
+          fi
+      - name: Checkout full source history and tags
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - name: Download signed release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: openface-release-assets
+          path: release-mirror
+      - name: Mirror release binaries and Ed25519 signatures to Codeberg
+        shell: bash
+        env:
+          CODEBERG_MIRROR_TOKEN: ${{ secrets.CODEBERG_MIRROR_TOKEN || secrets.CODEBERG_TOKEN }}
+          CODEBERG_REPO: ${{ vars.CODEBERG_REPO }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CODEBERG_MIRROR_TOKEN:-}" ]; then
+            echo "::notice::CODEBERG_MIRROR_TOKEN secret is not set; skipping Codeberg release mirror."
+            exit 0
+          fi
+
+          TARGET_REPO="${CODEBERG_REPO:-openface-ai/openface}"
+          if ! [[ "${TARGET_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || [[ "${TARGET_REPO}" == *..* ]]; then
+            echo "::error::Invalid CODEBERG_REPO format: ${TARGET_REPO}"
+            exit 1
+          fi
+
+          DIST_DIR="release-mirror/dist"
+          if [ ! -d "${DIST_DIR}" ]; then
+            DIST_DIR="release-mirror"
+          fi
+          test -s "${DIST_DIR}/SHA256SUMS.txt"
+          test -s "${DIST_DIR}/SHA256SUMS.txt.sig"
+
+          CLEAN_TOKEN="$(printf '%s' "${CODEBERG_MIRROR_TOKEN}" | tr -d '\r\n')"
+          B64_AUTH="$(printf 'oauth2:%s' "${CLEAN_TOKEN}" | base64 -w0)"
+          echo "::add-mask::${B64_AUTH}"
+          AUTH_HEADER="AUTHORIZATION: basic ${B64_AUTH}"
+
+          # Ensure refs/heads/main exists locally even when triggered from a detached tag ref,
+          # then idempotently push main + the release tag to Codeberg before POST /releases
+          # so release.yml never races against mirror-source.yml.
+          if ! git show-ref --verify --quiet refs/heads/main; then
+            if git show-ref --verify --quiet refs/remotes/origin/main; then
+              git branch -f main refs/remotes/origin/main
+            else
+              git fetch --no-tags origin refs/heads/main:refs/heads/main
+            fi
+          fi
+          REMOTE_URL="https://codeberg.org/${TARGET_REPO}.git"
+          git -c "http.https://codeberg.org/.extraheader=${AUTH_HEADER}" push "${REMOTE_URL}" refs/heads/main:refs/heads/main
+          git -c "http.https://codeberg.org/.extraheader=${AUTH_HEADER}" push "${REMOTE_URL}" "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
+
+          WORKDIR="$(mktemp -d)"
+          chmod 0700 "${WORKDIR}"
+          trap 'rm -rf "${WORKDIR}"' EXIT
+          CURL_CFG="${WORKDIR}/curl-auth.cfg"
+          umask 077
+          printf 'header = "Authorization: token %s"\n' "${CLEAN_TOKEN}" > "${CURL_CFG}"
+          chmod 0600 "${CURL_CFG}"
+
+          API_BASE="https://codeberg.org/api/v1/repos/${TARGET_REPO}"
+
+          # Resolve or create the tag release on Codeberg (Forgejo/Gitea API v1).
+          REL_ID="$(curl -fsS --proto '=https' --proto-redir '=https' --tlsv1.2 -K "${CURL_CFG}" \
+            "${API_BASE}/releases/tags/${RELEASE_TAG}" 2>/dev/null \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("id",""))' || true)"
+
+          NOTES_FILE="release-mirror/build-meta/RELEASE_NOTES.md"
+          TITLE_FILE="release-mirror/build-meta/RELEASE_TITLE.txt"
+          PAYLOAD_FILE="${WORKDIR}/release-payload.json"
+          python3 - "${RELEASE_TAG}" "${TITLE_FILE}" "${NOTES_FILE}" "${PAYLOAD_FILE}" <<'PYEOF'
+          import json, os, sys
+          tag, title_path, notes_path, out_path = sys.argv[1:5]
+          title = f"OpenFace {tag}"
+          if os.path.isfile(title_path):
+              t = open(title_path, "r", encoding="utf-8").read().strip()
+              if t:
+                  title = t
+          body = f"Mirrored OpenFace release {tag} with Ed25519-signed SHA256SUMS.txt.sig."
+          if os.path.isfile(notes_path):
+              n = open(notes_path, "r", encoding="utf-8").read().strip()
+              if n:
+                  body = n
+          payload = {
+              "tag_name": tag,
+              "name": title,
+              "body": body,
+              "draft": False,
+              "prerelease": "-" in tag,
+          }
+          with open(out_path, "w", encoding="utf-8") as f:
+              json.dump(payload, f)
+          PYEOF
+
+          if [ -z "${REL_ID}" ]; then
+            REL_ID="$(curl -fsS --proto '=https' --proto-redir '=https' --tlsv1.2 -K "${CURL_CFG}" \
+              -H "Content-Type: application/json" \
+              -X POST --data-binary "@${PAYLOAD_FILE}" \
+              "${API_BASE}/releases" \
+              | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["id"])')"
+            echo "Created Codeberg release ${RELEASE_TAG} (id=${REL_ID})."
+          else
+            curl -fsS --proto '=https' --proto-redir '=https' --tlsv1.2 -K "${CURL_CFG}" \
+              -H "Content-Type: application/json" \
+              -X PATCH --data-binary "@${PAYLOAD_FILE}" \
+              "${API_BASE}/releases/${REL_ID}" >/dev/null
+            echo "Updating existing Codeberg release ${RELEASE_TAG} (id=${REL_ID})."
+          fi
+
+          # Fetch existing attachments so re-runs replace assets idempotently.
+          EXISTING_JSON="${WORKDIR}/assets.json"
+          curl -fsS --proto '=https' --proto-redir '=https' --tlsv1.2 -K "${CURL_CFG}" \
+            "${API_BASE}/releases/${REL_ID}/assets" -o "${EXISTING_JSON}"
+
+          shopt -s nullglob
+          for ASSET_PATH in "${DIST_DIR}"/*; do
+            [ -f "${ASSET_PATH}" ] || continue
+            ASSET_NAME="$(basename "${ASSET_PATH}")"
+            OLD_ID="$(python3 - "${EXISTING_JSON}" "${ASSET_NAME}" <<'PYEOF'
+          import json, sys
+          items = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+          want = sys.argv[2]
+          for item in items:
+              if item.get("name") == want:
+                  print(item.get("id", ""))
+                  break
+          PYEOF
+            )"
+            if [ -n "${OLD_ID}" ]; then
+              curl -fsS --proto '=https' --proto-redir '=https' --tlsv1.2 -K "${CURL_CFG}" \
+                -X DELETE "${API_BASE}/releases/${REL_ID}/assets/${OLD_ID}" >/dev/null
+            fi
+            ENC_NAME="$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))' "${ASSET_NAME}")"
+            curl -fsS --proto '=https' --proto-redir '=https' --tlsv1.2 -K "${CURL_CFG}" \
+              -X POST -F "attachment=@${ASSET_PATH}" \
+              "${API_BASE}/releases/${REL_ID}/assets?name=${ENC_NAME}" >/dev/null
+            echo "Uploaded ${ASSET_NAME} to Codeberg release ${RELEASE_TAG}."
+          done
 
   publish-pypi:
     needs: release-binaries
@@ -366,7 +551,7 @@ jobs:
           if [ "$IS_TAG" = "true" ]; then
             VER="${GITHUB_REF_NAME#v}"
           else
-            VER="0.4.6-dev"
+            VER="0.5.0-dev"
           fi
           printf 'version=%s\n' "$VER" >> "$GITHUB_OUTPUT"
       - name: Build & Push openface-api image

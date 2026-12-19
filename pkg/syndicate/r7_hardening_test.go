@@ -3,7 +3,7 @@ package syndicate
 import (
 	"testing"
 
-	"github.com/openface-ai/openface/pkg/mirror"
+	"github.com/openface-ai/openface/pkg/manifest"
 )
 
 // [P2-8] Unified WebSeed .onion validation in pkg/syndicate: reject bare "onion" and invalid
@@ -35,7 +35,7 @@ func TestR7_SyndicateWebSeedOnionValidation(t *testing.T) {
 	}
 
 	goodURLs := []string{
-		mirror.DefaultTorOnionURL + "/ws/",
+		"http://" + manifest.DefaultTorOnionHost + "/ws/",
 		"http://khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion/ws/",
 		"https://khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion/ws/",
 		"https://openface.co/ws/",

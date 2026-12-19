@@ -30,6 +30,7 @@ var DefaultTrackers = []string{
 	"udp://open.stealth.si:80/announce",
 	"udp://tracker.torrent.eu.org:451/announce",
 	"udp://exodus.desync.com:6969/announce",
+	"udp://open.demonii.com:1337/announce",
 }
 
 const (
@@ -811,6 +812,45 @@ func VerifyTorrentInfoHashes(torrentBytes []byte) (infoHashV1, infoHashV2 string
 	v1 := sha1.Sum(infoRaw)
 	v2 := sha256.Sum256(infoRaw)
 	return hex.EncodeToString(v1[:]), hex.EncodeToString(v2[:]), nil
+}
+
+// IsPureV1Torrent reports whether raw is a valid BitTorrent v1-only .torrent blob
+// (non-empty SHA-1 info["pieces"] whose length is a multiple of 20, info["meta version"]
+// is not 2, and BEP-52 info["file tree"] is absent).
+func IsPureV1Torrent(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	val, err := bencode.Unmarshal(raw)
+	if err != nil {
+		return false
+	}
+	root, ok := val.(map[string]any)
+	if !ok {
+		return false
+	}
+	info, ok := root["info"].(map[string]any)
+	if !ok {
+		return false
+	}
+	if mv, hasMV := info["meta version"]; hasMV {
+		if n, ok := mv.(int64); ok && n == 2 {
+			return false
+		}
+	}
+	if _, hasFileTree := info["file tree"]; hasFileTree {
+		return false
+	}
+	var piecesLen int
+	switch p := info["pieces"].(type) {
+	case []byte:
+		piecesLen = len(p)
+	case string:
+		piecesLen = len(p)
+	default:
+		return false
+	}
+	return piecesLen > 0 && piecesLen%20 == 0
 }
 
 func insertFileTree(root map[string]any, pathParts []string, length int64, piecesRoot []byte) error {

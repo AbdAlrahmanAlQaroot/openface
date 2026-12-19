@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/openface-ai/openface/pkg/fastfetch"
 	"github.com/openface-ai/openface/pkg/updater"
 )
 
@@ -32,9 +34,24 @@ func cmdUpdate(args []string) error {
 	installAll := fs.Bool("all", false, "Also install/upgrade openface-seeder and openface-api alongside openface")
 	signingKeys := fs.String("signing-keys", "", "Optional comma-separated Ed25519 public keys (hex) to verify SHA256SUMS.txt.sig")
 	requireSigned := fs.Bool("require-signed", false, "Fail closed if SHA256SUMS.txt.sig is missing or invalid")
+	releaseMirrors := fs.String("release-mirrors", "", "Optional comma-separated extra release mirror base URLs (env OPENFACE_RELEASE_MIRRORS)")
+	proxyFlag := fs.String("proxy", "", "Optional proxy URL for update checks and downloads (http/https/socks5/socks5h; env OPENFACE_PROXY)")
 	quiet := fs.Bool("quiet", false, "Only print output when an upgrade occurs or an error happens (ideal for cron/systemd timers)")
 	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
+	}
+
+	effProxy := fastfetch.ResolveProxyConfig(*proxyFlag, "", "", "").Global
+	var proxyClient *http.Client
+	if effProxy != "" {
+		if _, err := fastfetch.ValidateProxyURL(effProxy); err != nil {
+			return fmt.Errorf("invalid --proxy: %w", err)
+		}
+		var err error
+		proxyClient, err = fastfetch.NewSafeHTTPClientWithProxy(5*time.Minute, false, effProxy)
+		if err != nil {
+			return fmt.Errorf("configure update proxy (%s): %w", fastfetch.RedactProxyURL(effProxy), err)
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -47,15 +64,19 @@ func cmdUpdate(args []string) error {
 		}
 	}
 
+	extraMirrors := splitCSVNonEmpty(*releaseMirrors)
 	opts := updater.Options{
 		CurrentVersion:           version,
 		CacheDir:                 defaultOpenFaceHome(),
 		ForceCheck:               true,
+		ExtraReleaseMirrors:      extraMirrors,
+		HTTPClient:               proxyClient,
 		ReleaseSigningPublicKeys: pubKeys,
 		RequireSignedChecksums:   *requireSigned,
 	}
 
 	var tag string
+	var resolvedSource string
 	if strings.TrimSpace(*targetVer) != "" {
 		tag = strings.TrimSpace(*targetVer)
 		if !strings.HasPrefix(tag, "v") {
@@ -71,17 +92,25 @@ func cmdUpdate(args []string) error {
 		if err != nil {
 			return fmt.Errorf("check latest release: %w", err)
 		}
+		resolvedSource = strings.TrimSpace(res.Source)
+		if resolvedSource != "" {
+			opts.PreferredSource = resolvedSource
+		}
+		sourceNote := ""
+		if resolvedSource != "" {
+			sourceNote = fmt.Sprintf(" [source: %s]", resolvedSource)
+		}
 		if *checkOnly {
 			if res.UpdateAvailable {
-				fmt.Printf("Update available: v%s -> v%s\nRun `openface update` to upgrade (SHA-256 verified).\n", res.CurrentVersion, res.LatestVersion)
+				fmt.Printf("Update available: v%s -> v%s%s\nRun `openface update` to upgrade (SHA-256 verified).\n", res.CurrentVersion, res.LatestVersion, sourceNote)
 			} else if !*quiet {
-				fmt.Printf("openface v%s is up to date (latest: v%s).\n", res.CurrentVersion, res.LatestVersion)
+				fmt.Printf("openface v%s is up to date (latest: v%s%s).\n", res.CurrentVersion, res.LatestVersion, sourceNote)
 			}
 			return nil
 		}
 		if !res.UpdateAvailable {
 			if !*quiet {
-				fmt.Printf("[OK] openface v%s is already up to date (latest: v%s).\n", res.CurrentVersion, res.LatestVersion)
+				fmt.Printf("[OK] openface v%s is already up to date (latest: v%s%s).\n", res.CurrentVersion, res.LatestVersion, sourceNote)
 			}
 			return nil
 		}
@@ -113,7 +142,11 @@ func cmdUpdate(args []string) error {
 	}
 
 	if !*quiet {
-		fmt.Printf("[openface] fetching SHA256SUMS.txt for %s...\n", tag)
+		if resolvedSource != "" {
+			fmt.Printf("[openface] fetching SHA256SUMS.txt for %s (discovered via %s)...\n", tag, resolvedSource)
+		} else {
+			fmt.Printf("[openface] fetching SHA256SUMS.txt for %s...\n", tag)
+		}
 	}
 	sums, err := updater.FetchChecksums(ctx, tag, opts)
 	if err != nil {
@@ -141,7 +174,11 @@ func cmdUpdate(args []string) error {
 		if err != nil {
 			return fmt.Errorf("upgrade %s (%s): %w", t.name, t.path, err)
 		}
-		fmt.Printf("[OK] upgraded %s -> %s (sha256=%s...) at %s\n", t.name, tag, sha[:16], t.path)
+		sourceTag := ""
+		if resolvedSource != "" {
+			sourceTag = fmt.Sprintf(", source=%s", resolvedSource)
+		}
+		fmt.Printf("[OK] upgraded %s -> %s (sha256=%s...%s) at %s\n", t.name, tag, sha[:16], sourceTag, t.path)
 	}
 
 	// If the lightweight background `openface seed` daemon is active, restart it cleanly onto the new binary.

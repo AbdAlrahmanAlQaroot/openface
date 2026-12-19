@@ -1,4 +1,4 @@
-# OpenFace CLI Cookbook (`v0.4.6`)
+# OpenFace CLI Cookbook (`v0.5.0`)
 
 Copy-paste recipes for every OpenFace CLI command and workflow. Run `openface <command> -h` anytime for complete flag help.
 

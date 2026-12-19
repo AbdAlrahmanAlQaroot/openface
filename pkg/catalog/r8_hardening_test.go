@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	"github.com/openface-ai/openface/pkg/manifest"
-	"github.com/openface-ai/openface/pkg/mirror"
 )
 
 // [R8 Finding 1] Catalog host validation delegates to fastfetch and rejects non-canonical IPv6
@@ -76,7 +75,7 @@ func TestR8_CatalogRejectsNonCanonicalIPv6AndIPv4Hosts(t *testing.T) {
 	goodWebSeeds := []string{
 		"https://[2001:4860:4860::8888]/ws/",
 		"https://openface.co/ws/",
-		mirror.DefaultTorOnionURL + "/ws/",
+		"http://" + manifest.DefaultTorOnionHost + "/ws/",
 		"https://khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion/ws/",
 	}
 	for _, u := range goodWebSeeds {

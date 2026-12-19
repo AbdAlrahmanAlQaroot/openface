@@ -220,8 +220,9 @@ func cmdUI(args []string) error {
 	dataDir := fs.String("data-dir", "", "Optional `openface-seeder` data directory (auto-detected if omitted)")
 	trustedWitnesses := fs.String("trusted-witnesses", os.Getenv("OPENFACE_TRUSTED_WITNESSES"), "Optional comma-separated Ed25519 witness public keys (hex)")
 	allowUnverified := fs.Bool("allow-unverified", false, "Allow self-hosted catalogs without trusted Ed25519 witness signatures (unsafe)")
+	offline := fs.Bool("offline", false, "Serve catalog discovery & lookups exclusively from verified local snapshot cache (zero outbound catalog traffic)")
 	noOpen := fs.Bool("no-open", false, "Do not automatically open the browser tab")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"no-open": true, "allow-unverified": true, "h": true, "help": true})); err != nil {
+	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
 	if strings.TrimSpace(*trustedWitnesses) != "" {
@@ -246,6 +247,7 @@ func cmdUI(args []string) error {
 		Version:          version,
 		SeedHome:         *seedHome,
 		SeederDataDir:    resolvedSeederDir,
+		Offline:          *offline,
 		TrustedWitnesses: *trustedWitnesses,
 		AllowUnverified:  *allowUnverified,
 		ExecutablePath:   exePath,
@@ -277,7 +279,11 @@ func cmdUI(args []string) error {
 		IdleTimeout:       60 * time.Second,
 	}
 
-	fmt.Printf("OpenFace Local App v%s listening at %s (loopback only, CSRF + DNS-rebinding protected)\n", version, boundURL)
+	modeNote := "loopback only, CSRF + DNS-rebinding protected"
+	if *offline {
+		modeNote += ", offline snapshot mode"
+	}
+	fmt.Printf("OpenFace Local App v%s listening at %s (%s)\n", version, boundURL, modeNote)
 	fmt.Println("Press Ctrl+C to stop.")
 
 	if !*noOpen {

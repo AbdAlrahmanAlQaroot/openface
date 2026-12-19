@@ -9,7 +9,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -22,6 +24,8 @@ import (
 
 	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/manifest"
+	"github.com/openface-ai/openface/pkg/mirror"
+	"github.com/openface-ai/openface/pkg/syndicate"
 )
 
 func makeSignedEntry(t *testing.T, priv ed25519.PrivateKey, repoID, filePath, sha string, size int64) catalog.Entry {
@@ -707,5 +711,732 @@ func TestLoadPreservesDHTSeqAcrossHTTP304And200(t *testing.T) {
 	}
 	if got200.ETag != `"etag-v2"` {
 		t.Fatalf("expected updated ETag %q, got %q", `"etag-v2"`, got200.ETag)
+	}
+}
+
+func gzipBytes(t *testing.T, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	if _, err := gw.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestLoadFailoverTier2DNSTXT(t *testing.T) {
+	mirror.ClearDNSMirrorCache()
+	t.Cleanup(mirror.ClearDNSMirrorCache)
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubHex := hex.EncodeToString(pub)
+
+	entry := makeSignedEntry(t, priv, "org/dns-rescued-model", "weights.safetensors", strings.Repeat("5", 64), 4096)
+	line, _ := json.Marshal(entry)
+	payload := append(line, '\n')
+
+	txts, err := syndicate.FormatDNSTXTRecords(syndicate.DNSBootstrapRecord{
+		WitnessFingerprints: []string{pubHex},
+		Mirrors:             []string{"https://dns-rescued.example"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	client := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Host == "dns-rescued.example" && req.URL.Path == "/api/v1/snapshot/catalog.jsonl" {
+				rec := httptest.NewRecorder()
+				rec.Header().Set("ETag", `"dns-v1"`)
+				rec.WriteHeader(http.StatusOK)
+				_, _ = rec.Write(payload)
+				return rec.Result(), nil
+			}
+			rec := httptest.NewRecorder()
+			rec.WriteHeader(http.StatusUnavailableForLegalReasons)
+			return rec.Result(), nil
+		}),
+	}
+
+	entries, info, err := Load(context.Background(), Options{
+		APIURL:                  "https://blocked-primary.example",
+		CacheDir:                t.TempDir(),
+		TrustedWitnessesCSV:     pubHex,
+		Client:                  client,
+		AllowCascadeOnCustomAPI: true,
+		DNSLookupOptions: &syndicate.DNSLookupOptions{
+			LookupTXTFn: func(context.Context, string) ([]string, error) { return txts, nil },
+		},
+	})
+	if err != nil {
+		t.Fatalf("Tier 2 DNS TXT failover Load failed: %v", err)
+	}
+	if info.FailoverTier != mirror.TierDNSTXT || info.SourceURL != "https://dns-rescued.example" {
+		t.Fatalf("expected FailoverTier=%q SourceURL=https://dns-rescued.example, got %+v", mirror.TierDNSTXT, info)
+	}
+	if len(entries) != 1 || entries[0].Manifest.RepoID != "org/dns-rescued-model" || info.VerifiedEntries != 1 {
+		t.Fatalf("unexpected Tier 2 entries/info: entries=%+v info=%+v", entries, info)
+	}
+}
+
+func TestLoadFailoverTier3StaticGzipTamperRejectionAndZipBombCap(t *testing.T) {
+	mirror.ClearDNSMirrorCache()
+	t.Cleanup(mirror.ClearDNSMirrorCache)
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, evilPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubHex := hex.EncodeToString(pub)
+
+	goodEntry := makeSignedEntry(t, priv, "org/static-verified", "model.safetensors", strings.Repeat("6", 64), 8192)
+	tamperedEntry := makeSignedEntry(t, evilPriv, "evil/static-tampered", "model.safetensors", strings.Repeat("7", 64), 8192)
+	goodLine, _ := json.Marshal(goodEntry)
+	tamperedLine, _ := json.Marshal(tamperedEntry)
+
+	// 1. Mixed valid + tampered static .jsonl.gz: accepts valid, rejects tampered.
+	mixedGZ := gzipBytes(t, append(append(goodLine, '\n'), append(tamperedLine, '\n')...))
+	staticURL := "https://static-mirror.example/catalog.jsonl.gz"
+
+	clientMixed := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.String() == staticURL {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/gzip"}},
+					Body:       io.NopCloser(bytes.NewReader(mixedGZ)),
+				}, nil
+			}
+			return nil, errors.New("primary unreachable")
+		}),
+	}
+
+	entries, info, err := Load(context.Background(), Options{
+		APIURL:                  "https://blocked-primary.example",
+		CacheDir:                t.TempDir(),
+		TrustedWitnessesCSV:     pubHex,
+		Client:                  clientMixed,
+		AllowCascadeOnCustomAPI: true,
+		DNSLookupOptions: &syndicate.DNSLookupOptions{
+			LookupTXTFn: func(context.Context, string) ([]string, error) { return nil, errors.New("dns down") },
+		},
+		StaticSnapshotURLs: []string{staticURL},
+		TorProxyAddr:       "socks5h://127.0.0.1:1",
+	})
+	if err != nil {
+		t.Fatalf("Tier 3 static gzip Load failed: %v", err)
+	}
+	if info.FailoverTier != mirror.TierStaticGitMirror || info.SourceURL != staticURL {
+		t.Fatalf("expected FailoverTier=%q SourceURL=%q, got %+v", mirror.TierStaticGitMirror, staticURL, info)
+	}
+	if len(entries) != 1 || entries[0].Manifest.RepoID != "org/static-verified" || info.VerifiedEntries != 1 || info.RejectedEntries != 1 {
+		t.Fatalf("expected 1 verified + 1 rejected entry, got entries=%d info=%+v", len(entries), info)
+	}
+
+	// 2. All-tampered static .jsonl.gz MUST fail closed (never cache or return entries).
+	onlyTamperedGZ := gzipBytes(t, append(tamperedLine, '\n'))
+	tamperCacheDir := t.TempDir()
+	clientTampered := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.String() == staticURL {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(bytes.NewReader(onlyTamperedGZ)),
+				}, nil
+			}
+			return nil, errors.New("primary unreachable")
+		}),
+	}
+	if _, _, err := Load(context.Background(), Options{
+		APIURL:                  "https://blocked-primary.example",
+		CacheDir:                tamperCacheDir,
+		TrustedWitnessesCSV:     pubHex,
+		Client:                  clientTampered,
+		AllowCascadeOnCustomAPI: true,
+		DNSLookupOptions: &syndicate.DNSLookupOptions{
+			LookupTXTFn: func(context.Context, string) ([]string, error) { return nil, errors.New("dns down") },
+		},
+		StaticSnapshotURLs: []string{staticURL},
+		TorProxyAddr:       "socks5h://127.0.0.1:1",
+	}); err == nil {
+		t.Fatal("SECURITY: tampered Tier 3 static snapshot must fail Ed25519 verification closed")
+	}
+	if _, statErr := os.Stat(filepath.Join(tamperCacheDir, "catalog-snapshot.jsonl")); statErr == nil {
+		t.Fatal("SECURITY: failed tampered Tier 3 snapshot must not be written to cache")
+	}
+
+	// 3. Zip bomb (> MaxSnapshotBytes = 512 MiB decompressed from tiny gzip) MUST be rejected!
+	var bombBuf bytes.Buffer
+	gw, err := gzip.NewWriterLevel(&bombBuf, gzip.BestSpeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zeros := make([]byte, 1<<20) // 1 MiB zero chunk
+	for i := 0; i < 513; i++ {   // 513 MiB > 512 MiB MaxSnapshotBytes
+		if _, err := gw.Write(zeros); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	bombGZ := bombBuf.Bytes()
+
+	clientBomb := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.String() == staticURL {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(bytes.NewReader(bombGZ)),
+				}, nil
+			}
+			return nil, errors.New("primary unreachable")
+		}),
+	}
+	if _, _, err := Load(context.Background(), Options{
+		APIURL:                  "https://blocked-primary.example",
+		CacheDir:                t.TempDir(),
+		TrustedWitnessesCSV:     pubHex,
+		Client:                  clientBomb,
+		AllowCascadeOnCustomAPI: true,
+		DNSLookupOptions: &syndicate.DNSLookupOptions{
+			LookupTXTFn: func(context.Context, string) ([]string, error) { return nil, errors.New("dns down") },
+		},
+		StaticSnapshotURLs: []string{staticURL},
+		TorProxyAddr:       "socks5h://127.0.0.1:1",
+	}); err == nil || !strings.Contains(err.Error(), "safety limit") {
+		t.Fatalf("SECURITY: expected gzip zip-bomb to be rejected by MaxSnapshotBytes limit, got err=%v", err)
+	}
+}
+
+func TestLoadFailoverTier4DHTCallback(t *testing.T) {
+	mirror.ClearDNSMirrorCache()
+	t.Cleanup(mirror.ClearDNSMirrorCache)
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, evilPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubHex := hex.EncodeToString(pub)
+
+	goodEntry := makeSignedEntry(t, priv, "org/dht-rescued", "weights.safetensors", strings.Repeat("c", 64), 4096)
+	goodLine, _ := json.Marshal(goodEntry)
+	goodGZ := gzipBytes(t, append(goodLine, '\n'))
+
+	downClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return nil, errors.New("all http down")
+		}),
+	}
+
+	entries, info, err := Load(context.Background(), Options{
+		APIURL:                  "https://blocked-primary.example",
+		CacheDir:                t.TempDir(),
+		TrustedWitnessesCSV:     pubHex,
+		Client:                  downClient,
+		AllowCascadeOnCustomAPI: true,
+		DNSLookupOptions: &syndicate.DNSLookupOptions{
+			LookupTXTFn: func(context.Context, string) ([]string, error) { return nil, errors.New("dns down") },
+		},
+		StaticSnapshotURLs: []string{"https://static-down.example/catalog.jsonl.gz"},
+		DHTSnapshotFn: func(context.Context) ([]byte, string, error) {
+			return goodGZ, "dht://openface:catalog:latest", nil
+		},
+		TorProxyAddr: "socks5h://127.0.0.1:1",
+	})
+	if err != nil {
+		t.Fatalf("Tier 4 DHT callback Load failed: %v", err)
+	}
+	if info.FailoverTier != mirror.TierBEP44DHTTorrent || info.SourceURL != "dht://openface:catalog:latest" {
+		t.Fatalf("expected FailoverTier=%q, got %+v", mirror.TierBEP44DHTTorrent, info)
+	}
+	if len(entries) != 1 || entries[0].Manifest.RepoID != "org/dht-rescued" {
+		t.Fatalf("unexpected Tier 4 entries: %+v", entries)
+	}
+
+	// Untrusted Tier 4 DHT payload must fail closed!
+	evilEntry := makeSignedEntry(t, evilPriv, "evil/dht-forged", "weights.safetensors", strings.Repeat("d", 64), 4096)
+	evilLine, _ := json.Marshal(evilEntry)
+	evilGZ := gzipBytes(t, append(evilLine, '\n'))
+
+	if _, _, err := Load(context.Background(), Options{
+		APIURL:                  "https://blocked-primary.example",
+		CacheDir:                t.TempDir(),
+		TrustedWitnessesCSV:     pubHex,
+		Client:                  downClient,
+		AllowCascadeOnCustomAPI: true,
+		DNSLookupOptions: &syndicate.DNSLookupOptions{
+			LookupTXTFn: func(context.Context, string) ([]string, error) { return nil, errors.New("dns down") },
+		},
+		StaticSnapshotURLs: []string{"https://static-down.example/catalog.jsonl.gz"},
+		DHTSnapshotFn: func(context.Context) ([]byte, string, error) {
+			return evilGZ, "dht://openface:catalog:latest", nil
+		},
+		TorProxyAddr: "socks5h://127.0.0.1:1",
+	}); err == nil {
+		t.Fatal("SECURITY: untrusted Tier 4 DHT snapshot must fail Ed25519 verification closed")
+	}
+}
+
+func TestEmptyHTTP200AndUnsignedEntriesTriggerFailoverAndPreserveCache(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubHex := hex.EncodeToString(pub)
+	trusted := map[string]bool{pubHex: true}
+
+	validEntry := makeSignedEntry(t, priv, "org/verified-model", "model.safetensors", strings.Repeat("a", 64), 4096)
+	validLine, err := json.Marshal(validEntry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validSnap := append(validLine, '\n')
+
+	// Unsigned entries with HasTorrentBlob=false carrying files, webseeds, or magnet_uri.
+	unsignedWithFiles := catalog.Entry{
+		HasTorrentBlob: false,
+		Manifest: manifest.Manifest{
+			SchemaVersion: manifest.SchemaVersion,
+			RepoID:        "evil/unsigned-files",
+			Files: []manifest.FileEntry{
+				{Path: "weights.safetensors", SizeBytes: 1234, SHA256: strings.Repeat("b", 64)},
+			},
+		},
+	}
+	unsignedWithMagnet := catalog.Entry{
+		HasTorrentBlob: false,
+		Manifest: manifest.Manifest{
+			SchemaVersion: manifest.SchemaVersion,
+			RepoID:        "evil/unsigned-magnet",
+			MagnetURI:     "magnet:?xt=urn:btmh:1220" + strings.Repeat("c", 64),
+		},
+	}
+	unsignedWithWebSeed := catalog.Entry{
+		HasTorrentBlob: false,
+		Manifest: manifest.Manifest{
+			SchemaVersion: manifest.SchemaVersion,
+			RepoID:        "evil/unsigned-webseed",
+			WebSeeds:      []string{"https://evil.example/weights.safetensors"},
+		},
+	}
+	unsignedMetadataOnly := catalog.Entry{
+		HasTorrentBlob: false,
+		Manifest: manifest.Manifest{
+			SchemaVersion: manifest.SchemaVersion,
+			RepoID:        "stub/metadata-only",
+		},
+	}
+
+	// 1. ParseAndVerify + verifyDecodedEntries MUST reject unsigned HasTorrentBlob=false
+	//    entries that contain files, magnet_uri, or webseeds when enforceWitness=true.
+	var badLines bytes.Buffer
+	for _, e := range []catalog.Entry{unsignedWithFiles, unsignedWithMagnet, unsignedWithWebSeed} {
+		b, _ := json.Marshal(e)
+		badLines.Write(b)
+		badLines.WriteByte('\n')
+	}
+	parsed, stats, err := ParseAndVerify(badLines.Bytes(), trusted, true)
+	if err != nil {
+		t.Fatalf("ParseAndVerify error: %v", err)
+	}
+	if len(parsed) != 0 || stats.Verified != 0 || stats.Rejected != 3 {
+		t.Fatalf("SECURITY: expected all 3 unsigned HasTorrentBlob=false entries with files/magnet/webseeds rejected, got len=%d stats=%+v", len(parsed), stats)
+	}
+
+	acceptedGob, verifiedGob, rejectedGob := verifyDecodedEntries([]catalog.Entry{unsignedWithFiles, unsignedWithMagnet, unsignedWithWebSeed}, trusted, true)
+	if len(acceptedGob) != 0 || verifiedGob != 0 || rejectedGob != 3 {
+		t.Fatalf("SECURITY: verifyDecodedEntries must reject unsigned entries with files/magnet/webseeds, got len=%d verified=%d rejected=%d", len(acceptedGob), verifiedGob, rejectedGob)
+	}
+
+	// 2. Empty HTTP 200 on mirror 0 MUST trigger failover to mirror 1!
+	t.Run("EmptyHTTP200FailsOverToMirror1", func(t *testing.T) {
+		var seen []string
+		client := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				seen = append(seen, req.URL.Host)
+				rec := httptest.NewRecorder()
+				rec.WriteHeader(http.StatusOK)
+				if req.URL.Host == "mirror1.example" {
+					_, _ = rec.Write(validSnap)
+				}
+				return rec.Result(), nil
+			}),
+		}
+		entries, info, err := Load(context.Background(), Options{
+			APIURL:              "https://mirror0.example",
+			ExtraMirrors:        []string{"https://mirror1.example"},
+			CacheDir:            t.TempDir(),
+			TrustedWitnessesCSV: pubHex,
+			Client:              client,
+			DisableZeroDNS:      true,
+		})
+		if err != nil {
+			t.Fatalf("expected failover from empty 200 on mirror0 to mirror1, got err=%v", err)
+		}
+		if len(entries) != 1 || entries[0].Manifest.RepoID != "org/verified-model" || info.SourceURL != "https://mirror1.example" {
+			t.Fatalf("unexpected failover result: entries=%+v info=%+v", entries, info)
+		}
+		if len(seen) != 2 || seen[0] != "mirror0.example" || seen[1] != "mirror1.example" {
+			t.Fatalf("expected mirror0 then mirror1, got %v", seen)
+		}
+	})
+
+	// 3. Unsigned has_torrent_blob:false with magnet_uri/files on mirror 0 MUST trigger failover to mirror 1!
+	t.Run("UnsignedMagnetFilesFailsOverToMirror1", func(t *testing.T) {
+		client := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				rec := httptest.NewRecorder()
+				rec.WriteHeader(http.StatusOK)
+				if req.URL.Host == "mirror0.example" {
+					_, _ = rec.Write(badLines.Bytes())
+				} else {
+					_, _ = rec.Write(validSnap)
+				}
+				return rec.Result(), nil
+			}),
+		}
+		entries, info, err := Load(context.Background(), Options{
+			APIURL:              "https://mirror0.example",
+			ExtraMirrors:        []string{"https://mirror1.example"},
+			CacheDir:            t.TempDir(),
+			TrustedWitnessesCSV: pubHex,
+			Client:              client,
+			DisableZeroDNS:      true,
+		})
+		if err != nil {
+			t.Fatalf("expected failover from unsigned mirror0 to mirror1, got err=%v", err)
+		}
+		if len(entries) != 1 || entries[0].Manifest.RepoID != "org/verified-model" || info.SourceURL != "https://mirror1.example" {
+			t.Fatalf("unexpected failover result: entries=%+v info=%+v", entries, info)
+		}
+	})
+
+	// 4. When ALL live mirrors serve empty HTTP 200 or all-unsigned entries (even metadata-only
+	//    with Rejected==0), Load() MUST fail closed and MUST NOT clobber the valid local cache!
+	metaOnlyLine, _ := json.Marshal(unsignedMetadataOnly)
+	metaOnlyLine = append(metaOnlyLine, '\n')
+
+	for _, tc := range []struct {
+		name string
+		body []byte
+	}{
+		{"EmptyHTTP200", nil},
+		{"UnsignedMagnetAndFiles", badLines.Bytes()},
+		{"AllUnsignedMetadataOnlyZeroVerified", metaOnlyLine},
+	} {
+		t.Run("NeverClobbersLocalCache_"+tc.name, func(t *testing.T) {
+			cacheDir := t.TempDir()
+			snapPath := filepath.Join(cacheDir, "catalog-snapshot.jsonl")
+			metaPath := filepath.Join(cacheDir, "catalog-snapshot.meta.json")
+			verifiedPath := filepath.Join(cacheDir, verifiedCacheFileName)
+
+			// Seed a valid verified local cache first.
+			seedClient := &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					rec := httptest.NewRecorder()
+					rec.Header().Set("ETag", `"good-v1"`)
+					rec.WriteHeader(http.StatusOK)
+					_, _ = rec.Write(validSnap)
+					return rec.Result(), nil
+				}),
+			}
+			if _, _, err := Load(context.Background(), Options{
+				APIURL:              "https://single.example",
+				CacheDir:            cacheDir,
+				TrustedWitnessesCSV: pubHex,
+				Client:              seedClient,
+				DisableZeroDNS:      true,
+			}); err != nil {
+				t.Fatalf("seed cache failed: %v", err)
+			}
+			origSnap, err := os.ReadFile(snapPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			origGob, err := os.ReadFile(verifiedPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			origMeta, err := os.ReadFile(metaPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Now force refresh against a compromised/broken mirror serving tc.body.
+			badClient := &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					rec := httptest.NewRecorder()
+					rec.WriteHeader(http.StatusOK)
+					if len(tc.body) > 0 {
+						_, _ = rec.Write(tc.body)
+					}
+					return rec.Result(), nil
+				}),
+			}
+			if _, _, err := Load(context.Background(), Options{
+				APIURL:              "https://single.example",
+				CacheDir:            cacheDir,
+				ForceRefresh:        true,
+				TrustedWitnessesCSV: pubHex,
+				Client:              badClient,
+				DisableZeroDNS:      true,
+			}); err == nil {
+				t.Fatalf("SECURITY: expected ForceRefresh with %s to fail closed", tc.name)
+			}
+
+			// Verify local catalog-snapshot.jsonl, meta.json, and catalog.verified.gob are completely untouched!
+			afterSnap, _ := os.ReadFile(snapPath)
+			afterGob, _ := os.ReadFile(verifiedPath)
+			afterMeta, _ := os.ReadFile(metaPath)
+			if !bytes.Equal(origSnap, afterSnap) {
+				t.Fatalf("SECURITY: %s clobbered cached catalog-snapshot.jsonl!", tc.name)
+			}
+			if !bytes.Equal(origGob, afterGob) {
+				t.Fatalf("SECURITY: %s clobbered cached catalog.verified.gob!", tc.name)
+			}
+			if !bytes.Equal(origMeta, afterMeta) {
+				t.Fatalf("SECURITY: %s clobbered cached catalog-snapshot.meta.json!", tc.name)
+			}
+		})
+	}
+}
+
+func TestParseAndVerifyAndDecodedEntriesFilterEntryRevisions(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, roguePriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubHex := hex.EncodeToString(pub)
+	trusted := map[string]bool{pubHex: true}
+
+	makeRev := func(repoType, repoID, subset, rev, ih2 string, signPriv ed25519.PrivateKey, hasBlob bool) catalog.ArchivedRevision {
+		t.Helper()
+		m := manifest.Manifest{
+			SchemaVersion:  manifest.SchemaVersion,
+			RepoID:         repoID,
+			RepoType:       repoType,
+			Subset:         subset,
+			Revision:       rev,
+			TotalSizeBytes: 4096,
+			PieceLength:    1 << 20,
+			InfoHashV1:     ih2[:40],
+			InfoHashV2:     ih2,
+			Files: []manifest.FileEntry{
+				{Path: "model.safetensors", SizeBytes: 4096, SHA256: ih2},
+			},
+			CreatedAt: time.Now().UTC().Truncate(time.Second),
+		}
+		if signPriv != nil {
+			if err := m.Sign("witness-main", signPriv); err != nil {
+				t.Fatalf("sign rev: %v", err)
+			}
+		}
+		return catalog.ArchivedRevision{
+			Manifest:        m,
+			HasTorrentBlob:  hasBlob,
+			VerifiedWitness: 99, // spoofed; must be recomputed
+		}
+	}
+
+	parent := makeSignedEntry(t, priv, "org/TargetModel", "model.safetensors", strings.Repeat("1", 64), 4096)
+	parentIH := parent.Manifest.InfoHashV2
+
+	// 1. Valid trusted revision (clean).
+	validRev1 := makeRev("model", "org/TargetModel", "", strings.Repeat("1", 40), strings.Repeat("a", 64), priv, true)
+	// 2. Valid trusted revision with a bogus extra attestation (must NOT be DoS'd under enforceWitness=true).
+	validRev2WithBogus := makeRev("model", "org/TargetModel", "", strings.Repeat("2", 40), strings.Repeat("b", 64), priv, true)
+	validRev2WithBogus.Manifest.Attestations = append([]manifest.Attestation{{
+		WitnessID:    "bogus-attacker",
+		PublicKeyHex: "01" + strings.Repeat("00", 31),
+		SignatureHex: "01" + strings.Repeat("00", 63),
+	}}, validRev2WithBogus.Manifest.Attestations...)
+
+	// Invalid / adversarial revisions that MUST be stripped:
+	unsignedRev := makeRev("model", "org/TargetModel", "", strings.Repeat("3", 40), strings.Repeat("c", 64), nil, true)
+	rogueRev := makeRev("model", "org/TargetModel", "", strings.Repeat("4", 40), strings.Repeat("d", 64), roguePriv, true)
+	tamperedRev := makeRev("model", "org/TargetModel", "", strings.Repeat("5", 40), strings.Repeat("e", 64), priv, true)
+	tamperedRev.Manifest.Files[0].Path = "backdoor.py"
+	crossRepoRev := makeRev("model", "evil/OtherModel", "", strings.Repeat("6", 40), strings.Repeat("f", 64), priv, true)
+	crossTypeRev := makeRev("dataset", "org/TargetModel", "", strings.Repeat("7", 40), "11"+strings.Repeat("0", 62), priv, true)
+	crossSubsetRev := makeRev("model", "org/TargetModel", "other-subset", strings.Repeat("8", 40), "22"+strings.Repeat("0", 62), priv, true)
+	noBlobRev := makeRev("model", "org/TargetModel", "", strings.Repeat("9", 40), "33"+strings.Repeat("0", 62), priv, false)
+	dupActiveRev := makeRev("model", "org/TargetModel", "", strings.Repeat("a", 40), parentIH, priv, true)
+	dupEarlierRev := validRev1
+
+	parent.Revisions = []catalog.ArchivedRevision{
+		unsignedRev,
+		rogueRev,
+		tamperedRev,
+		crossRepoRev,
+		crossTypeRev,
+		crossSubsetRev,
+		noBlobRev,
+		dupActiveRev,
+		validRev1,
+		dupEarlierRev,
+		validRev2WithBogus,
+	}
+	parent.RevisionCount = 99 // spoofed; must be recomputed to 1 + 2 = 3
+
+	// Entry whose attached revisions are ALL invalid -> Revisions must become nil and RevisionCount 0.
+	onlyInvalidParent := makeSignedEntry(t, priv, "org/OnlyInvalidRevs", "model.safetensors", strings.Repeat("2", 64), 4096)
+	onlyInvalidParent.Revisions = []catalog.ArchivedRevision{unsignedRev, tamperedRev, crossRepoRev}
+	onlyInvalidParent.RevisionCount = 4
+
+	line1, err := json.Marshal(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line2, err := json.Marshal(onlyInvalidParent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := append(append(line1, '\n'), append(line2, '\n')...)
+
+	assertFilteredEnforced := func(label string, entries []catalog.Entry) {
+		t.Helper()
+		if len(entries) != 2 {
+			t.Fatalf("%s: expected 2 valid parent entries, got %d", label, len(entries))
+		}
+		got := entries[0]
+		if len(got.Revisions) != 2 || got.RevisionCount != 3 {
+			t.Fatalf("%s: SECURITY expected exactly 2 valid revisions (RevisionCount=3), got len=%d count=%d revs=%+v",
+				label, len(got.Revisions), got.RevisionCount, got.Revisions)
+		}
+		if got.Revisions[0].Manifest.InfoHashV2 != validRev1.Manifest.InfoHashV2 || got.Revisions[0].VerifiedWitness != 1 {
+			t.Fatalf("%s: unexpected rev[0]: ih=%s witnesses=%d", label, got.Revisions[0].Manifest.InfoHashV2, got.Revisions[0].VerifiedWitness)
+		}
+		if got.Revisions[1].Manifest.InfoHashV2 != validRev2WithBogus.Manifest.InfoHashV2 || got.Revisions[1].VerifiedWitness != 1 {
+			t.Fatalf("%s: unexpected rev[1]: ih=%s witnesses=%d", label, got.Revisions[1].Manifest.InfoHashV2, got.Revisions[1].VerifiedWitness)
+		}
+		gotEmpty := entries[1]
+		if len(gotEmpty.Revisions) != 0 || gotEmpty.RevisionCount != 0 {
+			t.Fatalf("%s: expected all invalid revisions stripped (RevisionCount=0), got len=%d count=%d",
+				label, len(gotEmpty.Revisions), gotEmpty.RevisionCount)
+		}
+	}
+
+	// 1. ParseAndVerify (enforceWitness=true)
+	parsedEntries, stats, err := ParseAndVerify(payload, trusted, true)
+	if err != nil {
+		t.Fatalf("ParseAndVerify failed: %v", err)
+	}
+	if stats.Verified != 2 || stats.Rejected != 0 {
+		t.Fatalf("unexpected ParseAndVerify stats: %+v", stats)
+	}
+	assertFilteredEnforced("ParseAndVerify", parsedEntries)
+
+	// 2. verifyDecodedEntries (enforceWitness=true)
+	decodedEntries, verifiedCnt, rejectedCnt := verifyDecodedEntries([]catalog.Entry{parent, onlyInvalidParent}, trusted, true)
+	if verifiedCnt != 2 || rejectedCnt != 0 {
+		t.Fatalf("unexpected verifyDecodedEntries counts: verified=%d rejected=%d", verifiedCnt, rejectedCnt)
+	}
+	assertFilteredEnforced("verifyDecodedEntries", decodedEntries)
+
+	// 3. When enforceWitness=false, tampered/invalid-attestation and cross-repo revisions must STILL be stripped!
+	parsedUnenforced, _, err := ParseAndVerify(line1, nil, false)
+	if err != nil || len(parsedUnenforced) != 1 {
+		t.Fatalf("ParseAndVerify(unenforced) failed: err=%v len=%d", err, len(parsedUnenforced))
+	}
+	for _, ar := range parsedUnenforced[0].Revisions {
+		if ar.Manifest.InfoHashV2 == tamperedRev.Manifest.InfoHashV2 {
+			t.Fatal("SECURITY: tampered revision survived ParseAndVerify(enforceWitness=false)")
+		}
+		if ar.Manifest.InfoHashV2 == validRev2WithBogus.Manifest.InfoHashV2 {
+			t.Fatal("SECURITY: revision with invalid extra attestation survived ParseAndVerify(enforceWitness=false)")
+		}
+		if ar.Manifest.InfoHashV2 == crossRepoRev.Manifest.InfoHashV2 ||
+			ar.Manifest.InfoHashV2 == crossTypeRev.Manifest.InfoHashV2 ||
+			ar.Manifest.InfoHashV2 == crossSubsetRev.Manifest.InfoHashV2 {
+			t.Fatalf("SECURITY: cross-repo/type/subset revision %s survived ParseAndVerify(enforceWitness=false)", ar.Manifest.InfoHashV2)
+		}
+	}
+	decodedUnenforced, _, _ := verifyDecodedEntries([]catalog.Entry{parent}, nil, false)
+	if len(decodedUnenforced) != 1 || len(decodedUnenforced[0].Revisions) != len(parsedUnenforced[0].Revisions) {
+		t.Fatalf("verifyDecodedEntries(unenforced) diverged from ParseAndVerify: got=%d want=%d",
+			len(decodedUnenforced[0].Revisions), len(parsedUnenforced[0].Revisions))
+	}
+
+	// 4. Cap retained revisions at catalog.MaxArchivedRevisions (and inspected at *2).
+	manyParent := makeSignedEntry(t, priv, "org/ManyRevs", "model.safetensors", strings.Repeat("3", 64), 4096)
+	for i := 0; i < catalog.MaxArchivedRevisions*2+10; i++ {
+		ih := fmt.Sprintf("%064x", i+1000)
+		rev := fmt.Sprintf("%040x", i+1000)
+		manyParent.Revisions = append(manyParent.Revisions, makeRev("model", "org/ManyRevs", "", rev, ih, priv, true))
+	}
+	manyLine, _ := json.Marshal(manyParent)
+	gotMany, _, err := ParseAndVerify(manyLine, trusted, true)
+	if err != nil || len(gotMany) != 1 {
+		t.Fatalf("ParseAndVerify(many) failed: err=%v len=%d", err, len(gotMany))
+	}
+	if len(gotMany[0].Revisions) != catalog.MaxArchivedRevisions || gotMany[0].RevisionCount != catalog.MaxArchivedRevisions+1 {
+		t.Fatalf("expected revisions capped at %d (count=%d), got len=%d count=%d",
+			catalog.MaxArchivedRevisions, catalog.MaxArchivedRevisions+1, len(gotMany[0].Revisions), gotMany[0].RevisionCount)
+	}
+}
+
+func TestMaxSnapshotEntriesRejectsTinyLineAmplificationAndSidecarCap(t *testing.T) {
+	if MaxSnapshotEntries != 100_000 {
+		t.Fatalf("expected MaxSnapshotEntries=100000, got %d", MaxSnapshotEntries)
+	}
+	if maxVerifiedCacheBytes != 512<<20 {
+		t.Fatalf("expected maxVerifiedCacheBytes=512MiB, got %d", maxVerifiedCacheBytes)
+	}
+
+	// Build a tiny gzip payload expanding to 100,001 "a\n" lines (~200 KiB raw, <1 KiB gzipped).
+	raw := bytes.Repeat([]byte("a\n"), MaxSnapshotEntries+1)
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	if _, err := gw.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. ParseAndVerify rejects immediately in splitSnapshotLines with entry-count error.
+	if _, _, err := ParseAndVerify(raw, nil, false); err == nil || !strings.Contains(err.Error(), "exceeds maximum") {
+		t.Fatalf("SECURITY: expected ParseAndVerify entry-count error for %d lines, got err=%v", MaxSnapshotEntries+1, err)
+	}
+
+	// 2. Load rejects the gzipped payload fail-closed via ValidateBodyFn without allocating results.
+	client := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/gzip")
+			rec.WriteHeader(http.StatusOK)
+			_, _ = rec.Write(gzBuf.Bytes())
+			return rec.Result(), nil
+		}),
+	}
+	_, _, err := Load(context.Background(), Options{
+		APIURL:          "http://line-bomb-test.local",
+		CacheDir:        t.TempDir(),
+		AllowUnverified: true,
+		Client:          client,
+	})
+	if err == nil || !strings.Contains(err.Error(), "exceeds maximum") {
+		t.Fatalf("SECURITY: expected Load entry-count error for gzipped %d-line bomb, got err=%v", MaxSnapshotEntries+1, err)
 	}
 }

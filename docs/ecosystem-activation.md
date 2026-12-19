@@ -1,6 +1,6 @@
-# Track F: Ecosystem Activation Playbook (v0.4.6)
+# Track F: Ecosystem Activation Playbook (v0.5.0)
 
-This operator runbook walks through activating every OpenFace v0.4.6 ecosystem, distribution, and protocol-agnostic syndication channel in production — with **zero private signing keys on public web gateways** and strict least-privilege credentials.
+This operator runbook walks through activating every OpenFace v0.5.0 ecosystem, distribution, and protocol-agnostic syndication channel in production — with **zero private signing keys on public web gateways** and strict least-privilege credentials.
 
 ---
 
@@ -95,7 +95,7 @@ Every tagged release in [`.github/workflows/release.yml`](../.github/workflows/r
 
 ### 2.2 Submit the Initial `microsoft/winget-pkgs` PR
 
-1. Download the signed release manifests from the latest GitHub Release (`v0.4.6`):
+1. Download the signed release manifests from the latest GitHub Release (`v0.5.0`):
    - `OpenFace.OpenFace.yaml`
    - `OpenFace.OpenFace.installer.yaml`
    - `OpenFace.OpenFace.locale.en-US.yaml`

@@ -362,3 +362,131 @@ func TestHybridTorrentV1FilesMatchV2FileTreeOrder(t *testing.T) {
 		t.Fatalf("PackResult.Files order mismatch:\n got:  %v\n want: %v", packedPaths, wantOrder)
 	}
 }
+
+func TestIsPureV1Torrent(t *testing.T) {
+	// 1. Standard pure-v1 single-file and multi-file torrents return true.
+	v1Single, err := bencode.Marshal(map[string]any{
+		"announce": "udp://open.demonii.com:1337/announce",
+		"info": map[string]any{
+			"length":       int64(1024),
+			"name":         "NemoChonk-2026-Nano-95BA7B-MXFP4",
+			"piece length": int64(262144),
+			"pieces":       bytes.Repeat([]byte{0xab}, 20),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !IsPureV1Torrent(v1Single) {
+		t.Fatal("expected valid pure-v1 single-file torrent to return true")
+	}
+
+	v1Multi, err := bencode.Marshal(map[string]any{
+		"info": map[string]any{
+			"files": []any{
+				map[string]any{"length": int64(100), "path": []string{"config.json"}},
+				map[string]any{"length": int64(200), "path": []string{"model.safetensors"}},
+			},
+			"name":         "NemoChonk-2026-Flash-422BA24B-MXFP4",
+			"piece length": int64(262144),
+			"pieces":       bytes.Repeat([]byte{0xcd}, 40),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !IsPureV1Torrent(v1Multi) {
+		t.Fatal("expected valid pure-v1 multi-file torrent to return true")
+	}
+
+	// 2. Hybrid v1+v2 torrent from PackStream MUST return false.
+	hybrid, err := PackStream([]FileSpec{
+		{
+			RelPath: "model.safetensors",
+			Size:    32,
+			Open: func() (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("H"), 32))), nil
+			},
+		},
+	}, PackOptions{Name: "hybrid-repo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if IsPureV1Torrent(hybrid.TorrentBytes) {
+		t.Fatal("expected Hybrid v1+v2 torrent to return false")
+	}
+
+	// 3. Reject meta version == 2, file tree present, empty/misaligned pieces, non-string pieces, invalid bencode.
+	mustBeFalse := []struct {
+		name string
+		raw  []byte
+	}{
+		{"empty", nil},
+		{"garbage", []byte("not-bencode")},
+		{"non_dict_root", []byte("li1ee")},
+		{"missing_info", mustBencodeTest(t, map[string]any{"announce": "udp://open.demonii.com:1337/announce"})},
+		{"meta_version_2", mustBencodeTest(t, map[string]any{
+			"info": map[string]any{
+				"meta version": int64(2),
+				"name":         "v2",
+				"piece length": int64(262144),
+				"pieces":       bytes.Repeat([]byte{0x11}, 20),
+			},
+		})},
+		{"has_file_tree", mustBencodeTest(t, map[string]any{
+			"info": map[string]any{
+				"file tree":    map[string]any{},
+				"name":         "ft",
+				"piece length": int64(262144),
+				"pieces":       bytes.Repeat([]byte{0x11}, 20),
+			},
+		})},
+		{"empty_pieces", mustBencodeTest(t, map[string]any{
+			"info": map[string]any{
+				"name":         "empty-pieces",
+				"piece length": int64(262144),
+				"pieces":       []byte{},
+			},
+		})},
+		{"misaligned_pieces", mustBencodeTest(t, map[string]any{
+			"info": map[string]any{
+				"name":         "bad-pieces",
+				"piece length": int64(262144),
+				"pieces":       bytes.Repeat([]byte{0x22}, 21),
+			},
+		})},
+		{"integer_pieces", mustBencodeTest(t, map[string]any{
+			"info": map[string]any{
+				"name":         "int-pieces",
+				"piece length": int64(262144),
+				"pieces":       int64(20),
+			},
+		})},
+	}
+	for _, tc := range mustBeFalse {
+		if IsPureV1Torrent(tc.raw) {
+			t.Errorf("IsPureV1Torrent(%s) = true, want false", tc.name)
+		}
+	}
+
+	// 4. Verify udp://open.demonii.com:1337/announce is included in DefaultTrackers.
+	foundDemonii := false
+	for _, tr := range DefaultTrackers {
+		if tr == "udp://open.demonii.com:1337/announce" {
+			foundDemonii = true
+			break
+		}
+	}
+	if !foundDemonii {
+		t.Fatalf("expected DefaultTrackers to contain udp://open.demonii.com:1337/announce, got %v", DefaultTrackers)
+	}
+}
+
+func mustBencodeTest(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := bencode.Marshal(v)
+	if err != nil {
+		t.Fatalf("bencode.Marshal: %v", err)
+	}
+	return b
+}

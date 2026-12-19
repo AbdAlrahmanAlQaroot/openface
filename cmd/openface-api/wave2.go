@@ -129,6 +129,7 @@ type wave2Service struct {
 
 	bundleMu         sync.Mutex
 	bundleCache      *cachedCatalogBundle
+	upstreamBundle   *cachedCatalogBundle
 	bundleFlight     map[uint64]*bundleInflight
 	bundleLastSeq    int64
 	bundleBuildCount atomic.Uint64
@@ -889,10 +890,94 @@ func listVerifiedCatalogEntries(store *catalog.Store) []catalog.Entry {
 	return out
 }
 
+// SetUpstreamCatalogBundle caches a verified upstream pre-signed catalog snapshot bundle
+// (catalog.torrent, catalog.jsonl.gz, and optional witness-signed BEP-44 DHTRecord) so a
+// keyless read-only mirror serves the exact upstream swarm InfoHashV2 and signed DHT record.
+func (s *wave2Service) SetUpstreamCatalogBundle(bundle *syndicate.CatalogSnapshotBundle) {
+	if s == nil {
+		return
+	}
+	if bundle == nil {
+		s.bundleMu.Lock()
+		s.upstreamBundle = nil
+		s.bundleMu.Unlock()
+		return
+	}
+	ih2 := strings.ToLower(strings.TrimSpace(bundle.InfoHashV2))
+	if !isHex64(ih2) || len(bundle.TorrentBytes) == 0 || len(bundle.CatalogGZ) == 0 {
+		return
+	}
+	ih1 := strings.ToLower(strings.TrimSpace(bundle.InfoHashV1))
+	if ih1 != "" && !isHex40(ih1) {
+		return
+	}
+	var dhtRec *dhtkeep.Record
+	if bundle.DHTRecord != nil {
+		verifyKeys := s.cfg.trustedWitnesses
+		if len(verifyKeys) == 0 {
+			verifyKeys = map[string]bool{bundle.DHTRecord.PublicKeyHex: true}
+		}
+		payload, _, err := syndicate.VerifyCatalogDHTRecord(bundle.DHTRecord, verifyKeys)
+		if err != nil || !strings.EqualFold(payload.InfoHashV2, ih2) {
+			return
+		}
+		cp := *bundle.DHTRecord
+		dhtRec = &cp
+	}
+	bundleCopy := &syndicate.CatalogSnapshotBundle{
+		CatalogGZ:    append([]byte(nil), bundle.CatalogGZ...),
+		TorrentBytes: append([]byte(nil), bundle.TorrentBytes...),
+		InfoHashV1:   ih1,
+		InfoHashV2:   ih2,
+		MagnetURI:    strings.TrimSpace(bundle.MagnetURI),
+		DHTRecord:    dhtRec,
+		EntryCount:   bundle.EntryCount,
+		GeneratedAt:  bundle.GeneratedAt.UTC(),
+	}
+	resp := catalogDHTResponse{
+		Salt:        syndicate.CatalogDHTSalt,
+		InfoHashV1:  bundleCopy.InfoHashV1,
+		InfoHashV2:  bundleCopy.InfoHashV2,
+		MagnetURI:   bundleCopy.MagnetURI,
+		TorrentURL:  s.baseURL + "/api/v1/snapshot/catalog.torrent",
+		EntryCount:  bundleCopy.EntryCount,
+		GeneratedAt: bundleCopy.GeneratedAt,
+		Signed:      bundleCopy.DHTRecord != nil,
+		DHTRecord:   bundleCopy.DHTRecord,
+	}
+	dhtJSON, err := marshalCompactWave2JSON(resp)
+	if err != nil {
+		return
+	}
+	cached := &cachedCatalogBundle{
+		bundle:      bundleCopy,
+		dhtJSON:     dhtJSON,
+		dhtETag:     strongETag(dhtJSON),
+		torrentETag: fmt.Sprintf(`"%s"`, ih2),
+		gzETag:      strongETag(bundleCopy.CatalogGZ),
+	}
+	s.bundleMu.Lock()
+	s.upstreamBundle = cached
+	s.bundleMu.Unlock()
+}
+
 func (s *wave2Service) getOrBuildCatalogBundle() (*cachedCatalogBundle, error) {
+	s.bundleMu.Lock()
+	if s.upstreamBundle != nil {
+		cached := s.upstreamBundle
+		s.bundleMu.Unlock()
+		return cached, nil
+	}
+	s.bundleMu.Unlock()
+
 	ver := s.store.CatalogVersion()
 
 	s.bundleMu.Lock()
+	if s.upstreamBundle != nil {
+		cached := s.upstreamBundle
+		s.bundleMu.Unlock()
+		return cached, nil
+	}
 	if s.bundleCache != nil && s.bundleCache.ver == ver {
 		cached := s.bundleCache
 		s.bundleMu.Unlock()
@@ -994,6 +1079,32 @@ func (s *wave2Service) matchingPresignedCatalogDHT(wantInfoHashV2 string) *dhtke
 	}
 	payload, _, err := syndicate.VerifyCatalogDHTRecord(rec, s.cfg.trustedWitnesses)
 	if err != nil || !strings.EqualFold(payload.InfoHashV2, wantInfoHashV2) {
+		return nil
+	}
+	cp := *rec
+	return &cp
+}
+
+// catalogDHTRecord retrieves the current cached or freshly built signed BEP-44 catalog
+// snapshot DHT record (salt "openface:catalog:latest") for periodic Mainline DHT republishing.
+// Returns nil when outbound clearnet Tor isolation is active, when unsigned, or when no
+// verified catalog entries exist.
+func (s *wave2Service) catalogDHTRecord() *dhtkeep.Record {
+	if s == nil || s.store == nil {
+		return nil
+	}
+	if s.cfg.onionMode || isOnionURLOrHost(s.cfg.publicURL) || isOnionURLOrHost(s.baseURL) || isOnionURLOrHost(s.apDomain) {
+		return nil
+	}
+	cached, err := s.getOrBuildCatalogBundle()
+	if err != nil || cached == nil || cached.bundle == nil || cached.bundle.DHTRecord == nil {
+		return nil
+	}
+	rec := cached.bundle.DHTRecord
+	if _, _, verr := syndicate.VerifyCatalogDHTRecord(rec, map[string]bool{rec.PublicKeyHex: true}); verr != nil {
+		return nil
+	}
+	if _, _, verr := rec.VerifySelf(nil); verr != nil {
 		return nil
 	}
 	cp := *rec

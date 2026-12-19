@@ -1,0 +1,280 @@
+package fastfetch
+
+import (
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+// MaxHFMirrors caps the number of configured Hugging Face mirror base URLs.
+const MaxHFMirrors = 16
+
+// ParseHFMirrors parses and strictly validates a comma-separated list of Hugging Face mirror
+// base URLs (e.g. "https://hf-mirror.com,https://mirror.example/hf").
+//
+// Validation rules:
+//   - https:// scheme required (use ParseHFMirrorsAllowInsecure for http:// in local tests)
+//   - No userinfo credentials, no query parameters, no fragments, no ASCII control characters
+//   - Valid non-empty host (rejecting non-canonical IPv4 literals and metadata/unspecified IPs)
+//   - Trailing slashes trimmed, deduplicated (preserving first-seen order), max 16 mirrors
+func ParseHFMirrors(csv string) ([]string, error) {
+	return parseHFMirrors(csv, false)
+}
+
+// ParseHFMirrorsAllowInsecure parses a comma-separated list of Hugging Face mirror base URLs
+// with all strict ParseHFMirrors checks except permitting cleartext http:// (intended for
+// local test servers such as http://127.0.0.1:<port> or http://[::1]:<port>).
+func ParseHFMirrorsAllowInsecure(csv string) ([]string, error) {
+	return parseHFMirrors(csv, true)
+}
+
+func parseHFMirrors(csv string, allowInsecureHTTP bool) ([]string, error) {
+	if hasASCIIControlChars(csv) {
+		return nil, fmt.Errorf("fastfetch: HF mirror list contains control characters")
+	}
+	trimmedCSV := strings.TrimSpace(csv)
+	if trimmedCSV == "" {
+		return nil, nil
+	}
+
+	rawItems := strings.Split(trimmedCSV, ",")
+	out := make([]string, 0, len(rawItems))
+	seen := make(map[string]struct{}, len(rawItems))
+
+	for _, item := range rawItems {
+		raw := strings.TrimSpace(item)
+		if raw == "" {
+			continue
+		}
+		norm, key, err := validateSingleHFMirror(raw, allowInsecureHTTP)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		if len(out) >= MaxHFMirrors {
+			return nil, fmt.Errorf("fastfetch: too many HF mirrors (max %d)", MaxHFMirrors)
+		}
+		seen[key] = struct{}{}
+		out = append(out, norm)
+	}
+	return out, nil
+}
+
+func validateSingleHFMirror(raw string, allowInsecureHTTP bool) (normalized string, dedupKey string, err error) {
+	if hasASCIIControlChars(raw) {
+		return "", "", fmt.Errorf("fastfetch: HF mirror URL %q contains control characters", RedactURLForLog(raw))
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Opaque != "" {
+		return "", "", fmt.Errorf("fastfetch: invalid HF mirror URL %q", RedactURLForLog(raw))
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "https" && !(allowInsecureHTTP && scheme == "http") {
+		return "", "", fmt.Errorf("fastfetch: HF mirror URL %q must use https:// scheme", RedactURLForLog(raw))
+	}
+	if u.User != nil {
+		return "", "", fmt.Errorf("fastfetch: HF mirror URL %q must not contain userinfo credentials", RedactURLForLog(raw))
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", "", fmt.Errorf("fastfetch: HF mirror URL %q must not contain query or fragment", RedactURLForLog(raw))
+	}
+	if u.Host == "" || strings.HasSuffix(u.Host, ":") {
+		return "", "", fmt.Errorf("fastfetch: HF mirror URL %q has empty host or port", RedactURLForLog(raw))
+	}
+	host := u.Hostname()
+	if host == "" || strings.ContainsAny(host, " \t") || strings.Contains(host, "%") {
+		return "", "", fmt.Errorf("fastfetch: HF mirror URL %q has invalid host", RedactURLForLog(raw))
+	}
+	if portStr := u.Port(); portStr != "" {
+		p, perr := strconv.Atoi(portStr)
+		if perr != nil || p < 1 || p > 65535 {
+			return "", "", fmt.Errorf("fastfetch: HF mirror URL %q has invalid port %q", RedactURLForLog(raw), portStr)
+		}
+	}
+	if IsNonCanonicalIPv4Literal(host) {
+		return "", "", fmt.Errorf("fastfetch: HF mirror URL %q uses non-canonical IPv4 literal", RedactURLForLog(raw))
+	}
+	if isAlwaysBlockedMetadataHost(host) {
+		return "", "", fmt.Errorf("fastfetch: HF mirror URL %q targets a blocked cloud metadata host", RedactURLForLog(raw))
+	}
+	if ip := ParseHostIP(host); ip != nil && IsBlockedIP(ip, true) {
+		return "", "", fmt.Errorf("fastfetch: HF mirror URL %q targets a blocked reserved/metadata IP", RedactURLForLog(raw))
+	}
+
+	normHost := strings.ToLower(u.Host)
+	cleanPath := strings.TrimRight(u.EscapedPath(), "/")
+	norm := scheme + "://" + normHost + cleanPath
+	return norm, norm, nil
+}
+
+// ResolveHFMirrors parses flagCSV if non-empty, otherwise falls back to OPENFACE_HF_MIRRORS.
+func ResolveHFMirrors(flagCSV string) ([]string, error) {
+	if s := strings.TrimSpace(flagCSV); s != "" {
+		return ParseHFMirrors(s)
+	}
+	if env := strings.TrimSpace(os.Getenv("OPENFACE_HF_MIRRORS")); env != "" {
+		return ParseHFMirrors(env)
+	}
+	return nil, nil
+}
+
+// isHFOriginURL reports whether u points to https://huggingface.co, https://www.huggingface.co,
+// or https://hf.co (without embedded userinfo).
+func isHFOriginURL(u *url.URL) bool {
+	if u == nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.User != nil {
+		return false
+	}
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	return host == "huggingface.co" || host == "www.huggingface.co" || host == "hf.co"
+}
+
+func rewriteToHFMirror(mirrorBase string, orig *url.URL) string {
+	base := strings.TrimRight(strings.TrimSpace(mirrorBase), "/")
+	if base == "" || orig == nil {
+		return ""
+	}
+	ep := orig.EscapedPath()
+	if ep == "" {
+		ep = "/"
+	} else if !strings.HasPrefix(ep, "/") {
+		ep = "/" + ep
+	}
+	rewritten := base + ep
+	if orig.RawQuery != "" {
+		rewritten += "?" + orig.RawQuery
+	}
+	return rewritten
+}
+
+// ExpandURLsWithHFMirrors appends mirror equivalents (<mirror>/<path>) for any URL pointing to
+// https://huggingface.co/... or https://hf.co/... while preserving existing URL order and
+// deduplicating results. Mirrors are strictly untrusted byte sources; callers must preserve
+// mandatory ExpectedSHA256 / ExpectedSize verification and never send HF_TOKEN to mirrors.
+func ExpandURLsWithHFMirrors(urls []string, hfMirrors []string) []string {
+	return ExpandURLsWithHFMirrorsOrdered(urls, hfMirrors, false)
+}
+
+// ExpandURLsWithHFMirrorsOrdered expands any https://huggingface.co/... or https://hf.co/...
+// URLs using hfMirrors. When preferMirrors is false, mirror equivalents are appended after
+// original URLs; when preferMirrors is true, mirror equivalents are placed immediately before
+// the corresponding Hugging Face origin URL so blocked/blackholed networks try mirrors first.
+func ExpandURLsWithHFMirrorsOrdered(urls []string, hfMirrors []string, preferMirrors bool) []string {
+	if len(urls) == 0 {
+		return nil
+	}
+	if len(hfMirrors) == 0 {
+		out := make([]string, len(urls))
+		copy(out, urls)
+		return out
+	}
+
+	cleanMirrors := make([]string, 0, len(hfMirrors))
+	for _, m := range hfMirrors {
+		if trimmed := strings.TrimRight(strings.TrimSpace(m), "/"); trimmed != "" {
+			cleanMirrors = append(cleanMirrors, trimmed)
+		}
+	}
+	if len(cleanMirrors) == 0 {
+		out := make([]string, len(urls))
+		copy(out, urls)
+		return out
+	}
+
+	out := make([]string, 0, len(urls)+len(cleanMirrors))
+	seen := make(map[string]struct{}, len(urls)+len(cleanMirrors))
+	addUnique := func(s string) {
+		if s == "" {
+			return
+		}
+		if _, ok := seen[s]; ok {
+			return
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+
+	if preferMirrors {
+		for _, raw := range urls {
+			if u, err := url.Parse(strings.TrimSpace(raw)); err == nil && isHFOriginURL(u) {
+				for _, m := range cleanMirrors {
+					addUnique(rewriteToHFMirror(m, u))
+				}
+			}
+			addUnique(raw)
+		}
+		return out
+	}
+
+	var appended []string
+	for _, raw := range urls {
+		addUnique(raw)
+		if u, err := url.Parse(strings.TrimSpace(raw)); err == nil && isHFOriginURL(u) {
+			for _, m := range cleanMirrors {
+				appended = append(appended, rewriteToHFMirror(m, u))
+			}
+		}
+	}
+	for _, mURL := range appended {
+		addUnique(mURL)
+	}
+	return out
+}
+
+func escapeURLPathSegments(p string) string {
+	trimmed := strings.Trim(filepath.ToSlash(strings.TrimSpace(p)), "/")
+	if trimmed == "" {
+		return ""
+	}
+	segs := strings.Split(trimmed, "/")
+	for i, seg := range segs {
+		segs[i] = url.PathEscape(seg)
+	}
+	return strings.Join(segs, "/")
+}
+
+// BuildHFMirrorFileURLs builds pinned-commit direct download URLs for each mirror in hfMirrors:
+//
+//	<mirror>/[datasets/|spaces/]<escapedRepo>/resolve/<commitSHA>/<escapedRelPath>
+//
+// Returns nil if hfMirrors, repoID, commitSHA, or relPath is empty.
+func BuildHFMirrorFileURLs(hfMirrors []string, repoType, repoID, commitSHA, relPath string) []string {
+	if len(hfMirrors) == 0 {
+		return nil
+	}
+	escapedRepo := escapeURLPathSegments(repoID)
+	escapedRev := url.PathEscape(strings.TrimSpace(commitSHA))
+	escapedPath := escapeURLPathSegments(relPath)
+	if escapedRepo == "" || escapedRev == "" || escapedPath == "" {
+		return nil
+	}
+
+	prefix := "/"
+	switch strings.ToLower(strings.TrimSpace(repoType)) {
+	case "dataset", "datasets":
+		prefix = "/datasets/"
+	case "space", "spaces":
+		prefix = "/spaces/"
+	}
+	suffix := prefix + escapedRepo + "/resolve/" + escapedRev + "/" + escapedPath
+
+	out := make([]string, 0, len(hfMirrors))
+	seen := make(map[string]struct{}, len(hfMirrors))
+	for _, m := range hfMirrors {
+		base := strings.TrimRight(strings.TrimSpace(m), "/")
+		if base == "" {
+			continue
+		}
+		full := base + suffix
+		if _, dup := seen[full]; dup {
+			continue
+		}
+		seen[full] = struct{}{}
+		out = append(out, full)
+	}
+	return out
+}

@@ -63,15 +63,24 @@ jobs:
             --api "${API_URL}" \
             --out ./mirror-export
 
-      - name: Verify exported SHA256SUMS.txt offline
+      - name: Verify exported SHA256SUMS.txt offline and build deterministic catalog.jsonl.gz
         run: |
           set -euo pipefail
           test -s ./mirror-export/catalog.jsonl
           test -s ./mirror-export/README.md
           test -s ./mirror-export/SHA256SUMS.txt
           (cd ./mirror-export && sha256sum -c --strict SHA256SUMS.txt >/dev/null)
+          gzip -n -9 -c ./mirror-export/catalog.jsonl > ./mirror-export/catalog.jsonl.gz
+          (
+            cd ./mirror-export
+            grep -v '  catalog\.jsonl\.gz$' SHA256SUMS.txt > SHA256SUMS.tmp || true
+            sha256sum catalog.jsonl.gz >> SHA256SUMS.tmp
+            LC_ALL=C sort -k2 SHA256SUMS.tmp -o SHA256SUMS.txt
+            rm -f SHA256SUMS.tmp
+            sha256sum -c --strict SHA256SUMS.txt >/dev/null
+          )
           ENTRIES="$(wc -l < ./mirror-export/catalog.jsonl)"
-          echo "Verified ${ENTRIES} Ed25519-signed catalog entries and SHA256SUMS.txt."
+          echo "Verified ${ENTRIES} Ed25519-signed catalog entries, catalog.jsonl.gz, and SHA256SUMS.txt."
 
       - name: Push catalog mirror to GitHub mirror repository
         if: ${{ inputs.dry_run != true }}
@@ -85,7 +94,7 @@ jobs:
             exit 0
           fi
           TARGET_REPO="${CATALOG_MIRROR_REPO:-openface-ai/openface-catalog-mirror}"
-          if ! [[ "${TARGET_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+          if ! [[ "${TARGET_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || [[ "${TARGET_REPO}" == *..* ]]; then
             echo "::error::Invalid CATALOG_MIRROR_REPO format: ${TARGET_REPO}"
             exit 1
           fi
@@ -96,7 +105,10 @@ jobs:
 
           rm -rf ./mirror-repo
           git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" clone --depth 1 "https://github.com/${TARGET_REPO}.git" ./mirror-repo
-          rm -rf ./mirror-repo/manifests ./mirror-repo/catalog.jsonl ./mirror-repo/README.md ./mirror-repo/SHA256SUMS.txt
+          if ! git -C ./mirror-repo rev-parse --verify HEAD >/dev/null 2>&1; then
+            git -C ./mirror-repo checkout -B main
+          fi
+          rm -rf ./mirror-repo/manifests ./mirror-repo/catalog.jsonl ./mirror-repo/catalog.jsonl.gz ./mirror-repo/README.md ./mirror-repo/SHA256SUMS.txt
           cp -R ./mirror-export/. ./mirror-repo/
 
           cd ./mirror-repo
@@ -115,16 +127,17 @@ jobs:
       - name: Push catalog mirror to optional Codeberg mirror
         if: ${{ inputs.dry_run != true }}
         env:
-          CODEBERG_MIRROR_TOKEN: ${{ secrets.CODEBERG_MIRROR_TOKEN }}
+          CODEBERG_MIRROR_TOKEN: ${{ secrets.CODEBERG_MIRROR_TOKEN || secrets.CODEBERG_TOKEN }}
           CODEBERG_MIRROR_REPO: ${{ vars.CODEBERG_MIRROR_REPO }}
         run: |
           set -euo pipefail
-          if [ -z "${CODEBERG_MIRROR_TOKEN:-}" ] || [ -z "${CODEBERG_MIRROR_REPO:-}" ]; then
-            echo "::notice::Codeberg mirror secret/var not configured; skipping optional Codeberg push."
+          if [ -z "${CODEBERG_MIRROR_TOKEN:-}" ]; then
+            echo "::notice::CODEBERG_MIRROR_TOKEN / CODEBERG_TOKEN not set; skipping optional Codeberg push."
             exit 0
           fi
-          if ! [[ "${CODEBERG_MIRROR_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
-            echo "::error::Invalid CODEBERG_MIRROR_REPO format: ${CODEBERG_MIRROR_REPO}"
+          TARGET_CODEBERG_REPO="${CODEBERG_MIRROR_REPO:-openface-ai/openface-catalog-mirror}"
+          if ! [[ "${TARGET_CODEBERG_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || [[ "${TARGET_CODEBERG_REPO}" == *..* ]]; then
+            echo "::error::Invalid CODEBERG_MIRROR_REPO format: ${TARGET_CODEBERG_REPO}"
             exit 1
           fi
           CLEAN_TOKEN="$(printf '%s' "${CODEBERG_MIRROR_TOKEN}" | tr -d '\r\n')"
@@ -133,8 +146,11 @@ jobs:
           AUTH_HEADER="AUTHORIZATION: basic ${B64_AUTH}"
 
           rm -rf ./codeberg-repo
-          git -c "http.https://codeberg.org/.extraheader=${AUTH_HEADER}" clone --depth 1 "https://codeberg.org/${CODEBERG_MIRROR_REPO}.git" ./codeberg-repo
-          rm -rf ./codeberg-repo/manifests ./codeberg-repo/catalog.jsonl ./codeberg-repo/README.md ./codeberg-repo/SHA256SUMS.txt
+          git -c "http.https://codeberg.org/.extraheader=${AUTH_HEADER}" clone --depth 1 "https://codeberg.org/${TARGET_CODEBERG_REPO}.git" ./codeberg-repo
+          if ! git -C ./codeberg-repo rev-parse --verify HEAD >/dev/null 2>&1; then
+            git -C ./codeberg-repo checkout -B main
+          fi
+          rm -rf ./codeberg-repo/manifests ./codeberg-repo/catalog.jsonl ./codeberg-repo/catalog.jsonl.gz ./codeberg-repo/README.md ./codeberg-repo/SHA256SUMS.txt
           cp -R ./mirror-export/. ./codeberg-repo/
 
           cd ./codeberg-repo

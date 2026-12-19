@@ -295,7 +295,7 @@ func checkRepoIndexedInCatalog(ctx context.Context, client *http.Client, apiBase
 		return false, ""
 	}
 	var entry catalog.Entry
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&entry); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(&entry); err != nil {
 		return false, ""
 	}
 	if strings.EqualFold(entry.Manifest.RepoID, repoID) && strings.TrimSpace(entry.Manifest.InfoHashV2) != "" {

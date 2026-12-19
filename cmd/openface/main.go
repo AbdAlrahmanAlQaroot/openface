@@ -52,7 +52,7 @@ import (
 	"github.com/openface-ai/openface/pkg/worker"
 )
 
-var version = "0.4.6"
+var version = "0.5.0"
 
 const exitCodeCatalogNotFound = 44
 
@@ -114,6 +114,8 @@ func main() {
 		err = cmdFind(os.Args[2:])
 	case "search":
 		err = cmdSearch(os.Args[2:])
+	case "revisions":
+		err = cmdRevisions(os.Args[2:])
 	case "resolve":
 		err = cmdResolve(os.Args[2:])
 	case "dht-backfill":
@@ -126,6 +128,10 @@ func main() {
 		err = cmdWorker(os.Args[2:])
 	case "mirror-sync":
 		err = cmdMirrorSync(os.Args[2:])
+	case "build-static":
+		err = cmdBuildStatic(os.Args[2:])
+	case "trust":
+		err = cmdTrust(os.Args[2:])
 	case "publish":
 		err = cmdPublish(os.Args[2:])
 	case "co-sign", "cosign":
@@ -155,12 +161,26 @@ func main() {
 	}
 
 	// Non-blocking, 24h-cached update check on interactive CLI commands (opt-out: OPENFACE_NO_UPDATE_CHECK=1).
-	switch os.Args[1] {
-	case "pull", "run", "list", "rm", "archive", "sync", "seed", "daemon", "seed-hf-cache", "cross-seed", "dedupe", "find", "search", "resolve", "index-hf", "mirror-sync":
-		if !((os.Args[1] == "seed" || os.Args[1] == "daemon") && len(os.Args) > 2 && os.Args[2] == "run") {
-			updater.NotifyIfOutdated(version, defaultOpenFaceHome(), os.Stderr)
+	if !argsHaveHelpFlag(os.Args[2:]) {
+		switch os.Args[1] {
+		case "pull", "run", "list", "rm", "archive", "sync", "seed", "daemon", "seed-hf-cache", "cross-seed", "dedupe", "find", "search", "revisions", "resolve", "index-hf", "mirror-sync":
+			if !((os.Args[1] == "seed" || os.Args[1] == "daemon") && len(os.Args) > 2 && os.Args[2] == "run") {
+				updater.NotifyIfOutdated(version, defaultOpenFaceHome(), os.Stderr)
+			}
 		}
 	}
+}
+
+func argsHaveHelpFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		if a == "-h" || a == "--help" || a == "-help" {
+			return true
+		}
+	}
+	return false
 }
 
 func printUsage() {
@@ -175,15 +195,17 @@ Everyday:
   list           List local models across OpenFace, HF cache, Ollama, and LM Studio with verified and active-seeding status (--source, --json)
   rm             Safely delete a local model directory or file with active-seed protection and root containment (--force, --dry-run)
   verify         Zero-config SHA-256 verification of any local model file/dir against the verified catalog (or explicit --manifest / --torrent)
+  trust          Manage trusted Ed25519 witness keys in ~/.openface/witnesses.json (list | add | rm)
   archive        Submit a Hugging Face model or dataset to OpenFace's archive queue (--type, --revision, --wait, --json)
   sync           Sync the verified OpenFace catalog snapshot via BEP-44 DHT + BitTorrent (--dht, --out)
   ui             Launch interactive local desktop web app at http://127.0.0.1:8787 (discover, GGUF picker, Scan My PC, seeder controls)
   search         Search all verified OpenFace models & datasets from the CLI (offline-capable via verified snapshot cache)
+  revisions      List archived immutable revisions and upstream drift classification for a repo (--offline, --json)
   find           Reverse-identify any local .safetensors/.gguf file or SHA-256 against the verified OpenFace catalog
   resolve        Resolve a repo or bootstrap via HTTPS mirrors, BEP-44 DHT (--dht), Nostr (--nostr), DNSSEC TXT (--dns), or IPNS (--ipns)
   dedupe         Find & safely hardlink duplicate identical model blobs in ~/.cache/huggingface/hub (--apply; dry-run by default)
   doctor         Verify gateway/mirror reachability, witness pinning, NAT reachability, disk space, seed daemon health, ollama, and link support
-  update         Check for updates and atomically self-upgrade via SHA-256 verified GitHub Releases (alias: upgrade)
+  update         Check for updates and atomically self-upgrade via Ed25519-verified multi-forge releases (alias: upgrade)
   completion     Generate shell completion scripts (bash | zsh | fish | powershell)
   version        Print version info
 
@@ -201,6 +223,7 @@ Operator / Witness:
   index-hf       Zero-disk streaming indexer (supports --include-prefix, --subset, --max-archive-size)
   worker         Run a distributed zero-disk witness indexer worker polling /api/v1/archive/jobs/claim
   mirror-sync    Clone the full OpenFace catalog snapshot (+ optional .torrent blobs) for independent mirroring
+  build-static   Export a zero-backend static web UI + verified catalog site for IPFS, Codeberg/Cloudflare Pages, or Tor .onion
   dht-backfill   Sign & upload pre-signed BEP-44 Mainline DHT records using an offline witness key
   syndicate      Syndicate catalog via nostr | catalog-torrent | git-mirror | dns-txt | ipns-bundle | bluesky
   keygen         Generate an Ed25519 witness keypair for signing OpenFace manifests
@@ -242,13 +265,13 @@ func resolvePullMode(modeFlag string, p2pFlag, httpFlag, forceDHT, resolvedFromD
 		return "p2p", true, false, nil
 	}
 	// Auto mode: use P2P+WebSeed automatically when DHT resolved or when the entry has
-	// a verified torrent AND active seeders or deleted upstream status (or gated upstream
-	// when the caller does not have an HF_TOKEN to authenticate over HTTP).
+	// a verified torrent AND active seeders, BitTorrent-native / no HTTP WebSeeds, or deleted
+	// upstream status (or gated upstream when the caller does not have an HF_TOKEN over HTTP).
 	if resolvedFromDHT {
 		return "auto", true, true, nil
 	}
 	if entry != nil && entry.HasTorrentBlob {
-		if entry.SeederCount > 0 || entry.UpstreamStatus == catalog.UpstreamDeleted {
+		if entry.SeederCount > 0 || entry.UpstreamStatus == catalog.UpstreamDeleted || len(entry.Manifest.WebSeeds) == 0 || catalog.IsBitTorrentNativeEntry(entry) {
 			return "auto", true, true, nil
 		}
 		if entry.UpstreamStatus == catalog.UpstreamGated && !hasHFToken {
@@ -310,6 +333,10 @@ func computeCoveredSlicesForPull(manifestFiles []manifest.FileEntry, pulledRelPa
 // align every file on BEP-47 piece boundaries, even a single verified quant file can be
 // shared back on the P2P swarm with 0 extra disk via zero-copy symlinks + BEP-47 .pad staging.
 func handleFilteredPullSeed(ctx context.Context, home, apiBase string, entry *catalog.Entry, finalDir string, pulledRelPaths []string, forceSeed, noSeed bool, warnOut io.Writer) {
+	handleFilteredPullSeedWithNetwork(ctx, home, apiBase, entry, finalDir, pulledRelPaths, forceSeed, noSeed, resolvedNetworkConfig{}, warnOut)
+}
+
+func handleFilteredPullSeedWithNetwork(ctx context.Context, home, apiBase string, entry *catalog.Entry, finalDir string, pulledRelPaths []string, forceSeed, noSeed bool, netCfg resolvedNetworkConfig, warnOut io.Writer) {
 	if noSeed {
 		return
 	}
@@ -340,7 +367,7 @@ func handleFilteredPullSeed(ctx context.Context, home, apiBase string, entry *ca
 	}
 	nonEmptyMatched, nonEmptyTotal, covered := computeCoveredSlicesForPull(entry.Manifest.Files, pulledRelPaths)
 	if nonEmptyTotal > 0 && nonEmptyMatched >= nonEmptyTotal {
-		maybeRegisterPulledArchiveInHome(ctx, home, apiBase, entry, finalDir, true, false, warnOut)
+		maybeRegisterPulledArchiveInHomeWithNetwork(ctx, home, apiBase, entry, finalDir, true, false, netCfg, warnOut)
 		return
 	}
 	if nonEmptyMatched == 0 {
@@ -355,6 +382,7 @@ func handleFilteredPullSeed(ctx context.Context, home, apiBase string, entry *ca
 		if cfg.MaxUploadBytesPerS == 0 {
 			cfg.MaxUploadBytesPerS = defaultPullSeedUploadCap
 		}
+		applyResolvedNetworkToSeedConfigIfUnset(&cfg, netCfg)
 		_ = saveSeedConfig(home, cfg)
 	}
 	if err := registerPartialPulledRepoForSeeding(ctx, home, apiBase, entry, finalDir, pulledRelPaths, covered); err != nil {
@@ -404,8 +432,9 @@ func cmdPull(args []string) error {
 	var exactFiles multiStringFlag
 	fs.Var(&exactFiles, "file", "Exact case-sensitive repo-relative file path to pull (repeatable; no globbing or comma-splitting)")
 	catalogOnly := fs.Bool("catalog-only", false, "Fail if repo is not indexed in the OpenFace catalog (disables Hugging Face API fallback)")
+	offline := fs.Bool("offline", false, "Resolve catalog metadata strictly from the locally cached verified snapshot (zero catalog API calls)")
 	var reqRevision string
-	fs.StringVar(&reqRevision, "revision", "", "Optional 40-char commit SHA; requires the resolved manifest revision to match exactly")
+	fs.StringVar(&reqRevision, "revision", "", "Optional commit SHA, >=7-char prefix, or infohash_v2 to pull an exact immutable archived revision")
 	fs.StringVar(&reqRevision, "rev", "", "Alias for --revision")
 	noClobberRef := fs.Bool("no-clobber-ref", false, "When writing to --hf-cache, preserve any existing refs/main pointer")
 	latencyPad := fs.String("latency-pad", os.Getenv("LATENCY_PAD_MS"), "Optional P2P/DHT outbound RTT padding to resist timing geolocation (e.g. 50ms-200ms)")
@@ -425,8 +454,13 @@ func cmdPull(args []string) error {
 	comfyuiExport := fs.Bool("comfyui", false, "Stage pulled verified .safetensors/.gguf weights into ComfyUI models/<subdir>/ (zero-copy)")
 	comfyuiDir := fs.String("comfyui-dir", "", "Optional ComfyUI root directory override (default $COMFYUI_DIR or ~/ComfyUI)")
 	token := fs.String("hf-token", os.Getenv("HF_TOKEN"), "Optional Hugging Face token for WebSeed fallback")
+	nf := bindNetworkFlags(fs)
 	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
+	}
+	netCfg, netErr := nf.resolveNetworkConfig()
+	if netErr != nil {
+		return netErr
 	}
 	nostrPubKeySet := false
 	nostrRelaysSet := false
@@ -489,9 +523,9 @@ func cmdPull(args []string) error {
 	if (*vramGB > 0 || strings.TrimSpace(*quant) != "") && (*forceDHT || *forceNostr) {
 		return fmt.Errorf("--vram/--quant requires a manifest file list, which is unavailable in compact --dht/--nostr pointers; omit --dht/--nostr, run `openface sync --dht` first, or pass --include \"*Q4_K_M*.gguf\"")
 	}
-	wantRevision := strings.ToLower(strings.TrimSpace(reqRevision))
-	if wantRevision != "" && !isValidHex40(wantRevision) {
-		return fmt.Errorf("--revision must be a 40-character hex commit SHA (got %q)", reqRevision)
+	wantRevision, revErr := validateRevisionRef(reqRevision)
+	if revErr != nil {
+		return revErr
 	}
 	autoMMProjSet := make(map[string]bool)
 	isFiltered := len(expandedGlobs) > 0 || len(exactFileSet) > 0
@@ -548,6 +582,7 @@ func cmdPull(args []string) error {
 			ComfyUIExport:        *comfyuiExport,
 			VRAMGB:               *vramGB,
 			Quant:                *quant,
+			Network:              netCfg,
 		})
 	}
 	*repoID = strings.TrimSpace(*repoID)
@@ -586,14 +621,81 @@ func cmdPull(args []string) error {
 
 	apiBase := strings.TrimRight(catalogAPI, "/")
 	apiMirrors := mirror.BuildCandidateList(apiBase, nil)
-	metaClient := &http.Client{Timeout: 30 * time.Second}
-	entryPath := fmt.Sprintf("/api/v1/repos/%s/%s", *repoType, *repoID)
+	metaClient, metaClientErr := netCfg.catalogHTTPClient(30*time.Second, catalogAPI)
+	if metaClientErr != nil {
+		return metaClientErr
+	}
+	escapedRepo := escapeRepoIDPath(*repoID)
+	baseEntryPath := fmt.Sprintf("/api/v1/repos/%s/%s", *repoType, escapedRepo)
 	if strings.TrimSpace(*subset) != "" {
-		entryPath += "?subset=" + url.QueryEscape(strings.TrimSpace(*subset))
+		baseEntryPath += "?subset=" + url.QueryEscape(strings.TrimSpace(*subset))
+	}
+	entryPath := baseEntryPath
+	if wantRevision != "" {
+		entryPath = fmt.Sprintf("/api/v1/repos/%s/%s/revisions/%s", *repoType, escapedRepo, url.PathEscape(wantRevision))
+		if strings.TrimSpace(*subset) != "" {
+			entryPath += "?subset=" + url.QueryEscape(strings.TrimSpace(*subset))
+		}
 	}
 	var entry *catalog.Entry
 	var httpReachable bool
-	if !*forceDHT && !*forceNostr {
+	revNotFoundErr := func() error {
+		missErr := fmt.Errorf("%w: revision %q not found in OpenFace catalog for %s (run 'openface revisions %s' to list verified snapshots)",
+			errCatalogNotFound, wantRevision, *repoID, *repoID)
+		if *catalogOnly {
+			return &exitCodeError{code: exitCodeCatalogNotFound, err: missErr}
+		}
+		return missErr
+	}
+	if *offline {
+		entries, _, lerr := snapshotcache.Load(ctx, snapshotcache.Options{
+			APIURL:              apiBase,
+			OfflineOnly:         true,
+			TrustedWitnessesCSV: *trustedWitnesses,
+			AllowUnverified:     *allowUnverified,
+		})
+		if lerr != nil {
+			return fmt.Errorf("offline catalog lookup for %s failed: %w", *repoID, lerr)
+		}
+		baseEntry, ok := findCatalogEntryInSlice(entries, *repoType, *repoID, *subset)
+		if !ok {
+			missErr := fmt.Errorf("%w for %s in offline catalog snapshot", errCatalogNotFound, *repoID)
+			if *catalogOnly {
+				return &exitCodeError{code: exitCodeCatalogNotFound, err: missErr}
+			}
+			return missErr
+		}
+		trustedKeys, enforceWitness, werr := resolveEntryWitnessPolicy(apiBase, *trustedWitnesses, *allowUnverified)
+		if werr != nil {
+			return werr
+		}
+		if wantRevision != "" {
+			revEntry, rerr := resolveVerifiedEntryRevision(baseEntry, wantRevision, trustedKeys, enforceWitness)
+			if errors.Is(rerr, catalog.ErrRevisionAmbiguous) {
+				return fmt.Errorf("ambiguous --revision prefix %q for %s (provide a longer commit SHA prefix)", wantRevision, *repoID)
+			}
+			if rerr != nil {
+				missErr := fmt.Errorf("%w: revision %s for %s not found in offline catalog snapshot", errCatalogNotFound, wantRevision, *repoID)
+				if *catalogOnly {
+					return &exitCodeError{code: exitCodeCatalogNotFound, err: missErr}
+				}
+				return missErr
+			}
+			entry = revEntry
+		} else {
+			cp := *baseEntry
+			cp.Revisions = filterVerifiedEntryRevisions(baseEntry, trustedKeys, enforceWitness)
+			if len(cp.Revisions) > 0 {
+				cp.RevisionCount = 1 + len(cp.Revisions)
+			} else {
+				cp.RevisionCount = 0
+			}
+			entry = &cp
+		}
+		if !*allowUnverified && !entry.HasTorrentBlob {
+			return fmt.Errorf("SECURITY: rejected offline catalog entry for %s — missing verified archive metadata", *repoID)
+		}
+	} else if !*forceDHT && !*forceNostr {
 		if resp, winner, err := mirror.GetWithFailover(ctx, metaClient, apiMirrors, entryPath); err == nil {
 			// Only treat the catalog gateway as reachable when the response is authoritative
 			// (not a censorship block / rate limit / 5xx failure returned by the last failed mirror).
@@ -612,13 +714,92 @@ func cmdPull(args []string) error {
 						apiBase = winner
 					}
 				}
+				resp.Body.Close()
+			} else if wantRevision != "" && resp.StatusCode == http.StatusConflict {
+				errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+				resp.Body.Close()
+				if msg := extractAPIErrorMessage(errBody); msg != "" {
+					return fmt.Errorf("ambiguous --revision %q for %s: %s", wantRevision, *repoID, msg)
+				}
+				return fmt.Errorf("ambiguous --revision %q for %s (provide a longer commit SHA prefix)", wantRevision, *repoID)
+			} else if wantRevision != "" && resp.StatusCode == http.StatusNotFound {
+				errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+				resp.Body.Close()
+				// Fail closed when the gateway explicitly indicates a revision miss (the repo is
+				// indexed in OpenFace) rather than downgrading to unverified Hugging Face.
+				if strings.Contains(strings.ToLower(string(errBody)), "revision") {
+					return revNotFoundErr()
+				}
+				// Backward compatibility with older gateways that do not yet expose /revisions/{rev}:
+				// if the 404 did not explicitly indicate a revision lookup miss, check baseEntryPath once.
+				if baseResp, baseWinner, berr := mirror.GetWithFailover(ctx, metaClient, apiMirrors, baseEntryPath); berr == nil {
+					if baseResp.StatusCode == http.StatusOK {
+						var baseEntry catalog.Entry
+						decodeErr := json.NewDecoder(io.LimitReader(baseResp.Body, 25<<20)).Decode(&baseEntry)
+						baseResp.Body.Close()
+						if decodeErr == nil {
+							if baseWinner != "" && baseWinner != apiBase {
+								fmt.Printf("[openface] failover: resolved %s via mirror %s\n", *repoID, baseWinner)
+								apiBase = baseWinner
+							}
+							trustedKeys, enforceWitness, werr := resolveEntryWitnessPolicy(catalogAPI, *trustedWitnesses, *allowUnverified)
+							if werr != nil {
+								return werr
+							}
+							revEntry, rerr := resolveVerifiedEntryRevision(&baseEntry, wantRevision, trustedKeys, enforceWitness)
+							if errors.Is(rerr, catalog.ErrRevisionAmbiguous) {
+								return fmt.Errorf("ambiguous --revision prefix %q for %s (provide a longer commit SHA prefix)", wantRevision, *repoID)
+							}
+							if rerr == nil {
+								entry = revEntry
+							} else {
+								return revNotFoundErr()
+							}
+						}
+					} else {
+						baseResp.Body.Close()
+					}
+				}
+				// A 64-char hex infohash_v2 is an OpenFace content identifier and can never be
+				// resolved safely by falling through to unverified Hugging Face.
+				if entry == nil && isHex64(wantRevision) {
+					return revNotFoundErr()
+				}
+			} else {
+				resp.Body.Close()
 			}
-			resp.Body.Close()
+		}
+	}
+
+	// When a specific historical revision is requested and HTTP gateways are unreachable,
+	// attempt verified local snapshot cache fallback before DHT/Nostr (which only store HEAD).
+	if !*offline && !*forceDHT && !*forceNostr && entry == nil && !httpReachable && wantRevision != "" {
+		if entries, _, lerr := snapshotcache.Load(ctx, snapshotcache.Options{
+			APIURL:              apiBase,
+			OfflineOnly:         true,
+			TrustedWitnessesCSV: *trustedWitnesses,
+			AllowUnverified:     *allowUnverified,
+		}); lerr == nil {
+			if baseEntry, ok := findCatalogEntryInSlice(entries, *repoType, *repoID, *subset); ok {
+				trustedKeys, enforceWitness, werr := resolveEntryWitnessPolicy(apiBase, *trustedWitnesses, *allowUnverified)
+				if werr != nil {
+					return werr
+				}
+				if revEntry, rerr := resolveVerifiedEntryRevision(baseEntry, wantRevision, trustedKeys, enforceWitness); rerr == nil {
+					if *allowUnverified || revEntry.HasTorrentBlob {
+						fmt.Fprintf(os.Stderr, "[openface] HTTP gateways unreachable — resolved %s@%s from verified local catalog snapshot\n",
+							*repoID, shortRevSHA(revEntry.Manifest.Revision))
+						entry = revEntry
+					}
+				} else if errors.Is(rerr, catalog.ErrRevisionAmbiguous) {
+					return fmt.Errorf("ambiguous --revision prefix %q for %s (provide a longer commit SHA prefix)", wantRevision, *repoID)
+				}
+			}
 		}
 	}
 
 	resolvedFromDHT := false
-	if *forceDHT || (!*forceNostr && entry == nil && !httpReachable && !*noDHT) {
+	if !*offline && (*forceDHT || (!*forceNostr && entry == nil && !httpReachable && !*noDHT)) {
 		trustedKeys, _ := manifest.ResolveTrustedWitnessKeys(catalogAPI, *trustedWitnesses)
 		if len(trustedKeys) == 0 {
 			trustedKeys = manifest.DefaultTrustedWitnessSet()
@@ -669,7 +850,7 @@ func cmdPull(args []string) error {
 	}
 
 	resolvedFromNostr := false
-	if entry == nil && (*forceNostr || (!httpReachable && !*forceDHT && strings.TrimSpace(*nostrPubKey) != "" && strings.TrimSpace(*nostrRelays) != "")) {
+	if !*offline && entry == nil && (*forceNostr || (!httpReachable && !*forceDHT && strings.TrimSpace(*nostrPubKey) != "" && strings.TrimSpace(*nostrRelays) != "")) {
 		trustedKeys, _ := manifest.ResolveTrustedWitnessKeys(catalogAPI, *trustedWitnesses)
 		if len(trustedKeys) == 0 {
 			trustedKeys = manifest.DefaultTrustedWitnessSet()
@@ -726,18 +907,28 @@ func cmdPull(args []string) error {
 			fmt.Fprintf(os.Stderr, "[openface] Nostr NIP-35 fallback did not find a verified record: %v\n", nerr)
 		}
 	}
-	resolvedOffline := resolvedFromDHT || resolvedFromNostr
+	resolvedFromCompactPointer := resolvedFromDHT || resolvedFromNostr
 
 	if !catalog.IsOfficialOrg(*repoID) {
 		fmt.Fprintf(os.Stderr, "[PROVENANCE NOTICE] %s is from a community (non-allowlisted) organization. Verify publisher identity before loading weights.\n", *repoID)
 	}
 
-	if entry != nil && !resolvedOffline && (entry.HasTorrentBlob || len(entry.Manifest.Files) > 0) {
+	if entry != nil && !resolvedFromCompactPointer && (wantRevision != "" || *offline || entry.HasTorrentBlob || len(entry.Manifest.Files) > 0 ||
+		strings.TrimSpace(entry.Manifest.MagnetURI) != "" ||
+		strings.TrimSpace(entry.Manifest.InfoHashV2) != "" ||
+		strings.TrimSpace(entry.Manifest.InfoHashV1) != "") {
 		if err := verifyEntryWitness(entry, *repoType, *repoID, *subset, catalogAPI, *trustedWitnesses, *allowUnverified, os.Stderr); err != nil {
 			return err
 		}
 		if *verifyHF {
 			hfVerifier := hfclient.NewClient(*token)
+			if netCfg.Proxies.WebSeed != "" {
+				hfClient, hfErr := fastfetch.NewSafeHTTPClientWithProxy(60*time.Second, false, netCfg.Proxies.WebSeed)
+				if hfErr != nil {
+					return hfErr
+				}
+				hfVerifier.HTTPClient = hfClient
+			}
 			fmt.Printf("[openface] cross-checking %s@%s LFS SHA-256 digests directly against huggingface.co...\n",
 				*repoID, entry.Manifest.Revision[:min(12, len(entry.Manifest.Revision))])
 			if err := verifyManifestAgainstHF(ctx, hfVerifier, *repoType, *repoID, entry.Manifest); err != nil {
@@ -754,7 +945,7 @@ func cmdPull(args []string) error {
 		}
 		return missErr
 	}
-	if wantRevision != "" && entry != nil && !strings.EqualFold(strings.TrimSpace(entry.Manifest.Revision), wantRevision) {
+	if wantRevision != "" && entry != nil && !manifestMatchesRevision(&entry.Manifest, wantRevision) {
 		revErr := fmt.Errorf("catalog revision %s for %s does not match requested --revision %s", entry.Manifest.Revision, *repoID, wantRevision)
 		if *catalogOnly {
 			return &exitCodeError{code: exitCodeCatalogNotFound, err: revErr}
@@ -764,22 +955,7 @@ func cmdPull(args []string) error {
 
 	if entry != nil {
 		printSecurityWarnings(entry.Manifest.RepoID, manifest.EffectiveSecurity(entry.Manifest), os.Stderr)
-		if entry.UpstreamAhead {
-			aheadSHA := strings.TrimSpace(entry.UpstreamCommitSHA)
-			if aheadSHA == "" {
-				aheadSHA = strings.TrimSpace(entry.UpstreamLatestRev)
-			}
-			if len(aheadSHA) > 12 {
-				aheadSHA = aheadSHA[:12]
-			}
-			if aheadSHA != "" {
-				fmt.Fprintf(os.Stderr, "[openface] notice: upstream %s has newer commit %s (archived revision: %s)\n",
-					entry.Manifest.RepoID, aheadSHA, entry.Manifest.Revision[:min(12, len(entry.Manifest.Revision))])
-			} else {
-				fmt.Fprintf(os.Stderr, "[openface] notice: upstream %s has newer commits beyond archived revision %s\n",
-					entry.Manifest.RepoID, entry.Manifest.Revision[:min(12, len(entry.Manifest.Revision))])
-			}
-		}
+		printPullDriftNotice(entry, os.Stderr)
 		if (*vramGB > 0 || strings.TrimSpace(*quant) != "") && len(entry.Manifest.Files) == 0 {
 			return fmt.Errorf("--vram/--quant requires a manifest file list, which is unavailable in compact --dht/--nostr pointers for %s; omit --dht/--nostr, run `openface sync --dht` first, or pass --include \"*Q4_K_M*.gguf\"", *repoID)
 		}
@@ -839,23 +1015,25 @@ func cmdPull(args []string) error {
 
 	// Mode resolution: auto (P2P+WebSeed when seeders > 0 or upstream deleted/gated without HF_TOKEN,
 	// else 16x HTTP), explicit p2p (--p2p / --mode p2p), or explicit http (--http / --no-p2p / --mode http).
-	effMode, wantP2P, autoSwitched, modeErr := resolvePullMode(*modeFlag, *useP2P, forceHTTP, *forceDHT || *forceNostr, resolvedOffline, hasHFToken, entry)
+	effMode, wantP2P, autoSwitched, modeErr := resolvePullMode(*modeFlag, *useP2P, forceHTTP, *forceDHT || *forceNostr, resolvedFromCompactPointer, hasHFToken, entry)
 	if modeErr != nil {
 		return modeErr
 	}
-	if autoSwitched && !resolvedOffline && entry != nil {
+	if autoSwitched && !resolvedFromCompactPointer && entry != nil {
 		if entry.UpstreamStatus == catalog.UpstreamDeleted || entry.UpstreamStatus == catalog.UpstreamGated {
 			fmt.Printf("[RESCUED] %s is %s upstream — switching automatically to OpenFace BitTorrent P2P swarm...\n",
 				*repoID, entry.UpstreamStatus)
+		} else if catalog.IsBitTorrentNativeEntry(entry) || len(entry.Manifest.WebSeeds) == 0 {
+			fmt.Printf("[openface] auto mode: %s is BitTorrent-native (no HTTP WebSeeds) — using BitTorrent P2P swarm\n",
+				*repoID)
 		} else if entry.SeederCount > 0 {
 			fmt.Printf("[openface] auto mode: %d active seeder(s) found — using P2P + WebSeed swarm (override with --http)\n",
 				entry.SeederCount)
 		}
 	}
-	if wantP2P && entry != nil && entry.HasTorrentBlob {
-		fmt.Printf("[openface] joining P2P swarm for %s (seeders=%d, health=%s)...\n", *repoID, entry.SeederCount, entry.Health)
+	if wantP2P && entry != nil && (entry.HasTorrentBlob || strings.TrimSpace(entry.Manifest.MagnetURI) != "") {
 		var tBytes []byte
-		if !resolvedOffline {
+		if !*offline && !resolvedFromCompactPointer && entry.HasTorrentBlob && strings.TrimSpace(entry.Manifest.InfoHashV2) != "" {
 			if r, _, err := mirror.GetWithFailover(ctx, metaClient, apiMirrors, fmt.Sprintf("/api/v1/torrents/%s.torrent", entry.Manifest.InfoHashV2)); err == nil {
 				if r.StatusCode == http.StatusOK {
 					raw, _ := io.ReadAll(io.LimitReader(r.Body, 32<<20))
@@ -868,132 +1046,162 @@ func cmdPull(args []string) error {
 				r.Body.Close()
 			}
 		}
-		padMin, padMax, padErr := p2p.ParseLatencyPad(*latencyPad)
-		if padErr != nil {
-			return padErr
+		isPureV1 := (len(tBytes) > 0 && torrentpack.IsPureV1Torrent(tBytes)) || catalog.IsBitTorrentNativeEntry(entry)
+		magnetURI := strings.TrimSpace(entry.Manifest.MagnetURI)
+		if magnetURI == "" && (entry.Manifest.InfoHashV1 != "" || entry.Manifest.InfoHashV2 != "") {
+			canonName := torrentpack.CanonicalSubsetName(entry.Manifest.RepoID, entry.Manifest.Subset, entry.Manifest.Revision)
+			tr := entry.Manifest.Trackers
+			if len(tr) == 0 {
+				tr = torrentpack.DefaultTrackers
+			}
+			ihV2ForMagnet := entry.Manifest.InfoHashV2
+			if entry.Manifest.InfoHashV1 != "" && isPureV1 {
+				ihV2ForMagnet = ""
+			}
+			magnetURI = torrentpack.BuildMagnetURI(entry.Manifest.InfoHashV1, ihV2ForMagnet, canonName, tr, nil)
 		}
-		eng, err := p2p.NewEngine(p2p.Config{
-			DataDir:       downloadDir,
-			Seed:          true,
-			LatencyPadMin: padMin,
-			LatencyPadMax: padMax,
-		})
-		if err != nil {
-			return err
-		}
-		defer eng.Close()
+		if len(tBytes) > 0 || magnetURI != "" {
+			if len(tBytes) == 0 && !resolvedFromCompactPointer && len(entry.Manifest.Files) == 0 {
+				return fmt.Errorf("refusing HTTP BEP-9 magnet fallback for %s without signed manifest file SHA-256 entries (use --dht/--nostr or pass a raw magnet URI explicitly)", *repoID)
+			}
+			if magnetURI != "" {
+				if err := verifyMagnetForManifestWithMode(magnetURI, entry.Manifest, isPureV1); err != nil {
+					return fmt.Errorf("refusing P2P magnet for %s: %w", *repoID, err)
+				}
+			}
+			fmt.Printf("[openface] joining P2P swarm for %s (seeders=%d, health=%s)...\n", *repoID, entry.SeederCount, entry.Health)
+			if len(tBytes) == 0 && !resolvedFromCompactPointer && magnetURI != "" {
+				fmt.Printf("[openface] canonical .torrent fetch unavailable across HTTPS mirrors; falling back to BEP-9 magnet metadata download via P2P swarm...\n")
+			}
+			padMin, padMax, padErr := p2p.ParseLatencyPad(*latencyPad)
+			if padErr != nil {
+				return padErr
+			}
+			p2pCfg := p2p.Config{
+				DataDir:       downloadDir,
+				Seed:          true,
+				LatencyPadMin: padMin,
+				LatencyPadMax: padMax,
+			}
+			netCfg.applyToP2PConfig(&p2pCfg)
+			eng, err := p2p.NewEngine(p2pCfg)
+			if err != nil {
+				return err
+			}
+			defer eng.Close()
 
-		var p2pMatchFn func(string) bool
-		p2pFilterDesc := ""
-		if isFiltered {
-			p2pMatchFn = matchesRequestedFile
-			if len(exactFileSet) > 0 {
-				p2pFilterDesc = "--file"
-			} else {
-				p2pFilterDesc = fmt.Sprintf("--include %v", expandedGlobs)
-			}
-		}
-		prog := newProgressRenderer(os.Stdout, *repoID)
-		splitTracker := &p2pSplitTracker{}
-		tor, err := eng.DownloadRepoMatching(ctx, tBytes, entry.Manifest.MagnetURI, p2pMatchFn, p2pFilterDesc, func(done, total int64, peers int) {
-			var p2pRead, wsRead int64
-			connPeers := peers
-			for _, tp := range eng.Progress() {
-				p2pRead += tp.P2PBytesRead
-				wsRead += tp.WebSeedBytesRead
-				if tp.ConnectedPeers > connPeers {
-					connPeers = tp.ConnectedPeers
+			var p2pMatchFn func(string) bool
+			p2pFilterDesc := ""
+			if isFiltered {
+				p2pMatchFn = matchesRequestedFile
+				if len(exactFileSet) > 0 {
+					p2pFilterDesc = "--file"
+				} else {
+					p2pFilterDesc = fmt.Sprintf("--include %v", expandedGlobs)
 				}
 			}
-			prog.Update(done, total, splitTracker.Update(p2pRead, wsRead, connPeers, time.Now()))
-		})
-		prog.Finish(false)
-		if err != nil {
-			return err
-		}
-		downloadBase := downloadDir
-		if joined, jErr := safeJoinUnder(downloadDir, tor.Name()); jErr == nil {
-			if _, statErr := os.Stat(joined); statErr == nil {
-				downloadBase = joined
-			}
-		}
-		// Defense in depth: verify every downloaded file's exact SHA-256 against the immutable manifest
-		// using parallel sha256-simd workers while preserving deterministic error reporting.
-		var selectedManifestFiles []manifest.FileEntry
-		if len(entry.Manifest.Files) > 0 {
-			for _, f := range entry.Manifest.Files {
-				if isFiltered && !matchesRequestedFile(f.Path) {
-					continue
-				}
-				selectedManifestFiles = append(selectedManifestFiles, f)
-			}
-			if vErr := verifyFilesSHA256Parallel(ctx, downloadBase, selectedManifestFiles, verifyFilesSHA256Options{
-				SkipEmptySHA:  true,
-				ReadErrPrefix: "post-P2P verify read",
-				MismatchFmt:   "post-P2P SHA-256 mismatch for %s (got=%s want=%s)",
-			}); vErr != nil {
-				return vErr
-			}
-		}
-		var pulledRel []string
-		if isFiltered {
-			if len(selectedManifestFiles) > 0 {
-				for _, mf := range selectedManifestFiles {
-					if matchesRequestedFile(mf.Path) {
-						pulledRel = append(pulledRel, mf.Path)
+			prog := newProgressRenderer(os.Stdout, *repoID)
+			splitTracker := &p2pSplitTracker{}
+			tor, err := eng.DownloadRepoMatching(ctx, tBytes, magnetURI, p2pMatchFn, p2pFilterDesc, func(done, total int64, peers int) {
+				var p2pRead, wsRead int64
+				connPeers := peers
+				for _, tp := range eng.Progress() {
+					p2pRead += tp.P2PBytesRead
+					wsRead += tp.WebSeedBytesRead
+					if tp.ConnectedPeers > connPeers {
+						connPeers = tp.ConnectedPeers
 					}
 				}
-			} else {
-				rootPrefix := strings.Trim(filepath.ToSlash(tor.Name()), "/")
-				for _, tf := range tor.Files() {
-					dp := strings.TrimPrefix(filepath.ToSlash(tf.DisplayPath()), "/")
-					if rootPrefix != "" && strings.HasPrefix(dp, rootPrefix+"/") {
-						dp = strings.TrimPrefix(dp, rootPrefix+"/")
-					}
-					if dp == "" || dp == ".pad" || strings.HasPrefix(dp, ".pad/") || strings.Contains(dp, "/.pad/") {
+				prog.Update(done, total, splitTracker.Update(p2pRead, wsRead, connPeers, time.Now()))
+			})
+			prog.Finish(false)
+			if err != nil {
+				return err
+			}
+			downloadBase := downloadDir
+			if joined, jErr := safeJoinUnder(downloadDir, tor.Name()); jErr == nil {
+				if _, statErr := os.Stat(joined); statErr == nil {
+					downloadBase = joined
+				}
+			}
+			// Defense in depth: verify every downloaded file's exact SHA-256 against the immutable manifest
+			// using parallel sha256-simd workers while preserving deterministic error reporting.
+			var selectedManifestFiles []manifest.FileEntry
+			if len(entry.Manifest.Files) > 0 {
+				for _, f := range entry.Manifest.Files {
+					if isFiltered && !matchesRequestedFile(f.Path) {
 						continue
 					}
-					if matchesRequestedFile(dp) {
-						pulledRel = append(pulledRel, dp)
+					selectedManifestFiles = append(selectedManifestFiles, f)
+				}
+				if vErr := verifyFilesSHA256Parallel(ctx, downloadBase, selectedManifestFiles, verifyFilesSHA256Options{
+					SkipEmptySHA:  true,
+					ReadErrPrefix: "post-P2P verify read",
+					MismatchFmt:   "post-P2P SHA-256 mismatch for %s (got=%s want=%s)",
+				}); vErr != nil {
+					return vErr
+				}
+			}
+			var pulledRel []string
+			if isFiltered {
+				if len(selectedManifestFiles) > 0 {
+					for _, mf := range selectedManifestFiles {
+						if matchesRequestedFile(mf.Path) {
+							pulledRel = append(pulledRel, mf.Path)
+						}
+					}
+				} else {
+					rootPrefix := strings.Trim(filepath.ToSlash(tor.Name()), "/")
+					for _, tf := range tor.Files() {
+						dp := strings.TrimPrefix(filepath.ToSlash(tf.DisplayPath()), "/")
+						if rootPrefix != "" && strings.HasPrefix(dp, rootPrefix+"/") {
+							dp = strings.TrimPrefix(dp, rootPrefix+"/")
+						}
+						if dp == "" || dp == ".pad" || strings.HasPrefix(dp, ".pad/") || strings.Contains(dp, "/.pad/") {
+							continue
+						}
+						if matchesRequestedFile(dp) {
+							pulledRel = append(pulledRel, dp)
+						}
 					}
 				}
 			}
-		}
-		eng.Close()
-		finalDir := downloadDir
-		if *hfCache {
-			written, werr := commitPulledToHFCache(hubCacheDir, *repoType, *repoID, entry.Manifest.Revision, downloadBase, selectedManifestFiles, matchesRequestedFile, isFiltered, *noClobberRef)
-			if werr != nil {
-				return fmt.Errorf("commit to HF cache: %w", werr)
+			eng.Close()
+			finalDir := downloadDir
+			if *hfCache {
+				written, werr := commitPulledToHFCache(hubCacheDir, *repoType, *repoID, entry.Manifest.Revision, downloadBase, selectedManifestFiles, matchesRequestedFile, isFiltered, *noClobberRef)
+				if werr != nil {
+					return fmt.Errorf("commit to HF cache: %w", werr)
+				}
+				finalDir = written.SnapshotPath
+				fmt.Printf("[OK] P2P download complete & committed (%d files, %s) to HF cache: %s\n",
+					written.FilesWritten, formatSeedBytes(written.TotalBytes), written.SnapshotPath)
+				if isValidHex40(written.Revision) {
+					fmt.Printf("[openface] hf-cache-revision: %s\n", written.Revision)
+				}
+				printHFCacheUsageHint(*repoType, *repoID)
+			} else {
+				fmt.Printf("[OK] P2P download complete & SHA-256 verified into %s\n", downloadDir)
 			}
-			finalDir = written.SnapshotPath
-			fmt.Printf("[OK] P2P download complete & committed (%d files, %s) to HF cache: %s\n",
-				written.FilesWritten, formatSeedBytes(written.TotalBytes), written.SnapshotPath)
-			if isValidHex40(written.Revision) {
-				fmt.Printf("[openface] hf-cache-revision: %s\n", written.Revision)
+			exportRoot := downloadBase
+			if *hfCache {
+				exportRoot = finalDir
 			}
-			printHFCacheUsageHint(*repoType, *repoID)
-		} else {
-			fmt.Printf("[OK] P2P download complete & SHA-256 verified into %s\n", downloadDir)
-		}
-		exportRoot := downloadBase
-		if *hfCache {
-			exportRoot = finalDir
-		}
-		if *ollamaImport {
-			if oerr := importPulledGGUFToOllama(ctx, exportRoot, *repoID, *ollamaName, pulledRel); oerr != nil {
-				return oerr
+			if *ollamaImport {
+				if oerr := importPulledGGUFToOllama(ctx, exportRoot, *repoID, *ollamaName, pulledRel); oerr != nil {
+					return oerr
+				}
 			}
+			if err := runPostPullTargetExports(exportRoot, *repoID, pulledRel, *lmstudioExport, *lmstudioDir, *comfyuiExport, *comfyuiDir); err != nil {
+				return err
+			}
+			if !isFiltered {
+				maybeRegisterPulledArchiveWithNetwork(ctx, apiBase, entry, finalDir, *forceSeed, *noSeed, netCfg)
+			} else {
+				handleFilteredPullSeedWithNetwork(ctx, defaultSeedHome(), apiBase, entry, finalDir, pulledRel, *forceSeed, *noSeed, netCfg, os.Stderr)
+			}
+			return nil
 		}
-		if err := runPostPullTargetExports(exportRoot, *repoID, pulledRel, *lmstudioExport, *lmstudioDir, *comfyuiExport, *comfyuiDir); err != nil {
-			return err
-		}
-		if !isFiltered {
-			maybeRegisterPulledArchive(ctx, apiBase, entry, finalDir, *forceSeed, *noSeed)
-		} else {
-			handleFilteredPullSeed(ctx, defaultSeedHome(), apiBase, entry, finalDir, pulledRel, *forceSeed, *noSeed, os.Stderr)
-		}
-		return nil
 	}
 	if effMode == "p2p" {
 		fmt.Printf("[openface] notice: %s is not yet indexed with a verified .torrent on %s; falling back to SHA-256 verified parallel HTTP pull\n", *repoID, apiBase)
@@ -1003,12 +1211,25 @@ func cmdPull(args []string) error {
 	var files []pullFile
 	resolvedRev := ""
 	hf := hfclient.NewClient(*token)
+	if netCfg.Proxies.WebSeed != "" {
+		hfHTTPClient, hfErr := fastfetch.NewSafeHTTPClientWithProxy(60*time.Second, false, netCfg.Proxies.WebSeed)
+		if hfErr != nil {
+			return hfErr
+		}
+		hf.HTTPClient = hfHTTPClient
+	}
 	allowLocal, allowedLocalOrigin, allowedLocalHost := catalogAllowsLocalOrigin(catalogAPI)
 
 	if entry != nil && len(entry.Manifest.Files) > 0 {
 		resolvedRev = entry.Manifest.Revision
-		files = buildManifestPullFiles(entry, *repoType, *repoID, hf, allowLocal, allowedLocalOrigin)
+		files = buildManifestPullFilesWithOptions(entry, *repoType, *repoID, hf, allowLocal, allowedLocalOrigin, netCfg.HFMirrors, netCfg.Proxies.WebSeed)
 	} else {
+		if *offline {
+			return fmt.Errorf("offline catalog entry for %s has no manifest files (cannot contact Hugging Face API in --offline mode)", *repoID)
+		}
+		if isHex64(wantRevision) {
+			return revNotFoundErr()
+		}
 		// Fall back to Hugging Face file tree metadata + parallel range acceleration.
 		fmt.Printf("[openface] fetching file tree for %s via Hugging Face metadata...\n", *repoID)
 		rev := wantRevision
@@ -1034,11 +1255,15 @@ func cmdPull(args []string) error {
 				sha = te.LFS.OID
 			}
 			hfFileEntries = append(hfFileEntries, manifest.FileEntry{Path: te.Path, SizeBytes: te.Size, SHA256: sha})
+			fileURLs := []string{hf.ResolveFileURL(*repoType, *repoID, rev, te.Path)}
+			if len(netCfg.HFMirrors) > 0 && rev != "" && strings.TrimSpace(sha) != "" {
+				fileURLs = append(fileURLs, fastfetch.BuildHFMirrorFileURLs(netCfg.HFMirrors, *repoType, *repoID, rev, te.Path)...)
+			}
 			files = append(files, pullFile{
 				path:   te.Path,
 				size:   te.Size,
 				sha256: sha,
-				urls:   []string{hf.ResolveFileURL(*repoType, *repoID, rev, te.Path)},
+				urls:   fileURLs,
 			})
 		}
 		printSecurityWarnings(*repoID, manifest.AuditSecurity(hfFileEntries), os.Stderr)
@@ -1122,6 +1347,8 @@ func cmdPull(args []string) error {
 		AuthToken:        *token,
 		AllowLocal:       allowLocal,
 		AllowedLocalHost: allowedLocalHost,
+		ProxyURL:         netCfg.Proxies.WebSeed,
+		HFMirrors:        netCfg.HFMirrors,
 		Out:              os.Stdout,
 	})
 	if err != nil {
@@ -1170,9 +1397,9 @@ func cmdPull(args []string) error {
 		return err
 	}
 	if !isFiltered {
-		maybeRegisterPulledArchive(ctx, apiBase, entry, finalDir, *forceSeed, *noSeed)
+		maybeRegisterPulledArchiveWithNetwork(ctx, apiBase, entry, finalDir, *forceSeed, *noSeed, netCfg)
 	} else {
-		handleFilteredPullSeed(ctx, defaultSeedHome(), apiBase, entry, finalDir, pulledRel, *forceSeed, *noSeed, os.Stderr)
+		handleFilteredPullSeedWithNetwork(ctx, defaultSeedHome(), apiBase, entry, finalDir, pulledRel, *forceSeed, *noSeed, netCfg, os.Stderr)
 	}
 	return nil
 }
@@ -1335,6 +1562,11 @@ func cmdWorker(args []string) error {
 	return w.Run(ctx)
 }
 
+var (
+	mirrorSyncMaxSnapBytes int64 = 512 << 20 // 512 MiB
+	mirrorSyncHTTPClient   *http.Client
+)
+
 func cmdMirrorSync(args []string) error {
 	fs := flag.NewFlagSet("mirror-sync", flag.ExitOnError)
 	var upstream string
@@ -1369,7 +1601,10 @@ func cmdMirrorSync(args []string) error {
 		return err
 	}
 
-	httpClient := &http.Client{Timeout: 60 * time.Second}
+	httpClient := mirrorSyncHTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 60 * time.Second}
+	}
 	candidates := mirror.BuildCandidateList(base, nil)
 	fmt.Printf("[openface] fetching catalog snapshot from %s/api/v1/snapshot/catalog.jsonl...\n", base)
 	resp, winner, err := mirror.GetWithFailover(context.Background(), httpClient, candidates, "/api/v1/snapshot/catalog.jsonl")
@@ -1384,9 +1619,13 @@ func cmdMirrorSync(args []string) error {
 		fmt.Printf("[openface] failover: synced catalog snapshot from %s\n", winner)
 		base = winner
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 100<<20))
+	maxSnapBytes := mirrorSyncMaxSnapBytes
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxSnapBytes+1))
 	if err != nil {
 		return err
+	}
+	if int64(len(raw)) > maxSnapBytes {
+		return fmt.Errorf("catalog snapshot from %s exceeds maximum allowed size (%d bytes); refusing truncated import", base, maxSnapBytes)
 	}
 	n, err := store.ImportSnapshotJSONLVerified(raw, trustedKeys, enforceWitness, true)
 	if err != nil {
@@ -3689,45 +3928,66 @@ func cmdServe(args []string) error {
 	forceSeed := fs.Bool("seed", false, "Automatically share verified files downloaded through this proxy back on the P2P swarm with 0 extra disk")
 	noSeed := fs.Bool("no-seed", false, "Disable automatic background seeding even when `openface seed on` is enabled")
 	seedHome := fs.String("seed-home", defaultSeedHome(), "State directory for background `openface seed` daemon when --seed is active")
+	nf := bindNetworkFlags(fs)
 	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
 	if *forceSeed && *noSeed {
 		return fmt.Errorf("--seed and --no-seed are mutually exclusive")
 	}
-
-	srv, err := hfproxy.NewServer(catalogAPI, *cacheDir, nil)
-	if err != nil {
-		return err
+	netCfg, netErr := nf.resolveNetworkConfig()
+	if netErr != nil {
+		return netErr
 	}
-	srv.Concurrency = *concurrency
-	srv.AuthToken = *hfToken
+
+	var trustedMap map[string]bool
 	if strings.TrimSpace(*trustedWitnesses) != "" {
 		parsedKeys, parseErr := manifest.ParseTrustedWitnessKeysStrict(*trustedWitnesses)
 		if parseErr != nil {
 			return fmt.Errorf("invalid --trusted-witnesses: %w", parseErr)
 		}
-		srv.TrustedWitnesses = parsedKeys
+		trustedMap = parsedKeys
 	}
-	srv.AllowUnverified = *allowUnverified
+	srv, err := hfproxy.NewServerWithConfig(hfproxy.Config{
+		CatalogAPI:       catalogAPI,
+		CacheDir:         *cacheDir,
+		AuthToken:        *hfToken,
+		Concurrency:      *concurrency,
+		TrustedWitnesses: trustedMap,
+		AllowUnverified:  *allowUnverified,
+		HFMirrors:        netCfg.HFMirrors,
+		WebSeedProxyURL:  netCfg.Proxies.WebSeed,
+		CatalogProxyURL:  netCfg.Proxies.Catalog,
+	})
+	if err != nil {
+		return err
+	}
 
 	if *enableP2P {
 		padMin, padMax, padErr := p2p.ParseLatencyPad(*latencyPad)
 		if padErr != nil {
 			return padErr
 		}
-		eng, err := p2p.NewEngine(p2p.Config{
+		p2pCfg := p2p.Config{
 			DataDir:       filepath.Join(*cacheDir, "p2p-swarm"),
 			Seed:          true,
 			LatencyPadMin: padMin,
 			LatencyPadMax: padMax,
-		})
+		}
+		netCfg.applyToP2PConfig(&p2pCfg)
+		eng, err := p2p.NewEngine(p2pCfg)
 		if err != nil {
 			return err
 		}
 		defer eng.Close()
 		srv.P2P = eng
 		fmt.Printf("[openface] embedded BitTorrent P2P + Mainline DHT engine active (automatic anti-shutdown failover enabled)\n")
+	}
+	if proxySummary := netCfg.redactedProxySummary(); proxySummary != "" {
+		fmt.Printf("[openface] proxy routing active: %s\n", proxySummary)
+	}
+	if len(netCfg.HFMirrors) > 0 {
+		fmt.Printf("[openface] Hugging Face mirrors active: %s\n", strings.Join(netCfg.HFMirrors, ", "))
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -3927,6 +4187,8 @@ type pullFilesHTTPOptions struct {
 	AuthToken        string
 	AllowLocal       bool         // Explicit opt-in ONLY when --catalog/--api targets loopback/private space
 	AllowedLocalHost string       // Optional single catalog host permitted by SafeDialContext when AllowLocal is true
+	ProxyURL         string       // Optional explicit WebSeed/HF proxy URL (http/https/socks5/socks5h)
+	HFMirrors        []string     // Optional Hugging Face mirror base URLs appended for HF candidates
 	HTTPClient       *http.Client // Optional override (tests); defaults to fastfetch.NewSafeClient(...)
 	Out              io.Writer
 }
@@ -4107,6 +4369,10 @@ func isOnionBypassedByNoProxy(host string) bool {
 // except when allowLocal is explicitly true and the WebSeed matches the user's catalog origin,
 // or when a valid Tor .onion WebSeed is used with a configured socks5h:// proxy.
 func isAllowedManifestWebSeed(rawURL string, allowLocal bool, allowedLocalOrigin string) bool {
+	return isAllowedManifestWebSeedWithProxy(rawURL, allowLocal, allowedLocalOrigin, "")
+}
+
+func isAllowedManifestWebSeedWithProxy(rawURL string, allowLocal bool, allowedLocalOrigin, explicitProxyURL string) bool {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || u.Host == "" || u.User != nil {
 		return false
@@ -4123,6 +4389,9 @@ func isAllowedManifestWebSeed(rawURL string, allowLocal bool, allowedLocalOrigin
 		if !isValidOnionWebSeedHost(host) || (scheme != "http" && scheme != "https") {
 			return false
 		}
+		if isExplicitSOCKS5HProxy(explicitProxyURL) {
+			return true
+		}
 		return hasSOCKS5HProxyEnv() && !isOnionBypassedByNoProxy(host)
 	}
 	if scheme != "https" {
@@ -4132,27 +4401,49 @@ func isAllowedManifestWebSeed(rawURL string, allowLocal bool, allowedLocalOrigin
 }
 
 func buildManifestPullFiles(entry *catalog.Entry, repoType, repoID string, hf *hfclient.Client, allowLocal bool, allowedLocalOrigin string) []pullFile {
+	return buildManifestPullFilesWithOptions(entry, repoType, repoID, hf, allowLocal, allowedLocalOrigin, nil, "")
+}
+
+func buildManifestPullFilesWithOptions(entry *catalog.Entry, repoType, repoID string, hf *hfclient.Client, allowLocal bool, allowedLocalOrigin string, hfMirrors []string, webSeedProxyURL string) []pullFile {
 	if entry == nil || len(entry.Manifest.Files) == 0 {
 		return nil
 	}
 	canonRoot := torrentpack.CanonicalSubsetName(entry.Manifest.RepoID, entry.Manifest.Subset, entry.Manifest.Revision)
 	var safeWebSeeds []string
 	for _, ws := range entry.Manifest.WebSeeds {
-		if isAllowedManifestWebSeed(ws, allowLocal, allowedLocalOrigin) {
+		if isAllowedManifestWebSeedWithProxy(ws, allowLocal, allowedLocalOrigin, webSeedProxyURL) {
 			safeWebSeeds = append(safeWebSeeds, strings.TrimRight(strings.TrimSpace(ws), "/"))
 		}
 	}
+	rev := strings.TrimSpace(entry.Manifest.Revision)
 	files := make([]pullFile, 0, len(entry.Manifest.Files))
 	for _, f := range entry.Manifest.Files {
-		urls := make([]string, 0, len(safeWebSeeds)+1)
+		urls := make([]string, 0, len(safeWebSeeds)+1+len(hfMirrors))
+		seen := make(map[string]struct{}, len(safeWebSeeds)+1+len(hfMirrors))
+		addURL := func(u string) {
+			u = strings.TrimSpace(u)
+			if u == "" {
+				return
+			}
+			if _, dup := seen[u]; dup {
+				return
+			}
+			seen[u] = struct{}{}
+			urls = append(urls, u)
+		}
 		for _, base := range safeWebSeeds {
 			if strings.Contains(base, "/ws/") {
-				urls = append(urls, base+"/"+canonRoot+"/"+f.Path)
+				addURL(base + "/" + canonRoot + "/" + f.Path)
 			} else {
-				urls = append(urls, base+"/"+f.Path)
+				addURL(base + "/" + f.Path)
 			}
 		}
-		urls = append(urls, hf.ResolveFileURL(repoType, repoID, entry.Manifest.Revision, f.Path))
+		addURL(hf.ResolveFileURL(repoType, repoID, entry.Manifest.Revision, f.Path))
+		if len(hfMirrors) > 0 && rev != "" && strings.TrimSpace(f.SHA256) != "" {
+			for _, mURL := range fastfetch.BuildHFMirrorFileURLs(hfMirrors, repoType, repoID, rev, f.Path) {
+				addURL(mURL)
+			}
+		}
 		files = append(files, pullFile{path: f.Path, size: f.SizeBytes, sha256: f.SHA256, urls: urls})
 	}
 	return files
@@ -4189,7 +4480,22 @@ func pullFilesHTTP(ctx context.Context, files []pullFile, opts pullFilesHTTPOpti
 
 	sharedHTTP := opts.HTTPClient
 	if sharedHTTP == nil {
-		if opts.AllowLocal && strings.TrimSpace(opts.AllowedLocalHost) != "" {
+		if strings.TrimSpace(opts.ProxyURL) != "" {
+			var allowedHosts []string
+			if opts.AllowLocal && strings.TrimSpace(opts.AllowedLocalHost) != "" {
+				allowedHosts = []string{opts.AllowedLocalHost}
+			}
+			allowAllLocal := opts.AllowLocal && len(allowedHosts) == 0
+			tr, trErr := fastfetch.NewSafeTransportWithProxyOptions(allowAllLocal, conc, opts.ProxyURL, allowedHosts...)
+			if trErr != nil {
+				return nil, 0, trErr
+			}
+			sharedHTTP = &http.Client{
+				Transport:     tr,
+				Timeout:       0,
+				CheckRedirect: fastfetch.SafeCheckRedirect,
+			}
+		} else if opts.AllowLocal && strings.TrimSpace(opts.AllowedLocalHost) != "" {
 			sharedHTTP = fastfetch.NewSafeClient(false, conc, opts.AllowedLocalHost)
 		} else {
 			sharedHTTP = fastfetch.NewSafeClient(opts.AllowLocal, conc)
@@ -4266,6 +4572,10 @@ func pullFilesHTTP(ctx context.Context, files []pullFile, opts pullFilesHTTPOpti
 		fileLabel := fmt.Sprintf("[%d/%d] %s", seqNum, totalFiles, filepath.Base(pf.path))
 		prog := newProgressRenderer(out, fileLabel)
 		httpMode := formatHTTPModeLabel(conc)
+		var fileMirrors []string
+		if strings.TrimSpace(pf.sha256) != "" {
+			fileMirrors = opts.HFMirrors
+		}
 		res, err := fastfetch.Download(ctx, fastfetch.Options{
 			URLs:            pf.urls,
 			DestPath:        dest,
@@ -4276,6 +4586,8 @@ func pullFilesHTTP(ctx context.Context, files []pullFile, opts pullFilesHTTPOpti
 			Resume:          !opts.DisableResume,
 			DisableResume:   opts.DisableResume,
 			AuthToken:       opts.AuthToken,
+			ProxyURL:        opts.ProxyURL,
+			HFMirrors:       fileMirrors,
 			HTTPClient:      sharedHTTP,
 			OnProgress: func(up fastfetch.ProgressUpdate) {
 				tot := up.TotalBytes
@@ -4362,6 +4674,10 @@ func pullFilesHTTP(ctx context.Context, files []pullFile, opts pullFilesHTTPOpti
 					}
 					pf := files[idx]
 					dest := dests[idx]
+					var fileMirrors []string
+					if strings.TrimSpace(pf.sha256) != "" {
+						fileMirrors = opts.HFMirrors
+					}
 					res, err := fastfetch.Download(poolCtx, fastfetch.Options{
 						URLs:            pf.urls,
 						DestPath:        dest,
@@ -4372,6 +4688,8 @@ func pullFilesHTTP(ctx context.Context, files []pullFile, opts pullFilesHTTPOpti
 						Resume:          !opts.DisableResume,
 						DisableResume:   opts.DisableResume,
 						AuthToken:       opts.AuthToken,
+						ProxyURL:        opts.ProxyURL,
+						HFMirrors:       fileMirrors,
 						HTTPClient:      sharedHTTP,
 					})
 					if err != nil {

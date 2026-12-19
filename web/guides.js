@@ -188,7 +188,7 @@
       <figure class="guide-visual guide-visual-photo">
         <div class="guide-browser-bar">
           <span class="gb-dots"><i></i><i></i><i></i></span>
-          <span class="gb-url">http://127.0.0.1:8787 · openface.local · v0.4.6 (100% local · zero accounts)</span>
+          <span class="gb-url">http://127.0.0.1:8787 · openface.local · v0.5.0 (100% local · zero accounts)</span>
         </div>
         <img src="/assets/guide-openface-ui.png" alt="${_ht("guides.ui.figAria")}" loading="lazy" />
         <figcaption>${_rt("guides.ui.figCap")}</figcaption>
@@ -297,7 +297,7 @@
                 id: "verify",
                 label: _t("guides.qs.s1VerifyTab"),
                 html: renderCmdBlock(
-                  "VER=v0.4.6\nBASE=https://github.com/openface-ai/openface/releases/download/$VER\ncurl -fsSLO $BASE/openface-linux-amd64\ncurl -fsSLO $BASE/SHA256SUMS.txt && curl -fsSLO $BASE/SHA256SUMS.txt.sig\nsha256sum -c --ignore-missing SHA256SUMS.txt\n# Or audit the pinned installer before running:\ncurl -fsSL https://raw.githubusercontent.com/openface-ai/openface/$VER/web/install.sh -o install.sh\nless install.sh && OPENFACE_VERSION=$VER sh install.sh",
+                  "VER=v0.5.0\nBASE=https://github.com/openface-ai/openface/releases/download/$VER\ncurl -fsSLO $BASE/openface-linux-amd64\ncurl -fsSLO $BASE/SHA256SUMS.txt && curl -fsSLO $BASE/SHA256SUMS.txt.sig\nsha256sum -c --ignore-missing SHA256SUMS.txt\n# Or audit the pinned installer before running:\ncurl -fsSL https://raw.githubusercontent.com/openface-ai/openface/$VER/web/install.sh -o install.sh\nless install.sh && OPENFACE_VERSION=$VER sh install.sh",
                   _t("guides.qs.s1VerifyNote")
                 ),
               },

@@ -254,15 +254,17 @@ func TestCatalogSnapshotZipBombRejected(t *testing.T) {
 	}
 	trusted := map[string]bool{hex.EncodeToString(pub): true}
 
-	// Build a real 65 MiB zero-filled gzip bomb (~65 KiB compressed) exceeding the 64 MiB cap.
+	// Build a real 513 MiB whitespace-newline gzip bomb (newline every 1 MiB so every line
+	// stays well under MaxCatalogLineBytes=32 MiB and genuinely exercises MaxCatalogUncompressedBytes=512 MiB).
 	var bombBuf bytes.Buffer
 	gw, err := gzip.NewWriterLevel(&bombBuf, gzip.BestSpeed)
 	if err != nil {
 		t.Fatal(err)
 	}
-	zeros := make([]byte, 1<<20) // 1 MiB chunk
-	for i := 0; i < 65; i++ {
-		if _, err := gw.Write(zeros); err != nil {
+	chunk := bytes.Repeat([]byte(" "), 1<<20) // 1 MiB chunk
+	chunk[len(chunk)-1] = '\n'
+	for i := 0; i < 513; i++ {
+		if _, err := gw.Write(chunk); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -270,8 +272,8 @@ func TestCatalogSnapshotZipBombRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, _, err := VerifyCatalogSnapshotGZ(bombBuf.Bytes(), trusted); !errors.Is(err, ErrCatalogSizeLimitExceeded) {
-		t.Fatalf("SECURITY: expected ErrCatalogSizeLimitExceeded for 65 MiB zip bomb, got err=%v", err)
+	if _, _, err := VerifyCatalogSnapshotGZ(bombBuf.Bytes(), trusted); !errors.Is(err, ErrCatalogSizeLimitExceeded) || !strings.Contains(err.Error(), "decompressed catalog exceeds") {
+		t.Fatalf("SECURITY: expected ErrCatalogSizeLimitExceeded (decompressed cap) for 513 MiB zip bomb, got err=%v", err)
 	}
 }
 

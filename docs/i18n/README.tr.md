@@ -2,7 +2,7 @@
 
 [English](../../README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [हिन्दी](README.hi.md) | [العربية](README.ar.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | Türkçe | [Bahasa Indonesia](README.id.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
 
-> Bu belge, yetkili kaynak olan [English v0.4.6](../../README.md) sürümünün Türkçe çevirisidir. Farklılık durumunda İngilizce sürüm esas alınır.
+> Bu belge, yetkili kaynak olan [English v0.5.0](../../README.md) sürümünün Türkçe çevirisidir. Farklılık durumunda İngilizce sürüm esas alınır.
 
 **Açık kaynaklı yapay zeka için kalıcı ve sansüre dirençli arşivleme katmanı.**
 
@@ -22,7 +22,7 @@ OpenFace; merkezi platformlar çevrimdışı olsa, depoları listeden çıkarsa 
 - **Doğrudan Yerel HF Önbelleğine Çekme ve Seçici Kuantlar (`v0.3.6`):** `openface pull --hf-cache`, SHA-256 doğrulamalı ağırlıkları doğrudan `~/.cache/huggingface/hub` dizinine yazar; böylece `transformers`, `vllm` ve `diffusers` vekil sunucu olmadan çevrimdışı yükleme yapar. `--include "*Q4_K_M*.gguf"` ile yüzlerce GB'lık kuant depolarından yalnızca istediğiniz dosya(ları) çekebilirsiniz.
 - **Sunucusuz BEP-44 İmzalı DHT Yedeği (`v0.3.6`):** Anahtarsız yansılar ve besleyiciler tarafından Mainline BitTorrent DHT üzerinde yenilenen önceden imzalanmış Ed25519 BEP-44 değiştirilebilir işaretçileri sayesinde, tüm alan adları, yansılar ve `.onion` adresleri çevrimdışı olsa bile `openface pull` ve `openface resolve --dht` doğrulanmış arşivleri çözümleyebilir.
 - **Sağlamlaştırılmış Sıfır Güven Güvenliği (`v0.3.0`–`v0.4.1`):** Yerleşik Ed25519 tanık genel anahtarı sabitleme (fail-closed), kanonik olmayan/küçük mertebeli anahtar reddine sahip alan ayrıştırmalı v2 onayları, bağımsız çoklu tanık eş-imzalama (`openface co-sign`), otomatik `trust_remote_code` (`.py`) ve Pickle ağırlık denetimi, Resmi Kuruluş izin listesi rozetleri, yazım hatası taklit (typosquatting) koruması, SLSA derleme köken kanıtı ve isteğe bağlı canlı `--verify-hf` çapraz doğrulaması.
-- **Üst Akış Silinme Kanaryası (`RESCUED`), Yerel Masaüstü Uygulaması (`openface ui`), Donanım Uyumu ve Doğrulanmış Yerel Çalıştırıcı (`v0.4.0`–`v0.4.6`):** Histerezis korumalı üst akış canlılık izleyici, silinen veya erişime kapatılan depoları kurtarma önceliğine yükseltir, üst akış değişikliklerini işaretler (`Update Available`) ve kurtarılan arşivleri tahliyeden korur; `openface run` Ed25519 + SHA-256 doğrulaması yapar, yardımcı MTP/draft/imatrix yan GGUF dosyalarını otomatik olarak hariç tutar, VLM `mmproj` projektörlerini eşleştirir, VRAM kapasiteniz (`8`–`128 GB`) için en uygun kuantları seçer ve `llama-server`, `llama-cli`, `strata`, `koboldcpp`, `mlx_lm.server`, `ollama`, `sglang` veya `vllm` motorlarını kesinlikle yalnızca `127.0.0.1` üzerinde başlatır; `openface ui` gömülü yalnızca localhost (`127.0.0.1:8787`) masaüstü uygulamasını çalıştırır; `openface list`/`rm`, `openface archive` ve sıfır yapılandırmalı `openface verify <path>` yerel doğrulanmış ağırlıkları yönetir.
+- **Üst Akış Silinme Kanaryası (`RESCUED`), Yerel Masaüstü Uygulaması (`openface ui`), Donanım Uyumu ve Doğrulanmış Yerel Çalıştırıcı (`v0.4.0`–`v0.5.0`):** Histerezis korumalı üst akış canlılık izleyici, silinen veya erişime kapatılan depoları kurtarma önceliğine yükseltir, üst akış değişikliklerini işaretler (`Update Available`) ve kurtarılan arşivleri tahliyeden korur; `openface run` Ed25519 + SHA-256 doğrulaması yapar, yardımcı MTP/draft/imatrix yan GGUF dosyalarını otomatik olarak hariç tutar, VLM `mmproj` projektörlerini eşleştirir, VRAM kapasiteniz (`8`–`128 GB`) için en uygun kuantları seçer ve `llama-server`, `llama-cli`, `strata`, `koboldcpp`, `mlx_lm.server`, `ollama`, `sglang` veya `vllm` motorlarını kesinlikle yalnızca `127.0.0.1` üzerinde başlatır; `openface ui` gömülü yalnızca localhost (`127.0.0.1:8787`) masaüstü uygulamasını çalıştırır; `openface list`/`rm`, `openface archive` ve sıfır yapılandırmalı `openface verify <path>` yerel doğrulanmış ağırlıkları yönetir.
 - **%100 Çatallanabilir Çoklu Protokollü Keşif Ağı (`13` Açık Kanal):** Yerleşik otomatik HTTPS yansı yük devretme (`openface.co`, `us`, `nl`, `se`), sıfır DNS'li Tor v3 `.onion` yansısı, BEP-44 DHT + Katalog Torrenti (`openface sync --dht`), RSS 2.0 (`/feed.xml?org=`), JSON Feed 1.1 (`/feed.json`), Torznab (`/api/v1/torznab`), Nostr NIP-35 (`kind:2003`), ActivityPub (`@archive@openface.co`), ATProto (`did:web`), deterministik Git/Codeberg/Radicle yansıları (`openface syndicate git-mirror`), DNSSEC `TXT` (`_openface.openface.co`), IPNS (`openface resolve --ipns`) ve HMAC-SHA256 web kancaları. Bkz. **[docs/syndication.md](../syndication.md)** ve **[docs/ecosystem-activation.md](../ecosystem-activation.md)**.
 
 ---
@@ -56,9 +56,9 @@ uvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8
 Belirli bir sürümü incelemeyi veya sabitlemeyi mi tercih ediyorsunuz?
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.6/web/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.5.0/web/install.sh -o install.sh
 less install.sh
-OPENFACE_VERSION=v0.4.6 sh install.sh
+OPENFACE_VERSION=v0.5.0 sh install.sh
 ```
 
 Veya önceden derlenmiş statik ikilileri (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`, `windows/amd64`, `windows/arm64`) `SHA256SUMS.txt` ve SLSA köken kanıtı ile birlikte [GitHub Releases](https://github.com/openface-ai/openface/releases) sayfasından indirin. `openface`, `openface-seeder` ve `openface-api` bileşenlerini birlikte kurmak için `OPENFACE_INSTALL_ALL=1` kullanın.
@@ -105,6 +105,10 @@ openface pull --dht Qwen/Qwen3-0.6B-FP8
 # Üst akış erişilebilirken manifest sürümünü ve dosya SHA-256 değerlerini huggingface.co ile canlı çapraz doğrulayın
 openface pull --verify-hf Qwen/Qwen3-0.6B-FP8
 
+# Değiştirilemez arşiv revizyon geçmişini (Güncel + İlk Sürüm + dosya farkları) inceleyin ve sabitlenmiş geçmiş bir commit'i indirin
+openface revisions Qwen/Qwen3-0.6B-FP8
+openface pull Qwen/Qwen3-0.6B-FP8 --rev <commit-sha>
+
 # DHT/izleyiciler üzerinden herhangi bir ham magnet URI veya yalın v1/v2 infohash ile doğrudan çekin
 openface pull "magnet:?xt=urn:btmh:1220..."
 
@@ -114,6 +118,17 @@ openface status --markdown
 
 # Arşivlenmiş bir commit'i bağımsız olarak akış halinde doğrulayın ve eş-imzalayın (izin listeli tanık anahtarları)
 openface co-sign Qwen/Qwen3-0.6B-FP8 --from-hf --sign-key witness.key --witness-id my-lab
+
+# Güvenilen Ed25519 tanık eş-imzalayıcı anahtarlarını yönetin (~/.openface/witnesses.json)
+openface trust list
+openface trust add <64-char-ed25519-pubkey-hex> --label my-lab
+
+# Kısıtlı ağlar: güvenilmeyen HF yansısı + ayrı katalog/WebSeed vekil sunucuları + özel izleyiciler
+openface pull Qwen/Qwen3-0.6B-FP8 --p2p --hf-mirrors https://hf-mirror.com --catalog-proxy socks5h://127.0.0.1:1080
+openface doctor --hf-mirrors https://hf-mirror.com
+
+# openface.co'nun %100 statik, arka uçsuz ve aranabilir bir yansısını dışa aktarın (IPFS, Codeberg Pages, Tor .onion)
+openface build-static --out ./static-site
 ```
 
 Hafif sıfır kopyalı arka plan besleyicisini istediğiniz zaman yönetin (varsayılan nazik `5 MB/s` yükleme sınırı):
@@ -207,10 +222,10 @@ docker run -d --name openface-seeder --restart unless-stopped \
   -e ENABLE_P2P=true \
   -e ENABLE_REBALANCE=true \
   -e MIN_FREE_DISK=10GB \
-  ghcr.io/openface-ai/openface-seeder:v0.4.6
+  ghcr.io/openface-ai/openface-seeder:v0.5.0
 ```
 
-Ayrıntılı ev sunucusu (homelab) denetimleri (`v0.4.4`–`v0.4.6`): `--max-upload` / `--max-download` (`MAX_UPLOAD_RATE` / `MAX_DOWNLOAD_RATE`) ile gelen/giden bant genişliğini sınırlayın, `--schedule "23:00-07:00=unlimited,07:00-23:00=5MB"` (`BANDWIDTH_SCHEDULE`) ile Sessiz Saatler (Quiet Hours) tanımlayın, `--pin` (`PIN_REPOS`) ile favorileri sabitleyin, `--models-only` / `--only-org` / `--exclude` ile filtreleyin, `--min-free-disk` (`MIN_FREE_DISK`, varsayılan `10GB`) ile asgari boş disk alanını zorunlu kılın ve `openface doctor` ile UPnP/NAT port erişilebilirliğini denetleyin (`openface seed` için varsayılan port `6883`; `openface-seeder` için `6881`).
+Ayrıntılı ev sunucusu (homelab) denetimleri (`v0.4.4`–`v0.5.0`): `--max-upload` / `--max-download` (`MAX_UPLOAD_RATE` / `MAX_DOWNLOAD_RATE`) ile gelen/giden bant genişliğini sınırlayın, `--schedule "23:00-07:00=unlimited,07:00-23:00=5MB"` (`BANDWIDTH_SCHEDULE`) ile Sessiz Saatler (Quiet Hours) tanımlayın, `--pin` (`PIN_REPOS`) ile favorileri sabitleyin, `--models-only` / `--only-org` / `--exclude` ile filtreleyin, `--min-free-disk` (`MIN_FREE_DISK`, varsayılan `10GB`) ile asgari boş disk alanını zorunlu kılın ve `openface doctor` ile UPnP/NAT port erişilebilirliğini denetleyin (`openface seed` için varsayılan port `6883`; `openface-seeder` için `6881`).
 
 **Unraid, TrueNAS, Synology, CasaOS veya Docker Compose** üzerinde mi çalışıyorsunuz? [`deploy/nas/`](../../deploy/nas/) dizininden kullanıma hazır sağlamlaştırılmış bir şablon alın. 14 günlük günlük yükleme grafiği, kalıcı yerel başlangıç dönüm noktaları, `/api/stats` ve Prometheus `/metrics` içeren %100 yerel durum panosu için `-e OPENFACE_METRICS_ADDR=:9090` (`127.0.0.1:9090` adresine eşlenmiş, veya yerelde `--metrics-addr 127.0.0.1:9090`) seçeneğini etkinleştirin — ya da terminalinizde istediğiniz zaman `openface status` çalıştırın.
 
@@ -284,7 +299,7 @@ docker run -d --name openface-mirror --restart unless-stopped \
   -p 8080:8080 -v openface-mirror:/data \
   -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
   -e OPENFACE_DHT_REPUBLISH=true \
-  ghcr.io/openface-ai/openface-api:v0.4.6
+  ghcr.io/openface-ai/openface-api:v0.5.0
 ```
 
 Hem `catalog.jsonl` dosyasını hem de Ed25519 doğrulamalı `.torrent` nesnelerini otomatik olarak klonlar ve her 5 dakikada bir sürekli senkronize eder; ayrıca sunucuda hiçbir özel anahtar bulundurmadan Mainline DHT üzerinde önceden imzalanmış BEP-44 DHT işaretçilerini nazikçe yeniler.
@@ -347,13 +362,16 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # veya ortam değişke
 
 ## CLI Komut Başvurusu
 
-Tam bayrak belgeleri için `openface <command> -h` çalıştırın veya adım adım rehberler için [`docs/cli-cookbook.md`](../cli-cookbook.md), [`docs/local-ui.md`](../local-ui.md), [`docs/node-setup.md`](../node-setup.md), [`SECURITY.md`](../../SECURITY.md) ve [openface.co/#guides](https://openface.co/#guides) kaynaklarına bakın.
+Tam bayrak belgeleri için `openface <command> -h` çalıştırın veya adım adım rehberler için [`docs/cli-cookbook.md`](../cli-cookbook.md), [`docs/local-ui.md`](../local-ui.md), [`docs/node-setup.md`](../node-setup.md), [`docs/restricted-networks.md`](../restricted-networks.md), [`docs/disaster-recovery.md`](../disaster-recovery.md), [`SECURITY.md`](../../SECURITY.md) ve [openface.co/#guides](https://openface.co/#guides) kaynaklarına bakın.
 
 | Komut | Amaç |
 | :--- | :--- |
-| `openface ui` | Tek tıkla indirme, VRAM uyum seçici, bilgisayar önbellek taraması ve besleyici denetimleri için gömülü yalnızca localhost (`127.0.0.1:8787`) yerel tarayıcı panosunu başlatır |
+| `openface ui` | Tek tıkla indirme, VRAM uyum seçici, bilgisayar önbellek taraması, besleyici denetimleri ve çevrimdışı doğrulanmış anlık görüntü taraması (`--offline`) için gömülü yalnızca localhost (`127.0.0.1:8787`) yerel tarayıcı panosunu başlatır |
 | `openface run` | Gerekirse indirir, Ed25519 + SHA-256 doğrulaması yapar, VLM `mmproj` projektörünü otomatik eşleştirir ve `llama-server` / `llama-cli` / `strata` / `koboldcpp` / `mlx_lm` / `ollama` / `vllm` / `sglang` motorlarını yalnızca `127.0.0.1` üzerinde başlatır |
-| `openface pull` | Doğrulanmış modelleri/veri kümelerini WebSeed veya `--p2p` üzerinden indirir (`--hf-cache`, `--include`, `--file`, `--ollama`, `--lmstudio`, `--comfyui`, `--dht`, `--nostr`, `--verify-hf`, `--seed`, ham magnet/infohash) |
+| `openface pull` | Doğrulanmış modelleri/veri kümelerini WebSeed veya `--p2p` üzerinden indirir (`--hf-cache`, `--include`, `--file`, `--rev`, `--hf-mirrors`, `--proxy`/`--catalog-proxy`/`--webseed-proxy`/`--p2p-proxy`, `--extra-trackers`, `--ollama`, `--lmstudio`, `--comfyui`, `--dht`, `--nostr`, `--verify-hf`, `--seed`, ham magnet/infohash) |
+| `openface revisions` | Bir deponun değiştirilemez arşiv revizyon zaman çizelgesini (Güncel, İlk Sürüm, dosya farkları, besleyici sayıları) ve anlamsal üst akış kayma (drift) özetini inceler (`--offline`, `--json`) |
+| `openface trust` | `0600` izinli `~/.openface/witnesses.json` dosyasında kullanıcı tarafından genişletilebilen Ed25519 tanık eş-imzalayıcı genel anahtarlarını yönetir (`list`, `add`, `rm`) |
+| `openface build-static` | IPFS/IPNS, Codeberg/GitHub/Cloudflare Pages, Arweave veya Tor `.onion` için hazır, %100 statik ve arka uçsuz aranabilir `openface.co` yansısı dışa aktarır |
 | `openface list` / `openface rm` | Önbelleklerde yerelde tutulan/indirilen OpenFace modellerini inceler ve disk alanını temiz biçimde geri kazanır |
 | `openface archive` | Terminalinizden herkese açık herhangi bir Hugging Face model veya veri kümesi deposunu tanık arşivleme kuyruğuna gönderir (`--type`, `--wait`) |
 | `openface cross-seed` | PirateFace, ModelScope, LM Studio, Ollama, ComfyUI, HF Önbelleği veya NAS ağırlıklarını SHA-256 ile eşleştirir ve 0 ek diskle besler (`--auto`, `--seed`, `--daemon`, `--qbt-url`, `--transmission-url`) |
@@ -376,7 +394,7 @@ Tam bayrak belgeleri için `openface <command> -h` çalıştırın veya adım ad
 | `openface mirror-sync` | `/api/v1/snapshot/catalog.jsonl` ve doğrulanmış `.torrent` dosyalarını yerelde klonlar/senkronize eder |
 | `openface keygen` | Ed25519 tanık anahtar çifti oluşturur |
 | `openface dht-backfill` | Yerel bir tanık anahtarıyla önceden imzalanmış BEP-44 DHT zarflarını toplu imzalayıp yüklemek için operatör aracı |
-| `openface update` (`v0.4.2`+ sürümlerinde `upgrade`) | Güncellemeleri kontrol eder ve Ed25519 imzalı (`SHA256SUMS.txt.sig`) + SHA-256 doğrulamalı GitHub Releases üzerinden atomik olarak kendini yükseltir |
+| `openface update` (`upgrade`) | Güncellemeleri kontrol eder ve Ed25519 imzalı (`SHA256SUMS.txt.sig`) çoklu platform yük devretmesiyle (GitHub Releases → Codeberg → yansılar) atomik olarak kendini yükseltir |
 
 ---
 
@@ -390,7 +408,7 @@ Tüm okuma uç noktaları herkese açıktır, kimlik doğrulaması gerektirmez v
 | `GET /api/v1/stats` | Canlı katalog, doğrulanmış baytlar, Tier-0 kapsamı, etkin besleyici düğümleri ve sürü besleyici/indirici sayıları |
 | `GET /api/v1/metrics` | İzleme ve Grafana için Prometheus metin sunumu metrikleri |
 | `GET /api/v1/repos` | Sunucu tarafı arama, çok boyutlu filtreleme (`type`, `format`, `tier`, `health`, `org`, `license`, `tag`, `min_bytes`, `max_bytes`, `verified`, `official`, `slim`) ve sayfalama |
-| `GET /api/v1/repos/{type}/{org}/{repo}` | Tam doğrulanmış manifest, dosya bazlı SHA-256 listesi, güvenlik denetimi, kardeş `variants[]`, tanık onayları, dilim sağlığı, `upstream_ahead` ve BEP-44 `dht_record` |
+| `GET /api/v1/repos/{type}/{org}/{repo}` | Tam doğrulanmış manifest, dosya bazlı SHA-256 listesi, güvenlik denetimi, kardeş `variants[]`, değiştirilemez `revisions[]`, anlamsal `drift`, tanık onayları, dilim sağlığı, `upstream_ahead` ve BEP-44 `dht_record` |
 | `GET /api/v1/repos/{type}/{org}/{repo}/variants` | Resmi Kuruluş ve güvenlik sıralamasına göre kardeş BF16, FP8, GGUF, MLX ve NVFP4 arşivlerini listeleyen biçim ve kuant değiştirici |
 | `GET /api/v1/badge/{type}/{org}/{repo}.svg` | README dosyaları için Shields tarzı canlı SVG durum rozeti (`Verified · N seeders`, `Verified · WebSeed`, `RESCUED`) |
 | `GET /models/{org}/{repo}` · `/datasets/{org}/{repo}` | Sunucu tarafında işlenen SEO `<head>` meta verileri, JSON-LD ve `/sitemap.xml` ile temiz, taranabilir depo sayfaları |
@@ -411,7 +429,7 @@ Tüm okuma uç noktaları herkese açıktır, kimlik doğrulaması gerektirmez v
 ```text
 openface/
 ├── spec/                  # Kanonik Paketleme Belirtimi v1+v2, Manifest JSON Şeması, Tier-0 Nuh'un Gemisi hedefleri
-├── docs/                  # Kurulum, dağıtım ve etkinleştirme belgeleri (node-setup.md, syndication.md, ecosystem-activation.md, become-a-witness.md, local-ui.md, cli-cookbook.md)
+├── docs/                  # Kurulum, kısıtlı ağlar, olağanüstü durum kurtarma ve dağıtım belgeleri (node-setup.md, restricted-networks.md, disaster-recovery.md, syndication.md, ecosystem-activation.md, become-a-witness.md, local-ui.md, cli-cookbook.md)
 ├── SECURITY.md            # Sürüm imzalama anahtarı, SLSA doğrulaması, tehdit modeli ve özel bildirim politikası
 ├── CONTRIBUTING.md        # Geliştirme/test iş akışı, dil ekleme ve PR kontrol listesi
 ├── pkg/
@@ -422,7 +440,8 @@ openface/
 │   ├── snapshotcache/     # Sıkı Ed25519 doğrulamalı ve yerel çevrimdışı önbellekli Gzip/ETag anlık görüntü istemcisi
 │   ├── crossseed/         # Evrensel sıfır kopyalı SHA-256 çapraz besleyici (HF, PirateFace, ModelScope, LM Studio, Ollama, NAS)
 │   ├── btclient/          # Sıfır kopyalı çapraz besleme için doğrudan qBittorrent Web UI ve Transmission RPC istemcileri
-│   ├── localui/           # CSRF ve Origin yalıtımlı gömülü yalnızca yerel döngü tarayıcı panosu (`openface ui`)
+│   ├── localui/           # CSRF ve Origin yalıtımlı gömülü yalnızca yerel döngü tarayıcı panosu (`openface ui`, çevrimdışı öncelikli anlık görüntü yedeği)
+│   ├── staticexport/      # IPFS, Codeberg/GitHub Pages ve Tor .onion için arka uçsuz statik web sitesi dışa aktarıcısı (`openface build-static`)
 │   ├── hwfit/             # Yerel RAM/VRAM algılama, GGUF kuant sıralama (yardımcı MTP/draft/imatrix hariç) ve otomatik mmproj eşleştirme
 │   ├── localrun/          # llama-server, llama-cli, mlx_lm.server, ollama ve vllm için doğrulanmış yerel çıkarım başlatıcı (`openface run`)
 │   ├── localmodels/       # Etkin besleme silme kilitleriyle birleşik yerel model envanteri (`openface list` / `openface rm`)

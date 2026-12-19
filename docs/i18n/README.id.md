@@ -2,7 +2,7 @@
 
 [English](../../README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [हिन्दी](README.hi.md) | [العربية](README.ar.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | Bahasa Indonesia | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
 
-> Terjemahan ini disinkronkan dari [versi bahasa Inggris `v0.4.6`](../../README.md). Jika terdapat perbedaan, [versi bahasa Inggris](../../README.md) menjadi acuan utama.
+> Terjemahan ini disinkronkan dari [versi bahasa Inggris `v0.5.0`](../../README.md). Jika terdapat perbedaan, [versi bahasa Inggris](../../README.md) menjadi acuan utama.
 
 **Lapisan pengarsipan permanen dan tahan sensor untuk AI sumber terbuka.**
 
@@ -22,7 +22,7 @@ OpenFace adalah protokol pengarsipan berlisensi MIT, CLI, jaringan seeder BitTor
 - **Unduhan Langsung ke Cache HF Native & Quant Selektif (`v0.3.6`):** `openface pull --hf-cache` menulis bobot terverifikasi SHA-256 langsung ke `~/.cache/huggingface/hub` agar `transformers`, `vllm`, dan `diffusers` memuat secara luring tanpa proxy. `--include "*Q4_K_M*.gguf"` hanya menarik berkas persis yang Anda inginkan dari repositori quant berukuran ratusan GB.
 - **Fallback DHT BEP-44 Bertanda Tangan Tanpa Server (`v0.3.6`):** Penunjuk mutabel BEP-44 prapenandatanganan Ed25519 yang diperbarui di seluruh Mainline BitTorrent DHT oleh mirror tanpa kunci dan seeder memastikan `openface pull` dan `openface resolve --dht` tetap dapat menyelesaikan arsip terverifikasi meski semua domain, mirror, dan `.onion` luring.
 - **Keamanan Zero-Trust yang Diperkeras (`v0.3.0`–`v0.4.1`):** Penyematan kunci publik saksi Ed25519 bawaan (fail-closed), atestasi v2 dengan pemisahan domain beserta penolakan kunci non-kanonis/orde kecil, co-signing multi-saksi independen (`openface co-sign`), audit otomatis `trust_remote_code` (`.py`) & bobot Pickle, lencana daftar izin Organisasi Resmi, penolakan typosquatting, provenans build SLSA, serta pemeriksaan silang langsung opsional `--verify-hf`.
-- **Pemantau Penghapusan Upstream (`RESCUED`), Aplikasi Desktop Lokal (`openface ui`), Kesesuaian Perangkat Keras & Peluncur Lokal Terverifikasi (`v0.4.0`–`v0.4.6`):** Pemantau ketersediaan upstream berpelindung histeresis mempromosikan repositori yang dihapus atau dibatasi ke prioritas penyelamatan, menandai pembaruan di upstream (`Update Available`), dan melindungi arsip yang diselamatkan dari penghapusan otomatis; `openface run` memverifikasi Ed25519 + SHA-256, mengecualikan berkas GGUF pendamping tambahan (MTP/draft/imatrix) secara otomatis, memasangkan proyektor VLM `mmproj`, memilih quant optimal sesuai VRAM Anda (`8`–`128 GB`), lalu menjalankan `llama-server`, `llama-cli`, `strata`, `koboldcpp`, `mlx_lm.server`, `ollama`, `sglang`, atau `vllm` secara ketat hanya di `127.0.0.1`; `openface ui` menjalankan aplikasi desktop bawaan khusus localhost (`127.0.0.1:8787`); `openface list`/`rm`, `openface archive`, dan `openface verify <path>` tanpa konfigurasi mengelola bobot lokal yang terverifikasi.
+- **Pemantau Penghapusan Upstream (`RESCUED`), Aplikasi Desktop Lokal (`openface ui`), Kesesuaian Perangkat Keras & Peluncur Lokal Terverifikasi (`v0.4.0`–`v0.5.0`):** Pemantau ketersediaan upstream berpelindung histeresis mempromosikan repositori yang dihapus atau dibatasi ke prioritas penyelamatan, menandai pembaruan di upstream (`Update Available`), dan melindungi arsip yang diselamatkan dari penghapusan otomatis; `openface run` memverifikasi Ed25519 + SHA-256, mengecualikan berkas GGUF pendamping tambahan (MTP/draft/imatrix) secara otomatis, memasangkan proyektor VLM `mmproj`, memilih quant optimal sesuai VRAM Anda (`8`–`128 GB`), lalu menjalankan `llama-server`, `llama-cli`, `strata`, `koboldcpp`, `mlx_lm.server`, `ollama`, `sglang`, atau `vllm` secara ketat hanya di `127.0.0.1`; `openface ui` menjalankan aplikasi desktop bawaan khusus localhost (`127.0.0.1:8787`); `openface list`/`rm`, `openface archive`, dan `openface verify <path>` tanpa konfigurasi mengelola bobot lokal yang terverifikasi.
 - **Jaringan Penemuan Multi-Protokol 100% Dapat Di-fork (`13` Kanal Terbuka):** Failover mirror HTTPS otomatis bawaan (`openface.co`, `us`, `nl`, `se`), mirror Tor v3 `.onion` tanpa DNS, BEP-44 DHT + Torrent Katalog (`openface sync --dht`), RSS 2.0 (`/feed.xml?org=`), JSON Feed 1.1 (`/feed.json`), Torznab (`/api/v1/torznab`), Nostr NIP-35 (`kind:2003`), ActivityPub (`@archive@openface.co`), ATProto (`did:web`), mirror Git/Codeberg/Radicle deterministik (`openface syndicate git-mirror`), DNSSEC `TXT` (`_openface.openface.co`), IPNS (`openface resolve --ipns`), dan webhook HMAC-SHA256. Lihat **[docs/syndication.md](../syndication.md)** dan **[docs/ecosystem-activation.md](../ecosystem-activation.md)**.
 
 ---
@@ -56,9 +56,9 @@ uvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8
 Ingin memeriksa skrip atau mengunci versi tertentu terlebih dahulu?
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.6/web/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.5.0/web/install.sh -o install.sh
 less install.sh
-OPENFACE_VERSION=v0.4.6 sh install.sh
+OPENFACE_VERSION=v0.5.0 sh install.sh
 ```
 
 Atau unduh biner statis siap pakai (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`, `windows/amd64`, `windows/arm64`) lengkap dengan `SHA256SUMS.txt` dan provenans SLSA dari [GitHub Releases](https://github.com/openface-ai/openface/releases). Berikan `OPENFACE_INSTALL_ALL=1` untuk memasang `openface`, `openface-seeder`, dan `openface-api` sekaligus.
@@ -105,6 +105,10 @@ openface pull --dht Qwen/Qwen3-0.6B-FP8
 # Periksa silang revisi manifes & SHA-256 berkas secara langsung ke huggingface.co saat upstream dapat diakses
 openface pull --verify-hf Qwen/Qwen3-0.6B-FP8
 
+# Periksa riwayat revisi terarsip yang imutabel (Current + Genesis + perbedaan berkas) dan unduh commit historis tertentu
+openface revisions Qwen/Qwen3-0.6B-FP8
+openface pull Qwen/Qwen3-0.6B-FP8 --rev <commit-sha>
+
 # Unduh langsung dari URI magnet mentah atau infohash v1/v2 murni lewat DHT/tracker
 openface pull "magnet:?xt=urn:btmh:1220..."
 
@@ -114,6 +118,17 @@ openface status --markdown
 
 # Verifikasi streaming & tanda tangani bersama commit terarsip secara independen (kunci saksi dalam daftar izin)
 openface co-sign Qwen/Qwen3-0.6B-FP8 --from-hf --sign-key witness.key --witness-id my-lab
+
+# Kelola kunci penanda tangan bersama saksi Ed25519 tepercaya (~/.openface/witnesses.json)
+openface trust list
+openface trust add <64-char-ed25519-pubkey-hex> --label my-lab
+
+# Jaringan terbatas: mirror HF tidak tepercaya + proxy katalog/WebSeed terpisah + tracker kustom
+openface pull Qwen/Qwen3-0.6B-FP8 --p2p --hf-mirrors https://hf-mirror.com --catalog-proxy socks5h://127.0.0.1:1080
+openface doctor --hf-mirrors https://hf-mirror.com
+
+# Ekspor mirror openface.co 100% statis, dapat dicari, tanpa backend (IPFS, Codeberg Pages, Tor .onion)
+openface build-static --out ./static-site
 ```
 
 Kelola seeder latar belakang tanpa salin yang ringan kapan saja (batas unggah bawaan yang sopan `5 MB/s`):
@@ -207,10 +222,10 @@ docker run -d --name openface-seeder --restart unless-stopped \
   -e ENABLE_P2P=true \
   -e ENABLE_REBALANCE=true \
   -e MIN_FREE_DISK=10GB \
-  ghcr.io/openface-ai/openface-seeder:v0.4.6
+  ghcr.io/openface-ai/openface-seeder:v0.5.0
 ```
 
-Kontrol homelab terperinci (`v0.4.4`–`v0.4.6`): batasi trafik masuk/keluar dengan `--max-upload` / `--max-download` (`MAX_UPLOAD_RATE` / `MAX_DOWNLOAD_RATE`), atur Jam Tenang (Quiet Hours) lewat `--schedule "23:00-07:00=unlimited,07:00-23:00=5MB"` (`BANDWIDTH_SCHEDULE`), sematkan favorit dengan `--pin` (`PIN_REPOS`), saring dengan `--models-only` / `--only-org` / `--exclude`, tegakkan batas ruang kosong minimum dengan `--min-free-disk` (`MIN_FREE_DISK`, bawaan `10GB`), dan periksa keterjangkauan port UPnP/NAT melalui `openface doctor` (port bawaan `6883` untuk `openface seed`; `6881` untuk `openface-seeder`).
+Kontrol homelab terperinci (`v0.4.4`–`v0.5.0`): batasi trafik masuk/keluar dengan `--max-upload` / `--max-download` (`MAX_UPLOAD_RATE` / `MAX_DOWNLOAD_RATE`), atur Jam Tenang (Quiet Hours) lewat `--schedule "23:00-07:00=unlimited,07:00-23:00=5MB"` (`BANDWIDTH_SCHEDULE`), sematkan favorit dengan `--pin` (`PIN_REPOS`), saring dengan `--models-only` / `--only-org` / `--exclude`, tegakkan batas ruang kosong minimum dengan `--min-free-disk` (`MIN_FREE_DISK`, bawaan `10GB`), dan periksa keterjangkauan port UPnP/NAT melalui `openface doctor` (port bawaan `6883` untuk `openface seed`; `6881` untuk `openface-seeder`).
 
 Berjalan di **Unraid, TrueNAS, Synology, CasaOS, atau Docker Compose**? Ambil templat siap pakai yang telah diperkeras dari [`deploy/nas/`](../../deploy/nas/). Aktifkan `-e OPENFACE_METRICS_ADDR=:9090` (dipetakan ke `127.0.0.1:9090`, atau `--metrics-addr 127.0.0.1:9090` secara native) untuk dasbor status 100% lokal dengan grafik unggahan harian 14 hari, pencapaian awal lokal persisten, `/api/stats`, dan Prometheus `/metrics` — atau jalankan `openface status` kapan saja di terminal Anda.
 
@@ -284,7 +299,7 @@ docker run -d --name openface-mirror --restart unless-stopped \
   -p 8080:8080 -v openface-mirror:/data \
   -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
   -e OPENFACE_DHT_REPUBLISH=true \
-  ghcr.io/openface-ai/openface-api:v0.4.6
+  ghcr.io/openface-ai/openface-api:v0.5.0
 ```
 
 Otomatis mengkloning dan terus menyinkronkan `catalog.jsonl` maupun blob `.torrent` terverifikasi Ed25519 setiap 5 menit, serta memperbarui penunjuk DHT BEP-44 prapenandatanganan secara halus di Mainline DHT tanpa kunci privat di host.
@@ -347,13 +362,16 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # atau env: LATENCY_PA
 
 ## Referensi Perintah CLI
 
-Jalankan `openface <command> -h` untuk dokumentasi flag lengkap, atau lihat panduan langkah demi langkah di [`docs/cli-cookbook.md`](../cli-cookbook.md), [`docs/local-ui.md`](../local-ui.md), [`docs/node-setup.md`](../node-setup.md), [`SECURITY.md`](../../SECURITY.md), dan [openface.co/#guides](https://openface.co/#guides).
+Jalankan `openface <command> -h` untuk dokumentasi flag lengkap, atau lihat panduan langkah demi langkah di [`docs/cli-cookbook.md`](../cli-cookbook.md), [`docs/local-ui.md`](../local-ui.md), [`docs/node-setup.md`](../node-setup.md), [`docs/restricted-networks.md`](../restricted-networks.md), [`docs/disaster-recovery.md`](../disaster-recovery.md), [`SECURITY.md`](../../SECURITY.md), dan [openface.co/#guides](https://openface.co/#guides).
 
 | Perintah | Kegunaan |
 | :--- | :--- |
-| `openface ui` | Meluncurkan dasbor browser lokal bawaan khusus localhost (`127.0.0.1:8787`) untuk unduhan 1 klik, pemilih kesesuaian VRAM, pemindaian cache PC, dan kontrol seeder |
+| `openface ui` | Meluncurkan dasbor browser lokal bawaan khusus localhost (`127.0.0.1:8787`) untuk unduhan 1 klik, pemilih kesesuaian VRAM, pemindaian cache PC, kontrol seeder, dan penjelajahan snapshot terverifikasi secara luring (`--offline`) |
 | `openface run` | Mengunduh (jika perlu), memverifikasi Ed25519 + SHA-256, memasangkan proyektor VLM `mmproj` otomatis, dan menjalankan `llama-server` / `llama-cli` / `strata` / `koboldcpp` / `mlx_lm` / `ollama` / `vllm` / `sglang` secara ketat di `127.0.0.1` |
-| `openface pull` | Mengunduh model/dataset terverifikasi via WebSeed atau `--p2p` (`--hf-cache`, `--include`, `--file`, `--ollama`, `--lmstudio`, `--comfyui`, `--dht`, `--nostr`, `--verify-hf`, `--seed`, magnet/infohash mentah) |
+| `openface pull` | Mengunduh model/dataset terverifikasi via WebSeed atau `--p2p` (`--hf-cache`, `--include`, `--file`, `--rev`, `--hf-mirrors`, `--proxy`/`--catalog-proxy`/`--webseed-proxy`/`--p2p-proxy`, `--extra-trackers`, `--ollama`, `--lmstudio`, `--comfyui`, `--dht`, `--nostr`, `--verify-hf`, `--seed`, magnet/infohash mentah) |
+| `openface revisions` | Memeriksa lini masa revisi terarsip yang imutabel milik repositori (Current, Genesis, perbedaan berkas, jumlah seeder) serta ringkasan perubahan semantik upstream (`--offline`, `--json`) |
+| `openface trust` | Mengelola kunci publik penanda tangan bersama saksi Ed25519 yang dapat ditambah pengguna di `~/.openface/witnesses.json` berizin `0600` (`list`, `add`, `rm`) |
+| `openface build-static` | Mengekspor mirror `openface.co` 100% statis, dapat dicari, dan tanpa backend yang siap untuk IPFS/IPNS, Codeberg/GitHub/Cloudflare Pages, Arweave, atau Tor `.onion` |
 | `openface list` / `openface rm` | Memeriksa model OpenFace yang tersimpan di cache/terunduh lokal di seluruh cache dan membebaskan ruang disk dengan bersih |
 | `openface archive` | Mengirimkan repo publik model atau dataset Hugging Face mana pun ke antrean pengarsipan saksi dari terminal Anda (`--type`, `--wait`) |
 | `openface cross-seed` | Mencocokkan bobot PirateFace, ModelScope, LM Studio, Ollama, ComfyUI, Cache HF, atau NAS berdasarkan SHA-256 & seeding dengan 0 disk tambahan (`--auto`, `--seed`, `--daemon`, `--qbt-url`, `--transmission-url`) |
@@ -376,7 +394,7 @@ Jalankan `openface <command> -h` untuk dokumentasi flag lengkap, atau lihat pand
 | `openface mirror-sync` | Mengkloning/menyinkronkan `/api/v1/snapshot/catalog.jsonl` dan blob `.torrent` terverifikasi secara lokal |
 | `openface keygen` | Membuat pasangan kunci saksi Ed25519 |
 | `openface dht-backfill` | Utilitas operator untuk menandatangani dan mengunggah amplop DHT BEP-44 prapenandatanganan secara massal dari kunci saksi lokal |
-| `openface update` (`upgrade` di `v0.4.2`+) | Memeriksa pembaruan dan memperbarui biner sendiri secara atomik melalui GitHub Releases bertanda tangan Ed25519 (`SHA256SUMS.txt.sig`) & terverifikasi SHA-256 |
+| `openface update` (`upgrade`) | Memeriksa pembaruan dan memperbarui biner sendiri secara atomik melalui failover multi-forge bertanda tangan Ed25519 (`SHA256SUMS.txt.sig`) (GitHub Releases → Codeberg → mirror) |
 
 ---
 
@@ -390,7 +408,7 @@ Seluruh titik akhir baca bersifat publik, tanpa autentikasi, dan direplikasi di 
 | `GET /api/v1/stats` | Statistik katalog langsung, byte terverifikasi, cakupan Tier-0, node seed aktif, serta jumlah seeder/leecher swarm |
 | `GET /api/v1/metrics` | Metrik format teks Prometheus untuk pemantauan & Grafana |
 | `GET /api/v1/repos` | Pencarian sisi server, filter berfaset (`type`, `format`, `tier`, `health`, `org`, `license`, `tag`, `min_bytes`, `max_bytes`, `verified`, `official`, `slim`), dan paginasi |
-| `GET /api/v1/repos/{type}/{org}/{repo}` | Manifes terverifikasi lengkap, daftar SHA-256 per berkas, audit keamanan, `variants[]` serumpun, atestasi saksi, kesehatan irisan, `upstream_ahead`, dan `dht_record` BEP-44 |
+| `GET /api/v1/repos/{type}/{org}/{repo}` | Manifes terverifikasi lengkap, daftar SHA-256 per berkas, audit keamanan, `variants[]` serumpun, `revisions[]` imutabel, `drift` semantik, atestasi saksi, kesehatan irisan, `upstream_ahead`, dan `dht_record` BEP-44 |
 | `GET /api/v1/repos/{type}/{org}/{repo}/variants` | Pengalih format & kuantisasi yang mencantumkan arsip serumpun BF16, FP8, GGUF, MLX, dan NVFP4 berurut menurut Organisasi Resmi & keamanan |
 | `GET /api/v1/badge/{type}/{org}/{repo}.svg` | Lencana status SVG langsung bergaya Shields (`Verified · N seeders`, `Verified · WebSeed`, `RESCUED`) untuk README |
 | `GET /models/{org}/{repo}` · `/datasets/{org}/{repo}` | Halaman repo bersih yang dapat dirayapi dengan metadata SEO `<head>` hasil render server, JSON-LD & `/sitemap.xml` |
@@ -411,7 +429,7 @@ Seluruh titik akhir baca bersifat publik, tanpa autentikasi, dan direplikasi di 
 ```text
 openface/
 ├── spec/                  # Spesifikasi Pengemasan Kanonis v1+v2, Skema JSON Manifes, target Tier-0 Bahtera Nuh
-├── docs/                  # Dokumentasi penyiapan, sindikasi & aktivasi (node-setup.md, syndication.md, ecosystem-activation.md, become-a-witness.md, local-ui.md, cli-cookbook.md)
+├── docs/                  # Dokumentasi penyiapan, jaringan terbatas, pemulihan bencana & sindikasi (node-setup.md, restricted-networks.md, disaster-recovery.md, syndication.md, ecosystem-activation.md, become-a-witness.md, local-ui.md, cli-cookbook.md)
 ├── SECURITY.md            # Kunci penandatanganan rilis, verifikasi SLSA, model ancaman & kebijakan pengungkapan privat
 ├── CONTRIBUTING.md        # Alur kerja pengembangan/pengujian, penambahan bahasa, dan daftar periksa PR
 ├── pkg/
@@ -422,7 +440,8 @@ openface/
 │   ├── snapshotcache/     # Klien snapshot Gzip/ETag dengan verifikasi Ed25519 ketat & cache luring lokal
 │   ├── crossseed/         # Cross-seeder SHA-256 universal tanpa salin (HF, PirateFace, ModelScope, LM Studio, Ollama, NAS)
 │   ├── btclient/          # Klien RPC langsung qBittorrent Web UI & Transmission untuk cross-seeding tanpa salin
-│   ├── localui/           # Dasbor browser khusus loopback bawaan (`openface ui`) dengan isolasi CSRF & Origin
+│   ├── localui/           # Dasbor browser khusus loopback bawaan (`openface ui`, fallback snapshot offline-first) dengan isolasi CSRF & Origin
+│   ├── staticexport/      # Pengekspor situs web statis tanpa backend (`openface build-static`) untuk IPFS, Codeberg/GitHub Pages & Tor .onion
 │   ├── hwfit/             # Deteksi RAM/VRAM native, pemeringkatan quant GGUF (mengecualikan MTP/draft/imatrix tambahan) & pemasangan mmproj otomatis
 │   ├── localrun/          # Peluncur inferensi lokal terverifikasi (`openface run`) untuk llama-server, llama-cli, mlx_lm.server, ollama & vllm
 │   ├── localmodels/       # Inventaris model lokal terpadu (`openface list` / `openface rm`) dengan kunci penghapusan saat aktif seeding

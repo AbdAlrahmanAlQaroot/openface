@@ -469,9 +469,34 @@ func (s *Server) resolveVerifiedManifestForLaunch(ctx context.Context, localDir,
 		return m, nil
 	}
 
-	// 2. Fallback to fetching the verified manifest from the configured catalog API.
+	// 2. Fallback to fetching the verified manifest from the configured catalog API
+	//    (or the verified local snapshot cache when Offline or when the API is unreachable).
 	if repoID == "" {
 		return nil, errors.New("no local *.manifest.json or *.manifest.v1.json found in local_dir and repo_id was not supplied")
+	}
+	tryOfflineFallback := func(liveErr error) (*manifest.Manifest, error) {
+		entries, _, snapErr := s.loadOfflineSnapshot(ctx)
+		if snapErr != nil {
+			if liveErr != nil {
+				return nil, fmt.Errorf("%w (offline cache fallback failed: %v)", liveErr, snapErr)
+			}
+			return nil, fmt.Errorf("load offline snapshot manifest: %w", snapErr)
+		}
+		found, ok := findOfflineRepoEntry(entries, repoType, repoID, subset)
+		if !ok {
+			if liveErr != nil {
+				return nil, fmt.Errorf("%w (repository %s/%s not found in offline snapshot)", liveErr, repoType, repoID)
+			}
+			return nil, fmt.Errorf("repository %s/%s not found in offline snapshot", repoType, repoID)
+		}
+		m := &found.Manifest
+		if err := verifyManifest(m, true); err != nil {
+			return nil, fmt.Errorf("offline snapshot manifest rejected: %w", err)
+		}
+		return m, nil
+	}
+	if s.cfg.Offline {
+		return tryOfflineFallback(nil)
 	}
 	target := fmt.Sprintf("%s/api/v1/repos/%s/%s", s.cfg.CatalogAPI, repoType, repoID)
 	if subset != "" {
@@ -485,9 +510,12 @@ func (s *Server) resolveVerifiedManifestForLaunch(ctx context.Context, localDir,
 	req.Header.Set("User-Agent", "openface-localui/"+s.cfg.Version)
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("fetch verified manifest from catalog: %w", err)
+		return tryOfflineFallback(fmt.Errorf("fetch verified manifest from catalog: %w", err))
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 500 {
+		return tryOfflineFallback(fmt.Errorf("catalog returned HTTP %d for %s/%s", resp.StatusCode, repoType, repoID))
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("catalog returned HTTP %d for %s/%s", resp.StatusCode, repoType, repoID)
 	}

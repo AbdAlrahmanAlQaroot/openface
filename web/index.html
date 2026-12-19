@@ -28,7 +28,7 @@
   <meta name="twitter:image" content="https://openface.co/og-card.png?v=3" />
   <meta name="twitter:image:alt" content="OpenFace — The permanent archive for open-source AI." />
   <script src="/theme-init.js?v=41"></script>
-  <link rel="stylesheet" href="/styles.css?v=54" />
+  <link rel="stylesheet" href="/styles.css?v=56" />
 </head>
 <body>
   <!-- Clean Top Navigation -->
@@ -386,7 +386,7 @@
         <!-- Live Swarm Activity Strip -->
         <div class="stats-bar swarm-stats-bar">
           <div class="stat-cell" data-i18n-title="swarm.uniqueNodesTip" title="Distinct volunteer seeders and background pull daemons sending live heartbeats">
-            <span class="stat-lbl" data-i18n="swarm.uniqueNodes">Unique Seeder Nodes</span>
+            <span class="stat-lbl" data-i18n="swarm.uniqueNodes">OpenFace Seed Nodes</span>
             <strong class="stat-val text-safe" id="swarm-stat-nodes">—</strong>
             <span class="stat-sub" id="swarm-stat-nodes-sub" data-i18n="swarm.loadingNodes">Loading nodes…</span>
           </div>
@@ -421,7 +421,7 @@
           <div class="survival-legend">
             <span><i class="dot dot-safe"></i> <span data-i18n="filter.immortal">Immortal (10+)</span>: <strong id="swarm-cnt-immortal">—</strong></span>
             <span><i class="dot dot-warn"></i> <span data-i18n="filter.vulnerable">Vulnerable (3–9)</span>: <strong id="swarm-cnt-vulnerable">—</strong></span>
-            <span><i class="dot dot-danger"></i> <span data-i18n="filter.endangered">Endangered (&lt;3)</span>: <strong id="swarm-cnt-endangered">—</strong></span>
+            <span><i class="dot dot-danger"></i> <span data-i18n="filter.endangered">Endangered (&lt;3)</span>: <strong id="swarm-cnt-endangered">—</strong> <span id="swarm-cnt-partial" class="muted" hidden></span></span>
           </div>
         </div>
 
@@ -623,8 +623,8 @@
   </div>
 
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
-  <script src="/i18n.js?v=54"></script>
-  <script src="/guides.js?v=54"></script>
-  <script src="/app.js?v=54"></script>
+  <script src="/i18n.js?v=56"></script>
+  <script src="/guides.js?v=56"></script>
+  <script src="/app.js?v=56"></script>
 </body>
 </html>

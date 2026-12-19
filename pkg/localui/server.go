@@ -81,6 +81,7 @@ type Config struct {
 	SeedHome         string // Optional `--home` state dir forwarded to `seed` and `cross-seed --daemon`
 	SeederDataDir    string // Optional autonomous `openface-seeder` data dir (defaults to OPENFACE_DATA_DIR or ~/.openface-seeder)
 	SnapshotCacheDir string // Optional catalog snapshot cache dir override (defaults to ~/.openface/cache)
+	Offline          bool   // When true, serve catalog discovery & lookups exclusively from verified local snapshot cache
 	TrustedWitnesses string // Optional comma-separated Ed25519 witness keys for self-hosted catalogs
 	AllowUnverified  bool   // Optional opt-out for unsigned self-hosted catalogs
 	ExecutablePath   string // Path to `openface` binary for managed pull/seed jobs
@@ -162,10 +163,11 @@ type Server struct {
 	runStartMu     sync.Mutex
 	inFlightStarts int
 
-	mu         sync.Mutex
-	jobs       map[string]*Job
-	jobOrder   []string
-	lastScan   *scanSummary
+	mu            sync.Mutex
+	jobs          map[string]*Job
+	jobOrder      []string
+	btNativeRepos map[string]bool
+	lastScan      *scanSummary
 	scanning   bool
 	scanSeq    uint64
 	scanStatus string
@@ -245,7 +247,7 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 
 	if cfg.Version == "" {
-		cfg.Version = "0.4.6"
+		cfg.Version = "0.5.0"
 	}
 	if cfg.ExecutablePath == "" {
 		if exe, err := os.Executable(); err == nil {
@@ -327,6 +329,7 @@ func NewServer(cfg Config) (*Server, error) {
 		findSem:              make(chan struct{}, maxConcurrentFindReqs),
 		runMgr:               localrun.NewManager(),
 		jobs:                 make(map[string]*Job),
+		btNativeRepos:        make(map[string]bool),
 		pendingPolicyUpdates: make(map[string]pendingPolicyUpdate),
 	}, nil
 }
@@ -362,6 +365,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/local/status", s.handleLocalStatus)
 	mux.HandleFunc("/api/catalog/search", s.handleCatalogSearch)
 	mux.HandleFunc("/api/catalog/repo", s.handleCatalogRepo)
+	mux.HandleFunc("/api/discover", s.handleCatalogSearch)
+	mux.HandleFunc("/api/repo", s.handleCatalogRepo)
 	mux.HandleFunc("/api/jobs", s.handleJobs)
 	mux.HandleFunc("/api/jobs/pull", s.handlePullJob)
 	mux.HandleFunc("/api/jobs/cancel", s.handleCancelJob)
@@ -521,6 +526,7 @@ func (s *Server) handleLocalStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":     s.cfg.Version,
 		"catalog_api": s.cfg.CatalogAPI,
+		"offline":     s.cfg.Offline,
 		"status":      st,
 		"seed_config": seedCfg,
 		"last_scan":   scan,
@@ -535,6 +541,10 @@ func (s *Server) handleCatalogSearch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET required"})
 		return
 	}
+	if s.cfg.Offline {
+		s.serveOfflineCatalogSearch(w, r, nil)
+		return
+	}
 	q := url.Values{}
 	for _, k := range []string{"q", "type", "format", "official", "tier", "status", "health", "limit", "offset", "page", "sort"} {
 		if v := strings.TrimSpace(r.URL.Query().Get(k)); v != "" {
@@ -546,7 +556,94 @@ func (s *Server) handleCatalogSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	q.Set("slim", "1")
 	target := s.cfg.CatalogAPI + "/api/v1/repos?" + q.Encode()
-	s.proxyCatalogJSON(w, r.Context(), target)
+	status, body, shouldFallback, err := s.fetchCatalogUpstream(r.Context(), target)
+	if shouldFallback {
+		s.serveOfflineCatalogSearch(w, r, err)
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "catalog unreachable: " + err.Error()})
+		return
+	}
+	if status == http.StatusOK {
+		s.noteCatalogSearchEntries(body)
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+func btNativeCacheKey(repoType, repoID, subset string) string {
+	rt := strings.ToLower(strings.TrimSpace(repoType))
+	if rt != "dataset" {
+		rt = "model"
+	}
+	return rt + "\x00" + strings.ToLower(strings.TrimSpace(repoID)) + "\x00" + strings.ToLower(strings.TrimSpace(subset))
+}
+
+func (s *Server) recordBTNativeEntry(e *catalog.Entry) {
+	if e == nil || strings.TrimSpace(e.Manifest.RepoID) == "" {
+		return
+	}
+	key := btNativeCacheKey(e.Manifest.RepoType, e.Manifest.RepoID, e.Manifest.Subset)
+	isBT := catalog.IsBitTorrentNativeEntry(e)
+	s.mu.Lock()
+	if s.btNativeRepos == nil {
+		s.btNativeRepos = make(map[string]bool)
+	}
+	if isBT {
+		if len(s.btNativeRepos) < 4096 {
+			s.btNativeRepos[key] = true
+		}
+	} else {
+		delete(s.btNativeRepos, key)
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) noteCatalogSearchEntries(body []byte) {
+	var payload struct {
+		Items []catalog.Entry `json:"items"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return
+	}
+	for i := range payload.Items {
+		s.recordBTNativeEntry(&payload.Items[i])
+	}
+}
+
+func (s *Server) noteCatalogRepoEntry(body []byte) {
+	var entry catalog.Entry
+	if err := json.Unmarshal(body, &entry); err != nil {
+		return
+	}
+	s.recordBTNativeEntry(&entry)
+}
+
+func (s *Server) isKnownBitTorrentNative(repoType, repoID, subset string) bool {
+	key := btNativeCacheKey(repoType, repoID, subset)
+	s.mu.Lock()
+	ok := s.btNativeRepos[key]
+	s.mu.Unlock()
+	return ok
+}
+
+func isValidRevisionParam(raw string) bool {
+	if raw == "" || len(raw) > 64 {
+		return false
+	}
+	if raw == "." || strings.Contains(raw, "..") || strings.ContainsAny(raw, "/\\ \t\r\n") || strings.HasPrefix(raw, "-") {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) handleCatalogRepo(w http.ResponseWriter, r *http.Request) {
@@ -563,34 +660,47 @@ func (s *Server) handleCatalogRepo(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid repo_id"})
 		return
 	}
-	target := fmt.Sprintf("%s/api/v1/repos/%s/%s", s.cfg.CatalogAPI, repoType, repoID)
-	if sub := strings.TrimSpace(r.URL.Query().Get("subset")); sub != "" {
-		target += "?subset=" + url.QueryEscape(sub)
+	sub := strings.TrimSpace(r.URL.Query().Get("subset"))
+	rawRev := r.URL.Query().Get("rev")
+	if rawRev == "" {
+		rawRev = r.URL.Query().Get("revision")
 	}
-	s.proxyCatalogJSON(w, r.Context(), target)
-}
-
-func (s *Server) proxyCatalogJSON(w http.ResponseWriter, ctx context.Context, target string) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	rev := ""
+	if rawRev != "" {
+		if strings.EqualFold(rawRev, "main") {
+			rev = ""
+		} else if !isValidRevisionParam(rawRev) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid rev parameter"})
+			return
+		} else {
+			rev = rawRev
+		}
+	}
+	if s.cfg.Offline {
+		s.serveOfflineCatalogRepo(w, r, repoType, repoID, sub, rev, nil)
 		return
 	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "openface-localui/"+s.cfg.Version)
-	resp, err := s.httpClient.Do(req)
+	target := fmt.Sprintf("%s/api/v1/repos/%s/%s", s.cfg.CatalogAPI, repoType, repoID)
+	if rev != "" {
+		target = fmt.Sprintf("%s/api/v1/repos/%s/%s/revisions/%s", s.cfg.CatalogAPI, repoType, repoID, url.PathEscape(rev))
+	}
+	if sub != "" {
+		target += "?subset=" + url.QueryEscape(sub)
+	}
+	status, body, shouldFallback, err := s.fetchCatalogUpstream(r.Context(), target)
+	if shouldFallback {
+		s.serveOfflineCatalogRepo(w, r, repoType, repoID, sub, rev, err)
+		return
+	}
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "catalog unreachable: " + err.Error()})
 		return
 	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
-		return
+	if status == http.StatusOK {
+		s.noteCatalogRepoEntry(body)
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(resp.StatusCode)
+	w.WriteHeader(status)
 	_, _ = w.Write(body)
 }
 
@@ -621,13 +731,17 @@ func (s *Server) handlePullJob(w http.ResponseWriter, r *http.Request) {
 		RepoID        string `json:"repo_id"`
 		RepoType      string `json:"repo_type"`
 		Subset        string `json:"subset"`
+		Revision      string `json:"revision"`
+		Rev           string `json:"rev"`
 		Include       string `json:"include"`
 		ExactFile     string `json:"exact_file"`
 		MMProjFile    string `json:"mmproj_file"`
 		IncludeMMProj *bool  `json:"include_mmproj"`
-		OutDir        string `json:"out_dir"`
-		UseP2P        bool   `json:"p2p"`
-		HFCache       bool   `json:"hf_cache"`
+		OutDir           string `json:"out_dir"`
+		UseP2P           bool   `json:"p2p"`
+		BitTorrentNative bool   `json:"bittorrent_native"`
+		UpstreamStatus   string `json:"upstream_status"`
+		HFCache          bool   `json:"hf_cache"`
 		SeedAfter     bool   `json:"seed"`
 		Ollama        bool   `json:"ollama"`
 		OllamaName    string `json:"ollama_name"`
@@ -656,6 +770,18 @@ func (s *Server) handlePullJob(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid subset label"})
 		return
 	}
+	rawRev := req.Revision
+	if rawRev == "" {
+		rawRev = req.Rev
+	}
+	rev := ""
+	if rawRev != "" && !strings.EqualFold(rawRev, "main") {
+		if !isValidRevisionParam(rawRev) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid revision parameter"})
+			return
+		}
+		rev = rawRev
+	}
 	inc := strings.TrimSpace(req.Include)
 	exactFile := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(req.ExactFile)), "/")
 	if inc != "" && exactFile != "" {
@@ -675,15 +801,30 @@ func (s *Server) handlePullJob(w http.ResponseWriter, r *http.Request) {
 	if subset != "" {
 		args = append(args, "--subset", subset)
 	}
+	if rev != "" {
+		args = append(args, "--rev", rev)
+	}
 	if strings.TrimSpace(s.cfg.TrustedWitnesses) != "" {
 		args = append(args, "--trusted-witnesses", strings.TrimSpace(s.cfg.TrustedWitnesses))
 	}
 	if s.cfg.AllowUnverified {
 		args = append(args, "--allow-unverified")
 	}
-	if req.UseP2P {
+	isBTNative := req.BitTorrentNative ||
+		strings.EqualFold(strings.TrimSpace(req.UpstreamStatus), catalog.UpstreamBitTorrentNative) ||
+		s.isKnownBitTorrentNative(repoType, repoID, subset)
+	if !isBTNative && !req.UseP2P && !s.cfg.Offline && strings.TrimSpace(s.cfg.SnapshotCacheDir) != "" {
+		if entries, _, snapErr := s.loadOfflineSnapshot(r.Context()); snapErr == nil {
+			if found, ok := findOfflineRepoEntry(entries, repoType, repoID, subset); ok {
+				isBTNative = catalog.IsBitTorrentNativeEntry(&found)
+			}
+		}
+	}
+	if s.cfg.Offline {
+		args = append(args, "--offline", "--p2p")
+	} else if req.UseP2P {
 		args = append(args, "--p2p")
-	} else {
+	} else if !isBTNative {
 		args = append(args, "--http")
 	}
 	if req.HFCache {
@@ -975,7 +1116,8 @@ func (s *Server) handleCrossSeedScan(w http.ResponseWriter, r *http.Request) {
 		entries, _, err := snapshotcache.Load(scanCtx, snapshotcache.Options{
 			APIURL:              s.cfg.CatalogAPI,
 			CacheDir:            s.cfg.SnapshotCacheDir,
-			ForceRefresh:        req.Refresh,
+			ForceRefresh:        req.Refresh && !s.cfg.Offline,
+			OfflineOnly:         s.cfg.Offline,
 			TrustedWitnessesCSV: s.cfg.TrustedWitnesses,
 			AllowUnverified:     s.cfg.AllowUnverified,
 			Client:              s.httpClient,
@@ -2405,7 +2547,8 @@ func (s *Server) handleFindFile(w http.ResponseWriter, r *http.Request) {
 	entries, info, err := snapshotcache.Load(r.Context(), snapshotcache.Options{
 		APIURL:              s.cfg.CatalogAPI,
 		CacheDir:            s.cfg.SnapshotCacheDir,
-		ForceRefresh:        req.Refresh,
+		ForceRefresh:        req.Refresh && !s.cfg.Offline,
+		OfflineOnly:         s.cfg.Offline,
 		TrustedWitnessesCSV: s.cfg.TrustedWitnesses,
 		AllowUnverified:     s.cfg.AllowUnverified,
 		Client:              s.httpClient,
@@ -2546,7 +2689,7 @@ func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	curVer := updater.NormalizeVersion(s.cfg.Version)
-	if updater.Disabled() && strings.TrimSpace(s.cfg.UpdateCheckURL) == "" {
+	if s.cfg.Offline || (updater.Disabled() && strings.TrimSpace(s.cfg.UpdateCheckURL) == "") {
 		writeJSON(w, http.StatusOK, updateCheckResult{
 			CurrentVersion:  curVer,
 			UpdateAvailable: false,

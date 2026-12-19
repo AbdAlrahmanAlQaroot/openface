@@ -8,8 +8,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1209,5 +1211,960 @@ func TestLocalUIP2HardeningGrowShrinkHashReleaseURLCleanExtraDirAndCapUnpauses(t
 	srv.mu.Unlock()
 	if afterCap.Paused {
 		t.Fatalf("expected action=cap to clear Paused=false in localui_config.json, got %+v", afterCap)
+	}
+}
+
+func writeOfflineSnapshotFixture(t *testing.T, cacheDir, sourceURL string, entries []catalog.Entry, fetchedAt time.Time) {
+	t.Helper()
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+		t.Fatalf("mkdir cacheDir: %v", err)
+	}
+	var buf bytes.Buffer
+	for _, e := range entries {
+		line, err := json.Marshal(e)
+		if err != nil {
+			t.Fatalf("marshal entry: %v", err)
+		}
+		buf.Write(line)
+		buf.WriteByte('\n')
+	}
+	if err := os.WriteFile(filepath.Join(cacheDir, "catalog-snapshot.jsonl"), buf.Bytes(), 0o600); err != nil {
+		t.Fatalf("write snapshot jsonl: %v", err)
+	}
+	meta, err := json.Marshal(map[string]any{
+		"source_url": sourceURL,
+		"fetched_at": fetchedAt.UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatalf("marshal meta: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cacheDir, "catalog-snapshot.meta.json"), meta, 0o600); err != nil {
+		t.Fatalf("write snapshot meta: %v", err)
+	}
+}
+
+func makeSignedOfflineEntry(t *testing.T, priv ed25519.PrivateKey, repoType, repoID, subset string, tier, seeders int, files []manifest.FileEntry) catalog.Entry {
+	t.Helper()
+	var total int64
+	for _, f := range files {
+		total += f.SizeBytes
+	}
+	m := manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         repoID,
+		RepoType:       repoType,
+		Revision:       "0123456789abcdef0123456789abcdef01234567",
+		Subset:         subset,
+		License:        "Apache-2.0",
+		Tier:           tier,
+		Tags:           []string{"gguf", "qwen"},
+		Summary:        "Signed offline fixture for " + repoID,
+		TotalSizeBytes: total,
+		PieceLength:    262144,
+		InfoHashV1:     strings.Repeat("1", 40),
+		InfoHashV2:     strings.Repeat("a", 64),
+		MagnetURI:      "magnet:?xt=urn:btmh:1220" + strings.Repeat("a", 64),
+		Files:          files,
+		Security:       manifest.SecurityAudit{Status: "safe"},
+		CreatedAt:      time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC),
+	}
+	if err := m.Sign("offline-test-witness", priv); err != nil {
+		t.Fatalf("sign manifest %s: %v", repoID, err)
+	}
+	return catalog.Entry{
+		Manifest:       m,
+		SeederCount:    seeders,
+		Health:         catalog.ClassifyHealth(seeders),
+		HasTorrentBlob: true,
+		VerifiedOrg:    catalog.IsOfficialOrg(repoID),
+		UpdatedAt:      time.Date(2026, 6, 15, 0, 0, 0, 0, time.UTC),
+	}
+}
+
+func TestOfflineFallbackUnreachableAPIAndExplicitOfflineMode(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519 keygen: %v", err)
+	}
+	pubHex := hex.EncodeToString(pub)
+
+	// Start and immediately close a loopback httptest server so the live API is guaranteed unreachable.
+	deadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := deadSrv.URL
+	deadSrv.Close()
+
+	cacheDir := filepath.Join(t.TempDir(), "snap-cache")
+	fetchedAt := time.Date(2026, 7, 1, 14, 30, 0, 0, time.UTC)
+
+	e1 := makeSignedOfflineEntry(t, priv, "model", "Qwen/Qwen3-8B-GGUF", "", 0, 8, []manifest.FileEntry{
+		{Path: "qwen3-8b-Q4_K_M.gguf", SizeBytes: 4_800_000_000, SHA256: strings.Repeat("b", 64)},
+	})
+	e2 := makeSignedOfflineEntry(t, priv, "dataset", "HuggingFaceFW/fineweb-2", "eng_Latn", 0, 2, []manifest.FileEntry{
+		{Path: "data/0000.parquet", SizeBytes: 12_000_000_000, SHA256: strings.Repeat("c", 64)},
+	})
+	writeOfflineSnapshotFixture(t, cacheDir, deadURL, []catalog.Entry{e1, e2}, fetchedAt)
+
+	// 1. Live API unreachable -> automatic fallback on /api/discover and /api/repo!
+	srv, err := NewServer(Config{
+		ListenAddr:       "127.0.0.1:8787",
+		CatalogAPI:       deadURL,
+		SnapshotCacheDir: cacheDir,
+		TrustedWitnesses: pubHex,
+		HTTPClient:       &http.Client{Timeout: 2 * time.Second},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+	h := srv.Handler()
+
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/discover?q=Qwen&type=model&format=gguf", nil)
+	req.Host = "127.0.0.1:8787"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 offline fallback on /api/discover, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var searchResp struct {
+		OfflineCache   bool            `json:"offline_cache"`
+		CacheFetchedAt string          `json:"cache_fetched_at"`
+		Total          int             `json:"total"`
+		Items          []catalog.Entry `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &searchResp); err != nil {
+		t.Fatalf("decode discover response: %v", err)
+	}
+	if !searchResp.OfflineCache || searchResp.CacheFetchedAt != "2026-07-01T14:30:00Z" {
+		t.Fatalf("expected offline_cache=true and cache_fetched_at, got %+v", searchResp)
+	}
+	if searchResp.Total != 1 || len(searchResp.Items) != 1 || searchResp.Items[0].Manifest.RepoID != "Qwen/Qwen3-8B-GGUF" {
+		t.Fatalf("unexpected offline discover items: %+v", searchResp.Items)
+	}
+	if len(searchResp.Items[0].Manifest.Files) != 0 {
+		t.Fatalf("expected slim discover response without manifest.files, got %d files", len(searchResp.Items[0].Manifest.Files))
+	}
+
+	// Single-repo detail via /api/repo returns full manifest.files + offline_cache metadata.
+	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/repo?type=model&repo=Qwen/Qwen3-8B-GGUF", nil)
+	req.Host = "127.0.0.1:8787"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 offline fallback on /api/repo, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var repoResp offlineRepoResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &repoResp); err != nil {
+		t.Fatalf("decode repo response: %v", err)
+	}
+	if !repoResp.OfflineCache || repoResp.CacheFetchedAt != "2026-07-01T14:30:00Z" {
+		t.Fatalf("expected offline_cache metadata on /api/repo, got %+v", repoResp)
+	}
+	if repoResp.Manifest.RepoID != "Qwen/Qwen3-8B-GGUF" || len(repoResp.Manifest.Files) != 1 || repoResp.Manifest.Files[0].Path != "qwen3-8b-Q4_K_M.gguf" {
+		t.Fatalf("unexpected offline /api/repo payload: %+v", repoResp.Manifest)
+	}
+
+	// 2. Explicit Offline: true MUST NEVER hit upstream HTTPClient and serves cached entries cleanly.
+	var upstreamHits atomic.Int32
+	offlineSrv, err := NewServer(Config{
+		ListenAddr:       "127.0.0.1:8787",
+		CatalogAPI:       deadURL,
+		SnapshotCacheDir: cacheDir,
+		Offline:          true,
+		TrustedWitnesses: pubHex,
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				upstreamHits.Add(1)
+				return nil, http.ErrHandlerTimeout
+			}),
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer(Offline): %v", err)
+	}
+	defer offlineSrv.Close()
+	oh := offlineSrv.Handler()
+
+	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/catalog/search?type=dataset", nil)
+	req.Host = "127.0.0.1:8787"
+	rec = httptest.NewRecorder()
+	oh.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 in explicit Offline mode, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &searchResp); err != nil {
+		t.Fatalf("decode offline search: %v", err)
+	}
+	if !searchResp.OfflineCache || searchResp.Total != 1 || searchResp.Items[0].Manifest.RepoID != "HuggingFaceFW/fineweb-2" {
+		t.Fatalf("unexpected explicit offline search result: %+v", searchResp)
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("Offline mode unexpectedly contacted upstream API %d time(s)", upstreamHits.Load())
+	}
+
+	// /api/local/status reports offline: true and /api/update-check skips outbound network.
+	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/local/status", nil)
+	req.Host = "127.0.0.1:8787"
+	rec = httptest.NewRecorder()
+	oh.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"offline":true`) {
+		t.Fatalf("expected offline:true in /api/local/status, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Upstream HTTP 503 triggers automatic fallback to verified local snapshot cache.
+	srv503, err := NewServer(Config{
+		ListenAddr:       "127.0.0.1:8787",
+		CatalogAPI:       deadURL,
+		SnapshotCacheDir: cacheDir,
+		TrustedWitnesses: pubHex,
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				w := httptest.NewRecorder()
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.WriteString(`{"error":"maintenance"}`)
+				return w.Result(), nil
+			}),
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer(503): %v", err)
+	}
+	defer srv503.Close()
+	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/discover?q=fineweb", nil)
+	req.Host = "127.0.0.1:8787"
+	rec = httptest.NewRecorder()
+	srv503.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"offline_cache":true`) {
+		t.Fatalf("expected HTTP 503 to fall back to offline cache, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestOfflineFallbackRefusesTamperedAndUnsignedCache(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519 keygen: %v", err)
+	}
+	pubHex := hex.EncodeToString(pub)
+	fetchedAt := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+
+	// Case A: Tampered signed entry (file hash modified after Ed25519 signing).
+	tampered := makeSignedOfflineEntry(t, priv, "model", "Qwen/Tampered-Model", "", 0, 5, []manifest.FileEntry{
+		{Path: "weights.gguf", SizeBytes: 1_000_000, SHA256: strings.Repeat("b", 64)},
+	})
+	tampered.Manifest.Files[0].SHA256 = strings.Repeat("f", 64) // tamper after signing!
+
+	tamperedDir := filepath.Join(t.TempDir(), "tampered-cache")
+	writeOfflineSnapshotFixture(t, tamperedDir, "https://openface.co", []catalog.Entry{tampered}, fetchedAt)
+
+	srvTampered, err := NewServer(Config{
+		ListenAddr:       "127.0.0.1:8787",
+		CatalogAPI:       "https://openface.co",
+		SnapshotCacheDir: tamperedDir,
+		Offline:          true,
+		TrustedWitnesses: pubHex,
+	})
+	if err != nil {
+		t.Fatalf("NewServer(tampered): %v", err)
+	}
+	defer srvTampered.Close()
+
+	for _, u := range []string{
+		"http://127.0.0.1:8787/api/discover?q=Tampered",
+		"http://127.0.0.1:8787/api/repo?type=model&repo=Qwen/Tampered-Model",
+	} {
+		req := httptest.NewRequest(http.MethodGet, u, nil)
+		req.Host = "127.0.0.1:8787"
+		rec := httptest.NewRecorder()
+		srvTampered.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("expected 502 rejecting tampered offline cache for %s, got %d (%s)", u, rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), "Qwen/Tampered-Model") {
+			t.Fatalf("tampered model leaked in response body: %s", rec.Body.String())
+		}
+	}
+
+	// Case B: Unsigned cached entry (stripped attestations & HasTorrentBlob=true).
+	unsigned := tampered
+	unsigned.Manifest.Attestations = nil
+	unsignedDir := filepath.Join(t.TempDir(), "unsigned-cache")
+	writeOfflineSnapshotFixture(t, unsignedDir, "https://openface.co", []catalog.Entry{unsigned}, fetchedAt)
+
+	srvUnsigned, err := NewServer(Config{
+		ListenAddr:       "127.0.0.1:8787",
+		CatalogAPI:       "https://openface.co",
+		SnapshotCacheDir: unsignedDir,
+		Offline:          true,
+		TrustedWitnesses: pubHex,
+	})
+	if err != nil {
+		t.Fatalf("NewServer(unsigned): %v", err)
+	}
+	defer srvUnsigned.Close()
+
+	for _, u := range []string{
+		"http://127.0.0.1:8787/api/discover",
+		"http://127.0.0.1:8787/api/repo?type=model&repo=Qwen/Tampered-Model",
+	} {
+		req := httptest.NewRequest(http.MethodGet, u, nil)
+		req.Host = "127.0.0.1:8787"
+		rec := httptest.NewRecorder()
+		srvUnsigned.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("expected 502 rejecting unsigned offline cache for %s, got %d (%s)", u, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Case C: Unsigned target entry (HasTorrentBlob=false) must ALSO be refused when AllowUnverified=false.
+	unsignedTarget := unsigned
+	unsignedTarget.HasTorrentBlob = false
+	targetDir := filepath.Join(t.TempDir(), "target-cache")
+	writeOfflineSnapshotFixture(t, targetDir, "https://openface.co", []catalog.Entry{unsignedTarget}, fetchedAt)
+
+	srvTarget, err := NewServer(Config{
+		ListenAddr:       "127.0.0.1:8787",
+		CatalogAPI:       "https://openface.co",
+		SnapshotCacheDir: targetDir,
+		Offline:          true,
+		TrustedWitnesses: pubHex,
+	})
+	if err != nil {
+		t.Fatalf("NewServer(target): %v", err)
+	}
+	defer srvTarget.Close()
+
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/repo?type=model&repo=Qwen/Tampered-Model", nil)
+	req.Host = "127.0.0.1:8787"
+	rec := httptest.NewRecorder()
+	srvTarget.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 refusing unsigned HasTorrentBlob=false entry in offline cache, got %d (%s)", rec.Code, rec.Body.String())
+	}
+}
+
+func TestOfflineSearchPageOverflowAndCompleteSubsetEnumeration(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519 keygen: %v", err)
+	}
+	pubHex := hex.EncodeToString(pub)
+
+	makeSub := func(sub, ihChar string, sz int64) catalog.Entry {
+		m := manifest.Manifest{
+			SchemaVersion:  manifest.SchemaVersion,
+			RepoID:         "HuggingFaceFW/fineweb-2",
+			RepoType:       "dataset",
+			Subset:         sub,
+			Revision:       strings.Repeat(ihChar, 40),
+			TotalSizeBytes: sz,
+			PieceLength:    262144,
+			InfoHashV2:     strings.Repeat(ihChar, 64),
+			Files: []manifest.FileEntry{
+				{Path: "data/0000.parquet", SizeBytes: sz, SHA256: strings.Repeat(ihChar, 64)},
+			},
+			CreatedAt: time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC),
+		}
+		if err := m.Sign("localui-test-witness", priv); err != nil {
+			t.Fatalf("sign %s: %v", sub, err)
+		}
+		return catalog.Entry{
+			HasTorrentBlob: true,
+			SeederCount:    3,
+			Health:         catalog.HealthVulnerable,
+			Manifest:       m,
+		}
+	}
+
+	// Order deliberately puts zho_Hans last and eng_Latn first so requesting the FIRST
+	// subset ("eng_Latn") proves findOfflineRepoEntry finishes scanning all siblings and sorts them.
+	entries := []catalog.Entry{
+		makeSub("eng_Latn", "a", 50_000_000),
+		makeSub("zho_Hans", "c", 30_000_000),
+		makeSub("fra_Latn", "b", 20_000_000),
+	}
+
+	cacheDir := filepath.Join(t.TempDir(), "offline-cache")
+	fetchedAt := time.Date(2026, 7, 2, 12, 0, 0, 0, time.UTC)
+	writeOfflineSnapshotFixture(t, cacheDir, "https://openface.co", entries, fetchedAt)
+
+	srv, err := NewServer(Config{
+		ListenAddr:       "127.0.0.1:8787",
+		CatalogAPI:       "https://openface.co",
+		SnapshotCacheDir: cacheDir,
+		Offline:          true,
+		TrustedWitnesses: pubHex,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+	h := srv.Handler()
+
+	// 1. Huge page number that overflows (page-1)*limit on 64-bit MUST return 200 empty page (no panic!).
+	for _, rawQuery := range []string{
+		"page=500000000000000000&limit=200",
+		"page=9223372036854775807&limit=200",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/catalog/search?"+rawQuery, nil)
+		req.Host = "127.0.0.1:8787"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("query %s: expected 200 empty page, got %d (%s)", rawQuery, rec.Code, rec.Body.String())
+		}
+		var payload struct {
+			Items []catalog.Entry `json:"items"`
+			Count int             `json:"count"`
+			Total int             `json:"total"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("query %s: unmarshal: %v", rawQuery, err)
+		}
+		if payload.Count != 0 || len(payload.Items) != 0 || payload.Total != 3 {
+			t.Fatalf("query %s: expected empty page with total=3, got count=%d items=%d total=%d",
+				rawQuery, payload.Count, len(payload.Items), payload.Total)
+		}
+	}
+
+	// Direct searchOfflineEntries check with math.MaxInt page.
+	qMax := url.Values{"page": {"9223372036854775807"}, "limit": {"200"}}
+	resMax := searchOfflineEntries(entries, qMax)
+	if resMax["count"].(int) != 0 || resMax["total"].(int) != 3 {
+		t.Fatalf("unexpected direct overflow searchOfflineEntries result: %+v (maxInt=%d)", resMax, math.MaxInt)
+	}
+
+	// 2. Requesting the FIRST subset ("eng_Latn") MUST enumerate ALL 3 sibling subsets sorted alphabetically.
+	repoReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/catalog/repo?type=dataset&repo=HuggingFaceFW/fineweb-2&subset=eng_Latn", nil)
+	repoReq.Host = "127.0.0.1:8787"
+	repoRec := httptest.NewRecorder()
+	h.ServeHTTP(repoRec, repoReq)
+	if repoRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for first subset offline repo lookup, got %d (%s)", repoRec.Code, repoRec.Body.String())
+	}
+	var got offlineRepoResponse
+	if err := json.Unmarshal(repoRec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal offline repo response: %v", err)
+	}
+	if got.Manifest.Subset != "eng_Latn" {
+		t.Fatalf("expected matched subset eng_Latn, got %q", got.Manifest.Subset)
+	}
+	if len(got.Subsets) != 3 {
+		t.Fatalf("expected all 3 sibling subsets when requesting first subset, got %d: %+v", len(got.Subsets), got.Subsets)
+	}
+	wantOrder := []string{"eng_Latn", "fra_Latn", "zho_Hans"}
+	for i, w := range wantOrder {
+		if got.Subsets[i].Subset != w {
+			t.Fatalf("subsets[%d] = %q, want %q (all=%+v)", i, got.Subsets[i].Subset, w, got.Subsets)
+		}
+	}
+}
+
+func TestOfflineRepoHistoricalRevisionAndTamperRejection(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519 keygen: %v", err)
+	}
+	pubHex := hex.EncodeToString(pub)
+
+	makeRevManifest := func(rev, ih2, filePath, fileSHA string, sign bool) manifest.Manifest {
+		m := manifest.Manifest{
+			SchemaVersion:  manifest.SchemaVersion,
+			RepoID:         "Qwen/Qwen3-History",
+			RepoType:       "model",
+			Revision:       rev,
+			TotalSizeBytes: 1_000_000,
+			PieceLength:    262144,
+			InfoHashV2:     ih2,
+			Files: []manifest.FileEntry{
+				{Path: filePath, SizeBytes: 1_000_000, SHA256: fileSHA},
+			},
+			CreatedAt: time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC),
+		}
+		if sign {
+			if err := m.Sign("localui-rev-witness", priv); err != nil {
+				t.Fatalf("sign %s: %v", rev, err)
+			}
+		}
+		return m
+	}
+
+	v2Rev := "2222222222222222222222222222222222222222"
+	v1Rev := "1111111111111111111111111111111111111111"
+	v1IH2 := strings.Repeat("1", 64)
+	tamperedRev := "deadbeef00001111222233334444555566667777"
+	unsignedRev := "cafebabe00001111222233334444555566667777"
+
+	mV2 := makeRevManifest(v2Rev, strings.Repeat("2", 64), "v2-model.gguf", strings.Repeat("b", 64), true)
+	mV1 := makeRevManifest(v1Rev, v1IH2, "v1-model.gguf", strings.Repeat("a", 64), true)
+	mTampered := makeRevManifest(tamperedRev, strings.Repeat("d", 64), "tampered-model.gguf", strings.Repeat("c", 64), true)
+	mTampered.Files[0].SHA256 = strings.Repeat("f", 64) // tamper after signing!
+	mUnsigned := makeRevManifest(unsignedRev, strings.Repeat("e", 64), "unsigned-model.gguf", strings.Repeat("e", 64), false)
+
+	entry := catalog.Entry{
+		HasTorrentBlob:  true,
+		SeederCount:     8,
+		Health:          catalog.HealthVulnerable,
+		VerifiedWitness: 1,
+		Manifest:        mV2,
+		RevisionCount:   4,
+		Revisions: []catalog.ArchivedRevision{
+			{Manifest: mV1, HasTorrentBlob: true, VerifiedWitness: 1, SeederCount: 5, ArchivedAt: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)},
+			{Manifest: mTampered, HasTorrentBlob: true, VerifiedWitness: 1, SeederCount: 2, ArchivedAt: time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)},
+			{Manifest: mUnsigned, HasTorrentBlob: true, VerifiedWitness: 0, SeederCount: 1, ArchivedAt: time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)},
+		},
+	}
+
+	cacheDir := filepath.Join(t.TempDir(), "rev-cache")
+	fetchedAt := time.Date(2026, 7, 2, 12, 0, 0, 0, time.UTC)
+	writeOfflineSnapshotFixture(t, cacheDir, "https://openface.co", []catalog.Entry{entry}, fetchedAt)
+
+	srv, err := NewServer(Config{
+		ListenAddr:       "127.0.0.1:8787",
+		CatalogAPI:       "https://openface.co",
+		SnapshotCacheDir: cacheDir,
+		Offline:          true,
+		TrustedWitnesses: pubHex,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+	h := srv.Handler()
+
+	// 1. Valid historical revision lookup by full SHA, 12-char prefix, and infohash_v2.
+	for _, queryRev := range []string{v1Rev, v1Rev[:12], v1IH2} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/repo?type=model&repo=Qwen/Qwen3-History&rev="+queryRev, nil)
+		req.Host = "127.0.0.1:8787"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("rev=%s: expected 200, got %d (%s)", queryRev, rec.Code, rec.Body.String())
+		}
+		var got offlineRepoResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("rev=%s: unmarshal: %v", queryRev, err)
+		}
+		if !got.OfflineCache || got.Manifest.Revision != v1Rev || len(got.Manifest.Files) != 1 || got.Manifest.Files[0].Path != "v1-model.gguf" {
+			t.Fatalf("rev=%s: unexpected response manifest: %+v", queryRev, got.Manifest)
+		}
+	}
+
+	// 2. SECURITY: Tampered/unsigned historical revisions are stripped BEFORE revision lookup,
+	//    so requesting them fails closed with 404 and zero payload leak.
+	for _, badRev := range []string{tamperedRev, unsignedRev} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/repo?type=model&repo=Qwen/Qwen3-History&rev="+badRev, nil)
+		req.Host = "127.0.0.1:8787"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("SECURITY: rev=%s expected 404 rejecting stripped tampered/unsigned historical revision, got %d (%s)", badRev, rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), "tampered-model.gguf") || strings.Contains(rec.Body.String(), "unsigned-model.gguf") {
+			t.Fatalf("SECURITY: tampered/unsigned historical revision leaked in body: %s", rec.Body.String())
+		}
+	}
+
+	// 3. Default latest response scrubs unverified/tampered entries from Revisions list.
+	reqLatest := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/repo?type=model&repo=Qwen/Qwen3-History", nil)
+	reqLatest.Host = "127.0.0.1:8787"
+	recLatest := httptest.NewRecorder()
+	h.ServeHTTP(recLatest, reqLatest)
+	if recLatest.Code != http.StatusOK {
+		t.Fatalf("latest expected 200, got %d (%s)", recLatest.Code, recLatest.Body.String())
+	}
+	var gotLatest offlineRepoResponse
+	if err := json.Unmarshal(recLatest.Body.Bytes(), &gotLatest); err != nil {
+		t.Fatalf("unmarshal latest: %v", err)
+	}
+	if gotLatest.Manifest.Revision != v2Rev || len(gotLatest.Revisions) != 1 || gotLatest.Revisions[0].Manifest.Revision != v1Rev {
+		t.Fatalf("expected latest to retain only verified v1 revision, got rev=%s revisions=%d", gotLatest.Manifest.Revision, len(gotLatest.Revisions))
+	}
+
+	// 4. Invalid ?rev= rejected with 400; missing ?rev= returns 404.
+	reqBad := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/repo?type=model&repo=Qwen/Qwen3-History&rev=../evil", nil)
+	reqBad.Host = "127.0.0.1:8787"
+	recBad := httptest.NewRecorder()
+	h.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid rev, got %d (%s)", recBad.Code, recBad.Body.String())
+	}
+
+	reqMiss := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/repo?type=model&repo=Qwen/Qwen3-History&rev=999999999999", nil)
+	reqMiss.Host = "127.0.0.1:8787"
+	recMiss := httptest.NewRecorder()
+	h.ServeHTTP(recMiss, reqMiss)
+	if recMiss.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown rev, got %d (%s)", recMiss.Code, recMiss.Body.String())
+	}
+
+	// 5. Online mode proxies ?rev= to /api/v1/repos/{type}/{id}/revisions/{rev}.
+	var upstreamPath string
+	onlineSrv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:8787",
+		CatalogAPI: "https://openface.co",
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				upstreamPath = r.URL.Path
+				w := httptest.NewRecorder()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.WriteString(`{"manifest":{"repo_id":"Qwen/Qwen3-History","revision":"` + v1Rev + `"}}`)
+				return w.Result(), nil
+			}),
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer(online): %v", err)
+	}
+	defer onlineSrv.Close()
+	reqOnline := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/repo?type=model&repo=Qwen/Qwen3-History&rev="+v1Rev[:12], nil)
+	reqOnline.Host = "127.0.0.1:8787"
+	recOnline := httptest.NewRecorder()
+	onlineSrv.Handler().ServeHTTP(recOnline, reqOnline)
+	if recOnline.Code != http.StatusOK || upstreamPath != "/api/v1/repos/model/Qwen/Qwen3-History/revisions/"+v1Rev[:12] {
+		t.Fatalf("expected online ?rev= proxy to /revisions/%s, got code=%d path=%q", v1Rev[:12], recOnline.Code, upstreamPath)
+	}
+}
+
+func TestOfflineRevisionsStripCrossRepoAndCannotShadowValidOrInflateSearchCount(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519 keygen: %v", err)
+	}
+	pubHex := hex.EncodeToString(pub)
+
+	makeManifest := func(repoType, repoID, subset, rev, ih2, filePath, fileSHA string, sign bool) manifest.Manifest {
+		m := manifest.Manifest{
+			SchemaVersion:  manifest.SchemaVersion,
+			RepoID:         repoID,
+			RepoType:       repoType,
+			Subset:         subset,
+			Revision:       rev,
+			TotalSizeBytes: 1_000_000,
+			PieceLength:    262144,
+			InfoHashV2:     ih2,
+			Files: []manifest.FileEntry{
+				{Path: filePath, SizeBytes: 1_000_000, SHA256: fileSHA},
+			},
+			CreatedAt: time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC),
+		}
+		if sign {
+			if err := m.Sign("localui-audit-witness", priv); err != nil {
+				t.Fatalf("sign %s@%s: %v", repoID, rev, err)
+			}
+		}
+		return m
+	}
+
+	v2Rev := "aaaa222233334444555566667777888899990000"
+	v2IH2 := strings.Repeat("a", 64)
+	v1Rev := "1111222233334444555566667777888899990000"
+	v1IH2 := strings.Repeat("1", 64)
+	v1bRev := "3333444455556666777788889999000011112222"
+	v1bIH2 := strings.Repeat("3", 64)
+	shadowPrefixRev := "11112222ffffffffffffffffffffffffffffffff"
+
+	mV2 := makeManifest("model", "Qwen/Qwen3-Audit", "fp8", v2Rev, v2IH2, "v2-model.gguf", strings.Repeat("a", 64), true)
+	mV1 := makeManifest("model", "Qwen/Qwen3-Audit", "fp8", v1Rev, v1IH2, "v1-model.gguf", strings.Repeat("1", 64), true)
+	// Valid revision with an extra bogus attestation MUST NOT be shadowed.
+	mV1b := makeManifest("model", "Qwen/Qwen3-Audit", "fp8", v1bRev, v1bIH2, "v1b-model.gguf", strings.Repeat("3", 64), true)
+	mV1b.Attestations = append(mV1b.Attestations, manifest.Attestation{
+		WitnessID:    "junk-att",
+		PublicKeyHex: pubHex,
+		SignatureHex: strings.Repeat("0", 128),
+		SignedAt:     time.Date(2026, 7, 2, 0, 0, 0, 0, time.UTC),
+	})
+
+	// Poison / shadowing candidates:
+	mUnsignedPrePoison := makeManifest("model", "Qwen/Qwen3-Audit", "fp8", v1Rev, v1IH2, "evil-poison.gguf", strings.Repeat("e", 64), false)
+	mCrossRepo := makeManifest("model", "evil/Other-Model", "fp8", v1Rev, strings.Repeat("c", 64), "evil-cross-repo.gguf", strings.Repeat("c", 64), true)
+	mCrossType := makeManifest("dataset", "Qwen/Qwen3-Audit", "fp8", shadowPrefixRev, strings.Repeat("d", 64), "evil-cross-type.gguf", strings.Repeat("d", 64), true)
+	mCrossSubset := makeManifest("model", "Qwen/Qwen3-Audit", "bf16", shadowPrefixRev, strings.Repeat("e", 64), "evil-cross-sub.gguf", strings.Repeat("e", 64), true)
+	mUnsignedShadow := makeManifest("model", "Qwen/Qwen3-Audit", "fp8", v1Rev, strings.Repeat("9", 64), "evil-unsigned.gguf", strings.Repeat("9", 64), false)
+	mTamperedShadow := makeManifest("model", "Qwen/Qwen3-Audit", "fp8", shadowPrefixRev, strings.Repeat("8", 64), "evil-tampered.gguf", strings.Repeat("8", 64), true)
+	mTamperedShadow.Files[0].SHA256 = strings.Repeat("f", 64)
+	mNoBlob := makeManifest("model", "Qwen/Qwen3-Audit", "fp8", shadowPrefixRev, strings.Repeat("7", 64), "evil-noblob.gguf", strings.Repeat("7", 64), true)
+	mActiveDup := makeManifest("model", "Qwen/Qwen3-Audit", "fp8", "bbbb222233334444555566667777888899990000", v2IH2, "evil-activedup.gguf", strings.Repeat("b", 64), true)
+
+	entryAudit := catalog.Entry{
+		HasTorrentBlob:  true,
+		SeederCount:     6,
+		Health:          catalog.HealthVulnerable,
+		VerifiedWitness: 1,
+		Manifest:        mV2,
+		RevisionCount:   42, // inflated; must be recomputed to 3 (active + 2 verified)
+		Revisions: []catalog.ArchivedRevision{
+			{Manifest: mUnsignedPrePoison, HasTorrentBlob: true, VerifiedWitness: 5},
+			{Manifest: mV1, HasTorrentBlob: true, VerifiedWitness: 88, SeederCount: 4, ArchivedAt: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)},
+			{Manifest: mV1, HasTorrentBlob: true, VerifiedWitness: 1, SeederCount: 4}, // duplicate InfoHashV2
+			{Manifest: mV1b, HasTorrentBlob: true, VerifiedWitness: 77, SeederCount: 2, ArchivedAt: time.Date(2026, 6, 15, 0, 0, 0, 0, time.UTC)},
+			{Manifest: mCrossRepo, HasTorrentBlob: true, VerifiedWitness: 1, SeederCount: 9},
+			{Manifest: mCrossType, HasTorrentBlob: true, VerifiedWitness: 1, SeederCount: 9},
+			{Manifest: mCrossSubset, HasTorrentBlob: true, VerifiedWitness: 1, SeederCount: 9},
+			{Manifest: mUnsignedShadow, HasTorrentBlob: true, VerifiedWitness: 0, SeederCount: 9},
+			{Manifest: mTamperedShadow, HasTorrentBlob: true, VerifiedWitness: 1, SeederCount: 9},
+			{Manifest: mNoBlob, HasTorrentBlob: false, VerifiedWitness: 1, SeederCount: 9},
+			{Manifest: mActiveDup, HasTorrentBlob: true, VerifiedWitness: 1, SeederCount: 9},
+		},
+	}
+
+	mOnlyBadActive := makeManifest("model", "Qwen/Qwen3-OnlyBadRevs", "", "cccc222233334444555566667777888899990000", strings.Repeat("5", 64), "clean.gguf", strings.Repeat("5", 64), true)
+	entryOnlyBad := catalog.Entry{
+		HasTorrentBlob:  true,
+		SeederCount:     3,
+		Health:          catalog.HealthEndangered,
+		VerifiedWitness: 1,
+		Manifest:        mOnlyBadActive,
+		RevisionCount:   9, // inflated; must become 0 when all archived revisions are stripped
+		Revisions: []catalog.ArchivedRevision{
+			{Manifest: mCrossRepo, HasTorrentBlob: true, VerifiedWitness: 1},
+			{Manifest: mUnsignedShadow, HasTorrentBlob: true, VerifiedWitness: 0},
+		},
+	}
+
+	cacheDir := filepath.Join(t.TempDir(), "audit-rev-cache")
+	writeOfflineSnapshotFixture(t, cacheDir, "https://openface.co", []catalog.Entry{entryAudit, entryOnlyBad}, time.Date(2026, 7, 2, 12, 0, 0, 0, time.UTC))
+
+	srv, err := NewServer(Config{
+		ListenAddr:       "127.0.0.1:8787",
+		CatalogAPI:       "https://openface.co",
+		SnapshotCacheDir: cacheDir,
+		Offline:          true,
+		TrustedWitnesses: pubHex,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+	h := srv.Handler()
+
+	// 1. Offline search MUST compute revision_count strictly from verified historical revisions.
+	reqSearch := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/catalog/search?q=Qwen3", nil)
+	reqSearch.Host = "127.0.0.1:8787"
+	recSearch := httptest.NewRecorder()
+	h.ServeHTTP(recSearch, reqSearch)
+	if recSearch.Code != http.StatusOK {
+		t.Fatalf("search expected 200, got %d (%s)", recSearch.Code, recSearch.Body.String())
+	}
+	var searchResp struct {
+		Items []catalog.Entry `json:"items"`
+	}
+	if err := json.Unmarshal(recSearch.Body.Bytes(), &searchResp); err != nil {
+		t.Fatalf("unmarshal search response: %v", err)
+	}
+	var sawAudit, sawOnlyBad bool
+	for _, it := range searchResp.Items {
+		switch it.Manifest.RepoID {
+		case "Qwen/Qwen3-Audit":
+			sawAudit = true
+			if it.RevisionCount != 3 {
+				t.Fatalf("expected search revision_count=3 for Qwen/Qwen3-Audit, got %d", it.RevisionCount)
+			}
+		case "Qwen/Qwen3-OnlyBadRevs":
+			sawOnlyBad = true
+			if it.RevisionCount != 0 {
+				t.Fatalf("expected search revision_count=0 for Qwen/Qwen3-OnlyBadRevs, got %d", it.RevisionCount)
+			}
+		}
+	}
+	if !sawAudit || !sawOnlyBad {
+		t.Fatalf("expected both entries in search response, got audit=%v onlyBad=%v", sawAudit, sawOnlyBad)
+	}
+
+	// 2. ?rev= lookup for valid v1 by exact SHA, 8-char prefix, and infohash_v2 MUST succeed
+	//    WITHOUT being shadowed by later cross-repo/unsigned revisions or failing with 409 Ambiguous!
+	for _, qRev := range []string{v1Rev, v1Rev[:8], v1IH2} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/repo?type=model&repo=Qwen/Qwen3-Audit&subset=fp8&rev="+qRev, nil)
+		req.Host = "127.0.0.1:8787"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("SECURITY: rev=%s expected 200 (no shadowing/409 from forged/cross-repo), got %d (%s)", qRev, rec.Code, rec.Body.String())
+		}
+		var got offlineRepoResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("unmarshal rev=%s: %v", qRev, err)
+		}
+		if got.Manifest.RepoID != "Qwen/Qwen3-Audit" || got.Manifest.Subset != "fp8" || got.Manifest.Revision != v1Rev {
+			t.Fatalf("rev=%s unexpected manifest identity: %+v", qRev, got.Manifest)
+		}
+		if len(got.Manifest.Files) != 1 || got.Manifest.Files[0].Path != "v1-model.gguf" {
+			t.Fatalf("SECURITY: rev=%s returned wrong file (possible shadowing): %+v", qRev, got.Manifest.Files)
+		}
+		if got.VerifiedWitness != 1 || got.RevisionCount != 3 || len(got.Revisions) != 2 {
+			t.Fatalf("rev=%s unexpected counts: vw=%d revCount=%d lenRevs=%d", qRev, got.VerifiedWitness, got.RevisionCount, len(got.Revisions))
+		}
+	}
+
+	// 3. Valid revision with appended bogus attestation MUST still resolve cleanly!
+	reqV1b := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/repo?type=model&repo=Qwen/Qwen3-Audit&subset=fp8&rev="+v1bRev, nil)
+	reqV1b.Host = "127.0.0.1:8787"
+	recV1b := httptest.NewRecorder()
+	h.ServeHTTP(recV1b, reqV1b)
+	if recV1b.Code != http.StatusOK || !strings.Contains(recV1b.Body.String(), "v1b-model.gguf") {
+		t.Fatalf("expected valid revision with extra bogus attestation to resolve (200), got %d (%s)", recV1b.Code, recV1b.Body.String())
+	}
+
+	// 4. Cross-repo / forged-only revision SHA MUST return 404 with zero leak!
+	reqShadow := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/repo?type=model&repo=Qwen/Qwen3-Audit&subset=fp8&rev="+shadowPrefixRev, nil)
+	reqShadow.Host = "127.0.0.1:8787"
+	recShadow := httptest.NewRecorder()
+	h.ServeHTTP(recShadow, reqShadow)
+	if recShadow.Code != http.StatusNotFound || strings.Contains(recShadow.Body.String(), "evil-") {
+		t.Fatalf("SECURITY: expected 404 with no leak for cross-repo/forged revision, got %d (%s)", recShadow.Code, recShadow.Body.String())
+	}
+
+	// 5. Default latest repo detail scrubs all bad revisions and recomputes VerifiedWitness & RevisionCount.
+	reqLatest := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/repo?type=model&repo=Qwen/Qwen3-Audit&subset=fp8", nil)
+	reqLatest.Host = "127.0.0.1:8787"
+	recLatest := httptest.NewRecorder()
+	h.ServeHTTP(recLatest, reqLatest)
+	if recLatest.Code != http.StatusOK {
+		t.Fatalf("latest expected 200, got %d (%s)", recLatest.Code, recLatest.Body.String())
+	}
+	var gotLatest offlineRepoResponse
+	if err := json.Unmarshal(recLatest.Body.Bytes(), &gotLatest); err != nil {
+		t.Fatalf("unmarshal latest: %v", err)
+	}
+	if gotLatest.RevisionCount != 3 || len(gotLatest.Revisions) != 2 {
+		t.Fatalf("expected 2 verified archived revisions and revision_count=3, got count=%d len=%d", gotLatest.RevisionCount, len(gotLatest.Revisions))
+	}
+	for i, ar := range gotLatest.Revisions {
+		if ar.VerifiedWitness != 1 {
+			t.Fatalf("revisions[%d] expected recomputed verified_witnesses=1, got %d", i, ar.VerifiedWitness)
+		}
+	}
+}
+
+func TestOfflineFallbackOn403_429_451AndPullJobOfflineAndBTNativeFlags(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519 keygen: %v", err)
+	}
+	pubHex := hex.EncodeToString(pub)
+
+	normalEntry := makeSignedOfflineEntry(t, priv, "model", "Qwen/Qwen3-0.6B-GGUF", "", 0, 5, []manifest.FileEntry{
+		{Path: "qwen3-Q4_K_M.gguf", SizeBytes: 420_000_000, SHA256: strings.Repeat("a", 64)},
+	})
+	btEntry := makeSignedOfflineEntry(t, priv, "model", "mistralai/NemoChonk-2026", "", 0, 12, []manifest.FileEntry{
+		{Path: "nemochonk.safetensors", SizeBytes: 2_000_000_000, SHA256: strings.Repeat("b", 64)},
+	})
+	btEntry.UpstreamStatus = catalog.UpstreamBitTorrentNative
+	btEntry.Manifest.Tags = []string{"bittorrent-native"}
+	btEntry.Manifest.Attestations = nil
+	if err := btEntry.Manifest.Sign("localui-test-witness", priv); err != nil {
+		t.Fatalf("re-sign btEntry: %v", err)
+	}
+
+	cacheDir := filepath.Join(t.TempDir(), "offline-fallback-cache")
+	writeOfflineSnapshotFixture(t, cacheDir, "https://openface.co", []catalog.Entry{normalEntry, btEntry}, time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC))
+
+	// 1. Upstream HTTP 403, 429, and 451 must all trigger automatic fallback to verified local snapshot cache.
+	for _, code := range []int{http.StatusForbidden, http.StatusTooManyRequests, http.StatusUnavailableForLegalReasons} {
+		srvCode, err := NewServer(Config{
+			ListenAddr:       "127.0.0.1:8787",
+			CatalogAPI:       "https://openface.co",
+			SnapshotCacheDir: cacheDir,
+			TrustedWitnesses: pubHex,
+			HTTPClient: &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					w := httptest.NewRecorder()
+					w.WriteHeader(code)
+					_, _ = w.WriteString(`{"error":"blocked or rate-limited"}`)
+					return w.Result(), nil
+				}),
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewServer(%d): %v", code, err)
+		}
+		for _, path := range []string{
+			"/api/catalog/search?q=NemoChonk",
+			"/api/catalog/repo?type=model&repo=mistralai/NemoChonk-2026",
+		} {
+			req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787"+path, nil)
+			req.Host = "127.0.0.1:8787"
+			rec := httptest.NewRecorder()
+			srvCode.Handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"offline_cache":true`) {
+				srvCode.Close()
+				t.Fatalf("HTTP %d on %s: expected 200 offline fallback, got %d (%s)", code, path, rec.Code, rec.Body.String())
+			}
+		}
+		srvCode.Close()
+	}
+
+	// 2. Offline mode POST /api/jobs/pull emits --offline and --p2p (never --http).
+	srvOff, err := NewServer(Config{
+		ListenAddr:       "127.0.0.1:8787",
+		CatalogAPI:       "https://openface.co",
+		SnapshotCacheDir: cacheDir,
+		Offline:          true,
+		TrustedWitnesses: pubHex,
+		ExecutablePath:   "/bin/echo",
+	})
+	if err != nil {
+		t.Fatalf("NewServer(offline): %v", err)
+	}
+	defer srvOff.Close()
+	reqOff := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787/api/jobs/pull", strings.NewReader(`{"repo_id":"Qwen/Qwen3-0.6B-GGUF","p2p":false}`))
+	reqOff.Host = "127.0.0.1:8787"
+	reqOff.Header.Set("X-OpenFace-Token", srvOff.CSRFToken())
+	recOff := httptest.NewRecorder()
+	srvOff.Handler().ServeHTTP(recOff, reqOff)
+	if recOff.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 for offline pull job, got %d (%s)", recOff.Code, recOff.Body.String())
+	}
+	var jobOff Job
+	if err := json.Unmarshal(recOff.Body.Bytes(), &jobOff); err != nil {
+		t.Fatalf("unmarshal offline pull job: %v", err)
+	}
+	if len(jobOff.Logs) == 0 || !strings.Contains(jobOff.Logs[0], " --offline ") || !strings.Contains(jobOff.Logs[0], " --p2p") || strings.Contains(jobOff.Logs[0], " --http") {
+		t.Fatalf("expected offline pull job to emit --offline and --p2p (no --http), got %v", jobOff.Logs)
+	}
+
+	// 3. Online POST /api/jobs/pull with p2p=false on a BitTorrent-native entry omits --http.
+	btJSON, err := json.Marshal(btEntry)
+	if err != nil {
+		t.Fatalf("marshal btEntry: %v", err)
+	}
+	srvOnline, err := NewServer(Config{
+		ListenAddr:     "127.0.0.1:8787",
+		CatalogAPI:     "https://openface.co",
+		ExecutablePath: "/bin/echo",
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				w := httptest.NewRecorder()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(btJSON)
+				return w.Result(), nil
+			}),
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer(online): %v", err)
+	}
+	defer srvOnline.Close()
+	// Browse repo detail so Server observes upstream_status=bittorrent_native.
+	reqRepo := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/catalog/repo?type=model&repo=mistralai/NemoChonk-2026", nil)
+	reqRepo.Host = "127.0.0.1:8787"
+	recRepo := httptest.NewRecorder()
+	srvOnline.Handler().ServeHTTP(recRepo, reqRepo)
+	if recRepo.Code != http.StatusOK {
+		t.Fatalf("expected 200 for repo detail, got %d", recRepo.Code)
+	}
+
+	reqBT := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787/api/jobs/pull", strings.NewReader(`{"repo_id":"mistralai/NemoChonk-2026","p2p":false}`))
+	reqBT.Host = "127.0.0.1:8787"
+	reqBT.Header.Set("X-OpenFace-Token", srvOnline.CSRFToken())
+	recBT := httptest.NewRecorder()
+	srvOnline.Handler().ServeHTTP(recBT, reqBT)
+	if recBT.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 for BT-native pull job, got %d (%s)", recBT.Code, recBT.Body.String())
+	}
+	var jobBT Job
+	if err := json.Unmarshal(recBT.Body.Bytes(), &jobBT); err != nil {
+		t.Fatalf("unmarshal BT-native pull job: %v", err)
+	}
+	if len(jobBT.Logs) == 0 || strings.Contains(jobBT.Logs[0], " --http") {
+		t.Fatalf("expected BitTorrent-native pull job with p2p=false to omit --http, got %v", jobBT.Logs)
 	}
 }

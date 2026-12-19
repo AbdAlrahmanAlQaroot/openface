@@ -5,6 +5,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -42,7 +43,7 @@ import (
 	"github.com/openface-ai/openface/pkg/tracker"
 )
 
-var version = "0.4.6"
+var version = "0.5.0"
 
 const defaultTrustedProxyCIDRs = "127.0.0.0/8,::1/128"
 
@@ -430,7 +431,7 @@ func main() {
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
-			runMirrorSyncLoop(ctx, store, nostrStore, strings.TrimRight(*upstreamMirror, "/"), mirrorWitnesses, enforceMirrorWitness, effectiveOnion, mirrorProxy)
+			runMirrorSyncLoop(ctx, store, nostrStore, wave2Svc, strings.TrimRight(*upstreamMirror, "/"), mirrorWitnesses, enforceMirrorWitness, effectiveOnion, mirrorProxy)
 		}()
 	}
 	bgPlan := resolveBackgroundLoopPlan(effectiveOnion, *scrapeTrackers, *dhtRepublish, *nostrRepublish, parsedNostrRelays, *upstreamCanary)
@@ -448,7 +449,7 @@ func main() {
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
-			runDHTRepublishLoop(ctx, store)
+			runDHTRepublishLoop(ctx, store, wave2Svc.catalogDHTRecord)
 		}()
 	}
 	if bgPlan.nostrRepublish {
@@ -582,6 +583,7 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 		fmt.Fprintf(w, "openface_total_datasets %d\n", st.TotalDatasets)
 		fmt.Fprintf(w, "openface_total_bytes %d\n", st.TotalBytes)
 		fmt.Fprintf(w, "openface_endangered_repos %d\n", st.EndangeredCount)
+		fmt.Fprintf(w, "openface_partial_slice_repos %d\n", st.PartialSliceRepos)
 		fmt.Fprintf(w, "openface_vulnerable_repos %d\n", st.VulnerableCount)
 		fmt.Fprintf(w, "openface_immortal_repos %d\n", st.ImmortalCount)
 		fmt.Fprintf(w, "openface_rescued_repos %d\n", st.RescuedCount)
@@ -909,12 +911,23 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 			cand := strings.TrimSuffix(repoID, "/torrent")
 			slashCount := strings.Count(cand, "/")
 			if slashCount == 1 {
-				if !torrentLimiter.allow(clientIP(r, cfg)) {
-					writeError(w, http.StatusTooManyRequests, "torrent download rate limit exceeded")
-					return
+				treatAsTorrent := true
+				if strings.HasSuffix(cand, "/revisions") {
+					if !repoDetailLimiter.allow(clientIP(r, cfg)) {
+						writeError(w, http.StatusTooManyRequests, "repo lookup rate limit exceeded; retry shortly")
+						return
+					}
+					detailRateChecked = true
+					treatAsTorrent = store.HasRepo(repoType, cand, subset, false)
 				}
-				isTorrentReq = true
-				torrentRepoID = cand
+				if treatAsTorrent {
+					if !torrentLimiter.allow(clientIP(r, cfg)) {
+						writeError(w, http.StatusTooManyRequests, "torrent download rate limit exceeded")
+						return
+					}
+					isTorrentReq = true
+					torrentRepoID = cand
+				}
 			} else if slashCount == 0 && cand != "" {
 				if !repoDetailLimiter.allow(clientIP(r, cfg)) {
 					writeError(w, http.StatusTooManyRequests, "repo lookup rate limit exceeded; retry shortly")
@@ -969,14 +982,18 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 			cand := strings.TrimSuffix(repoID, "/variants")
 			slashCount := strings.Count(cand, "/")
 			if slashCount == 1 || (slashCount == 0 && cand != "") {
-				if !repoDetailLimiter.allow(clientIP(r, cfg)) {
-					writeError(w, http.StatusTooManyRequests, "repo lookup rate limit exceeded; retry shortly")
-					return
+				if !detailRateChecked {
+					if !repoDetailLimiter.allow(clientIP(r, cfg)) {
+						writeError(w, http.StatusTooManyRequests, "repo lookup rate limit exceeded; retry shortly")
+						return
+					}
+					detailRateChecked = true
 				}
-				detailRateChecked = true
 				if slashCount == 1 {
-					isVariantsReq = true
-					variantsRepoID = cand
+					if !strings.HasSuffix(cand, "/revisions") || store.HasRepo(repoType, cand, subset, true) {
+						isVariantsReq = true
+						variantsRepoID = cand
+					}
 				} else if !store.HasRepo(repoType, repoID, subset, fallbackFirst) {
 					isVariantsReq = true
 					variantsRepoID = cand
@@ -1008,6 +1025,134 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 				"variants":  variants,
 				"items":     variants,
 			})
+			return
+		}
+
+		// Immutable Revision History & Lookup endpoints:
+		//   GET /api/v1/repos/{model|dataset}/{org}/{repo}/revisions[?subset=...]
+		//   GET /api/v1/repos/{model|dataset}/{repo}/revisions[?subset=...] (1-segment HF repos like gpt2)
+		//   GET /api/v1/repos/{model|dataset}/{org}/{repo}/revisions/{rev}[?subset=...]
+		//   GET /api/v1/repos/{model|dataset}/{repo}/revisions/{rev}[?subset=...]
+		revRouteKind, revRepoID, revParam := parseRepoRevisionsPath(repoID)
+		if revRouteKind == "list_maybe_1seg" {
+			if !detailRateChecked {
+				if !repoDetailLimiter.allow(clientIP(r, cfg)) {
+					writeError(w, http.StatusTooManyRequests, "repo lookup rate limit exceeded; retry shortly")
+					return
+				}
+				detailRateChecked = true
+			}
+			if !store.HasRepo(repoType, repoID, subset, fallbackFirst) {
+				revRouteKind = "list"
+			} else {
+				revRouteKind = ""
+			}
+		} else if revRouteKind == "list_or_get_revisions" {
+			if !detailRateChecked {
+				if !repoDetailLimiter.allow(clientIP(r, cfg)) {
+					writeError(w, http.StatusTooManyRequests, "repo lookup rate limit exceeded; retry shortly")
+					return
+				}
+				detailRateChecked = true
+			}
+			// Disambiguate "{org}/revisions/revisions": if "{org}/revisions" is a stored 2-segment repo,
+			// list its revisions; otherwise treat as 1-segment "{org}" requesting revision "revisions".
+			if store.HasRepo(repoType, revRepoID, subset, fallbackFirst) {
+				revRouteKind = "list"
+			} else {
+				revRouteKind = "get"
+				revRepoID = strings.SplitN(revRepoID, "/", 2)[0]
+				revParam = "revisions"
+			}
+		}
+		if revRouteKind == "list" {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
+			if !detailRateChecked && !repoDetailLimiter.allow(clientIP(r, cfg)) {
+				writeError(w, http.StatusTooManyRequests, "repo lookup rate limit exceeded; retry shortly")
+				return
+			}
+			revs, drift, ok := store.ListRevisions(repoType, revRepoID, subset)
+			if !ok {
+				writeError(w, http.StatusNotFound, "repository not found in OpenFace catalog")
+				return
+			}
+			if revs == nil {
+				revs = []catalog.RevisionSummary{}
+			}
+			canonicalType := strings.ToLower(strings.TrimSpace(repoType))
+			if canonicalType == "" {
+				canonicalType = "model"
+			}
+			canonicalRepo := strings.Trim(strings.TrimSpace(revRepoID), "/")
+			canonicalSubset := strings.TrimSpace(subset)
+			currentRev := ""
+			if len(revs) > 0 {
+				currentRev = revs[0].Revision
+			}
+			w.Header().Set("Cache-Control", "public, max-age=15")
+			if r.Method == http.MethodHead {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"repo_type":        canonicalType,
+				"repo_id":          canonicalRepo,
+				"subset":           canonicalSubset,
+				"current_revision": currentRev,
+				"revision_count":   len(revs),
+				"revisions":        revs,
+				"drift":            drift,
+			})
+			return
+		}
+		if revRouteKind == "get" {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
+			if !detailRateChecked && !repoDetailLimiter.allow(clientIP(r, cfg)) {
+				writeError(w, http.StatusTooManyRequests, "repo lookup rate limit exceeded; retry shortly")
+				return
+			}
+			if !isValidRevisionParam(revParam) {
+				writeError(w, http.StatusBadRequest, "invalid revision identifier")
+				return
+			}
+			entry, ok := store.GetRevision(repoType, revRepoID, subset, revParam)
+			if !ok {
+				revs, _, repoExists := store.ListRevisions(repoType, revRepoID, subset)
+				if !repoExists {
+					writeError(w, http.StatusNotFound, "repository not found in OpenFace catalog")
+					return
+				}
+				want := strings.ToLower(strings.TrimSpace(revParam))
+				if len(want) >= 7 && isHexLower(want) {
+					matches := 0
+					for _, rs := range revs {
+						rRev := strings.ToLower(strings.TrimSpace(rs.Revision))
+						rIH := strings.ToLower(strings.TrimSpace(rs.InfoHashV2))
+						if (rRev != "" && strings.HasPrefix(rRev, want)) || (rIH != "" && strings.HasPrefix(rIH, want)) {
+							matches++
+						}
+					}
+					if matches > 1 {
+						writeError(w, http.StatusConflict, "revision prefix is ambiguous; specify a longer commit SHA or full infohash_v2")
+						return
+					}
+				}
+				writeError(w, http.StatusNotFound, "revision not found in OpenFace catalog")
+				return
+			}
+			if r.Method == http.MethodHead {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			writeJSON(w, http.StatusOK, entry)
 			return
 		}
 
@@ -1098,6 +1243,127 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 		default:
 			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		}
+	})
+
+	// Admin-only lossless revision rollback/promotion endpoint:
+	//   POST /api/v1/admin/repos/{model|dataset}/{org}/{repo}/promote-revision
+	//   POST /api/v1/admin/repos/{model|dataset}/{repo}/promote-revision (1-segment repos like gpt2)
+	mux.HandleFunc("/api/v1/admin/repos/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		if cfg.readOnly {
+			writeError(w, http.StatusForbidden, "gateway is running in read-only mirror mode")
+			return
+		}
+		if !pubLimiter.allow(clientIP(r, cfg)) {
+			writeError(w, http.StatusTooManyRequests, "admin rate limit exceeded")
+			return
+		}
+		// Fail closed: admin revision promotion requires a configured OPENFACE_ADMIN_TOKEN.
+		if !checkAdminToken(r, cfg) {
+			writeError(w, http.StatusForbidden, "promote-revision requires valid Bearer admin token")
+			return
+		}
+		rest := strings.TrimPrefix(r.URL.Path, "/api/v1/admin/repos/")
+		if !strings.HasSuffix(rest, "/promote-revision") {
+			writeError(w, http.StatusNotFound, "expected /api/v1/admin/repos/{model|dataset}/{repo_id}/promote-revision")
+			return
+		}
+		repoPart := strings.TrimSuffix(rest, "/promote-revision")
+		parts := strings.Split(repoPart, "/")
+		if len(parts) != 2 && len(parts) != 3 {
+			writeError(w, http.StatusBadRequest, "expected /api/v1/admin/repos/{model|dataset}/{org/repo}/promote-revision")
+			return
+		}
+		repoType := strings.ToLower(strings.TrimSpace(parts[0]))
+		if repoType != "model" && repoType != "dataset" {
+			writeError(w, http.StatusBadRequest, "invalid repo type (expected model or dataset)")
+			return
+		}
+		var repoID string
+		if len(parts) == 2 {
+			if !isStrictRepoSegment(parts[1]) {
+				writeError(w, http.StatusBadRequest, "invalid repository identifier")
+				return
+			}
+			repoID = parts[1]
+		} else {
+			if !isStrictRepoSegment(parts[1]) || !isStrictRepoSegment(parts[2]) {
+				writeError(w, http.StatusBadRequest, "invalid repository identifier")
+				return
+			}
+			repoID = parts[1] + "/" + parts[2]
+		}
+
+		var req struct {
+			Revision string `json:"revision"`
+			Subset   string `json:"subset,omitempty"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON payload")
+			return
+		}
+		req.Revision = strings.TrimSpace(req.Revision)
+		req.Subset = strings.TrimSpace(req.Subset)
+		if req.Subset == "" {
+			req.Subset = strings.TrimSpace(r.URL.Query().Get("subset"))
+		}
+		if !isValidRevisionParam(req.Revision) {
+			writeError(w, http.StatusBadRequest, "invalid or missing revision")
+			return
+		}
+
+		promoteTarget := req.Revision
+		if len(cfg.trustedWitnesses) > 0 {
+			target, ok := store.GetRevision(repoType, repoID, req.Subset, req.Revision)
+			if !ok || target == nil {
+				if revs, _, exists := store.ListRevisions(repoType, repoID, req.Subset); exists {
+					want := strings.ToLower(strings.TrimSpace(req.Revision))
+					if len(want) >= 7 && isHexLower(want) {
+						matches := 0
+						for _, rs := range revs {
+							rRev := strings.ToLower(strings.TrimSpace(rs.Revision))
+							rIH := strings.ToLower(strings.TrimSpace(rs.InfoHashV2))
+							if (rRev != "" && strings.HasPrefix(rRev, want)) || (rIH != "" && strings.HasPrefix(rIH, want)) {
+								matches++
+							}
+						}
+						if matches > 1 {
+							writeError(w, http.StatusConflict, catalog.ErrRevisionAmbiguous.Error())
+							return
+						}
+					}
+				}
+				writeError(w, http.StatusNotFound, catalog.ErrRevisionNotFound.Error())
+				return
+			}
+			// Anti-shadowing: when trustedWitnesses is configured, require a valid trusted
+			// witness signature rather than failing if an unrelated untrusted attestation sits
+			// alongside a valid trusted attestation.
+			if _, trusted := target.Manifest.VerifyTrustedWitness(cfg.trustedWitnesses); !trusted {
+				writeError(w, http.StatusForbidden, "target revision lacks a trusted Ed25519 witness signature")
+				return
+			}
+			if ih := strings.TrimSpace(target.Manifest.InfoHashV2); ih != "" {
+				promoteTarget = ih
+			}
+		}
+
+		entry, err := store.PromoteRevision(repoType, repoID, req.Subset, promoteTarget)
+		if err != nil {
+			switch {
+			case errors.Is(err, catalog.ErrRevisionNotFound):
+				writeError(w, http.StatusNotFound, err.Error())
+			case errors.Is(err, catalog.ErrRevisionAmbiguous):
+				writeError(w, http.StatusConflict, err.Error())
+			default:
+				writeError(w, http.StatusInternalServerError, err.Error())
+			}
+			return
+		}
+		writeJSON(w, http.StatusOK, entry)
 	})
 
 	mux.HandleFunc("/api/v1/torrents/", func(w http.ResponseWriter, r *http.Request) {
@@ -1744,8 +2010,8 @@ func checkBearerToken(r *http.Request, secret string) bool {
 	return subtle.ConstantTimeCompare([]byte(provided), []byte(secret)) == 1
 }
 
-func isHex64(s string) bool {
-	if len(s) != 64 {
+func isHexLower(s string) bool {
+	if s == "" {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
@@ -1755,6 +2021,51 @@ func isHex64(s string) bool {
 		}
 	}
 	return true
+}
+
+func isHex40(s string) bool {
+	return len(s) == 40 && isHexLower(s)
+}
+
+func isHex64(s string) bool {
+	return len(s) == 64 && isHexLower(s)
+}
+
+func isValidRevisionParam(rev string) bool {
+	if rev == "" || len(rev) > 64 || rev == "." || rev == ".." || strings.Contains(rev, "..") {
+		return false
+	}
+	for i := 0; i < len(rev); i++ {
+		c := rev[i]
+		ok := (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func parseRepoRevisionsPath(repoID string) (kind, targetRepoID, rev string) {
+	segs := strings.Split(repoID, "/")
+	switch {
+	case len(segs) == 2 && segs[1] == "revisions" && segs[0] != "":
+		return "list_maybe_1seg", segs[0], ""
+	case len(segs) == 3 && segs[1] == "revisions" && segs[2] == "revisions" && segs[0] != "":
+		return "list_or_get_revisions", segs[0] + "/" + segs[1], ""
+	case len(segs) == 3 && segs[2] == "revisions" && segs[0] != "" && segs[1] != "":
+		return "list", segs[0] + "/" + segs[1], ""
+	case len(segs) == 3 && segs[1] == "revisions" && segs[0] != "":
+		return "get", segs[0], segs[2]
+	case len(segs) >= 4 && segs[2] == "revisions" && segs[0] != "" && segs[1] != "":
+		return "get", segs[0] + "/" + segs[1], strings.Join(segs[3:], "/")
+	case len(segs) >= 4 && segs[1] == "revisions" && segs[0] != "":
+		return "get", segs[0], strings.Join(segs[2:], "/")
+	default:
+		return "", "", ""
+	}
 }
 
 func parseKeySet(csv string) map[string]bool {
@@ -2142,7 +2453,7 @@ func syncMirrorOnceVerified(ctx context.Context, client *http.Client, store *cat
 		resp.Body.Close()
 		return 0, 0, fmt.Errorf("snapshot HTTP %d", resp.StatusCode)
 	}
-	const maxSnapBytes = 100 << 20
+	const maxSnapBytes = 512 << 20
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxSnapBytes+1))
 	resp.Body.Close()
 	if err != nil {
@@ -2359,7 +2670,199 @@ func newMirrorSyncHTTPClient(upstream string, timeout time.Duration, effectiveOn
 	return client
 }
 
-func runMirrorSyncLoop(ctx context.Context, store *catalog.Store, nostrStore *nostrEventStore, upstream string, trustedWitnesses map[string]bool, enforceWitness bool, effectiveOnion bool, pinnedProxy *url.URL) {
+const (
+	maxUpstreamCatalogDHTBytes     = 256 << 10
+	maxUpstreamCatalogTorrentBytes = 2 << 20
+)
+
+func syncUpstreamCatalogBundleOnce(
+	ctx context.Context,
+	client *http.Client,
+	upstream string,
+	trustedWitnesses map[string]bool,
+	enforceWitness bool,
+) (*syndicate.CatalogSnapshotBundle, error) {
+	base := strings.TrimRight(strings.TrimSpace(upstream), "/")
+	if base == "" {
+		return nil, errors.New("empty upstream mirror URL")
+	}
+
+	fetchBounded := func(endpoint string, maxBytes int64) ([]byte, int, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return nil, 0, err
+		}
+		req.Header.Set("User-Agent", "openface-mirror-sync/0.5 (+https://openface.co)")
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, 0, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			return nil, resp.StatusCode, nil
+		}
+		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+		if rerr != nil {
+			return nil, resp.StatusCode, rerr
+		}
+		if len(raw) == 0 {
+			return nil, resp.StatusCode, fmt.Errorf("empty response from %s", endpoint)
+		}
+		if int64(len(raw)) > maxBytes {
+			return nil, resp.StatusCode, fmt.Errorf("response from %s exceeds %d byte limit", endpoint, maxBytes)
+		}
+		return raw, resp.StatusCode, nil
+	}
+
+	// 1. Best-effort fetch /api/v1/dht/catalog (skip gracefully if upstream returns 404/5xx e.g. v0.4.6).
+	dhtRaw, dhtStatus, err := fetchBounded(base+"/api/v1/dht/catalog", maxUpstreamCatalogDHTBytes)
+	if err != nil {
+		return nil, fmt.Errorf("fetch dht catalog: %w", err)
+	}
+	if dhtStatus == http.StatusNotFound || dhtStatus >= 500 {
+		return nil, nil
+	}
+	if dhtStatus != http.StatusOK {
+		return nil, fmt.Errorf("dht catalog returned HTTP %d", dhtStatus)
+	}
+
+	var dhtResp catalogDHTResponse
+	if err := json.Unmarshal(dhtRaw, &dhtResp); err != nil {
+		return nil, fmt.Errorf("decode dht catalog JSON: %w", err)
+	}
+	wantV2 := strings.ToLower(strings.TrimSpace(dhtResp.InfoHashV2))
+	wantV1 := strings.ToLower(strings.TrimSpace(dhtResp.InfoHashV1))
+	if !isHex64(wantV2) {
+		return nil, fmt.Errorf("invalid upstream catalog infohash_v2 %q", dhtResp.InfoHashV2)
+	}
+	if wantV1 != "" && !isHex40(wantV1) {
+		return nil, fmt.Errorf("invalid upstream catalog infohash_v1 %q", dhtResp.InfoHashV1)
+	}
+
+	// 2. Verify BEP-44 DHT record signature & infohash binding.
+	var dhtPayload *syndicate.CatalogDHTPayload
+	if enforceWitness {
+		if dhtResp.DHTRecord == nil {
+			return nil, errors.New("upstream catalog missing witness-signed dht_record")
+		}
+		payload, _, verr := syndicate.VerifyCatalogDHTRecord(dhtResp.DHTRecord, trustedWitnesses)
+		if verr != nil {
+			return nil, fmt.Errorf("verify upstream catalog dht_record: %w", verr)
+		}
+		if !strings.EqualFold(payload.InfoHashV2, wantV2) {
+			return nil, fmt.Errorf("upstream catalog dht_record infohash_v2 mismatch (%s != %s)", payload.InfoHashV2, wantV2)
+		}
+		if payload.InfoHashV1 != "" && wantV1 != "" && !strings.EqualFold(payload.InfoHashV1, wantV1) {
+			return nil, fmt.Errorf("upstream catalog dht_record infohash_v1 mismatch (%s != %s)", payload.InfoHashV1, wantV1)
+		}
+		dhtPayload = payload
+	} else if dhtResp.DHTRecord != nil {
+		payload, _, verr := syndicate.VerifyCatalogDHTRecord(dhtResp.DHTRecord, map[string]bool{dhtResp.DHTRecord.PublicKeyHex: true})
+		if verr != nil || !strings.EqualFold(payload.InfoHashV2, wantV2) {
+			return nil, fmt.Errorf("invalid upstream catalog dht_record: %v", verr)
+		}
+		if payload.InfoHashV1 != "" && wantV1 != "" && !strings.EqualFold(payload.InfoHashV1, wantV1) {
+			return nil, fmt.Errorf("upstream catalog dht_record infohash_v1 mismatch")
+		}
+		dhtPayload = payload
+	}
+
+	// 3. Fetch /api/v1/snapshot/catalog.torrent (bounded to 2 MiB) and verify infohashes.
+	torBytes, torStatus, err := fetchBounded(base+"/api/v1/snapshot/catalog.torrent", maxUpstreamCatalogTorrentBytes)
+	if err != nil {
+		return nil, fmt.Errorf("fetch catalog.torrent: %w", err)
+	}
+	if torStatus == http.StatusNotFound || torStatus >= 500 {
+		return nil, nil
+	}
+	if torStatus != http.StatusOK {
+		return nil, fmt.Errorf("catalog.torrent returned HTTP %d", torStatus)
+	}
+	gotV1, gotV2, err := torrentpack.VerifyTorrentInfoHashes(torBytes)
+	if err != nil {
+		return nil, fmt.Errorf("verify catalog.torrent infohashes: %w", err)
+	}
+	gotV1 = strings.ToLower(strings.TrimSpace(gotV1))
+	gotV2 = strings.ToLower(strings.TrimSpace(gotV2))
+	if !strings.EqualFold(gotV2, wantV2) {
+		return nil, fmt.Errorf("catalog.torrent infohash_v2 mismatch (%s != %s)", gotV2, wantV2)
+	}
+	if wantV1 != "" && gotV1 != "" && !strings.EqualFold(gotV1, wantV1) {
+		return nil, fmt.Errorf("catalog.torrent infohash_v1 mismatch (%s != %s)", gotV1, wantV1)
+	}
+	if dhtPayload != nil && dhtPayload.InfoHashV1 != "" && gotV1 != "" && !strings.EqualFold(gotV1, dhtPayload.InfoHashV1) {
+		return nil, fmt.Errorf("catalog.torrent infohash_v1 mismatch against dht_record (%s != %s)", gotV1, dhtPayload.InfoHashV1)
+	}
+
+	// 4. Fetch /api/v1/snapshot/openface-catalog-snapshot/catalog.jsonl.gz (bounded to MaxCatalogCompressedBytes).
+	gzEndpoint := base + "/api/v1/snapshot/" + syndicate.CatalogTorrentName + "/" + syndicate.CatalogSnapshotFilename
+	gzBytes, gzStatus, err := fetchBounded(gzEndpoint, syndicate.MaxCatalogCompressedBytes)
+	if err != nil {
+		return nil, fmt.Errorf("fetch catalog.jsonl.gz: %w", err)
+	}
+	if gzStatus == http.StatusNotFound || gzStatus >= 500 {
+		return nil, nil
+	}
+	if gzStatus != http.StatusOK {
+		return nil, fmt.Errorf("catalog.jsonl.gz returned HTTP %d", gzStatus)
+	}
+	if dhtPayload != nil && dhtPayload.SizeBytes > 0 && int64(len(gzBytes)) != dhtPayload.SizeBytes {
+		return nil, fmt.Errorf("catalog.jsonl.gz size mismatch (%d != signed %d)", len(gzBytes), dhtPayload.SizeBytes)
+	}
+
+	// 5. Verify catalog.jsonl.gz witness signatures when enforcing witnesses.
+	if enforceWitness {
+		if _, _, verr := syndicate.VerifyCatalogSnapshotGZ(gzBytes, trustedWitnesses); verr != nil {
+			return nil, fmt.Errorf("verify catalog.jsonl.gz witnesses: %w", verr)
+		}
+	}
+
+	// 6. Re-pack gzBytes deterministically via BEP-52 PackStream and verify exact infohash match.
+	packRes, err := torrentpack.PackStream([]torrentpack.FileSpec{
+		{
+			RelPath: syndicate.CatalogSnapshotFilename,
+			Size:    int64(len(gzBytes)),
+			Open: func() (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(gzBytes)), nil
+			},
+		},
+	}, torrentpack.PackOptions{
+		Name:     syndicate.CatalogTorrentName,
+		Trackers: torrentpack.DefaultTrackers,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("re-pack catalog.jsonl.gz for verification: %w", err)
+	}
+	if !strings.EqualFold(packRes.InfoHashV2, wantV2) {
+		return nil, fmt.Errorf("catalog.jsonl.gz BEP-52 infohash_v2 mismatch (%s != %s)", packRes.InfoHashV2, wantV2)
+	}
+	if gotV1 != "" && !strings.EqualFold(packRes.InfoHashV1, gotV1) {
+		return nil, fmt.Errorf("catalog.jsonl.gz infohash_v1 mismatch (%s != %s)", packRes.InfoHashV1, gotV1)
+	}
+
+	genAt := dhtResp.GeneratedAt.UTC()
+	if genAt.IsZero() && dhtPayload != nil && dhtPayload.GeneratedAt > 0 {
+		genAt = time.Unix(dhtPayload.GeneratedAt, 0).UTC()
+	}
+	entryCount := dhtResp.EntryCount
+	if entryCount <= 0 && dhtPayload != nil && dhtPayload.EntryCount > 0 {
+		entryCount = int(dhtPayload.EntryCount)
+	}
+
+	return &syndicate.CatalogSnapshotBundle{
+		CatalogGZ:    gzBytes,
+		TorrentBytes: torBytes,
+		InfoHashV1:   gotV1,
+		InfoHashV2:   gotV2,
+		MagnetURI:    packRes.MagnetURI,
+		DHTRecord:    dhtResp.DHTRecord,
+		EntryCount:   entryCount,
+		GeneratedAt:  genAt,
+	}, nil
+}
+
+func runMirrorSyncLoop(ctx context.Context, store *catalog.Store, nostrStore *nostrEventStore, wave2Svc *wave2Service, upstream string, trustedWitnesses map[string]bool, enforceWitness bool, effectiveOnion bool, pinnedProxy *url.URL) {
 	client := newMirrorSyncHTTPClient(upstream, 60*time.Second, effectiveOnion, pinnedProxy)
 	if tr, ok := client.Transport.(*http.Transport); ok {
 		defer tr.CloseIdleConnections()
@@ -2372,6 +2875,16 @@ func runMirrorSyncLoop(ctx context.Context, store *catalog.Store, nostrStore *no
 		}
 		log.Printf("[mirror-sync] synced %d catalog entries (%d new verified .torrent blobs, witness_enforced=%v) from %s",
 			n, tCount, enforceWitness, upstream)
+		if wave2Svc != nil {
+			b, bErr := syncUpstreamCatalogBundleOnce(ctx, client, upstream, trustedWitnesses, enforceWitness)
+			if bErr != nil {
+				log.Printf("[mirror-sync] upstream catalog snapshot bundle sync from %s skipped: %v", upstream, bErr)
+			} else if b != nil {
+				wave2Svc.SetUpstreamCatalogBundle(b)
+				log.Printf("[mirror-sync] verified upstream catalog snapshot bundle (%s, entries=%d, signed=%v) from %s",
+					b.InfoHashV2[:12], b.EntryCount, b.DHTRecord != nil, upstream)
+			}
+		}
 		if nostrStore != nil {
 			nSynced, nErr := syncUpstreamNostrEventsOnce(ctx, client, nostrStore, upstream)
 			if nErr != nil {
@@ -2697,17 +3210,35 @@ func acceptsGzip(acceptEncoding string) bool {
 }
 
 // runDHTRepublishLoop periodically refreshes all verified pre-signed BEP-44 DHT pointers
-// stored in the catalog onto Mainline BitTorrent DHT with zero private keys on the server.
-func runDHTRepublishLoop(ctx context.Context, store *catalog.Store) {
+// stored in the catalog (plus the signed openface:catalog:latest snapshot pointer when
+// available) onto Mainline BitTorrent DHT. Never runs under Tor .onion isolation.
+func runDHTRepublishLoop(ctx context.Context, store *catalog.Store, catalogRecordFn func() *dhtkeep.Record) {
 	srv, err := dhtkeep.StartServer(ctx, ":0", nil)
 	if err != nil {
 		log.Printf("[openface-dht] failed to start BEP-44 DHT republisher: %v", err)
 		return
 	}
 	defer srv.Close()
-	log.Printf("[openface-dht] keyless BEP-44 Mainline DHT republisher active (interval=45m, 0 private keys on host)")
+	log.Printf("[openface-dht] BEP-44 Mainline DHT republisher active (interval=45m)")
 
 	republishAll := func() {
+		if catalogRecordFn != nil && ctx.Err() == nil {
+			if catRec := catalogRecordFn(); catRec != nil {
+				if _, _, verr := catRec.VerifySelf(nil); verr == nil {
+					pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+					_, cerr := dhtkeep.PutRecord(pctx, srv, catRec)
+					cancel()
+					if cerr != nil {
+						log.Printf("[openface-dht] failed to publish signed catalog BEP-44 record (%s, seq=%d): %v",
+							syndicate.CatalogDHTSalt, catRec.Seq, cerr)
+					} else {
+						log.Printf("[openface-dht] published signed catalog BEP-44 record (%s, seq=%d) on Mainline DHT",
+							syndicate.CatalogDHTSalt, catRec.Seq)
+					}
+				}
+			}
+		}
+
 		recs := store.ListDHTRecords()
 		if len(recs) == 0 {
 			return
@@ -2742,7 +3273,7 @@ func runDHTRepublishLoop(ctx context.Context, store *catalog.Store) {
 			okCount, len(recs), pace.Round(100*time.Millisecond))
 	}
 
-	if len(store.ListDHTRecords()) == 0 {
+	if len(store.ListDHTRecords()) == 0 && (catalogRecordFn == nil || catalogRecordFn() == nil) {
 		// Give newly booted read-only mirrors a brief window to complete initial snapshot sync.
 		select {
 		case <-ctx.Done():
@@ -2813,25 +3344,60 @@ func probeUpstreamRepo(ctx context.Context, client *http.Client, upstreamHF, rep
 		}
 		return catalog.UpstreamAlive, sha, 0, nil
 	case http.StatusNotFound, http.StatusGone, http.StatusUnavailableForLegalReasons:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return catalog.UpstreamDeleted, "", 0, nil
 	case http.StatusUnauthorized, http.StatusForbidden:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return catalog.UpstreamGated, "", 0, nil
 	case http.StatusTooManyRequests:
-		wait := 120 * time.Second
-		if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
-			if secs, convErr := strconv.Atoi(ra); convErr == nil {
-				if secs < 10 {
-					secs = 10
-				} else if secs > 900 {
-					secs = 900
-				}
-				wait = time.Duration(secs) * time.Second
-			}
-		}
+		wait := parseHTTPRetryAfter(resp.Header.Get("Retry-After"), 120*time.Second)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return "", "", wait, fmt.Errorf("upstream rate limited (HTTP 429)")
 	default:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return "", "", 0, fmt.Errorf("upstream transient HTTP %d", resp.StatusCode)
 	}
+}
+
+func parseHTTPRetryAfter(hdr string, fallback time.Duration) time.Duration {
+	if fallback <= 0 {
+		fallback = 60 * time.Second
+	}
+	ra := strings.TrimSpace(hdr)
+	if ra == "" {
+		return fallback
+	}
+	const (
+		minRetryAfter = 10 * time.Second
+		maxRetryAfter = 900 * time.Second
+	)
+	if secs, err := strconv.Atoi(ra); err == nil {
+		if secs <= 0 {
+			return fallback
+		}
+		d := time.Duration(secs) * time.Second
+		if d < minRetryAfter {
+			return minRetryAfter
+		}
+		if d > maxRetryAfter {
+			return maxRetryAfter
+		}
+		return d
+	}
+	if t, err := http.ParseTime(ra); err == nil {
+		d := time.Until(t)
+		if d <= 0 {
+			return fallback
+		}
+		if d < minRetryAfter {
+			return minRetryAfter
+		}
+		if d > maxRetryAfter {
+			return maxRetryAfter
+		}
+		return d
+	}
+	return fallback
 }
 
 func isHFGatedField(v any) bool {
@@ -2846,6 +3412,366 @@ func isHFGatedField(v any) bool {
 	}
 }
 
+const (
+	maxUpstreamTreePageBytes = 4 << 20  // 4 MiB hard cap per HF tree page
+	maxUpstreamTreeFiles     = 10000    // hard cap on files collected across pages
+	maxUpstreamTreePages     = 10       // max pagination pages followed via Link: rel="next"
+	maxUpstreamCommitBytes   = 64 << 10 // 64 KiB cap for optional commit metadata fetch
+)
+
+func linkParamsHasRelNext(paramsStr string) bool {
+	n := len(paramsStr)
+	start := 0
+	inQuote := false
+	checkParam := func(seg string) bool {
+		seg = strings.TrimSpace(seg)
+		if seg == "" {
+			return false
+		}
+		k, v, ok := strings.Cut(seg, "=")
+		if !ok || !strings.EqualFold(strings.TrimSpace(k), "rel") {
+			return false
+		}
+		v = strings.TrimSpace(v)
+		if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+			v = v[1 : len(v)-1]
+		}
+		for _, tok := range strings.Fields(v) {
+			if strings.EqualFold(tok, "next") {
+				return true
+			}
+		}
+		return false
+	}
+	for i := 0; i < n; i++ {
+		if paramsStr[i] == '\\' && inQuote && i+1 < n {
+			i++
+			continue
+		}
+		if paramsStr[i] == '"' {
+			inQuote = !inQuote
+		} else if paramsStr[i] == ';' && !inQuote {
+			if checkParam(paramsStr[start:i]) {
+				return true
+			}
+			start = i + 1
+		}
+	}
+	return checkParam(paramsStr[start:])
+}
+
+func parseNextLinkHeader(headers []string, baseURL *url.URL, expectedPathPrefix string) (nextURL string, found bool, err error) {
+	for _, h := range headers {
+		i := 0
+		n := len(h)
+		for i < n {
+			for i < n && (h[i] == ' ' || h[i] == '\t' || h[i] == ',') {
+				i++
+			}
+			if i >= n {
+				break
+			}
+			if h[i] != '<' {
+				inQuote := false
+				for i < n {
+					if h[i] == '\\' && inQuote && i+1 < n {
+						i += 2
+						continue
+					}
+					if h[i] == '"' {
+						inQuote = !inQuote
+					} else if h[i] == ',' && !inQuote {
+						i++
+						break
+					}
+					i++
+				}
+				continue
+			}
+			end := strings.IndexByte(h[i+1:], '>')
+			if end < 0 {
+				break
+			}
+			rawTarget := strings.TrimSpace(h[i+1 : i+1+end])
+			i = i + 1 + end + 1
+
+			paramStart := i
+			inQuote := false
+			for i < n {
+				if h[i] == '\\' && inQuote && i+1 < n {
+					i += 2
+					continue
+				}
+				if h[i] == '"' {
+					inQuote = !inQuote
+				} else if h[i] == ',' && !inQuote {
+					break
+				}
+				i++
+			}
+			paramsStr := h[paramStart:i]
+			if i < n && h[i] == ',' {
+				i++
+			}
+
+			if !linkParamsHasRelNext(paramsStr) {
+				continue
+			}
+			if rawTarget == "" {
+				return "", true, fmt.Errorf("empty Link rel=next target")
+			}
+			parsed, perr := baseURL.Parse(rawTarget)
+			if perr != nil {
+				return "", true, fmt.Errorf("invalid pagination Link %q: %w", rawTarget, perr)
+			}
+			pathAllowed := parsed.Path == expectedPathPrefix
+			if !pathAllowed {
+				if strings.HasSuffix(expectedPathPrefix, "/") {
+					pathAllowed = strings.HasPrefix(parsed.Path, expectedPathPrefix)
+				} else {
+					pathAllowed = strings.HasPrefix(parsed.Path, expectedPathPrefix+"/")
+				}
+			}
+			if !strings.EqualFold(parsed.Scheme, baseURL.Scheme) ||
+				(parsed.Scheme != "http" && parsed.Scheme != "https") ||
+				parsed.User != nil ||
+				!sameHostWithDefaultPort(parsed.Host, baseURL.Host, parsed.Scheme) ||
+				strings.Contains(parsed.Path, "..") ||
+				strings.Contains(parsed.RawPath, "..") ||
+				strings.Contains(strings.ToLower(parsed.RawPath), "%2f") ||
+				!pathAllowed {
+				return "", true, fmt.Errorf("refusing cross-origin or out-of-scope pagination Link %q", rawTarget)
+			}
+			parsed.Scheme = strings.ToLower(baseURL.Scheme)
+			parsed.Host = baseURL.Host
+			return parsed.String(), true, nil
+		}
+	}
+	return "", false, nil
+}
+
+func parseFirstCommitMeta(raw []byte) (title, date string) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return "", ""
+	}
+	type hfCommit struct {
+		Title string `json:"title"`
+		Date  string `json:"date"`
+	}
+	var first hfCommit
+	switch trimmed[0] {
+	case '[':
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		tok, err := dec.Token()
+		if err != nil {
+			return "", ""
+		}
+		if d, ok := tok.(json.Delim); !ok || d != '[' {
+			return "", ""
+		}
+		if !dec.More() {
+			return "", ""
+		}
+		if err := dec.Decode(&first); err != nil {
+			return "", ""
+		}
+	case '{':
+		if err := json.Unmarshal(trimmed, &first); err != nil {
+			return "", ""
+		}
+	default:
+		return "", ""
+	}
+	return strings.TrimSpace(first.Title), strings.TrimSpace(first.Date)
+}
+
+// probeUpstreamTreeAndCommit fetches a repo's upstream file tree at commitSHA (zero weight bytes
+// downloaded) plus best-effort commit title/date for semantic drift classification.
+func probeUpstreamTreeAndCommit(
+	ctx context.Context,
+	client *http.Client,
+	upstreamHF, repoType, repoID, commitSHA string,
+) ([]catalog.UpstreamTreeFile, string, string, time.Duration, error) {
+	base := strings.TrimRight(strings.TrimSpace(upstreamHF), "/")
+	if base == "" {
+		base = "https://huggingface.co"
+	}
+	baseURL, err := url.Parse(base)
+	if err != nil || (baseURL.Scheme != "http" && baseURL.Scheme != "https") || baseURL.Host == "" {
+		return nil, "", "", 0, fmt.Errorf("invalid upstream HF URL %q", upstreamHF)
+	}
+
+	var kind string
+	switch strings.ToLower(strings.TrimSpace(repoType)) {
+	case "model":
+		kind = "models"
+	case "dataset":
+		kind = "datasets"
+	default:
+		return nil, "", "", 0, fmt.Errorf("invalid repo type %q", repoType)
+	}
+
+	parts := strings.Split(strings.Trim(strings.TrimSpace(repoID), "/"), "/")
+	if len(parts) != 1 && len(parts) != 2 {
+		return nil, "", "", 0, fmt.Errorf("invalid repo id %q", repoID)
+	}
+	escapedParts := make([]string, len(parts))
+	for i, seg := range parts {
+		if !isStrictRepoSegment(seg) {
+			return nil, "", "", 0, fmt.Errorf("invalid repo id %q", repoID)
+		}
+		escapedParts[i] = url.PathEscape(seg)
+	}
+	escapedRepo := strings.Join(escapedParts, "/")
+
+	sha := strings.ToLower(strings.TrimSpace(commitSHA))
+	if !isHex40(sha) {
+		return nil, "", "", 0, fmt.Errorf("invalid commit sha %q", commitSHA)
+	}
+
+	type hfTreeItem struct {
+		Type string `json:"type"`
+		Path string `json:"path"`
+		Size int64  `json:"size"`
+		OID  string `json:"oid"`
+		LFS  *struct {
+			OID  string `json:"oid"`
+			Size int64  `json:"size"`
+		} `json:"lfs"`
+	}
+
+	escapedSHA := url.PathEscape(sha)
+	expectedPrefix := strings.TrimRight(baseURL.Path, "/") + "/api/" + kind + "/" + escapedRepo + "/tree/" + escapedSHA
+	nextEndpoint := fmt.Sprintf("%s/api/%s/%s/tree/%s?recursive=1", strings.TrimRight(baseURL.String(), "/"), kind, escapedRepo, escapedSHA)
+	seenEndpoints := make(map[string]bool, maxUpstreamTreePages)
+	files := make([]catalog.UpstreamTreeFile, 0, 64)
+
+	for page := 0; nextEndpoint != ""; page++ {
+		if seenEndpoints[nextEndpoint] {
+			return nil, "", "", 0, errors.New("cyclic upstream tree pagination Link")
+		}
+		if page >= maxUpstreamTreePages {
+			return nil, "", "", 0, fmt.Errorf("upstream tree truncated (>%d pages)", maxUpstreamTreePages)
+		}
+		seenEndpoints[nextEndpoint] = true
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, nextEndpoint, nil)
+		if err != nil {
+			return nil, "", "", 0, err
+		}
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", "openface-canary/0.5 (+https://openface.co)")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, "", "", 0, err
+		}
+		if resp.StatusCode != http.StatusOK {
+			var retryAfter time.Duration
+			if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+				retryAfter = parseHTTPRetryAfter(resp.Header.Get("Retry-After"), 60*time.Second)
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+			return nil, "", "", retryAfter, fmt.Errorf("upstream tree HTTP %d", resp.StatusCode)
+		}
+		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamTreePageBytes+1))
+		linkHeaders := resp.Header.Values("Link")
+		resp.Body.Close()
+		if rerr != nil {
+			return nil, "", "", 0, rerr
+		}
+		if len(raw) > maxUpstreamTreePageBytes {
+			return nil, "", "", 0, fmt.Errorf("upstream tree response exceeded %d byte limit", maxUpstreamTreePageBytes)
+		}
+
+		trimmedRaw := bytes.TrimSpace(raw)
+		if len(trimmedRaw) == 0 || trimmedRaw[0] != '[' {
+			return nil, "", "", 0, fmt.Errorf("upstream tree response is not a JSON array")
+		}
+		var items []hfTreeItem
+		if derr := json.Unmarshal(trimmedRaw, &items); derr != nil {
+			return nil, "", "", 0, fmt.Errorf("decode upstream tree JSON: %w", derr)
+		}
+		for _, item := range items {
+			if !strings.EqualFold(strings.TrimSpace(item.Type), "file") {
+				continue
+			}
+			if strings.TrimSpace(item.Path) == "" {
+				continue
+			}
+			if len(files) >= maxUpstreamTreeFiles {
+				return nil, "", "", 0, fmt.Errorf("upstream tree truncated (>%d files)", maxUpstreamTreeFiles)
+			}
+			sz := item.Size
+			sha256Hex := ""
+			if item.LFS != nil {
+				if item.LFS.Size > 0 {
+					sz = item.LFS.Size
+				}
+				cand := strings.ToLower(strings.TrimSpace(item.LFS.OID))
+				if isHex64(cand) {
+					sha256Hex = cand
+				}
+			}
+			if sz < 0 {
+				sz = 0
+			}
+			files = append(files, catalog.UpstreamTreeFile{
+				Path:      item.Path,
+				SizeBytes: sz,
+				SHA256:    sha256Hex,
+			})
+		}
+
+		nextEndpoint = ""
+		if len(linkHeaders) > 0 {
+			nxt, found, lerr := parseNextLinkHeader(linkHeaders, baseURL, expectedPrefix)
+			if lerr != nil {
+				return nil, "", "", 0, lerr
+			}
+			if found {
+				if seenEndpoints[nxt] {
+					return nil, "", "", 0, errors.New("cyclic upstream tree pagination Link")
+				}
+				if len(files) >= maxUpstreamTreeFiles {
+					return nil, "", "", 0, fmt.Errorf("upstream tree truncated (>%d files)", maxUpstreamTreeFiles)
+				}
+				if page+1 >= maxUpstreamTreePages {
+					return nil, "", "", 0, fmt.Errorf("upstream tree truncated (>%d pages)", maxUpstreamTreePages)
+				}
+				nextEndpoint = nxt
+			}
+		}
+	}
+
+	// Best-effort commit metadata fetch (bounded 64 KiB; failure or 404 still succeeds with empty fields).
+	var commitTitle, commitDate string
+	var commitRetryAfter time.Duration
+	commitsURL := fmt.Sprintf("%s/api/%s/%s/commits/%s", base, kind, escapedRepo, sha)
+	if cReq, cerr := http.NewRequestWithContext(ctx, http.MethodGet, commitsURL, nil); cerr == nil {
+		cReq.Header.Set("Accept", "application/json")
+		cReq.Header.Set("User-Agent", "openface-canary/0.5 (+https://openface.co)")
+		if cResp, derr := client.Do(cReq); derr == nil {
+			if cResp.StatusCode == http.StatusOK {
+				rawCommit, rerr := io.ReadAll(io.LimitReader(cResp.Body, maxUpstreamCommitBytes))
+				if rerr == nil {
+					commitTitle, commitDate = parseFirstCommitMeta(rawCommit)
+				}
+			} else {
+				if cResp.StatusCode == http.StatusTooManyRequests || cResp.StatusCode == http.StatusServiceUnavailable {
+					commitRetryAfter = parseHTTPRetryAfter(cResp.Header.Get("Retry-After"), 60*time.Second)
+				}
+				_, _ = io.Copy(io.Discard, io.LimitReader(cResp.Body, 4096))
+			}
+			cResp.Body.Close()
+		}
+	}
+
+	return files, commitTitle, commitDate, commitRetryAfter, nil
+}
+
 type canaryOptions struct {
 	autoRefreshDrift bool
 	readOnly         bool
@@ -2853,9 +3779,12 @@ type canaryOptions struct {
 	onRescued        func(catalog.Entry)
 }
 
-// processCanaryCheck executes one upstream liveness + revision drift check for (repoType, repoID).
-// When opts.autoRefreshDrift is enabled on a writable primary gateway, drifted Tier-0 or Official Org
-// single-archive repos are safely enqueued for refresh at most once per repo per refreshCooldown (24h).
+// processCanaryCheck executes one upstream liveness + semantic drift check for (repoType, repoID).
+// When upstream advances to a new 40-hex commit SHA, it performs a zero-download tree probe to
+// classify the mutation. When opts.autoRefreshDrift is enabled on a writable primary gateway,
+// drifted Tier-0 or Official Org single-archive repos are ONLY auto-enqueued when the semantic
+// drift for that exact SHA is classified SafeAutoRefresh (config_fix / weights_added) at most
+// once per repo per refreshCooldown (24h).
 func processCanaryCheck(
 	ctx context.Context,
 	client *http.Client,
@@ -2867,6 +3796,9 @@ func processCanaryCheck(
 ) (retryAfter time.Duration, drifted bool, autoEnqueued bool, err error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
+	}
+	if entry, _, found := store.GetSubsetWithSubsets(repoType, repoID, "", true); found && catalog.IsBitTorrentNativeEntry(entry) {
+		return 0, false, false, nil
 	}
 	obs, latestRev, retryAfter, err := probeUpstreamRepo(ctx, client, upstreamHF, repoType, repoID)
 	if err != nil {
@@ -2897,31 +3829,65 @@ func processCanaryCheck(
 	}
 	drifted = true
 
+	wantType := strings.ToLower(strings.TrimSpace(repoType))
+	if wantType == "" {
+		wantType = "model"
+	}
+	sha := strings.ToLower(strings.TrimSpace(entry.UpstreamCommitSHA))
+	currentDrift := entry.Drift
+	if isHex40(sha) && len(subsets) <= 1 && entry.Manifest.Subset == "" {
+		if currentDrift == nil || !strings.EqualFold(currentDrift.UpstreamCommitSHA, sha) {
+			treeFiles, commitTitle, commitDate, treeRetryAfter, treeErr := probeUpstreamTreeAndCommit(ctx, client, upstreamHF, wantType, repoID, sha)
+			if treeRetryAfter > retryAfter {
+				retryAfter = treeRetryAfter
+			}
+			if treeErr != nil {
+				log.Printf("[upstream-canary] tree probe failed for %s/%s (%s) — failing closed (skipping auto-refresh): %v",
+					wantType, repoID, sha[:12], treeErr)
+				currentDrift = nil
+			} else {
+				drift := catalog.ClassifyUpstreamDiff(entry.Manifest, treeFiles, sha, commitTitle, commitDate, now)
+				store.RecordUpstreamDriftSummary(wantType, repoID, drift)
+				currentDrift = &drift
+				switch drift.Class {
+				case catalog.DriftDocsOnly:
+					log.Printf("[upstream-canary] docs-only drift for %s/%s (%s) — skipping auto-refresh to preserve swarm",
+						wantType, repoID, sha[:12])
+				case catalog.DriftWeightsModified:
+					log.Printf("[upstream-canary] weights modified upstream for %s/%s (%s) — holding auto-refresh",
+						wantType, repoID, sha[:12])
+				case catalog.DriftDestructiveOrUnsafe:
+					log.Printf("[upstream-canary] DESTRUCTIVE/UNSAFE upstream mutation detected for %s/%s (%s: %s) — original verified revision protected",
+						wantType, repoID, sha[:12], drift.Summary)
+				}
+			}
+		}
+	}
+
 	if !opts.autoRefreshDrift || opts.readOnly {
-		return 0, drifted, false, nil
+		return retryAfter, drifted, false, nil
 	}
 	// Only auto-refresh Tier-0 or Official Org single-archive repos (skip multi-subset TB datasets).
 	if len(subsets) > 1 || entry.Manifest.Subset != "" || (entry.Manifest.Tier != 0 && !entry.VerifiedOrg) {
-		return 0, drifted, false, nil
+		return retryAfter, drifted, false, nil
 	}
-	sha := strings.ToLower(strings.TrimSpace(entry.UpstreamCommitSHA))
-	if len(sha) != 40 {
-		return 0, drifted, false, nil
+	if !isHex40(sha) {
+		return retryAfter, drifted, false, nil
+	}
+	// Hard Safety Gate: fail closed unless semantic drift for this exact SHA is explicitly safe.
+	if currentDrift == nil || !strings.EqualFold(currentDrift.UpstreamCommitSHA, sha) || !currentDrift.SafeAutoRefresh {
+		return retryAfter, drifted, false, nil
 	}
 
 	cooldown := opts.refreshCooldown
 	if cooldown <= 0 {
 		cooldown = 24 * time.Hour
 	}
-	wantType := strings.ToLower(strings.TrimSpace(repoType))
-	if wantType == "" {
-		wantType = "model"
-	}
 	wantID := strings.ToLower(strings.Trim(strings.TrimSpace(repoID), "/"))
 	repoKey := wantType + ":" + wantID
 	if autoRefreshLast != nil {
 		if last, exists := autoRefreshLast[repoKey]; exists && now.Sub(last) < cooldown {
-			return 0, drifted, false, nil
+			return retryAfter, drifted, false, nil
 		}
 	}
 	// Inspect all retained persisted archive jobs (<=500) so process restarts never bypass cooldown or spam the queue.
@@ -2941,7 +3907,7 @@ func processCanaryCheck(
 			if autoRefreshLast != nil {
 				autoRefreshLast[repoKey] = now
 			}
-			return 0, drifted, false, nil
+			return retryAfter, drifted, false, nil
 		}
 		refTime := job.UpdatedAt
 		if refTime.IsZero() || job.CreatedAt.After(refTime) {
@@ -2951,7 +3917,7 @@ func processCanaryCheck(
 			if autoRefreshLast != nil {
 				autoRefreshLast[repoKey] = refTime
 			}
-			return 0, drifted, false, nil
+			return retryAfter, drifted, false, nil
 		}
 	}
 
@@ -2961,10 +3927,10 @@ func processCanaryCheck(
 	}
 	if _, jerr := store.SubmitArchiveJob(repoType, repoID, sha, "upstream-canary"); jerr != nil {
 		log.Printf("[upstream-canary] auto-refresh enqueue skipped for %s/%s@%s: %v", repoType, repoID, sha[:12], jerr)
-		return 0, drifted, false, nil
+		return retryAfter, drifted, false, nil
 	}
 	log.Printf("[upstream-canary] auto-enqueued drift refresh for %s/%s -> %s", repoType, repoID, sha[:12])
-	return 0, drifted, true, nil
+	return retryAfter, drifted, true, nil
 }
 
 func runUpstreamCanaryLoop(ctx context.Context, store *catalog.Store, upstreamHF string, interval time.Duration, opts canaryOptions) {
@@ -3010,13 +3976,17 @@ func runUpstreamCanaryLoop(ctx context.Context, store *catalog.Store, upstreamHF
 		nextWait := interval
 		repoType, repoID, ok := store.NextCanaryTarget(now, minRecheckAge, skipUntil)
 		if ok {
-			pctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+			pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			retryAfter, _, _, err := processCanaryCheck(pctx, client, store, upstreamHF, repoType, repoID, opts, autoRefreshLast, time.Now().UTC())
 			cancel()
-			if err != nil {
-				// Back off this single failing repo so it never head-of-line starves the catalog.
+			if err != nil || retryAfter > 0 {
+				// Back off this single failing/rate-limited repo so it never head-of-line starves the catalog.
 				skipKey := strings.ToLower(repoType + ":" + strings.Trim(repoID, "/"))
-				skipUntil[skipKey] = time.Now().UTC().Add(errorBackoff)
+				backoff := errorBackoff
+				if retryAfter > backoff {
+					backoff = retryAfter
+				}
+				skipUntil[skipKey] = time.Now().UTC().Add(backoff)
 				if retryAfter > nextWait {
 					nextWait = retryAfter
 				}

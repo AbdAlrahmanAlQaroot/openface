@@ -2,7 +2,7 @@
 
 [English](../../README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [हिन्दी](README.hi.md) | [العربية](README.ar.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | 한국어 | [Türkçe](README.tr.md) | [Bahasa Indonesia](README.id.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md) | [Polski](README.pl.md) | [فارسی](README.fa.md)
 
-> 이 문서는 [English v0.4.6](../../README.md)을 공식 원본으로 하는 한국어 번역본입니다. 차이가 있을 경우 영문 원본을 기준으로 합니다.
+> 이 문서는 [English v0.5.0](../../README.md)을 공식 원본으로 하는 한국어 번역본입니다. 차이가 있을 경우 영문 원본을 기준으로 합니다.
 
 **오픈소스 AI를 위한 영구적이고 검열 저항적인 아카이브 계층.**
 
@@ -22,7 +22,7 @@ OpenFace는 MIT 라이선스로 제공되는 아카이브 프로토콜, CLI, 자
 - **네이티브 HF 캐시 직접 다운로드 및 선택적 양자화 (`v0.3.6`):** `openface pull --hf-cache`는 SHA-256 검증을 거친 가중치를 `~/.cache/huggingface/hub`에 직접 기록하므로 `transformers`, `vllm`, `diffusers`가 프록시 없이 오프라인으로 로드할 수 있습니다. `--include "*Q4_K_M*.gguf"`를 사용하면 수백 GB 양자화 저장소에서 원하는 파일만 골라 받을 수 있습니다.
 - **서버리스 BEP-44 서명 DHT 폴백 (`v0.3.6`):** 개인 키를 보관하지 않는 미러와 시더가 사전 서명된 Ed25519 BEP-44 가변 포인터를 Mainline BitTorrent DHT에서 지속적으로 갱신하므로, 모든 도메인·미러·`.onion`이 오프라인이 되어도 `openface pull`과 `openface resolve --dht`로 검증된 아카이브를 찾을 수 있습니다.
 - **강화된 제로 트러스트 보안 (`v0.3.0`–`v0.4.1`):** 내장 Ed25519 위트니스 공개 키 고정(페일 클로즈드), 비표준 인코딩 및 소위수 키를 거부하는 도메인 분리 v2 증명, 독립 다중 위트니스 공동 서명(`openface co-sign`), 자동 `trust_remote_code`(`.py`) 및 Pickle 가중치 감사, 공식 조직(Official Org) 허용 목록 배지, 타이포스쿼팅 차단, SLSA 빌드 프로비넌스, 선택적 실시간 `--verify-hf` 교차 검증을 제공합니다.
-- **업스트림 삭제 카나리 (`RESCUED`), 로컬 데스크톱 앱 (`openface ui`), 하드웨어 적합성 및 검증된 로컬 러너 (`v0.4.0`–`v0.4.6`):** 히스테리시스 보호 기능이 적용된 업스트림 생존 모니터가 삭제되거나 접근 제한된 저장소를 구출 최우선 순위로 승격하고, 업스트림 변경(`Update Available`)을 감지하며, 구출된 아카이브를 퇴출로부터 보호합니다. `openface run`은 Ed25519 + SHA-256을 검증하고, 보조 MTP/draft/imatrix 사이드카 GGUF를 자동 제외하며, VLM `mmproj` 프로젝터를 자동 페어링해 보유 VRAM(`8`–`128 GB`)에 최적인 양자화를 선택하고 `llama-server`, `llama-cli`, `strata`, `koboldcpp`, `mlx_lm.server`, `ollama`, `sglang` 또는 `vllm`을 엄격하게 `127.0.0.1`에서만 실행합니다. `openface ui`는 내장 로컬호스트 전용(`127.0.0.1:8787`) 데스크톱 앱을 실행하며, `openface list`/`rm`, `openface archive`, 설정 불필요 `openface verify <path>`로 로컬 검증 가중치를 관리합니다.
+- **업스트림 삭제 카나리 (`RESCUED`), 로컬 데스크톱 앱 (`openface ui`), 하드웨어 적합성 및 검증된 로컬 러너 (`v0.4.0`–`v0.5.0`):** 히스테리시스 보호 기능이 적용된 업스트림 생존 모니터가 삭제되거나 접근 제한된 저장소를 구출 최우선 순위로 승격하고, 업스트림 변경(`Update Available`)을 감지하며, 구출된 아카이브를 퇴출로부터 보호합니다. `openface run`은 Ed25519 + SHA-256을 검증하고, 보조 MTP/draft/imatrix 사이드카 GGUF를 자동 제외하며, VLM `mmproj` 프로젝터를 자동 페어링해 보유 VRAM(`8`–`128 GB`)에 최적인 양자화를 선택하고 `llama-server`, `llama-cli`, `strata`, `koboldcpp`, `mlx_lm.server`, `ollama`, `sglang` 또는 `vllm`을 엄격하게 `127.0.0.1`에서만 실행합니다. `openface ui`는 내장 로컬호스트 전용(`127.0.0.1:8787`) 데스크톱 앱을 실행하며, `openface list`/`rm`, `openface archive`, 설정 불필요 `openface verify <path>`로 로컬 검증 가중치를 관리합니다.
 - **100% 포크 가능한 다중 프로토콜 탐색 네트워크 (`13`개 오픈 채널):** 내장 자동 HTTPS 미러 페일오버(`openface.co`, `us`, `nl`, `se`), 무 DNS Tor v3 `.onion` 미러, BEP-44 DHT + 카탈로그 토렌트(`openface sync --dht`), RSS 2.0(`/feed.xml?org=`), JSON Feed 1.1(`/feed.json`), Torznab(`/api/v1/torznab`), Nostr NIP-35(`kind:2003`), ActivityPub(`@archive@openface.co`), ATProto(`did:web`), 결정론적 Git/Codeberg/Radicle 미러(`openface syndicate git-mirror`), DNSSEC `TXT`(`_openface.openface.co`), IPNS(`openface resolve --ipns`), 그리고 HMAC-SHA256 웹훅을 지원합니다. 자세한 내용은 **[docs/syndication.md](../syndication.md)** 및 **[docs/ecosystem-activation.md](../ecosystem-activation.md)**를 참고하세요.
 
 ---
@@ -56,9 +56,9 @@ uvx openface-ai pull --hf-cache Qwen/Qwen3-0.6B-FP8
 설치 스크립트를 직접 검토하거나 특정 버전을 고정하고 싶으신가요?
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.4.6/web/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.5.0/web/install.sh -o install.sh
 less install.sh
-OPENFACE_VERSION=v0.4.6 sh install.sh
+OPENFACE_VERSION=v0.5.0 sh install.sh
 ```
 
 또는 [GitHub Releases](https://github.com/openface-ai/openface/releases)에서 `SHA256SUMS.txt` 및 SLSA 프로비넌스가 포함된 사전 빌드 정적 바이너리(`linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`, `windows/amd64`, `windows/arm64`)를 다운로드할 수 있습니다. `OPENFACE_INSTALL_ALL=1`을 전달하면 `openface`, `openface-seeder`, `openface-api`를 함께 설치합니다.
@@ -105,6 +105,10 @@ openface pull --dht Qwen/Qwen3-0.6B-FP8
 # 업스트림 접속이 가능할 때 매니페스트 리비전과 파일별 SHA-256을 huggingface.co와 실시간 교차 검증
 openface pull --verify-hf Qwen/Qwen3-0.6B-FP8
 
+# 불변 아카이브 리비전 기록(현재 + 최초 + 파일 변경 내역) 확인 및 고정된 과거 커밋 다운로드
+openface revisions Qwen/Qwen3-0.6B-FP8
+openface pull Qwen/Qwen3-0.6B-FP8 --rev <commit-sha>
+
 # DHT/트래커를 통해 임의의 원시 마그넷 URI 또는 v1/v2 인포해시에서 직접 다운로드
 openface pull "magnet:?xt=urn:btmh:1220..."
 
@@ -114,6 +118,17 @@ openface status --markdown
 
 # 아카이브된 커밋을 독립적으로 스트리밍 검증 및 공동 서명 (허용 목록 위트니스 키 필요)
 openface co-sign Qwen/Qwen3-0.6B-FP8 --from-hf --sign-key witness.key --witness-id my-lab
+
+# 신뢰할 수 있는 Ed25519 위트니스 공동 서명자 키 관리 (~/.openface/witnesses.json)
+openface trust list
+openface trust add <64-char-ed25519-pubkey-hex> --label my-lab
+
+# 제한된 네트워크 환경: 비신뢰 HF 미러 + 카탈로그/WebSeed 분리 프록시 + 커스텀 트래커
+openface pull Qwen/Qwen3-0.6B-FP8 --p2p --hf-mirrors https://hf-mirror.com --catalog-proxy socks5h://127.0.0.1:1080
+openface doctor --hf-mirrors https://hf-mirror.com
+
+# 백엔드 없는 100% 정적 검색 가능 openface.co 미러 내보내기 (IPFS, Codeberg Pages, Tor .onion)
+openface build-static --out ./static-site
 ```
 
 가벼운 제로 카피 백그라운드 시더는 언제든 제어할 수 있습니다(기본 업로드 상한 `5 MB/s`):
@@ -207,10 +222,10 @@ docker run -d --name openface-seeder --restart unless-stopped \
   -e ENABLE_P2P=true \
   -e ENABLE_REBALANCE=true \
   -e MIN_FREE_DISK=10GB \
-  ghcr.io/openface-ai/openface-seeder:v0.4.6
+  ghcr.io/openface-ai/openface-seeder:v0.5.0
 ```
 
-세밀한 홈랩(Homelab) 제어 옵션(`v0.4.4`–`v0.4.6`): `--max-upload` / `--max-download`(`MAX_UPLOAD_RATE` / `MAX_DOWNLOAD_RATE`)로 업/다운로드 대역폭 상한을 설정하고, `--schedule "23:00-07:00=unlimited,07:00-23:00=5MB"`(`BANDWIDTH_SCHEDULE`)로 시간대별 저부하(Quiet Hours) 제한을 적용하며, `--pin`(`PIN_REPOS`)으로 즐겨 찾는 저장소를 퇴출에서 보호하고, `--models-only` / `--only-org` / `--exclude`로 대상을 필터링할 수 있습니다. 또한 `--min-free-disk`(`MIN_FREE_DISK`, 기본값 `10GB`)로 최소 여유 디스크 하한을 강제하고, `openface doctor`로 UPnP/NAT 포트 도달 가능성을 점검할 수 있습니다(`openface seed` 기본 포트 `6883`, `openface-seeder` 기본 포트 `6881`).
+세밀한 홈랩(Homelab) 제어 옵션(`v0.4.4`–`v0.5.0`): `--max-upload` / `--max-download`(`MAX_UPLOAD_RATE` / `MAX_DOWNLOAD_RATE`)로 업/다운로드 대역폭 상한을 설정하고, `--schedule "23:00-07:00=unlimited,07:00-23:00=5MB"`(`BANDWIDTH_SCHEDULE`)로 시간대별 저부하(Quiet Hours) 제한을 적용하며, `--pin`(`PIN_REPOS`)으로 즐겨 찾는 저장소를 퇴출에서 보호하고, `--models-only` / `--only-org` / `--exclude`로 대상을 필터링할 수 있습니다. 또한 `--min-free-disk`(`MIN_FREE_DISK`, 기본값 `10GB`)로 최소 여유 디스크 하한을 강제하고, `openface doctor`로 UPnP/NAT 포트 도달 가능성을 점검할 수 있습니다(`openface seed` 기본 포트 `6883`, `openface-seeder` 기본 포트 `6881`).
 
 **Unraid, TrueNAS, Synology, CasaOS 또는 Docker Compose**에서 실행 중이신가요? [`deploy/nas/`](../../deploy/nas/)에서 보안 강화된 템플릿을 바로 가져다 쓸 수 있습니다. `-e OPENFACE_METRICS_ADDR=:9090`(`127.0.0.1:9090`에 매핑, 네이티브 실행 시 `--metrics-addr 127.0.0.1:9090`)을 활성화하면 14일 일별 업로드 차트, 영구 로컬 초기 마일스톤, `/api/stats`, Prometheus `/metrics`를 제공하는 100% 로컬 상태 대시보드를 이용할 수 있으며, 터미널에서는 언제든 `openface status`를 실행하면 됩니다.
 
@@ -284,7 +299,7 @@ docker run -d --name openface-mirror --restart unless-stopped \
   -p 8080:8080 -v openface-mirror:/data \
   -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
   -e OPENFACE_DHT_REPUBLISH=true \
-  ghcr.io/openface-ai/openface-api:v0.4.6
+  ghcr.io/openface-ai/openface-api:v0.5.0
 ```
 
 5분마다 `catalog.jsonl`과 Ed25519로 검증된 `.torrent` 블롭을 자동으로 복제·동기화하며, 호스트에 개인 키를 전혀 두지 않고 Mainline DHT에 사전 서명된 BEP-44 DHT 포인터를 부드럽게 갱신합니다.
@@ -347,13 +362,16 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # 또는 환경 변수
 
 ## CLI 명령어 레퍼런스
 
-전체 플래그 설명은 `openface <command> -h`를 실행해 확인하거나, 단계별 가이드인 [`docs/cli-cookbook.md`](../cli-cookbook.md), [`docs/local-ui.md`](../local-ui.md), [`docs/node-setup.md`](../node-setup.md), [`SECURITY.md`](../../SECURITY.md) 및 [openface.co/#guides](https://openface.co/#guides)를 참고하세요.
+전체 플래그 설명은 `openface <command> -h`를 실행해 확인하거나, 단계별 가이드인 [`docs/cli-cookbook.md`](../cli-cookbook.md), [`docs/local-ui.md`](../local-ui.md), [`docs/node-setup.md`](../node-setup.md), [`docs/restricted-networks.md`](../restricted-networks.md), [`docs/disaster-recovery.md`](../disaster-recovery.md), [`SECURITY.md`](../../SECURITY.md) 및 [openface.co/#guides](https://openface.co/#guides)를 참고하세요.
 
 | 명령어 | 용도 |
 | :--- | :--- |
-| `openface ui` | 원클릭 다운로드, VRAM 적합성 선택기, PC 캐시 스캔 및 시더 제어를 위한 내장 로컬호스트 전용(`127.0.0.1:8787`) 브라우저 대시보드 실행 |
+| `openface ui` | 원클릭 다운로드, VRAM 적합성 선택기, PC 캐시 스캔, 시더 제어 및 오프라인 검증 스냅샷 탐색(`--offline`)을 위한 내장 로컬호스트 전용(`127.0.0.1:8787`) 브라우저 대시보드 실행 |
 | `openface run` | 필요 시 다운로드, Ed25519 + SHA-256 검증, VLM `mmproj` 자동 페어링 후 `llama-server` / `llama-cli` / `strata` / `koboldcpp` / `mlx_lm` / `ollama` / `vllm` / `sglang`을 엄격하게 `127.0.0.1`에서 실행 |
-| `openface pull` | WebSeed 또는 `--p2p`로 검증된 모델/데이터셋 다운로드 (`--hf-cache`, `--include`, `--file`, `--ollama`, `--lmstudio`, `--comfyui`, `--dht`, `--nostr`, `--verify-hf`, `--seed`, 원시 마그넷/인포해시 지원) |
+| `openface pull` | WebSeed 또는 `--p2p`로 검증된 모델/데이터셋 다운로드 (`--hf-cache`, `--include`, `--file`, `--rev`, `--hf-mirrors`, `--proxy`/`--catalog-proxy`/`--webseed-proxy`/`--p2p-proxy`, `--extra-trackers`, `--ollama`, `--lmstudio`, `--comfyui`, `--dht`, `--nostr`, `--verify-hf`, `--seed`, 원시 마그넷/인포해시 지원) |
+| `openface revisions` | 저장소의 불변 아카이브 리비전 타임라인(현재, 최초, 파일 변경 내역, 시더 수) 및 시맨틱 업스트림 변경(drift) 요약 확인 (`--offline`, `--json`) |
+| `openface trust` | `0600` 권한의 `~/.openface/witnesses.json`에서 사용자 확장 Ed25519 위트니스 공동 서명자 공개 키 관리 (`list`, `add`, `rm`) |
+| `openface build-static` | IPFS/IPNS, Codeberg/GitHub/Cloudflare Pages, Arweave 또는 Tor `.onion` 배포용 100% 정적·백엔드 불필요 검색 가능 `openface.co` 미러 내보내기 |
 | `openface list` / `openface rm` | 여러 캐시 위치에 저장/다운로드된 로컬 OpenFace 모델을 확인하고 디스크 공간을 깔끔하게 회수 |
 | `openface archive` | 터미널에서 공개 Hugging Face 모델 또는 데이터셋 저장소를 위트니스 아카이브 대기열에 제출 (`--type`, `--wait`) |
 | `openface cross-seed` | PirateFace, ModelScope, LM Studio, Ollama, ComfyUI, HF 캐시 또는 NAS 가중치를 SHA-256으로 매칭해 추가 디스크 0으로 시딩 (`--auto`, `--seed`, `--daemon`, `--qbt-url`, `--transmission-url`) |
@@ -376,7 +394,7 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # 또는 환경 변수
 | `openface mirror-sync` | `/api/v1/snapshot/catalog.jsonl`과 검증된 `.torrent` 블롭을 로컬에 복제/동기화 |
 | `openface keygen` | Ed25519 위트니스 키 쌍 생성 |
 | `openface dht-backfill` | 로컬 위트니스 키로 사전 서명된 BEP-44 DHT 엔벨로프를 일괄 서명 및 업로드하는 운영자 유틸리티 |
-| `openface update` (`v0.4.2`+에서는 `upgrade` 지원) | 업데이트를 확인하고 Ed25519 서명(`SHA256SUMS.txt.sig`) 및 SHA-256이 검증된 GitHub Releases로 원자적 자체 업그레이드 |
+| `openface update` (`upgrade`) | 업데이트를 확인하고 Ed25519 서명(`SHA256SUMS.txt.sig`) 멀티 포지 페일오버(GitHub Releases → Codeberg → 미러)로 원자적 자체 업그레이드 |
 
 ---
 
@@ -390,7 +408,7 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # 또는 환경 변수
 | `GET /api/v1/stats` | 실시간 카탈로그, 검증된 바이트 수, Tier-0 커버리지, 활성 시드 노드 및 스웜 시더/리처 수 |
 | `GET /api/v1/metrics` | 모니터링 및 Grafana용 Prometheus 텍스트 형식 메트릭 |
 | `GET /api/v1/repos` | 서버 측 검색, 패싯 필터링(`type`, `format`, `tier`, `health`, `org`, `license`, `tag`, `min_bytes`, `max_bytes`, `verified`, `official`, `slim`) 및 페이지네이션 |
-| `GET /api/v1/repos/{type}/{org}/{repo}` | 전체 검증 매니페스트, 파일별 SHA-256 목록, 보안 감사, 형제 `variants[]`, 위트니스 증명, 슬라이스 상태, `upstream_ahead` 및 BEP-44 `dht_record` |
+| `GET /api/v1/repos/{type}/{org}/{repo}` | 전체 검증 매니페스트, 파일별 SHA-256 목록, 보안 감사, 형제 `variants[]`, 불변 `revisions[]`, 시맨틱 `drift`, 위트니스 증명, 슬라이스 상태, `upstream_ahead` 및 BEP-44 `dht_record` |
 | `GET /api/v1/repos/{type}/{org}/{repo}/variants` | 공식 조직 및 안전성 순으로 정렬된 동일 계열 BF16, FP8, GGUF, MLX, NVFP4 아카이브 포맷·양자화 스위처 |
 | `GET /api/v1/badge/{type}/{org}/{repo}.svg` | README용 Shields 스타일 실시간 SVG 상태 배지 (`Verified · N seeders`, `Verified · WebSeed`, `RESCUED`) |
 | `GET /models/{org}/{repo}` · `/datasets/{org}/{repo}` | 서버 렌더링 SEO `<head>` 메타데이터, JSON-LD 및 `/sitemap.xml`이 포함된 깔끔한 크롤링 가능 저장소 페이지 |
@@ -411,7 +429,7 @@ openface-seeder --budget 250GB --latency-pad 50ms-200ms   # 또는 환경 변수
 ```text
 openface/
 ├── spec/                  # 표준 패킹 사양 v1+v2, 매니페스트 JSON 스키마, Tier-0 노아의 방주 대상 목록
-├── docs/                  # 설치, 신디케이션 및 생태계 활성화 문서 (node-setup.md, syndication.md, ecosystem-activation.md, become-a-witness.md, local-ui.md, cli-cookbook.md)
+├── docs/                  # 설치, 제한된 네트워크, 재해 복구 및 신디케이션 문서 (node-setup.md, restricted-networks.md, disaster-recovery.md, syndication.md, ecosystem-activation.md, become-a-witness.md, local-ui.md, cli-cookbook.md)
 ├── SECURITY.md            # 릴리스 서명 키, SLSA 검증, 위협 모델 및 비공개 취약점 제보 정책
 ├── CONTRIBUTING.md        # 개발/테스트 워크플로, 언어 추가 방법 및 PR 체크리스트
 ├── pkg/
@@ -422,7 +440,8 @@ openface/
 │   ├── snapshotcache/     # 엄격한 Ed25519 검증 및 로컬 오프라인 캐시를 갖춘 Gzip/ETag 스냅샷 클라이언트
 │   ├── crossseed/         # 범용 제로 카피 SHA-256 크로스 시더 (HF, PirateFace, ModelScope, LM Studio, Ollama, NAS)
 │   ├── btclient/          # 제로 카피 크로스 시딩용 qBittorrent 웹 UI 및 Transmission RPC 직접 클라이언트
-│   ├── localui/           # CSRF 및 Origin 격리가 적용된 내장 루프백 전용 브라우저 대시보드 (`openface ui`)
+│   ├── localui/           # CSRF 및 Origin 격리가 적용된 내장 루프백 전용 브라우저 대시보드 (`openface ui`, 오프라인 우선 스냅샷 폴백)
+│   ├── staticexport/      # IPFS, Codeberg/GitHub Pages 및 Tor .onion용 백엔드 없는 정적 웹사이트 내보내기 (`openface build-static`)
 │   ├── hwfit/             # 네이티브 RAM/VRAM 감지, GGUF 양자화 순위 지정 (보조 MTP/draft/imatrix 제외) 및 자동 mmproj 페어링
 │   ├── localrun/          # llama-server, llama-cli, mlx_lm.server, ollama 및 vllm용 검증된 로컬 추론 런처 (`openface run`)
 │   ├── localmodels/       # 활성 시드 삭제 잠금 기능이 포함된 통합 로컬 모델 목록 관리 (`openface list` / `openface rm`)

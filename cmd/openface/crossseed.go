@@ -62,8 +62,13 @@ func cmdCrossSeed(args []string) error {
 	region := fs.String("region", "global", "Geographic region label for heartbeats")
 	trustedWitnesses := fs.String("trusted-witnesses", os.Getenv("OPENFACE_TRUSTED_WITNESSES"), "Optional comma-separated Ed25519 witness public keys (hex)")
 	allowUnverified := fs.Bool("allow-unverified", false, "Allow unverified catalog entries (unsafe)")
+	nf := bindNetworkFlags(fs)
 	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
+	}
+	netCfg, netErr := nf.resolveNetworkConfig()
+	if netErr != nil {
+		return netErr
 	}
 	if *seedLive && *useDaemon {
 		return fmt.Errorf("choose either --seed (foreground) or --daemon (background), not both")
@@ -121,11 +126,20 @@ func cmdCrossSeed(args []string) error {
 	if !*asJSON {
 		fmt.Printf("[openface cross-seed] loading Ed25519-verified catalog snapshot from %s...\n", apiBase)
 	}
+	var snapClient *http.Client
+	if strings.TrimSpace(netCfg.Proxies.Catalog) != "" {
+		var scErr error
+		snapClient, scErr = netCfg.catalogHTTPClient(60*time.Second, apiBase)
+		if scErr != nil {
+			return scErr
+		}
+	}
 	entries, info, err := snapshotcache.Load(ctx, snapshotcache.Options{
 		APIURL:              apiBase,
 		ForceRefresh:        *refresh,
 		TrustedWitnessesCSV: *trustedWitnesses,
 		AllowUnverified:     *allowUnverified,
+		Client:              snapClient,
 	})
 	if err != nil {
 		return err
@@ -201,7 +215,10 @@ func cmdCrossSeed(args []string) error {
 		return nil
 	}
 
-	httpClient := &http.Client{Timeout: 30 * time.Second}
+	httpClient, hcErr := netCfg.catalogHTTPClient(30*time.Second, apiBase)
+	if hcErr != nil {
+		return hcErr
+	}
 	apiMirrors := mirror.BuildCandidateList(apiBase, nil)
 	fetchVerifiedTorrent := func(ih string) ([]byte, string, error) {
 		resp, _, err := mirror.GetWithFailover(ctx, httpClient, apiMirrors, "/api/v1/torrents/"+ih+".torrent")
@@ -337,6 +354,9 @@ func cmdCrossSeed(args []string) error {
 		if cfg.MaxUploadBytesPerS == 0 {
 			cfg.MaxUploadBytesPerS = defaultPullSeedUploadCap
 		}
+		if err := applyNetworkFlagsToSeedConfig(&cfg, nf, nf.visitedFlags()); err != nil {
+			return err
+		}
 		if err := saveSeedConfig(home, cfg); err != nil {
 			return err
 		}
@@ -437,14 +457,16 @@ func cmdCrossSeed(args []string) error {
 		return padErr
 	}
 
-	eng, err := p2p.NewEngine(p2p.Config{
+	p2pCfg := p2p.Config{
 		DataDir:              linksDir,
 		ListenPort:           listenPort,
 		Seed:                 true,
 		MaxUploadBytesPerSec: maxUp,
 		LatencyPadMin:        padMin,
 		LatencyPadMax:        padMax,
-	})
+	}
+	netCfg.applyToP2PConfig(&p2pCfg)
+	eng, err := p2p.NewEngine(p2pCfg)
 	if err != nil {
 		return err
 	}

@@ -12,6 +12,7 @@ import (
 	"encoding/binary"
 	"encoding/gob"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -29,31 +30,43 @@ import (
 	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/manifest"
 	"github.com/openface-ai/openface/pkg/mirror"
+	"github.com/openface-ai/openface/pkg/syndicate"
+	"github.com/openface-ai/openface/pkg/torrentpack"
 )
 
 const (
 	// DefaultMaxAge is how long a verified local catalog snapshot stays fresh before conditional ETag revalidation.
 	DefaultMaxAge = 6 * time.Hour
 	// MaxSnapshotBytes bounds untrusted HTTP snapshot downloads to prevent memory exhaustion.
-	MaxSnapshotBytes = 128 << 20 // 128 MiB
+	MaxSnapshotBytes = 512 << 20 // 512 MiB
+	// MaxSnapshotEntries caps total non-empty JSONL lines per snapshot to defeat tiny-line OOM/CPU amplification.
+	MaxSnapshotEntries = 100_000
 
 	verifiedCacheFileName = "catalog.verified.gob"
 	verifiedCacheMagic    = "OFV1"
 	verifiedCacheVersion  = 1
-	maxVerifiedCacheBytes = 256 << 20 // 256 MiB safety bound for local verified sidecar
-	maxSnapshotLineBytes  = 16 << 20  // 16 MiB per JSONL line (matches bufio.Scanner cap)
+	maxVerifiedCacheBytes = 512 << 20 // 512 MiB safety bound for local verified sidecar
+	maxSnapshotLineBytes  = 32 << 20  // 32 MiB per JSONL line (matches catalog maxSnapshotJSONLLineBytes)
 )
 
 // Options controls local catalog snapshot loading, verification, and refresh behavior.
 type Options struct {
-	APIURL              string
-	CacheDir            string
-	MaxAge              time.Duration
-	ForceRefresh        bool
-	OfflineOnly         bool
-	TrustedWitnessesCSV string
-	AllowUnverified     bool
-	Client              *http.Client
+	APIURL                  string
+	CacheDir                string
+	MaxAge                  time.Duration
+	ForceRefresh            bool
+	OfflineOnly             bool
+	TrustedWitnessesCSV     string
+	AllowUnverified         bool
+	Client                  *http.Client
+	ExtraMirrors            []string
+	DisableZeroDNS          bool
+	StaticSnapshotURLs      []string
+	DNSLookupOptions        *syndicate.DNSLookupOptions
+	DHTSnapshotFn           func(ctx context.Context) ([]byte, string, error)
+	NostrSnapshotFn         func(ctx context.Context) ([]byte, string, error)
+	TorProxyAddr            string
+	AllowCascadeOnCustomAPI bool // Test-only hook to enable Tiers 2-6 on custom/non-official APIURL
 }
 
 // Meta records conditional HTTP cache state alongside the local snapshot file.
@@ -70,6 +83,7 @@ type LoadInfo struct {
 	StaleFallback   bool
 	NotModified     bool
 	SourceURL       string
+	FailoverTier    string
 	CachePath       string
 	FetchedAt       time.Time
 	TotalEntries    int
@@ -182,18 +196,78 @@ func Load(ctx context.Context, opts Options) ([]catalog.Entry, LoadInfo, error) 
 		return nil, LoadInfo{CachePath: snapPath}, fmt.Errorf("no cached catalog snapshot found at %s (run online once to populate)", snapPath)
 	}
 
-	client := opts.Client
-	if client == nil {
-		client = &http.Client{Timeout: 60 * time.Second}
-	}
 	headers := map[string]string{}
 	if hasLocal && sameOrigin && meta.ETag != "" && !opts.ForceRefresh {
 		headers["If-None-Match"] = meta.ETag
 	}
 
-	candidates := mirror.BuildCandidateList(apiBase, nil)
-	resp, winner, err := mirror.GetWithHeadersFailover(ctx, client, candidates, "/api/v1/snapshot/catalog.jsonl", headers)
+	var dnsOpts syndicate.DNSLookupOptions
+	if opts.DNSLookupOptions != nil {
+		dnsOpts = *opts.DNSLookupOptions
+	}
+
+	var (
+		verifiedRaw     []byte
+		verifiedEntries []catalog.Entry
+		verifiedStats   ParseStats
+		lastRejectStats ParseStats
+	)
+
+	cascadeOpts := mirror.SnapshotCascadeOptions{
+		PrimaryAPI:         apiBase,
+		ExtraMirrors:       opts.ExtraMirrors,
+		Headers:            headers,
+		Client:             opts.Client,
+		MaxBytes:           MaxSnapshotBytes,
+		DisableZeroDNS:     opts.DisableZeroDNS,
+		ForceCascade:       opts.AllowCascadeOnCustomAPI,
+		DNSLookupOptions:   dnsOpts,
+		StaticSnapshotURLs: opts.StaticSnapshotURLs,
+		DHTSnapshotFn:      opts.DHTSnapshotFn,
+		NostrSnapshotFn:    opts.NostrSnapshotFn,
+		TorProxyAddr:       opts.TorProxyAddr,
+		ValidateBodyFn: func(body []byte, src string) error {
+			raw, rerr := readMaybeGzipBounded(bytes.NewReader(body), MaxSnapshotBytes)
+			if rerr != nil {
+				return fmt.Errorf("read catalog snapshot: %w", rerr)
+			}
+			// Verify directly without touching catalog.verified.gob on disk until the
+			// live response passes full validation so rejected responses never clobber cache.
+			entries, stats, perr := ParseAndVerify(raw, trustedKeys, enforceWitness)
+			if perr != nil {
+				return perr
+			}
+			if zerr := checkZeroVerified(src, apiBase, stats, enforceWitness); zerr != nil {
+				lastRejectStats = stats
+				return zerr
+			}
+			if enforceWitness && stats.Verified == 0 {
+				lastRejectStats = stats
+				errSrc := strings.TrimSpace(src)
+				if errSrc == "" {
+					errSrc = apiBase
+				}
+				return fmt.Errorf("snapshot from %s contained 0 Ed25519 witness-verified entries", errSrc)
+			}
+			verifiedRaw = raw
+			verifiedEntries = entries
+			verifiedStats = stats
+			return nil
+		},
+	}
+
+	cascadeRes, err := mirror.FetchSnapshotWithCascade(ctx, cascadeOpts)
 	if err != nil {
+		var valErr *mirror.CascadeValidationError
+		if errors.As(err, &valErr) {
+			// Live tier returned oversized/corrupt/untrusted payload and no subsequent tier
+			// provided a verified snapshot: fail closed without masking behind stale cache.
+			return nil, LoadInfo{
+				CachePath:       snapPath,
+				TotalEntries:    lastRejectStats.Total,
+				RejectedEntries: lastRejectStats.Rejected,
+			}, err
+		}
 		if hasLocal {
 			if raw, rerr := readRegularFileBounded(snapPath, MaxSnapshotBytes, false); rerr == nil {
 				if entries, stats, perr := parseAndVerifyWithCache(verifiedPath, raw, trustedKeys, enforceWitness); perr == nil {
@@ -220,11 +294,13 @@ func Load(ctx context.Context, opts Options) ([]catalog.Entry, LoadInfo, error) 
 		}
 		return nil, LoadInfo{CachePath: snapPath}, fmt.Errorf("fetch catalog snapshot from %s: %w", apiBase, err)
 	}
-	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusNotModified && hasLocal {
+	if cascadeRes.NotModified {
+		if !hasLocal {
+			return nil, LoadInfo{CachePath: snapPath}, fmt.Errorf("catalog snapshot returned HTTP 304 Not Modified from %s without local cache", cascadeRes.SourceURL)
+		}
 		meta.FetchedAt = time.Now().UTC().Truncate(time.Second)
-		if et := strings.TrimSpace(resp.Header.Get("ETag")); et != "" {
+		if et := strings.TrimSpace(cascadeRes.ETag); et != "" {
 			meta.ETag = et
 		}
 		_ = writeMetaAtomic(metaPath, meta)
@@ -236,7 +312,7 @@ func Load(ctx context.Context, opts Options) ([]catalog.Entry, LoadInfo, error) 
 		if perr != nil {
 			return nil, LoadInfo{CachePath: snapPath}, perr
 		}
-		if zerr := checkZeroVerified(winner, apiBase, stats, enforceWitness); zerr != nil {
+		if zerr := checkZeroVerified(cascadeRes.SourceURL, apiBase, stats, enforceWitness); zerr != nil {
 			return nil, LoadInfo{
 				CachePath:       snapPath,
 				TotalEntries:    stats.Total,
@@ -246,7 +322,8 @@ func Load(ctx context.Context, opts Options) ([]catalog.Entry, LoadInfo, error) 
 		return entries, LoadInfo{
 			FromCache:       true,
 			NotModified:     true,
-			SourceURL:       winner,
+			SourceURL:       cascadeRes.SourceURL,
+			FailoverTier:    cascadeRes.Tier,
 			CachePath:       snapPath,
 			FetchedAt:       meta.FetchedAt,
 			TotalEntries:    stats.Total,
@@ -255,71 +332,27 @@ func Load(ctx context.Context, opts Options) ([]catalog.Entry, LoadInfo, error) 
 		}, nil
 	}
 
-	if resp.StatusCode != http.StatusOK {
-		if hasLocal {
-			if raw, rerr := readRegularFileBounded(snapPath, MaxSnapshotBytes, false); rerr == nil {
-				if entries, stats, perr := parseAndVerifyWithCache(verifiedPath, raw, trustedKeys, enforceWitness); perr == nil {
-					if zerr := checkZeroVerified(meta.SourceURL, apiBase, stats, enforceWitness); zerr == nil {
-						return entries, LoadInfo{
-							FromCache:       true,
-							StaleFallback:   true,
-							SourceURL:       meta.SourceURL,
-							CachePath:       snapPath,
-							FetchedAt:       meta.FetchedAt,
-							TotalEntries:    stats.Total,
-							VerifiedEntries: stats.Verified,
-							RejectedEntries: stats.Rejected,
-						}, nil
-					} else {
-						return nil, LoadInfo{
-							CachePath:       snapPath,
-							TotalEntries:    stats.Total,
-							RejectedEntries: stats.Rejected,
-						}, zerr
-					}
-				}
-			}
-		}
-		return nil, LoadInfo{CachePath: snapPath}, fmt.Errorf("catalog snapshot HTTP %d from %s", resp.StatusCode, winner)
-	}
-
-	raw, err := readMaybeGzipBounded(resp.Body, MaxSnapshotBytes)
-	if err != nil {
-		return nil, LoadInfo{CachePath: snapPath}, fmt.Errorf("read catalog snapshot: %w", err)
-	}
-
-	entries, stats, err := ParseAndVerify(raw, trustedKeys, enforceWitness)
-	if err != nil {
-		return nil, LoadInfo{CachePath: snapPath}, err
-	}
-	if zerr := checkZeroVerified(winner, apiBase, stats, enforceWitness); zerr != nil {
-		return nil, LoadInfo{
-			CachePath:       snapPath,
-			TotalEntries:    stats.Total,
-			RejectedEntries: stats.Rejected,
-		}, zerr
-	}
-
 	now := time.Now().UTC().Truncate(time.Second)
 	if mkErr := os.MkdirAll(cacheDir, 0o700); mkErr == nil {
-		_ = writeFileAtomic(snapPath, raw, 0o600)
+		_ = writeFileAtomic(snapPath, verifiedRaw, 0o600)
 		_ = writeMetaAtomic(metaPath, Meta{
-			ETag:      strings.TrimSpace(resp.Header.Get("ETag")),
+			ETag:      strings.TrimSpace(cascadeRes.ETag),
 			FetchedAt: now,
 			SourceURL: apiBase,
 			DHTSeq:    meta.DHTSeq,
 		})
-		_ = saveVerifiedIndexCache(verifiedPath, raw, trustedKeys, enforceWitness, entries, stats)
+		_ = saveVerifiedIndexCache(verifiedPath, verifiedRaw, trustedKeys, enforceWitness, verifiedEntries, verifiedStats)
 	}
 
-	return entries, LoadInfo{
+	return verifiedEntries, LoadInfo{
 		FromCache:       false,
-		SourceURL:       winner,
+		SourceURL:       cascadeRes.SourceURL,
+		FailoverTier:    cascadeRes.Tier,
 		CachePath:       snapPath,
 		FetchedAt:       now,
-		TotalEntries:    stats.Total,
-		VerifiedEntries: stats.Verified,
-		RejectedEntries: stats.Rejected,
+		TotalEntries:    verifiedStats.Total,
+		VerifiedEntries: verifiedStats.Verified,
+		RejectedEntries: verifiedStats.Rejected,
 	}, nil
 }
 
@@ -328,6 +361,95 @@ type ParseStats struct {
 	Total    int
 	Verified int
 	Rejected int
+}
+
+func entryRequiresWitness(entry *catalog.Entry) bool {
+	return entry.HasTorrentBlob ||
+		len(entry.Manifest.Files) > 0 ||
+		len(entry.Manifest.WebSeeds) > 0 ||
+		strings.TrimSpace(entry.Manifest.MagnetURI) != ""
+}
+
+func normalizeRevisionRepoType(rt string) string {
+	s := strings.ToLower(strings.TrimSpace(rt))
+	if s == "" {
+		return "model"
+	}
+	return s
+}
+
+// sanitizeAndVerifyEntryRevisions enforces bounded inspection, exact parent-repo identity binding,
+// deduplication, and Ed25519 witness verification on every historical ArchivedRevision attached
+// to a catalog entry, preventing unsigned, tampered, or cross-repo revision injection.
+func sanitizeAndVerifyEntryRevisions(entry *catalog.Entry, parsedTrusted map[[32]byte]string, enforceWitness bool) {
+	if entry == nil || len(entry.Revisions) == 0 {
+		if entry != nil {
+			entry.Revisions = nil
+			entry.RevisionCount = 0
+		}
+		return
+	}
+	parentType := normalizeRevisionRepoType(entry.Manifest.RepoType)
+	parentRepo := strings.ToLower(strings.Trim(strings.TrimSpace(entry.Manifest.RepoID), "/"))
+	parentSubset := strings.ToLower(torrentpack.SanitizeSubsetLabel(entry.Manifest.Subset))
+	activeHash := strings.ToLower(strings.TrimSpace(entry.Manifest.InfoHashV2))
+
+	maxInspect := catalog.MaxArchivedRevisions * 2
+	inspectLen := len(entry.Revisions)
+	if inspectLen > maxInspect {
+		inspectLen = maxInspect
+	}
+
+	capRetain := inspectLen
+	if capRetain > catalog.MaxArchivedRevisions {
+		capRetain = catalog.MaxArchivedRevisions
+	}
+	validRevs := make([]catalog.ArchivedRevision, 0, capRetain)
+	seen := make(map[string]bool, inspectLen+1)
+	if activeHash != "" {
+		seen[activeHash] = true
+	}
+
+	for i := 0; i < inspectLen && len(validRevs) < catalog.MaxArchivedRevisions; i++ {
+		ar := entry.Revisions[i]
+		ih := strings.ToLower(strings.TrimSpace(ar.Manifest.InfoHashV2))
+		if ih == "" || seen[ih] {
+			continue
+		}
+		if normalizeRevisionRepoType(ar.Manifest.RepoType) != parentType ||
+			strings.ToLower(strings.Trim(strings.TrimSpace(ar.Manifest.RepoID), "/")) != parentRepo ||
+			strings.ToLower(torrentpack.SanitizeSubsetLabel(ar.Manifest.Subset)) != parentSubset {
+			continue
+		}
+		if enforceWitness {
+			if !ar.HasTorrentBlob {
+				continue
+			}
+			// Call VerifyTrustedWitnessParsed directly so a bogus extra attestation
+			// cannot shadow/DoS a valid signature from a trusted witness.
+			if _, ok := ar.Manifest.VerifyTrustedWitnessParsed(parsedTrusted); !ok {
+				continue
+			}
+		} else {
+			if ar.Manifest.HasInvalidAttestation() {
+				continue
+			}
+		}
+		seen[ih] = true
+		if ar.SeederCount < 0 {
+			ar.SeederCount = 0
+		}
+		ar.VerifiedWitness = ar.Manifest.VerifiedWitnessCount()
+		validRevs = append(validRevs, ar)
+	}
+
+	if len(validRevs) == 0 {
+		entry.Revisions = nil
+		entry.RevisionCount = 0
+	} else {
+		entry.Revisions = validRevs
+		entry.RevisionCount = 1 + len(validRevs)
+	}
 }
 
 // ParseAndVerify decodes an NDJSON catalog snapshot in parallel across up to min(NumCPU, 8)
@@ -348,7 +470,7 @@ func ParseAndVerify(raw []byte, trustedKeys map[string]bool, enforceWitness bool
 	}
 
 	type lineResult struct {
-		entry    catalog.Entry
+		entry    *catalog.Entry
 		accepted bool
 		total    int
 		verified int
@@ -366,25 +488,27 @@ func ParseAndVerify(raw []byte, trustedKeys map[string]bool, enforceWitness bool
 			results[i] = lineResult{rejected: 1}
 			return
 		}
-		if entry.HasTorrentBlob && enforceWitness {
+		if enforceWitness && entryRequiresWitness(&entry) {
 			// Check VerifyTrustedWitnessParsed directly when enforcing so a bogus extra attestation
 			// cannot shadow/DoS a valid signature from a trusted witness (L-1).
 			if _, ok := entry.Manifest.VerifyTrustedWitnessParsed(parsedTrusted); !ok {
 				results[i] = lineResult{total: 1, rejected: 1}
 				return
 			}
-			results[i] = lineResult{entry: entry, accepted: true, total: 1, verified: 1}
+			sanitizeAndVerifyEntryRevisions(&entry, parsedTrusted, enforceWitness)
+			results[i] = lineResult{entry: &entry, accepted: true, total: 1, verified: 1}
 			return
 		}
 		if entry.Manifest.HasInvalidAttestation() {
 			results[i] = lineResult{total: 1, rejected: 1}
 			return
 		}
+		sanitizeAndVerifyEntryRevisions(&entry, parsedTrusted, enforceWitness)
 		verified := 0
 		if entry.HasTorrentBlob {
 			verified = 1
 		}
-		results[i] = lineResult{entry: entry, accepted: true, total: 1, verified: verified}
+		results[i] = lineResult{entry: &entry, accepted: true, total: 1, verified: verified}
 	}
 
 	workers := runtime.NumCPU()
@@ -428,8 +552,8 @@ func ParseAndVerify(raw []byte, trustedKeys map[string]bool, enforceWitness bool
 		stats.Total += r.total
 		stats.Verified += r.verified
 		stats.Rejected += r.rejected
-		if r.accepted {
-			out = append(out, r.entry)
+		if r.accepted && r.entry != nil {
+			out = append(out, *r.entry)
 		}
 	}
 	return out, stats, nil
@@ -452,6 +576,9 @@ func splitSnapshotLines(raw []byte) ([][]byte, error) {
 		}
 		trimmed := bytes.TrimSpace(rawLine)
 		if len(trimmed) > 0 {
+			if len(lines) >= MaxSnapshotEntries {
+				return nil, fmt.Errorf("snapshot exceeds maximum %d entries", MaxSnapshotEntries)
+			}
 			lines = append(lines, trimmed)
 		}
 		if nl < 0 {
@@ -544,30 +671,33 @@ func verifyDecodedEntries(entries []catalog.Entry, trustedKeys map[string]bool, 
 	}
 
 	type itemOutcome struct {
+		entry    catalog.Entry
 		accepted bool
 		verified bool
 		rejected bool
 	}
 	outcomes := make([]itemOutcome, len(entries))
 	checkEntry := func(i int) {
-		e := &entries[i]
+		e := entries[i]
 		if strings.TrimSpace(e.Manifest.RepoID) == "" {
 			outcomes[i] = itemOutcome{rejected: true}
 			return
 		}
-		if e.HasTorrentBlob && enforceWitness {
+		if enforceWitness && entryRequiresWitness(&e) {
 			if _, ok := e.Manifest.VerifyTrustedWitnessParsed(parsedTrusted); !ok {
 				outcomes[i] = itemOutcome{rejected: true}
 				return
 			}
-			outcomes[i] = itemOutcome{accepted: true, verified: true}
+			sanitizeAndVerifyEntryRevisions(&e, parsedTrusted, enforceWitness)
+			outcomes[i] = itemOutcome{entry: e, accepted: true, verified: true}
 			return
 		}
 		if e.Manifest.HasInvalidAttestation() {
 			outcomes[i] = itemOutcome{rejected: true}
 			return
 		}
-		outcomes[i] = itemOutcome{accepted: true, verified: e.HasTorrentBlob}
+		sanitizeAndVerifyEntryRevisions(&e, parsedTrusted, enforceWitness)
+		outcomes[i] = itemOutcome{entry: e, accepted: true, verified: e.HasTorrentBlob}
 	}
 
 	workers := runtime.NumCPU()
@@ -607,7 +737,7 @@ func verifyDecodedEntries(entries []catalog.Entry, trustedKeys map[string]bool, 
 	accepted = make([]catalog.Entry, 0, len(entries))
 	for i := range outcomes {
 		if outcomes[i].accepted {
-			accepted = append(accepted, entries[i])
+			accepted = append(accepted, outcomes[i].entry)
 		}
 		if outcomes[i].verified {
 			verifiedCount++
@@ -644,7 +774,7 @@ func loadVerifiedIndexCache(path string, raw []byte, trustedKeys map[string]bool
 	if !ok {
 		return nil, ParseStats{}, false
 	}
-	if payload.Version != verifiedCacheVersion || payload.Stats.Total < len(payload.Entries) || payload.Stats.Verified < 0 || payload.Stats.Rejected < 0 {
+	if payload.Version != verifiedCacheVersion || len(payload.Entries) > MaxSnapshotEntries || payload.Stats.Total < len(payload.Entries) || payload.Stats.Verified < 0 || payload.Stats.Rejected < 0 {
 		return nil, ParseStats{}, false
 	}
 
@@ -676,6 +806,9 @@ func saveVerifiedIndexCache(path string, raw []byte, trustedKeys map[string]bool
 		return err
 	}
 	payloadBytes := payloadBuf.Bytes()
+	if int64(4+32+32+len(payloadBytes)) > maxVerifiedCacheBytes {
+		return nil
+	}
 	binding := computeVerifiedBindingHash(raw, trustedKeys, enforceWitness)
 	ph := sha256simd.New()
 	_, _ = ph.Write(payloadBytes)
@@ -756,6 +889,9 @@ func readMaybeGzipBounded(r io.Reader, limit int64) ([]byte, error) {
 		}
 		if int64(len(unpacked)) > limit {
 			return nil, fmt.Errorf("decompressed snapshot exceeds %d byte safety limit", limit)
+		}
+		if cerr := gz.Close(); cerr != nil {
+			return nil, fmt.Errorf("corrupt gzip snapshot trailer: %w", cerr)
 		}
 		return unpacked, nil
 	}

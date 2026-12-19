@@ -7,7 +7,81 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
+	"time"
 )
+
+type userWitnessLabelCacheEntry struct {
+	valid   bool
+	path    string
+	modTime time.Time
+	size    int64
+	mode    os.FileMode
+	labels  map[string]string
+}
+
+var (
+	userWitnessLabelCacheMu sync.RWMutex
+	userWitnessLabelCache   userWitnessLabelCacheEntry
+)
+
+func invalidateUserWitnessLabelCache() {
+	userWitnessLabelCacheMu.Lock()
+	userWitnessLabelCache = userWitnessLabelCacheEntry{}
+	userWitnessLabelCacheMu.Unlock()
+}
+
+func lookupUserWitnessLabel(pkHex string) (string, bool) {
+	path := DefaultTrustStorePath()
+	if path == "" {
+		return "", false
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return "", false
+	}
+	modTime := fi.ModTime()
+	size := fi.Size()
+	mode := fi.Mode()
+
+	userWitnessLabelCacheMu.RLock()
+	if userWitnessLabelCache.valid &&
+		userWitnessLabelCache.path == path &&
+		userWitnessLabelCache.size == size &&
+		userWitnessLabelCache.mode == mode &&
+		userWitnessLabelCache.modTime.Equal(modTime) {
+		label, ok := userWitnessLabelCache.labels[pkHex]
+		userWitnessLabelCacheMu.RUnlock()
+		return label, ok && label != ""
+	}
+	userWitnessLabelCacheMu.RUnlock()
+
+	entries, err := LoadUserWitnesses(path)
+	if err != nil {
+		invalidateUserWitnessLabelCache()
+		return "", false
+	}
+	labels := make(map[string]string, len(entries))
+	for _, e := range entries {
+		if e.Label != "" {
+			labels[e.PublicKeyHex] = e.Label
+		}
+	}
+
+	userWitnessLabelCacheMu.Lock()
+	userWitnessLabelCache = userWitnessLabelCacheEntry{
+		valid:   true,
+		path:    path,
+		modTime: modTime,
+		size:    size,
+		mode:    mode,
+		labels:  labels,
+	}
+	userWitnessLabelCacheMu.Unlock()
+
+	label, ok := labels[pkHex]
+	return label, ok && label != ""
+}
 
 // DefaultTorOnionHost is the official OpenFace EU Tor v3 mirror onion hostname,
 // pinned alongside openface.co so Tor users retain strict Ed25519 witness verification.
@@ -47,10 +121,16 @@ func DisplayWitnessLabel(att Attestation) string {
 		if pinned, exists := DefaultTrustedWitnessNames[pkHex]; exists {
 			return pinned
 		}
+		if userLabel, exists := lookupUserWitnessLabel(pkHex); exists {
+			return userLabel
+		}
 		return "key:" + pkHex[:12]
 	}
 	if pinned, exists := DefaultTrustedWitnessNames[pkHex]; exists {
 		return pinned
+	}
+	if userLabel, exists := lookupUserWitnessLabel(pkHex); exists {
+		return userLabel
 	}
 	return "key:" + pkHex[:12] + " (unverified v1 label)"
 }
@@ -94,15 +174,18 @@ func DefaultTrustedWitnessSet() map[string]bool {
 	return out
 }
 
-// IsOfficialGatewayURL returns true when apiURL points to openface.co, any *.openface.co mirror,
-// or the official OpenFace Tor v3 .onion mirror.
+// IsOfficialGatewayURL returns true when apiURL points to openface.co, openface.fi, openface.cx
+// (or any subdomain of those official OpenFace domains), or the official OpenFace Tor v3 .onion mirror.
 func IsOfficialGatewayURL(apiURL string) bool {
 	u, err := url.Parse(strings.TrimSpace(apiURL))
 	if err != nil {
 		return false
 	}
-	host := strings.ToLower(u.Hostname())
-	return host == "openface.co" || strings.HasSuffix(host, ".openface.co") || host == DefaultTorOnionHost
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	return host == "openface.co" || strings.HasSuffix(host, ".openface.co") ||
+		host == "openface.fi" || strings.HasSuffix(host, ".openface.fi") ||
+		host == "openface.cx" || strings.HasSuffix(host, ".openface.cx") ||
+		host == DefaultTorOnionHost
 }
 
 // ResolveTrustedWitnessKeys returns the active trusted witness key set and whether strict
@@ -110,8 +193,9 @@ func IsOfficialGatewayURL(apiURL string) bool {
 // Precedence:
 //  1. Explicit flagOrEnvCSV (or OPENFACE_TRUSTED_WITNESSES env var) -> enforce with those keys.
 //  2. All other URLs (official gateways, mirrors, proxies, Docker Compose internal URLs) ->
-//     enforce with DefaultTrustedWitnessKeys by default (fail closed). Self-hosted unsigned
-//     catalogs must explicitly pass --allow-unverified or configure --trusted-witnesses.
+//     enforce with DefaultTrustedWitnessKeys merged with any valid canonical keys in
+//     DefaultTrustStorePath() (~/.openface/witnesses.json) by default (fail closed). Self-hosted
+//     unsigned catalogs must explicitly pass --allow-unverified or configure --trusted-witnesses.
 func ResolveTrustedWitnessKeys(catalogAPI, flagOrEnvCSV string) (map[string]bool, bool) {
 	raw := strings.TrimSpace(flagOrEnvCSV)
 	if raw == "" {
@@ -121,7 +205,15 @@ func ResolveTrustedWitnessKeys(catalogAPI, flagOrEnvCSV string) (map[string]bool
 		keys := ParseTrustedWitnessKeys(raw)
 		return keys, true
 	}
-	return DefaultTrustedWitnessSet(), true
+	keys := DefaultTrustedWitnessSet()
+	if userEntries, err := LoadUserWitnesses(DefaultTrustStorePath()); err == nil {
+		for _, e := range userEntries {
+			if pk, ok := ParseCanonicalEd25519PublicKey(e.PublicKeyHex); ok {
+				keys[hex.EncodeToString(pk[:])] = true
+			}
+		}
+	}
+	return keys, true
 }
 
 // PreparseTrustedKeys decodes and validates a trusted witness hex key set once into a canonical

@@ -244,16 +244,24 @@ func runSyncDHT(ctx context.Context, opts syncDHTOptions) (*syncDHTSummary, erro
 	var torrentBytes []byte
 	if apiBase != "" {
 		candidates := mirror.BuildCandidateList(apiBase, nil)
-		if resp, _, gerr := mirror.GetWithFailover(opCtx, client, candidates, "/api/v1/torrents/"+payload.InfoHashV2+".torrent"); gerr == nil {
-			if resp.StatusCode == http.StatusOK {
-				raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-				if gotV1, gotV2, verr := torrentpack.VerifyTorrentInfoHashes(raw); verr == nil &&
-					strings.EqualFold(gotV2, payload.InfoHashV2) &&
-					(payload.InfoHashV1 == "" || strings.EqualFold(gotV1, payload.InfoHashV1)) {
-					torrentBytes = raw
+		for _, torrentPath := range []string{
+			"/api/v1/snapshot/catalog.torrent",
+			"/api/v1/torrents/" + payload.InfoHashV2 + ".torrent",
+		} {
+			if resp, _, gerr := mirror.GetWithFailover(opCtx, client, candidates, torrentPath); gerr == nil {
+				if resp.StatusCode == http.StatusOK {
+					raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+					if gotV1, gotV2, verr := torrentpack.VerifyTorrentInfoHashes(raw); verr == nil &&
+						strings.EqualFold(gotV2, payload.InfoHashV2) &&
+						(payload.InfoHashV1 == "" || strings.EqualFold(gotV1, payload.InfoHashV1)) {
+						torrentBytes = raw
+					}
 				}
+				resp.Body.Close()
 			}
-			resp.Body.Close()
+			if len(torrentBytes) > 0 {
+				break
+			}
 		}
 	}
 

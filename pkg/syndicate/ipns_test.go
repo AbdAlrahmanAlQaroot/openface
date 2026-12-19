@@ -156,18 +156,20 @@ func TestFetchCatalogFromIPNSVerifiesWitnessRejectsForgedZipBombSSRFAndOnion(t *
 		t.Fatalf("SECURITY: expected ErrCatalogSizeLimitExceeded for oversized wire payload, got %v", err)
 	}
 
-	// 4. Zip-bomb over IPNS MUST be caught by 64 MiB uncompressed cap!
+	// 4. Zip-bomb over IPNS MUST be caught by 512 MiB uncompressed cap (newline every 1 MiB
+	//    so lines stay below MaxCatalogLineBytes=32 MiB and genuinely hit MaxCatalogUncompressedBytes).
 	var bomb bytes.Buffer
 	gw, _ := gzip.NewWriterLevel(&bomb, gzip.BestSpeed)
-	chunk := make([]byte, 1<<20)
-	for i := 0; i < 65; i++ {
+	chunk := bytes.Repeat([]byte(" "), 1<<20)
+	chunk[len(chunk)-1] = '\n'
+	for i := 0; i < 513; i++ {
 		_, _ = gw.Write(chunk)
 	}
 	_ = gw.Close()
 	if _, _, err := FetchCatalogFromIPNS(context.Background(), "https://dweb.link", "openface.co", trusted, IPNSOptions{
 		HTTPClient: serveBytes("/ipns/openface.co/catalog.jsonl.gz", bomb.Bytes()),
-	}); !errors.Is(err, ErrCatalogSizeLimitExceeded) {
-		t.Fatalf("SECURITY: expected ErrCatalogSizeLimitExceeded for IPNS zip bomb, got %v", err)
+	}); !errors.Is(err, ErrCatalogSizeLimitExceeded) || !strings.Contains(err.Error(), "decompressed catalog exceeds") {
+		t.Fatalf("SECURITY: expected ErrCatalogSizeLimitExceeded (decompressed cap) for IPNS zip bomb, got %v", err)
 	}
 
 	// 5. SSRF redirect to 169.254.169.254 MUST be blocked!

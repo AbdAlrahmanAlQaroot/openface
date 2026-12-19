@@ -16,13 +16,14 @@ import (
 	"time"
 	_ "time/tzdata"
 
+	"github.com/openface-ai/openface/pkg/fastfetch"
 	"github.com/openface-ai/openface/pkg/manifest"
 	"github.com/openface-ai/openface/pkg/p2p"
 	"github.com/openface-ai/openface/pkg/seeder"
 	"github.com/openface-ai/openface/pkg/updater"
 )
 
-var version = "0.4.6"
+var version = "0.5.0"
 
 func main() {
 	api := flag.String("api", envOr("OPENFACE_API", "https://openface.co"), "OpenFace catalog API URL")
@@ -54,6 +55,15 @@ func main() {
 	pollSec := flag.Int("poll-seconds", 300, "Swarm rebalance & heartbeat interval in seconds")
 	metricsAddr := flag.String("metrics-addr", envOr("OPENFACE_METRICS_ADDR", ""), "Optional local HTTP status & Prometheus metrics listen addr (e.g. 127.0.0.1:9090; empty = disabled)")
 	allowRemoteMetrics := flag.Bool("metrics-allow-remote", envBoolOr("OPENFACE_METRICS_ALLOW_REMOTE", false), "Allow non-loopback Host headers on the metrics server (default false protects Docker 127.0.0.1:9090:9090 mappings from DNS rebinding)")
+	hfMirrorsStr := flag.String("hf-mirrors", "", "Optional comma-separated HTTPS Hugging Face mirror base URLs (env: OPENFACE_HF_MIRRORS)")
+	extraTrackersStr := flag.String("extra-trackers", envOr("OPENFACE_EXTRA_TRACKERS", ""), "Optional comma-separated extra public udp:// or https:// BitTorrent trackers appended to defaults")
+	trackersStr := flag.String("trackers", envOr("OPENFACE_TRACKERS", ""), "Optional comma-separated public udp:// or https:// BitTorrent trackers replacing OpenFace defaults")
+	trackersFile := flag.String("trackers-file", envOr("OPENFACE_TRACKERS_FILE", ""), "Optional path to newline-delimited BitTorrent trackers file (merged into --trackers if set, otherwise --extra-trackers)")
+	proxyURL := flag.String("proxy", "", "Optional global proxy URL (http://, https://, socks5://, socks5h://; env: OPENFACE_PROXY)")
+	catalogProxyURL := flag.String("catalog-proxy", "", "Optional dedicated proxy URL for OpenFace catalog API requests (env: OPENFACE_CATALOG_PROXY)")
+	webSeedProxyURL := flag.String("webseed-proxy", "", "Optional dedicated proxy URL for BEP-19 HTTP WebSeed traffic (env: OPENFACE_WEBSEED_PROXY)")
+	p2pProxyURL := flag.String("p2p-proxy", "", "Optional dedicated proxy URL for P2P tracker/peer traffic (env: OPENFACE_P2P_PROXY)")
+	seedCatalog := flag.Bool("seed-catalog", envBoolOr("SEED_CATALOG", true), "Automatically fetch and seed OpenFace's P2P catalog snapshot torrent (opt-out with --seed-catalog=false or SEED_CATALOG=false)")
 	dryRun := flag.Bool("dry-run", false, "Log planned adoptions without writing files or sending heartbeats")
 	once := flag.Bool("once", false, "Run a single sync cycle and exit")
 	showVersion := flag.Bool("version", false, "Print version info and exit")
@@ -108,6 +118,20 @@ func main() {
 		}
 	}
 
+	netCfg, err := resolveNetworkFlags(networkFlags{
+		HFMirrors:     *hfMirrorsStr,
+		ExtraTrackers: *extraTrackersStr,
+		Trackers:      *trackersStr,
+		TrackersFile:  *trackersFile,
+		Proxy:         *proxyURL,
+		CatalogProxy:  *catalogProxyURL,
+		WebSeedProxy:  *webSeedProxyURL,
+		P2PProxy:      *p2pProxyURL,
+	})
+	if err != nil {
+		log.Fatalf("invalid network configuration: %v", err)
+	}
+
 	d, err := seeder.NewDaemon(seeder.Config{
 		PeerID:                  *peerID,
 		Region:                  *region,
@@ -139,6 +163,14 @@ func main() {
 		MinHoldDuration:         minHold,
 		MetricsAddr:             strings.TrimSpace(*metricsAddr),
 		AllowRemoteMetrics:      *allowRemoteMetrics,
+		HFMirrors:               netCfg.HFMirrors,
+		ExtraTrackers:           netCfg.ExtraTrackers,
+		Trackers:                netCfg.Trackers,
+		ProxyURL:                netCfg.Proxy.Global,
+		CatalogProxyURL:         netCfg.Proxy.Catalog,
+		WebSeedProxyURL:         netCfg.Proxy.WebSeed,
+		P2PProxyURL:             netCfg.Proxy.P2P,
+		SeedCatalog:             *seedCatalog,
 		DryRun:                  *dryRun,
 	})
 	if err != nil {
@@ -257,4 +289,68 @@ func parseMinFreeDiskFlag(raw string) (int64, error) {
 		return 0, nil
 	}
 	return seeder.ParseByteSize(s)
+}
+
+type networkFlags struct {
+	HFMirrors     string
+	ExtraTrackers string
+	Trackers      string
+	TrackersFile  string
+	Proxy         string
+	CatalogProxy  string
+	WebSeedProxy  string
+	P2PProxy      string
+}
+
+type resolvedNetworkConfig struct {
+	HFMirrors     []string
+	Trackers      []string
+	ExtraTrackers []string
+	Proxy         fastfetch.ProxyConfig
+}
+
+func resolveNetworkFlags(nf networkFlags) (resolvedNetworkConfig, error) {
+	var out resolvedNetworkConfig
+
+	hfMirrors, err := fastfetch.ResolveHFMirrors(nf.HFMirrors)
+	if err != nil {
+		return out, fmt.Errorf("invalid --hf-mirrors / OPENFACE_HF_MIRRORS: %w", err)
+	}
+	out.HFMirrors = hfMirrors
+
+	proxyCfg := fastfetch.ResolveProxyConfig(nf.Proxy, nf.CatalogProxy, nf.WebSeedProxy, nf.P2PProxy)
+	if err := proxyCfg.Validate(); err != nil {
+		return out, err
+	}
+	out.Proxy = proxyCfg
+
+	replaceRaw := splitCSV(nf.Trackers)
+	extraRaw := splitCSV(nf.ExtraTrackers)
+	if path := strings.TrimSpace(nf.TrackersFile); path != "" {
+		fileTrackers, err := p2p.LoadTrackersFile(path)
+		if err != nil {
+			return out, fmt.Errorf("invalid --trackers-file / OPENFACE_TRACKERS_FILE: %w", err)
+		}
+		if len(replaceRaw) > 0 {
+			replaceRaw = append(replaceRaw, fileTrackers...)
+		} else {
+			extraRaw = append(extraRaw, fileTrackers...)
+		}
+	}
+
+	if len(replaceRaw) > 0 {
+		validated, err := p2p.ValidateTrackers(replaceRaw, false)
+		if err != nil {
+			return out, fmt.Errorf("invalid --trackers: %w", err)
+		}
+		out.Trackers = validated
+	}
+	if len(extraRaw) > 0 {
+		validated, err := p2p.ValidateTrackers(extraRaw, false)
+		if err != nil {
+			return out, fmt.Errorf("invalid --extra-trackers: %w", err)
+		}
+		out.ExtraTrackers = validated
+	}
+	return out, nil
 }

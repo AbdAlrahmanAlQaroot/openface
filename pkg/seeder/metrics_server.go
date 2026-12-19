@@ -34,13 +34,16 @@ type MetricsSnapshot struct {
 	ActiveSchedule   string           `json:"active_schedule,omitempty"`
 	MaxUploadBps     int64            `json:"max_upload_bps"`
 	MaxDownloadBps   int64            `json:"max_download_bps"`
-	PinnedRepos      []string         `json:"pinned_repos,omitempty"`
-	NATStatus        *p2p.NATStatus   `json:"nat_status,omitempty"`
-	Stats            StatsSummary     `json:"stats"`
-	AdoptedCount     int              `json:"adopted_count"`
-	Adopted          []AdoptedSummary `json:"adopted"`
-	Milestones       []Milestone      `json:"milestones,omitempty"`
-	NextMilestone    *NextMilestone   `json:"next_milestone,omitempty"`
+	PinnedRepos       []string            `json:"pinned_repos,omitempty"`
+	NATStatus         *p2p.NATStatus      `json:"nat_status,omitempty"`
+	CatalogSeeding    bool                `json:"catalog_seeding"`
+	CatalogInfoHashV2 string              `json:"catalog_infohash_v2,omitempty"`
+	Trackers          []p2p.TrackerStatus `json:"trackers"`
+	Stats             StatsSummary        `json:"stats"`
+	AdoptedCount      int                 `json:"adopted_count"`
+	Adopted           []AdoptedSummary    `json:"adopted"`
+	Milestones        []Milestone         `json:"milestones,omitempty"`
+	NextMilestone     *NextMilestone      `json:"next_milestone,omitempty"`
 }
 
 // AdoptedSummary describes one locally adopted archive in the seeder status page.
@@ -66,6 +69,7 @@ func (d *Daemon) MetricsSnapshot() MetricsSnapshot {
 	activeSched := d.activeScheduleRule
 	maxUp := d.activeMaxUpBps
 	maxDown := d.activeMaxDownBps
+	catalogIH := d.catalogInfoHashV2
 	d.mu.RUnlock()
 
 	diskUsage, err := d.volumeDiskUsage()
@@ -80,6 +84,15 @@ func (d *Daemon) MetricsSnapshot() MetricsSnapshot {
 		pinned = append([]string(nil), d.pinnedList...)
 	}
 	natStatus := d.cachedNATStatus()
+	var trackers []p2p.TrackerStatus
+	if d.p2pEngine != nil {
+		trackers = d.p2pEngine.TrackerStatuses()
+	} else if len(d.cfg.Trackers) > 0 || len(d.cfg.ExtraTrackers) > 0 {
+		trackers = configuredTrackerStatuses(d.cfg.Trackers, d.cfg.ExtraTrackers)
+	}
+	if trackers == nil {
+		trackers = []p2p.TrackerStatus{}
+	}
 
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].RepoID != items[j].RepoID {
@@ -118,14 +131,47 @@ func (d *Daemon) MetricsSnapshot() MetricsSnapshot {
 		ActiveSchedule:   activeSched,
 		MaxUploadBps:     maxUp,
 		MaxDownloadBps:   maxDown,
-		PinnedRepos:      pinned,
-		NATStatus:        natStatus,
-		Stats:            sum,
-		AdoptedCount:     len(items),
-		Adopted:          items,
-		Milestones:       milestones,
-		NextMilestone:    nextMilestone,
+		PinnedRepos:       pinned,
+		NATStatus:         natStatus,
+		CatalogSeeding:    catalogIH != "",
+		CatalogInfoHashV2: catalogIH,
+		Trackers:          trackers,
+		Stats:             sum,
+		AdoptedCount:      len(items),
+		Adopted:           items,
+		Milestones:        milestones,
+		NextMilestone:     nextMilestone,
 	}
+}
+
+func configuredTrackerStatuses(customTrackers, extraTrackers []string) []p2p.TrackerStatus {
+	out := make([]p2p.TrackerStatus, 0, len(customTrackers)+len(extraTrackers))
+	seen := make(map[string]struct{}, len(customTrackers)+len(extraTrackers))
+	add := func(list []string, source string) {
+		for _, raw := range list {
+			u := strings.TrimSpace(raw)
+			if u == "" {
+				continue
+			}
+			if _, dup := seen[u]; dup {
+				continue
+			}
+			seen[u] = struct{}{}
+			scheme := ""
+			if parsed, err := url.Parse(u); err == nil {
+				scheme = strings.ToLower(parsed.Scheme)
+			}
+			out = append(out, p2p.TrackerStatus{
+				URL:    u,
+				Scheme: scheme,
+				Source: source,
+				Status: "configured",
+			})
+		}
+	}
+	add(customTrackers, "custom")
+	add(extraTrackers, "extra")
+	return out
 }
 
 // MetricsHandler returns the HTTP handler for the optional local seeder metrics & status dashboard.
@@ -174,6 +220,12 @@ func (d *Daemon) MetricsHandler() http.Handler {
 			natOpen = 1
 		}
 		fmt.Fprintf(w, "openface_seeder_nat_open %d\n", natOpen)
+		catalogSeeding := 0
+		if snap.CatalogSeeding {
+			catalogSeeding = 1
+		}
+		fmt.Fprintf(w, "openface_seeder_catalog_seeding %d\n", catalogSeeding)
+		fmt.Fprintf(w, "openface_seeder_trackers_total %d\n", len(snap.Trackers))
 	})
 	mux.HandleFunc("/logo.png", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -219,6 +271,25 @@ func (d *Daemon) MetricsHandler() http.Handler {
 				html.EscapeString(snap.ActiveSchedule),
 				html.EscapeString(uploadLimitText),
 				html.EscapeString(downloadLimitText),
+			)
+		}
+		catalogChipHTML := ""
+		if snap.CatalogSeeding {
+			shortHash := snap.CatalogInfoHashV2
+			if len(shortHash) > 12 {
+				shortHash = shortHash[:12]
+			}
+			title := "Seeding P2P catalog snapshot"
+			if snap.CatalogInfoHashV2 != "" {
+				title = "Seeding P2P catalog snapshot (" + snap.CatalogInfoHashV2 + ")"
+			}
+			hashHTML := ""
+			if shortHash != "" {
+				hashHTML = fmt.Sprintf(` <strong>%s</strong>`, html.EscapeString(shortHash))
+			}
+			catalogChipHTML = fmt.Sprintf(`<span class="meta-chip meta-chip-safe" title="%s">Catalog Snapshot%s</span>`,
+				html.EscapeString(title),
+				hashHTML,
 			)
 		}
 
@@ -475,6 +546,8 @@ main{padding:28px 0 48px}
 .meta-chip strong{color:var(--text);font-family:var(--mono);font-weight:600}
 .meta-chip-accent{background:var(--accent-bg);border-color:var(--accent);color:var(--text)}
 .meta-chip-accent strong{color:var(--accent)}
+.meta-chip-safe{background:var(--safe-bg);border-color:var(--safe-border);color:var(--text)}
+.meta-chip-safe strong{color:var(--safe-text)}
 .impact-banner{display:flex;align-items:center;gap:11px;padding:12px 16px;border-radius:10px;background:var(--safe-bg);border:1px solid var(--safe-border);color:var(--text);font-size:.88rem;margin-bottom:20px}
 .impact-dot{width:8px;height:8px;border-radius:50%%;background:var(--safe);flex-shrink:0}
 .stats-bar{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;background:var(--border);border:1px solid var(--border);border-radius:12px;overflow:hidden;margin:0 0 22px;box-shadow:var(--shadow-sm)}
@@ -608,6 +681,7 @@ footer{margin-top:26px;padding-top:16px;border-top:1px solid var(--border);font-
         <span class="meta-chip">Region <strong>%s</strong></span>
         <span class="meta-chip">Strategy <strong>%s</strong></span>
         %s
+        %s
         <span class="meta-chip">100%% Local · Zero Tracking</span>
       </div>
     </div>
@@ -688,6 +762,7 @@ footer{margin-top:26px;padding-top:16px;border-top:1px solid var(--border);font-
 			html.EscapeString(snap.Region),
 			html.EscapeString(snap.Strategy),
 			scheduleChipHTML,
+			catalogChipHTML,
 			impactHTML,
 			html.EscapeString(formatHumanBytes(st.TodayUploaded)),
 			html.EscapeString(formatHumanBytes(st.Last7DaysUploaded)),

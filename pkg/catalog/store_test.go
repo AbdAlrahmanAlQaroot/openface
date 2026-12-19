@@ -729,7 +729,9 @@ func TestUpsertManifestPreventsUnverifiedDowngradeAndInfoHashV1Desync(t *testing
 		t.Fatalf("expected .torrent blob preserved on same-hash metadata update: %v", err)
 	}
 
-	// (d) Replacing with a DIFFERENT InfoHashV2 WITH the matching new .torrent blob still succeeds cleanly.
+	// (d) Replacing with a DIFFERENT InfoHashV2 WITH the matching new .torrent blob still succeeds cleanly,
+	//     and with immutable append-only revision history the superseded pack1 snapshot + .torrent blob are
+	//     preserved in Entry.Revisions rather than destroyed. Explicit Delete() GCs both blobs cleanly.
 	resReplaced, err := store.UpsertManifest(m2Different, pack2.TorrentBytes)
 	if err != nil {
 		t.Fatalf("expected verified replacement with new matching .torrent blob to succeed, got %v", err)
@@ -737,8 +739,20 @@ func TestUpsertManifestPreventsUnverifiedDowngradeAndInfoHashV1Desync(t *testing
 	if !resReplaced.HasTorrentBlob || resReplaced.Manifest.InfoHashV2 != pack2.InfoHashV2 || resReplaced.Manifest.InfoHashV1 != pack2.InfoHashV1 {
 		t.Fatalf("unexpected entry after verified replacement: %+v", resReplaced)
 	}
+	if len(resReplaced.Revisions) != 1 || resReplaced.Revisions[0].Manifest.InfoHashV2 != pack1.InfoHashV2 {
+		t.Fatalf("expected superseded pack1 archived in Entry.Revisions, got %+v", resReplaced.Revisions)
+	}
+	if _, err := os.Stat(blobPath1); err != nil {
+		t.Fatalf("expected superseded pack1 .torrent blob preserved on disk under append-only history, stat err=%v", err)
+	}
+	if deleted, err := store.Delete("model", "org/verified-guard", ""); err != nil || !deleted {
+		t.Fatalf("Delete: deleted=%v err=%v", deleted, err)
+	}
 	if _, err := os.Stat(blobPath1); !os.IsNotExist(err) {
-		t.Fatalf("expected superseded pack1 blob garbage-collected after verified replacement, stat err=%v", err)
+		t.Fatalf("expected archived pack1 blob garbage-collected after Delete, stat err=%v", err)
+	}
+	if _, err := os.Stat(store.torrentPath(pack2.InfoHashV2)); !os.IsNotExist(err) {
+		t.Fatalf("expected active pack2 blob garbage-collected after Delete, stat err=%v", err)
 	}
 }
 
@@ -756,5 +770,169 @@ func TestComputeMinQuantBytesExcludesAuxiliaryMTPDraftGGUFs(t *testing.T) {
 	want := int64(33<<30) + int64(850<<20)
 	if got != want {
 		t.Fatalf("ComputeMinQuantBytes = %d, want %d (must exclude MTP/dflash/imatrix sidecars)", got, want)
+	}
+}
+
+func TestStatsIncludesHeartbeatSeedersAndPartialSliceRepos(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	makePack := func(name string, payload []byte) *torrentpack.PackResult {
+		t.Helper()
+		res, err := torrentpack.PackStream([]torrentpack.FileSpec{
+			{
+				RelPath: "model.safetensors",
+				Size:    int64(len(payload)),
+				Open:    func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(payload)), nil },
+			},
+		}, torrentpack.PackOptions{Name: name, PieceLength: 256 << 10})
+		if err != nil {
+			t.Fatalf("PackStream %s: %v", name, err)
+		}
+		return res
+	}
+
+	// Repo 1: heartbeat-only seeder (0 tracker seeders) -> must count in ActiveSwarmSeeders & MaxSwarmSeeders.
+	p1 := makePack("org--hb-only@111111111111", bytes.Repeat([]byte("a"), 512))
+	if _, err := store.UpsertManifest(manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "org/hb-only",
+		RepoType:       "model",
+		Revision:       "1111111111111111111111111111111111111111",
+		TotalSizeBytes: p1.TotalBytes,
+		PieceLength:    p1.PieceLength,
+		InfoHashV1:     p1.InfoHashV1,
+		InfoHashV2:     p1.InfoHashV2,
+		MagnetURI:      p1.MagnetURI,
+		Files:          []manifest.FileEntry{{Path: "model.safetensors", SizeBytes: p1.TotalBytes, SHA256: p1.Files[0].SHA256Hex}},
+	}, p1.TorrentBytes); err != nil {
+		t.Fatalf("Upsert p1: %v", err)
+	}
+	store.RecordHeartbeatFromSource("node-a", "eu", "198.51.100.1", []string{p1.InfoHashV2}, nil)
+	store.RecordHeartbeatFromSource("node-b", "us", "203.0.113.1", []string{p1.InfoHashV2}, nil)
+
+	// Repo 2: both heartbeat (1) and tracker (5) -> must use max(1, 5) = 5, never sum to 6.
+	p2 := makePack("org--both@222222222222", bytes.Repeat([]byte("b"), 512))
+	if _, err := store.UpsertManifest(manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "org/both",
+		RepoType:       "model",
+		Revision:       "2222222222222222222222222222222222222222",
+		TotalSizeBytes: p2.TotalBytes,
+		PieceLength:    p2.PieceLength,
+		InfoHashV1:     p2.InfoHashV1,
+		InfoHashV2:     p2.InfoHashV2,
+		MagnetURI:      p2.MagnetURI,
+		Files:          []manifest.FileEntry{{Path: "model.safetensors", SizeBytes: p2.TotalBytes, SHA256: p2.Files[0].SHA256Hex}},
+	}, p2.TorrentBytes); err != nil {
+		t.Fatalf("Upsert p2: %v", err)
+	}
+	store.RecordHeartbeatFromSource("node-a", "eu", "198.51.100.1", []string{p2.InfoHashV2}, nil)
+	store.UpdateTrackerScrapeBatch(map[string]TrackerCounts{p2.InfoHashV1: {Seeders: 5, Leechers: 9}})
+
+	// Repo 3: multi-slice archive with only 1 of 2 slices covered -> stays Endangered (seeder_count=0), increments PartialSliceRepos.
+	p3 := makePack("org--partial@333333333333", bytes.Repeat([]byte("c"), 512))
+	if _, err := store.UpsertManifest(manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "org/partial",
+		RepoType:       "model",
+		Revision:       "3333333333333333333333333333333333333333",
+		TotalSizeBytes: 120 << 30,
+		PieceLength:    16 << 20,
+		InfoHashV1:     p3.InfoHashV1,
+		InfoHashV2:     p3.InfoHashV2,
+		MagnetURI:      p3.MagnetURI,
+		Files: []manifest.FileEntry{
+			{Path: "shard-1.safetensors", SizeBytes: 60 << 30, SHA256: p3.Files[0].SHA256Hex},
+			{Path: "shard-2.safetensors", SizeBytes: 60 << 30, SHA256: p3.Files[0].SHA256Hex},
+		},
+	}, p3.TorrentBytes); err != nil {
+		t.Fatalf("Upsert p3: %v", err)
+	}
+	e3, ok := store.Get("model", "org/partial")
+	if !ok || e3.SliceHealth == nil || len(e3.SliceHealth.Slices) < 2 {
+		t.Fatalf("expected multi-slice layout on org/partial, got %+v", e3.SliceHealth)
+	}
+	store.RecordHeartbeatFromSource("node-c", "ap", "192.0.2.5", nil, []SliceReport{
+		{InfoHash: p3.InfoHashV2, SliceIDs: []string{e3.SliceHealth.Slices[0].SliceID}},
+	})
+
+	st := store.Stats()
+	if st.ActiveSwarmSeeders != 7 {
+		t.Fatalf("ActiveSwarmSeeders = %d, want 7 (2 heartbeat-only + max(1,5)=5 + 0 partial)", st.ActiveSwarmSeeders)
+	}
+	if st.MaxSwarmSeeders != 5 {
+		t.Fatalf("MaxSwarmSeeders = %d, want 5", st.MaxSwarmSeeders)
+	}
+	if st.PartialSliceRepos != 1 {
+		t.Fatalf("PartialSliceRepos = %d, want 1", st.PartialSliceRepos)
+	}
+	if st.EndangeredCount != 2 {
+		t.Fatalf("EndangeredCount = %d, want 2 (org/hb-only has 2<3, org/partial stays strictly Endangered with 0 full copies)", st.EndangeredCount)
+	}
+	if st.ActiveSeedNodes != 3 {
+		t.Fatalf("ActiveSeedNodes = %d, want 3 (node-a, node-b, node-c)", st.ActiveSeedNodes)
+	}
+
+	// Expire tracker scrape on p2 -> must drop back to heartbeat count (1), never keep stale tracker 5.
+	store.mu.Lock()
+	for _, e := range store.entries {
+		if e.Manifest.InfoHashV2 == p2.InfoHashV2 {
+			e.TrackerScrapedAt = time.Now().UTC().Add(-(trackerScrapeTTL + time.Minute))
+		}
+	}
+	store.mu.Unlock()
+	stExpired := store.Stats()
+	if stExpired.ActiveSwarmSeeders != 3 {
+		t.Fatalf("after tracker TTL expiry, ActiveSwarmSeeders = %d, want 3 (2 on p1 + 1 heartbeat on p2)", stExpired.ActiveSwarmSeeders)
+	}
+	if stExpired.MaxSwarmSeeders != 2 {
+		t.Fatalf("after tracker TTL expiry, MaxSwarmSeeders = %d, want 2", stExpired.MaxSwarmSeeders)
+	}
+
+	// Nil SliceHealth fallback: when TrackerSeeders=1 (fresh) and SeederCount=3, Stats() must use 3 (not undercount as 1).
+	storeNilSH, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p4 := makePack("org--nil-slice-health@444444444444", bytes.Repeat([]byte("d"), 256))
+	if _, err := storeNilSH.UpsertManifest(manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "org/nil-slice-health",
+		RepoType:       "model",
+		Revision:       "4444444444444444444444444444444444444444",
+		TotalSizeBytes: p4.TotalBytes,
+		PieceLength:    p4.PieceLength,
+		InfoHashV1:     p4.InfoHashV1,
+		InfoHashV2:     p4.InfoHashV2,
+		MagnetURI:      p4.MagnetURI,
+	}, p4.TorrentBytes); err != nil {
+		t.Fatalf("Upsert p4: %v", err)
+	}
+	storeNilSH.mu.Lock()
+	for _, e := range storeNilSH.entries {
+		e.SliceHealth = nil
+		e.TrackerSeeders = 1
+		e.TrackerScrapedAt = time.Now().UTC()
+		e.SeederCount = 3
+	}
+	storeNilSH.mu.Unlock()
+	stFresh := storeNilSH.Stats()
+	if stFresh.ActiveSwarmSeeders != 3 || stFresh.MaxSwarmSeeders != 3 {
+		t.Fatalf("nil SliceHealth fresh tracker fallback: got ActiveSwarmSeeders=%d MaxSwarmSeeders=%d, want 3/3",
+			stFresh.ActiveSwarmSeeders, stFresh.MaxSwarmSeeders)
+	}
+	// Once tracker scrape expires, stale SeederCount must NOT be counted when SliceHealth is nil.
+	storeNilSH.mu.Lock()
+	for _, e := range storeNilSH.entries {
+		e.TrackerScrapedAt = time.Now().UTC().Add(-(trackerScrapeTTL + time.Minute))
+	}
+	storeNilSH.mu.Unlock()
+	stStale := storeNilSH.Stats()
+	if stStale.ActiveSwarmSeeders != 0 || stStale.MaxSwarmSeeders != 0 {
+		t.Fatalf("nil SliceHealth expired tracker fallback: got ActiveSwarmSeeders=%d MaxSwarmSeeders=%d, want 0/0",
+			stStale.ActiveSwarmSeeders, stStale.MaxSwarmSeeders)
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/openface-ai/openface/pkg/catalog"
+	"github.com/openface-ai/openface/pkg/fastfetch"
 	"github.com/openface-ai/openface/pkg/hwfit"
 	"github.com/openface-ai/openface/pkg/p2p"
 	"github.com/openface-ai/openface/pkg/seeder"
@@ -36,10 +37,29 @@ type localStatusReport struct {
 	MinFreeDiskBytes  int64                 `json:"min_free_disk_bytes,omitempty"`
 	DiskFreeBytes     int64                 `json:"disk_free_bytes,omitempty"`
 	SystemMemoryGB    int                   `json:"system_memory_gb,omitempty"`
+	ProxyConfig       *statusProxySummary   `json:"proxy_config,omitempty"`
+	Trackers          *statusTrackerSummary `json:"trackers,omitempty"`
+	HFMirrors         []string              `json:"hf_mirrors,omitempty"`
 	Transfer          seeder.StatsSummary   `json:"transfer"`
 	Milestones        []seeder.Milestone    `json:"milestones,omitempty"`
 	NextMilestone     *seeder.NextMilestone `json:"next_milestone,omitempty"`
 	Archives          []statusArchiveItem   `json:"archives"`
+}
+
+type statusProxySummary struct {
+	Global  string `json:"global,omitempty"`
+	Catalog string `json:"catalog,omitempty"`
+	WebSeed string `json:"webseed,omitempty"`
+	P2P     string `json:"p2p,omitempty"`
+	Summary string `json:"summary,omitempty"`
+}
+
+type statusTrackerSummary struct {
+	Mode        string   `json:"mode"` // "custom", "custom+extra", or "default+extra"
+	TotalCount  int      `json:"total_count"`
+	CustomCount int      `json:"custom_count,omitempty"`
+	ExtraCount  int      `json:"extra_count,omitempty"`
+	ActiveURLs  []string `json:"active_urls,omitempty"`
 }
 
 type statusArchiveItem struct {
@@ -126,7 +146,7 @@ func loadCatalogMetadataByHash(snapshotPath string) map[string]catalog.Entry {
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64<<10), 16<<20)
+	sc.Buffer(make([]byte, 64<<10), 32<<20)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
@@ -166,6 +186,40 @@ func buildLocalStatusReport(seedHome, seederDataDir, snapshotPath string, now ti
 	if pid, running := isSeedDaemonRunning(seedHome); running {
 		rep.SeedDaemonRunning = true
 		rep.SeedDaemonPID = pid
+	}
+
+	// Populate redacted proxy configuration, HF mirrors, and configured tracker summary.
+	effProxies := fastfetch.ResolveProxyConfig(seedCfg.ProxyURL, seedCfg.CatalogProxyURL, seedCfg.WebSeedProxyURL, seedCfg.P2PProxyURL)
+	if !effProxies.IsEmpty() {
+		rep.ProxyConfig = &statusProxySummary{
+			Global:  fastfetch.RedactProxyURL(effProxies.Global),
+			Catalog: fastfetch.RedactProxyURL(effProxies.Catalog),
+			WebSeed: fastfetch.RedactProxyURL(effProxies.WebSeed),
+			P2P:     fastfetch.RedactProxyURL(effProxies.P2P),
+			Summary: formatRedactedProxyConfig(effProxies),
+		}
+	}
+	if effNet, nErr := resolveSeedNetworkConfig(seedCfg, nil); nErr == nil {
+		if len(effNet.HFMirrors) > 0 {
+			rep.HFMirrors = append([]string(nil), effNet.HFMirrors...)
+		}
+		if len(effNet.Trackers) > 0 || len(effNet.ExtraTrackers) > 0 {
+			effTrackers := effNet.effectiveTrackers()
+			mode := "default+extra"
+			if len(effNet.Trackers) > 0 {
+				mode = "custom"
+				if len(effNet.ExtraTrackers) > 0 {
+					mode = "custom+extra"
+				}
+			}
+			rep.Trackers = &statusTrackerSummary{
+				Mode:        mode,
+				TotalCount:  len(effTrackers),
+				CustomCount: len(effNet.Trackers),
+				ExtraCount:  len(effNet.ExtraTrackers),
+				ActiveURLs:  effTrackers,
+			}
+		}
 	}
 
 	catalogByHash := loadCatalogMetadataByHash(snapshotPath)
@@ -392,6 +446,19 @@ func renderStatusText(r localStatusReport) string {
 	}
 	if r.SystemMemoryGB > 0 {
 		fmt.Fprintf(&b, "  System Memory     : %d GB (tier %d GB)\n", r.SystemMemoryGB, hwfit.NearestVRAMBucket(r.SystemMemoryGB))
+	}
+	if r.ProxyConfig != nil && r.ProxyConfig.Summary != "" {
+		fmt.Fprintf(&b, "  Proxy Routing     : %s\n", r.ProxyConfig.Summary)
+	}
+	if len(r.HFMirrors) > 0 {
+		fmt.Fprintf(&b, "  HF Mirrors        : %s\n", strings.Join(r.HFMirrors, ", "))
+	}
+	if r.Trackers != nil {
+		statusWord := "configured"
+		if r.SeedDaemonRunning {
+			statusWord = "active"
+		}
+		fmt.Fprintf(&b, "  Trackers          : %d %s (%s)\n", r.Trackers.TotalCount, statusWord, r.Trackers.Mode)
 	}
 	fmt.Fprintf(&b, "\nTransfer Totals (Local Persistent Counters)\n")
 	fmt.Fprintf(&b, "  Today             : ↑ %-10s  ↓ %s\n", formatSeedBytes(r.Transfer.TodayUploaded), formatSeedBytes(r.Transfer.TodayDownloaded))

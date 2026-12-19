@@ -7,6 +7,7 @@
 package seeder
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -30,12 +31,16 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/anacrolix/torrent/metainfo"
+
+	"github.com/openface-ai/openface/pkg/bencode"
 	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/dhtkeep"
 	"github.com/openface-ai/openface/pkg/fastfetch"
 	"github.com/openface-ai/openface/pkg/manifest"
 	"github.com/openface-ai/openface/pkg/mirror"
 	"github.com/openface-ai/openface/pkg/p2p"
+	"github.com/openface-ai/openface/pkg/syndicate"
 	"github.com/openface-ai/openface/pkg/torrentpack"
 )
 
@@ -44,6 +49,11 @@ const (
 	DefaultEndangeredThreshold     = 3
 	DefaultMinHoldDuration         = 30 * time.Minute
 	DefaultMinFreeDiskBytes        = int64(10 << 30) // 10 GiB safety floor (used by CLI defaults)
+
+	catalogSnapshotRefreshInterval = 30 * time.Minute
+	maxCatalogTorrentFetchBytes    = int64(2 << 20)  // 2 MiB hard bound on /api/v1/snapshot/catalog.torrent
+	maxCatalogDHTPointerFetchBytes = int64(64 << 10) // 64 KiB hard bound on /api/v1/dht/catalog
+	catalogSnapshotTorrentFilename = "catalog-snapshot.torrent"
 )
 
 // Config controls how a volunteer node participates in the OpenFace survival swarm.
@@ -78,12 +88,21 @@ type Config struct {
 	AllowUnverified         bool            // Set true to allow adopting manifests without trusted Ed25519 witness attestation
 	MetricsAddr             string          // Optional local HTTP listen addr for / , /api/stats , /metrics (e.g. "127.0.0.1:9090"; empty = off)
 	AllowRemoteMetrics      bool            // Opt in to non-loopback Host headers on the metrics server (default false protects Docker 127.0.0.1:9090:9090 mappings from DNS rebinding)
+	HFMirrors               []string        // Optional HTTPS Hugging Face mirror base URLs appended to BEP-19 WebSeeds at runtime
+	ExtraTrackers           []string        // Optional extra public udp:// or https:// trackers appended to OpenFace defaults
+	Trackers                []string        // Optional custom public udp:// or https:// trackers replacing OpenFace defaults
+	ProxyURL                string          // Optional global proxy URL (http/https/socks5/socks5h)
+	CatalogProxyURL         string          // Optional dedicated proxy URL for OpenFace catalog API fetches
+	WebSeedProxyURL         string          // Optional dedicated proxy URL for BEP-19 HTTP WebSeed fetches
+	P2PProxyURL             string          // Optional dedicated proxy URL for P2P tracker/peer traffic
+	SeedCatalog             bool            // Automatically fetch and seed /api/v1/snapshot/catalog.torrent (false default in Go struct; CLI defaults to true)
 	DryRun                  bool
 }
 
 // Daemon runs the self-healing replication loop.
 type Daemon struct {
 	cfg                Config
+	proxyCfg           fastfetch.ProxyConfig
 	httpClient         *http.Client
 	p2pEngine          *p2p.Engine
 	progressFn         func() []p2p.TorrentProgress // optional override for testing; defaults to p2pEngine.Progress
@@ -102,7 +121,7 @@ type Daemon struct {
 	usedBytes          int64
 	progress           map[string]*transferTracker // key (torrent name or infohash) -> progress state
 	stats              *StatsStore
-	mu                 sync.RWMutex     // guards snapshot, active schedule/rate limits, and cached NAT status
+	mu                 sync.RWMutex     // guards snapshot, active schedule/rate limits, cached NAT status, and catalog snapshot state
 	adoptedSnap        []AdoptedSummary // read-only snapshot refreshed whenever adopted changes
 	usedBytesSnap      int64
 	activeScheduleRule string
@@ -111,6 +130,10 @@ type Daemon struct {
 	scheduleApplied    bool
 	natStatusSnap      *p2p.NATStatus
 	natCheckedAt       time.Time
+	catalogInfoHashV2  string
+	catalogInfoHashV1  string
+	catalogETag        string
+	catalogSyncedAt    time.Time
 	lastHeartbeatSig   string
 	dhtRepublishing    atomic.Bool
 	dhtWG              sync.WaitGroup
@@ -198,6 +221,30 @@ func NewDaemon(cfg Config) (*Daemon, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid bandwidth schedule: %w", err)
 	}
+	resolvedProxy := fastfetch.ResolveProxyConfig(cfg.ProxyURL, cfg.CatalogProxyURL, cfg.WebSeedProxyURL, cfg.P2PProxyURL)
+	if err := resolvedProxy.Validate(); err != nil {
+		return nil, err
+	}
+	var hfMirrors []string
+	if len(cfg.HFMirrors) > 0 {
+		parsedMirrors, err := fastfetch.ParseHFMirrors(strings.Join(cfg.HFMirrors, ","))
+		if err != nil {
+			return nil, fmt.Errorf("invalid HF mirrors: %w", err)
+		}
+		hfMirrors = parsedMirrors
+	}
+	trackers, err := p2p.ValidateTrackers(cfg.Trackers, false)
+	if err != nil {
+		return nil, fmt.Errorf("invalid trackers: %w", err)
+	}
+	extraTrackers, err := p2p.ValidateTrackers(cfg.ExtraTrackers, false)
+	if err != nil {
+		return nil, fmt.Errorf("invalid extra trackers: %w", err)
+	}
+	cfg.HFMirrors = hfMirrors
+	cfg.Trackers = trackers
+	cfg.ExtraTrackers = extraTrackers
+
 	if cfg.CatalogAPI == "" {
 		cfg.CatalogAPI = "https://openface.co"
 	}
@@ -256,14 +303,23 @@ func NewDaemon(cfg Config) (*Daemon, error) {
 	}
 
 	allowedLocalHosts := configuredInternalAPIHosts(cfg.CatalogAPI, cfg.Mirrors)
+	safeTransport, err := fastfetch.NewSafeTransportWithProxyOptions(false, 4, resolvedProxy.Catalog, allowedLocalHosts...)
+	if err != nil {
+		return nil, fmt.Errorf("invalid catalog proxy: %w", err)
+	}
 	safeHTTPClient := &http.Client{
-		Transport:     fastfetch.NewSafeTransport(false, 4, allowedLocalHosts...),
+		Transport:     safeTransport,
 		Timeout:       60 * time.Second,
 		CheckRedirect: fastfetch.SafeCheckRedirect,
 	}
 
+	if !resolvedProxy.IsEmpty() {
+		log.Printf("[openface-seeder] proxy configured (%s)", formatRedactedProxySummary(resolvedProxy))
+	}
+
 	d := &Daemon{
 		cfg:              cfg,
+		proxyCfg:         resolvedProxy,
 		httpClient:       safeHTTPClient,
 		nowFn:            time.Now,
 		schedule:         sched,
@@ -294,6 +350,11 @@ func NewDaemon(cfg Config) (*Daemon, error) {
 			MaxDownloadBytesPerSec: initDown,
 			LatencyPadMin:          cfg.LatencyPadMin,
 			LatencyPadMax:          cfg.LatencyPadMax,
+			ExtraTrackers:          extraTrackers,
+			Trackers:               trackers,
+			ProxyURL:               resolvedProxy.P2P,
+			WebSeedProxyURL:        resolvedProxy.WebSeed,
+			HFMirrors:              hfMirrors,
 		})
 		if err != nil {
 			return nil, err
@@ -305,6 +366,7 @@ func NewDaemon(cfg Config) (*Daemon, error) {
 		d.natStatusSnap = &fastNAT
 	}
 	d.loadState()
+	d.loadCatalogSnapshotFromDisk()
 	d.refreshAdoptedSnapshot()
 	return d, nil
 }
@@ -337,9 +399,9 @@ func (d *Daemon) Close() {
 
 // Run executes one immediate sync cycle and then loops on PollInterval until ctx is canceled.
 func (d *Daemon) Run(ctx context.Context) error {
-	log.Printf("[openface-seeder] starting peer=%s budget=%d bytes strategy=%s rebalance=%v (>%d -> <%d) api=%s",
+	log.Printf("[openface-seeder] starting peer=%s budget=%d bytes strategy=%s rebalance=%v (>%d -> <%d) seed_catalog=%v api=%s",
 		d.cfg.PeerID, d.cfg.StorageBudget, d.cfg.Strategy, !d.cfg.DisableRebalance,
-		d.cfg.OverReplicatedThreshold, d.cfg.EndangeredThreshold, d.cfg.CatalogAPI)
+		d.cfg.OverReplicatedThreshold, d.cfg.EndangeredThreshold, d.cfg.SeedCatalog, d.cfg.CatalogAPI)
 
 	d.startMetricsServer(ctx)
 	defer func() {
@@ -660,6 +722,8 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 	if d.stats != nil {
 		d.stats.RecordMilestones(time.Now().UTC(), len(d.adopted), tier0Count, endangeredCount, rescuedCount)
 	}
+
+	d.syncCatalogSnapshot(ctx)
 
 	heldMeta, err := d.sendHeartbeatWithMeta(ctx)
 	if err != nil {
@@ -2240,7 +2304,9 @@ func (d *Daemon) reclaimableLocalDiskBytes(rec adoptedRepo) int64 {
 
 func isInternalOrLoopbackAPIHost(rawHost string) bool {
 	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(strings.Trim(rawHost, "[]"))), ".")
-	if h == "" {
+	if h == "" ||
+		h == "metadata.google.internal" || strings.HasSuffix(h, ".metadata.google.internal") ||
+		h == "metadata.goog" || strings.HasSuffix(h, ".metadata.goog") {
 		return false
 	}
 	if ip := net.ParseIP(h); ip != nil {
@@ -2874,4 +2940,488 @@ func loadOrCreatePeerID(dataDir string, dryRun bool) string {
 		_ = os.WriteFile(idPath, []byte(id+"\n"), 0o644)
 	}
 	return id
+}
+
+func formatRedactedProxySummary(p fastfetch.ProxyConfig) string {
+	var parts []string
+	if strings.TrimSpace(p.Catalog) != "" {
+		parts = append(parts, "catalog="+fastfetch.RedactProxyURL(p.Catalog))
+	}
+	if strings.TrimSpace(p.WebSeed) != "" {
+		parts = append(parts, "webseed="+fastfetch.RedactProxyURL(p.WebSeed))
+	}
+	if strings.TrimSpace(p.P2P) != "" {
+		parts = append(parts, "p2p="+fastfetch.RedactProxyURL(p.P2P))
+	}
+	return strings.Join(parts, " ")
+}
+
+func (d *Daemon) catalogSnapshotTorrentPath() string {
+	if strings.TrimSpace(d.cfg.DataDir) == "" {
+		return ""
+	}
+	return filepath.Join(d.cfg.DataDir, catalogSnapshotTorrentFilename)
+}
+
+func (d *Daemon) loadCatalogSnapshotFromDisk() {
+	if !d.cfg.SeedCatalog || d.cfg.DryRun || d.p2pEngine == nil {
+		return
+	}
+	p := d.catalogSnapshotTorrentPath()
+	if p == "" {
+		return
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(f, maxCatalogTorrentFetchBytes+1))
+	_ = f.Close()
+	if readErr != nil || len(raw) == 0 || int64(len(raw)) > maxCatalogTorrentFetchBytes {
+		log.Printf("[openface-seeder] discarding unreadable/oversized persisted catalog snapshot torrent %s", p)
+		_ = os.Remove(p)
+		return
+	}
+	sanitized, v1, v2, err := validateCatalogSnapshotTorrent(raw)
+	if err != nil {
+		log.Printf("[openface-seeder] SECURITY: discarding invalid persisted catalog snapshot torrent %s: %v", p, err)
+		_ = os.Remove(p)
+		return
+	}
+	if _, err := d.p2pEngine.SeedArchive(sanitized, ""); err != nil {
+		log.Printf("[openface-seeder] warning: failed to resume persisted catalog snapshot torrent: %v", err)
+		return
+	}
+	d.mu.Lock()
+	d.catalogInfoHashV2 = v2
+	d.catalogInfoHashV1 = v1
+	d.mu.Unlock()
+	log.Printf("[openface-seeder] resumed P2P catalog snapshot seeding (%s, v2=%s)", syndicate.CatalogTorrentName, v2[:12])
+}
+
+// syncCatalogSnapshot fetches /api/v1/snapshot/catalog.torrent (throttled to at most once every
+// 30 minutes once seeded), strictly validates its root name, single-file catalog.jsonl.gz layout,
+// and <=128 MiB byte bound, then loads it into the embedded P2P engine and drops any older snapshot.
+// Errors are logged as concise warnings and never abort model seeding.
+func (d *Daemon) syncCatalogSnapshot(ctx context.Context) {
+	if !d.cfg.SeedCatalog || d.cfg.DryRun || d.p2pEngine == nil {
+		return
+	}
+	now := d.now()
+	d.mu.RLock()
+	prevV2 := d.catalogInfoHashV2
+	prevV1 := d.catalogInfoHashV1
+	prevETag := d.catalogETag
+	lastSync := d.catalogSyncedAt
+	d.mu.RUnlock()
+
+	if prevV2 != "" && !lastSync.IsZero() && now.Sub(lastSync) < catalogSnapshotRefreshInterval {
+		return
+	}
+
+	var headers map[string]string
+	if prevETag != "" {
+		headers = map[string]string{"If-None-Match": prevETag}
+	}
+	resp, winner, err := mirror.GetWithHeadersFailover(ctx, d.httpClient, d.apiCandidates(), "/api/v1/snapshot/catalog.torrent", headers)
+	if err != nil {
+		log.Printf("[openface-seeder] catalog snapshot sync warning: %v", fastfetch.RedactURLError(err))
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotModified {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		d.mu.Lock()
+		d.catalogSyncedAt = now
+		d.mu.Unlock()
+		return
+	}
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		log.Printf("[openface-seeder] catalog snapshot sync warning: GET %s/api/v1/snapshot/catalog.torrent returned HTTP %d", winner, resp.StatusCode)
+		return
+	}
+
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxCatalogTorrentFetchBytes+1))
+	if readErr != nil {
+		log.Printf("[openface-seeder] catalog snapshot read warning (%s): %v", winner, readErr)
+		return
+	}
+	if int64(len(raw)) > maxCatalogTorrentFetchBytes {
+		log.Printf("[openface-seeder] SECURITY: rejected oversized catalog snapshot torrent (>%d bytes) from %s", maxCatalogTorrentFetchBytes, winner)
+		return
+	}
+
+	sanitized, v1, v2, valErr := validateCatalogSnapshotTorrent(raw)
+	if valErr != nil {
+		log.Printf("[openface-seeder] SECURITY: rejected invalid catalog snapshot torrent from %s: %v", winner, valErr)
+		return
+	}
+
+	if !d.cfg.AllowUnverified && d.enforceWitness {
+		if wErr := d.verifyCatalogSnapshotWitness(ctx, winner, v1, v2); wErr != nil {
+			log.Printf("[openface-seeder] SECURITY: refusing to seed unverified catalog snapshot torrent from %s: %v", winner, wErr)
+			return
+		}
+	}
+
+	newETag := strings.TrimSpace(resp.Header.Get("ETag"))
+	if v2 == prevV2 {
+		d.mu.Lock()
+		if newETag != "" {
+			d.catalogETag = newETag
+		}
+		d.catalogSyncedAt = now
+		d.mu.Unlock()
+		return
+	}
+
+	neededBytes := int64(len(sanitized)) + catalogSnapshotPayloadSize(sanitized)
+	if !d.hasEnoughDiskSpace(neededBytes, syndicate.CatalogTorrentName) {
+		return
+	}
+
+	// Replace any older catalog snapshot before adding the new one so two torrents never
+	// contend on the same <DataDir>/swarm/openface-catalog-snapshot/catalog.jsonl.gz path.
+	if prevV2 != "" {
+		d.p2pEngine.DropArchive(prevV2, prevV1, "")
+		safeRemoveUnder(filepath.Join(d.cfg.DataDir, "swarm"), syndicate.CatalogTorrentName)
+	}
+
+	if _, seedErr := d.p2pEngine.SeedArchive(sanitized, ""); seedErr != nil {
+		log.Printf("[openface-seeder] catalog snapshot seed warning: %v", seedErr)
+		if prevV2 != "" {
+			d.mu.Lock()
+			d.catalogInfoHashV2 = ""
+			d.catalogInfoHashV1 = ""
+			d.catalogETag = ""
+			d.mu.Unlock()
+		}
+		return
+	}
+
+	if dst := d.catalogSnapshotTorrentPath(); dst != "" {
+		if wErr := writeCatalogSnapshotTorrentAtomic(dst, sanitized); wErr != nil {
+			log.Printf("[openface-seeder] catalog snapshot persist warning (%s): %v", dst, wErr)
+		}
+	}
+
+	d.mu.Lock()
+	d.catalogInfoHashV2 = v2
+	d.catalogInfoHashV1 = v1
+	d.catalogETag = newETag
+	d.catalogSyncedAt = now
+	d.mu.Unlock()
+
+	if prevV2 != "" {
+		log.Printf("[openface-seeder] updated P2P catalog snapshot (%s, v2=%s -> %s) from %s",
+			syndicate.CatalogTorrentName, prevV2[:12], v2[:12], winner)
+	} else {
+		log.Printf("[openface-seeder] seeding P2P catalog snapshot (%s, v2=%s) from %s",
+			syndicate.CatalogTorrentName, v2[:12], winner)
+	}
+}
+
+func (d *Daemon) apiCandidatesPreferring(preferred string) []string {
+	base := d.apiCandidates()
+	pref := strings.TrimRight(strings.TrimSpace(preferred), "/")
+	if pref == "" {
+		return base
+	}
+	out := make([]string, 0, len(base)+1)
+	out = append(out, pref)
+	for _, c := range base {
+		if strings.EqualFold(strings.TrimRight(strings.TrimSpace(c), "/"), pref) {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+func catalogSnapshotPayloadSize(sanitized []byte) int64 {
+	mi, err := metainfo.Load(bytes.NewReader(sanitized))
+	if err != nil {
+		return syndicate.MaxCatalogCompressedBytes
+	}
+	info, err := mi.UnmarshalInfo()
+	if err != nil || info.TotalLength() <= 0 {
+		return syndicate.MaxCatalogCompressedBytes
+	}
+	return info.TotalLength()
+}
+
+// verifyCatalogSnapshotWitness fetches the signed BEP-44 catalog pointer from /api/v1/dht/catalog,
+// trying preferredBase (the exact mirror that served catalog.torrent) first before failing over to
+// other mirrors, verifies its Ed25519 signature under openface:catalog:latest against d.trustedWitnesses,
+// and confirms that the fetched catalog.torrent infohashes match the witness-signed pointer.
+func (d *Daemon) verifyCatalogSnapshotWitness(ctx context.Context, preferredBase, v1, v2 string) error {
+	resp, winner, err := mirror.GetWithFailover(ctx, d.httpClient, d.apiCandidatesPreferring(preferredBase), "/api/v1/dht/catalog")
+	if err != nil {
+		return fmt.Errorf("fetch /api/v1/dht/catalog: %w", fastfetch.RedactURLError(err))
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("GET %s/api/v1/dht/catalog returned HTTP %d", winner, resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxCatalogDHTPointerFetchBytes+1))
+	if err != nil {
+		return fmt.Errorf("read /api/v1/dht/catalog from %s: %w", winner, err)
+	}
+	if int64(len(raw)) > maxCatalogDHTPointerFetchBytes {
+		return fmt.Errorf("/api/v1/dht/catalog from %s exceeds %d-byte limit", winner, maxCatalogDHTPointerFetchBytes)
+	}
+
+	var wrapped struct {
+		DHTRecord *dhtkeep.Record `json:"dht_record"`
+		Record    *dhtkeep.Record `json:"record"`
+	}
+	var rec *dhtkeep.Record
+	if json.Unmarshal(raw, &wrapped) == nil {
+		if wrapped.DHTRecord != nil && strings.TrimSpace(wrapped.DHTRecord.PublicKeyHex) != "" {
+			rec = wrapped.DHTRecord
+		} else if wrapped.Record != nil && strings.TrimSpace(wrapped.Record.PublicKeyHex) != "" {
+			rec = wrapped.Record
+		}
+	}
+	if rec == nil {
+		var direct dhtkeep.Record
+		if json.Unmarshal(raw, &direct) == nil &&
+			strings.TrimSpace(direct.PublicKeyHex) != "" &&
+			strings.TrimSpace(direct.SigHex) != "" {
+			rec = &direct
+		}
+	}
+	if rec == nil {
+		return fmt.Errorf("/api/v1/dht/catalog from %s is unsigned or missing dht_record", winner)
+	}
+
+	payload, _, err := syndicate.VerifyCatalogDHTRecord(rec, d.trustedWitnesses)
+	if err != nil {
+		return fmt.Errorf("verify /api/v1/dht/catalog from %s: %w", winner, err)
+	}
+	if !strings.EqualFold(payload.InfoHashV2, v2) {
+		return fmt.Errorf("catalog snapshot infohash_v2 mismatch (torrent=%s, witness=%s)", v2, payload.InfoHashV2)
+	}
+	if v1 != "" && payload.InfoHashV1 != "" && !strings.EqualFold(payload.InfoHashV1, v1) {
+		return fmt.Errorf("catalog snapshot infohash_v1 mismatch (torrent=%s, witness=%s)", v1, payload.InfoHashV1)
+	}
+	return nil
+}
+
+// validateCatalogSnapshotTorrent strictly validates a fetched catalog snapshot .torrent before
+// loading it into the embedded P2P engine:
+//   - Canonical BEP-3 bencode structure and <= 2 MiB metadata bound
+//   - info.name == syndicate.CatalogTorrentName ("openface-catalog-snapshot")
+//   - Contains ONLY a single file syndicate.CatalogSnapshotFilename ("catalog.jsonl.gz")
+//     with no path traversal, no subdirectories, no extra files, no symlink/pad attributes
+//   - Total payload size strictly in (0, syndicate.MaxCatalogCompressedBytes (128 MiB)]
+//   - Outer trackers/nodes/webseeds sanitized via p2p.SanitizeTorrentBytes with InfoBytes preserved
+func validateCatalogSnapshotTorrent(raw []byte) (sanitized []byte, infoHashV1 string, infoHashV2 string, err error) {
+	if len(raw) == 0 {
+		return nil, "", "", fmt.Errorf("empty catalog snapshot torrent")
+	}
+	if int64(len(raw)) > maxCatalogTorrentFetchBytes {
+		return nil, "", "", fmt.Errorf("catalog snapshot torrent exceeds %d-byte metadata limit", maxCatalogTorrentFetchBytes)
+	}
+	infoRaw, err := bencode.ExtractInfoRaw(raw)
+	if err != nil {
+		return nil, "", "", fmt.Errorf("invalid catalog torrent bencode: %w", err)
+	}
+	v1, v2, err := torrentpack.VerifyTorrentInfoHashes(raw)
+	if err != nil {
+		return nil, "", "", fmt.Errorf("verify catalog torrent infohashes: %w", err)
+	}
+	v1 = strings.ToLower(strings.TrimSpace(v1))
+	v2 = strings.ToLower(strings.TrimSpace(v2))
+	if !isHex64(v2) {
+		return nil, "", "", fmt.Errorf("invalid catalog torrent infohash_v2 %q", v2)
+	}
+
+	infoVal, err := bencode.Unmarshal(infoRaw)
+	if err != nil {
+		return nil, "", "", fmt.Errorf("decode catalog torrent info dict: %w", err)
+	}
+	infoDict, ok := infoVal.(map[string]any)
+	if !ok {
+		return nil, "", "", fmt.Errorf("catalog torrent info is not a dictionary")
+	}
+	nameBytes, ok := infoDict["name"].([]byte)
+	if !ok || string(nameBytes) != syndicate.CatalogTorrentName {
+		return nil, "", "", fmt.Errorf("catalog torrent info.name mismatch (got %q, want %q)", string(nameBytes), syndicate.CatalogTorrentName)
+	}
+	if nameUTF8, exists := infoDict["name.utf-8"]; exists {
+		nb, ok := nameUTF8.([]byte)
+		if !ok || string(nb) != syndicate.CatalogTorrentName {
+			return nil, "", "", fmt.Errorf("catalog torrent info.name.utf-8 mismatch")
+		}
+	}
+	pieceLen, ok := infoDict["piece length"].(int64)
+	if !ok || !torrentpack.IsValidPieceLength(pieceLen) {
+		return nil, "", "", fmt.Errorf("invalid catalog torrent piece length %v (must be power of 2 in [%d, %d])", infoDict["piece length"], torrentpack.BlockSize, torrentpack.MaxPieceLength)
+	}
+	if _, hasSingleLen := infoDict["length"]; hasSingleLen {
+		return nil, "", "", fmt.Errorf("catalog torrent must not use root single-file length layout")
+	}
+
+	var v1Len int64 = -1
+	if filesRaw, hasFiles := infoDict["files"]; hasFiles {
+		filesList, ok := filesRaw.([]any)
+		if !ok || len(filesList) != 1 {
+			return nil, "", "", fmt.Errorf("catalog torrent info.files must contain exactly 1 file (%q)", syndicate.CatalogSnapshotFilename)
+		}
+		fileEntry, ok := filesList[0].(map[string]any)
+		if !ok {
+			return nil, "", "", fmt.Errorf("catalog torrent info.files[0] must be a dictionary")
+		}
+		if _, hasAttr := fileEntry["attr"]; hasAttr {
+			return nil, "", "", fmt.Errorf("catalog torrent file entry must not specify attr")
+		}
+		pathList, ok := fileEntry["path"].([]any)
+		if !ok || len(pathList) != 1 {
+			return nil, "", "", fmt.Errorf("catalog torrent file path must be a single segment %q", syndicate.CatalogSnapshotFilename)
+		}
+		seg, ok := pathList[0].([]byte)
+		if !ok || string(seg) != syndicate.CatalogSnapshotFilename {
+			return nil, "", "", fmt.Errorf("catalog torrent file path mismatch (got %q, want %q)", string(seg), syndicate.CatalogSnapshotFilename)
+		}
+		if pathUTF8, exists := fileEntry["path.utf-8"]; exists {
+			p8, ok := pathUTF8.([]any)
+			if !ok || len(p8) != 1 {
+				return nil, "", "", fmt.Errorf("catalog torrent path.utf-8 mismatch")
+			}
+			s8, ok := p8[0].([]byte)
+			if !ok || string(s8) != syndicate.CatalogSnapshotFilename {
+				return nil, "", "", fmt.Errorf("catalog torrent path.utf-8 mismatch")
+			}
+		}
+		fLen, ok := fileEntry["length"].(int64)
+		if !ok || fLen <= 0 || fLen > syndicate.MaxCatalogCompressedBytes {
+			return nil, "", "", fmt.Errorf("catalog torrent file length %v out of allowed range (1..%d)", fileEntry["length"], syndicate.MaxCatalogCompressedBytes)
+		}
+		v1Len = fLen
+	}
+
+	var v2Len int64 = -1
+	if ftRaw, hasFT := infoDict["file tree"]; hasFT {
+		ft, ok := ftRaw.(map[string]any)
+		if !ok || len(ft) != 1 {
+			return nil, "", "", fmt.Errorf("catalog torrent info['file tree'] must contain exactly 1 entry (%q)", syndicate.CatalogSnapshotFilename)
+		}
+		entryVal, exists := ft[syndicate.CatalogSnapshotFilename]
+		if !exists {
+			return nil, "", "", fmt.Errorf("catalog torrent info['file tree'] missing %q", syndicate.CatalogSnapshotFilename)
+		}
+		entryDict, ok := entryVal.(map[string]any)
+		if !ok || len(entryDict) != 1 {
+			return nil, "", "", fmt.Errorf("catalog torrent file tree entry for %q must be a leaf", syndicate.CatalogSnapshotFilename)
+		}
+		leafRaw, exists := entryDict[""]
+		if !exists {
+			return nil, "", "", fmt.Errorf("catalog torrent file tree entry for %q must not be a directory", syndicate.CatalogSnapshotFilename)
+		}
+		leafDict, ok := leafRaw.(map[string]any)
+		if !ok {
+			return nil, "", "", fmt.Errorf("catalog torrent file tree leaf metadata must be a dictionary")
+		}
+		if _, hasAttr := leafDict["attr"]; hasAttr {
+			return nil, "", "", fmt.Errorf("catalog torrent file tree leaf must not specify attr")
+		}
+		fLen, ok := leafDict["length"].(int64)
+		if !ok || fLen <= 0 || fLen > syndicate.MaxCatalogCompressedBytes {
+			return nil, "", "", fmt.Errorf("catalog torrent v2 file length %v out of allowed range (1..%d)", leafDict["length"], syndicate.MaxCatalogCompressedBytes)
+		}
+		if fLen > 0 {
+			piecesRoot, ok := leafDict["pieces root"].([]byte)
+			if !ok || len(piecesRoot) != 32 {
+				return nil, "", "", fmt.Errorf("catalog torrent v2 file tree leaf missing valid 32-byte pieces root")
+			}
+		}
+		v2Len = fLen
+	}
+
+	if v1Len < 0 && v2Len < 0 {
+		return nil, "", "", fmt.Errorf("catalog torrent info dict has neither files nor file tree")
+	}
+	if v1Len >= 0 && v2Len >= 0 && v1Len != v2Len {
+		return nil, "", "", fmt.Errorf("catalog torrent v1/v2 length mismatch (%d != %d)", v1Len, v2Len)
+	}
+	totalLen := v2Len
+	if totalLen < 0 {
+		totalLen = v1Len
+	}
+
+	hasV1Pieces := false
+	if piecesRaw, exists := infoDict["pieces"]; exists {
+		pieces, ok := piecesRaw.([]byte)
+		if !ok || len(pieces) == 0 || len(pieces)%20 != 0 {
+			return nil, "", "", fmt.Errorf("invalid catalog torrent v1 pieces field")
+		}
+		expectedPieces := (totalLen + pieceLen - 1) / pieceLen
+		if int64(len(pieces)/20) != expectedPieces {
+			return nil, "", "", fmt.Errorf("catalog torrent piece count mismatch (%d != %d)", len(pieces)/20, expectedPieces)
+		}
+		hasV1Pieces = true
+	}
+	if !hasV1Pieces {
+		v1 = ""
+	}
+
+	sanitized, err = p2p.SanitizeTorrentBytes(raw)
+	if err != nil || len(sanitized) == 0 {
+		return nil, "", "", fmt.Errorf("sanitize catalog torrent: %w", err)
+	}
+	sanV1, sanV2, err := torrentpack.VerifyTorrentInfoHashes(sanitized)
+	if err != nil || !strings.EqualFold(sanV2, v2) || (hasV1Pieces && !strings.EqualFold(sanV1, v1)) {
+		return nil, "", "", fmt.Errorf("sanitized catalog torrent infohash mismatch")
+	}
+	mi, err := metainfo.Load(bytes.NewReader(sanitized))
+	if err != nil {
+		return nil, "", "", fmt.Errorf("load sanitized catalog metainfo: %w", err)
+	}
+	info, err := mi.UnmarshalInfo()
+	if err != nil {
+		return nil, "", "", fmt.Errorf("unmarshal sanitized catalog info: %w", err)
+	}
+	if info.Name != syndicate.CatalogTorrentName {
+		return nil, "", "", fmt.Errorf("sanitized catalog info.name mismatch (%q)", info.Name)
+	}
+	if info.TotalLength() <= 0 || info.TotalLength() > syndicate.MaxCatalogCompressedBytes {
+		return nil, "", "", fmt.Errorf("sanitized catalog total length %d out of bounds", info.TotalLength())
+	}
+	return sanitized, v1, v2, nil
+}
+
+func writeCatalogSnapshotTorrentAtomic(dst string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(dst), ".catalog-snapshot-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Chmod(0o644); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := renameWithRetry(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }

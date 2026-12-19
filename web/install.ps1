@@ -1,10 +1,13 @@
-# OpenFace one-line Windows PowerShell installer (Ed25519 + SHA-256 verified):
+# OpenFace one-line Windows PowerShell installer (Multi-Forge Failover + Mandatory Ed25519 & SHA-256 Verified):
 #   irm https://openface.co/install.ps1 | iex
 # Optional environment variables:
-#   $env:OPENFACE_VERSION     = "v0.4.6"                 # Pin a specific release tag (default: latest)
-#   $env:OPENFACE_INSTALL_ALL = "1"                      # Install openface, openface-seeder, and openface-api
-#   $env:OPENFACE_BINS        = "openface openface-seeder"
-#   $env:OPENFACE_INSTALL_DIR = "$env:LOCALAPPDATA\OpenFace\bin"
+#   $env:OPENFACE_VERSION       = "v0.5.0"                   # Pin a specific release tag (default: latest)
+#   $env:OPENFACE_RELEASE_URL   = "https://mirror.example/releases" # Explicit mirror override (tried first)
+#   $env:OPENFACE_GITHUB_REPO   = "openface-ai/openface"     # Override GitHub repo slug
+#   $env:OPENFACE_CODEBERG_REPO = "openface-ai/openface"     # Override Codeberg repo slug
+#   $env:OPENFACE_INSTALL_ALL   = "1"                        # Install openface, openface-seeder, and openface-api
+#   $env:OPENFACE_BINS          = "openface openface-seeder"
+#   $env:OPENFACE_INSTALL_DIR   = "$env:LOCALAPPDATA\OpenFace\bin"
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
@@ -15,6 +18,11 @@ $PinnedPubKey = if ($env:OPENFACE_RELEASE_SIGNING_KEY) {
 } else {
     "73f6fd275077ee1cf20340422cc6493d6ab2ffa04a0e1bf6d6c880a91f6cc53a"
 }
+if ($PinnedPubKey -notmatch '^[0-9a-fA-F]{64}$') {
+    throw "Invalid OPENFACE_RELEASE_SIGNING_KEY (expected 64-char hex Ed25519 public key)"
+}
+
+$AllowInsecureHttp = ($env:OPENFACE_ALLOW_INSECURE_HTTP -eq "1" -or $env:OPENFACE_ALLOW_INSECURE_HTTP -eq "true")
 
 # Enable TLS 1.2 without forcing Tls13 (which throws on Windows PowerShell 5.1 / .NET 4.7)
 try {
@@ -23,18 +31,40 @@ try {
     # Older hosts that already default to TLS 1.2+ via OS Schannel
 }
 
+function Test-OpenFaceAllowedUri {
+    param(
+        [Parameter(Mandatory = $true)][System.Uri]$Uri,
+        [bool]$AllowLocalHttp = $false
+    )
+    if ($Uri.AbsoluteUri.Contains("..")) {
+        throw "Refusing URL with path traversal: $($Uri.AbsoluteUri)"
+    }
+    if ($Uri.Scheme -eq "https") {
+        return
+    }
+    if ($Uri.Scheme -eq "http" -and $AllowLocalHttp) {
+        $hostLower = $Uri.DnsSafeHost.Trim('[', ']').ToLowerInvariant()
+        if ($hostLower -eq "127.0.0.1" -or $hostLower -eq "localhost" -or $hostLower -eq "::1" -or $AllowInsecureHttp) {
+            return
+        }
+    }
+    throw "Refusing non-HTTPS URL: $($Uri.AbsoluteUri)"
+}
+
 function Resolve-OpenFaceHttpsRedirect {
     param(
         [Parameter(Mandatory = $true)][string]$Uri,
-        [int]$MaxHops = 10
+        [int]$MaxHops = 10,
+        [bool]$AllowLocalHttp = $false
     )
     $current = [System.Uri]$Uri
-    if ($current.Scheme -ne "https") {
-        throw "Refusing non-HTTPS URL: $($current.AbsoluteUri)"
-    }
+    Test-OpenFaceAllowedUri -Uri $current -AllowLocalHttp $AllowLocalHttp
+    $wasHttps = ($current.Scheme -eq "https")
     for ($hop = 0; $hop -lt $MaxHops; $hop++) {
         $req = [System.Net.HttpWebRequest]::Create($current)
         $req.Method = "HEAD"
+        $req.Timeout = 15000
+        $req.ReadWriteTimeout = 15000
         $req.AllowAutoRedirect = $false
         $req.UserAgent = "openface-installer"
         $resp = $null
@@ -44,12 +74,14 @@ function Resolve-OpenFaceHttpsRedirect {
             if ($code -in 301, 302, 303, 307, 308) {
                 $loc = $resp.Headers["Location"]
                 if (-not $loc) {
-                    throw "HTTPS redirect HTTP $code missing Location header from $($current.AbsoluteUri)"
+                    throw "Redirect HTTP $code missing Location header from $($current.AbsoluteUri)"
                 }
                 $next = New-Object System.Uri($current, $loc)
-                if ($next.Scheme -ne "https") {
+                if ($wasHttps -and $next.Scheme -ne "https") {
                     throw "Blocked non-HTTPS redirect downgrade to $($next.AbsoluteUri)"
                 }
+                Test-OpenFaceAllowedUri -Uri $next -AllowLocalHttp $AllowLocalHttp
+                if ($next.Scheme -eq "https") { $wasHttps = $true }
                 $current = $next
                 continue
             }
@@ -61,12 +93,14 @@ function Resolve-OpenFaceHttpsRedirect {
                 if ($code -in 301, 302, 303, 307, 308) {
                     $loc = $resp.Headers["Location"]
                     if (-not $loc) {
-                        throw "HTTPS redirect HTTP $code missing Location header from $($current.AbsoluteUri)"
+                        throw "Redirect HTTP $code missing Location header from $($current.AbsoluteUri)"
                     }
                     $next = New-Object System.Uri($current, $loc)
-                    if ($next.Scheme -ne "https") {
+                    if ($wasHttps -and $next.Scheme -ne "https") {
                         throw "Blocked non-HTTPS redirect downgrade to $($next.AbsoluteUri)"
                     }
+                    Test-OpenFaceAllowedUri -Uri $next -AllowLocalHttp $AllowLocalHttp
+                    if ($next.Scheme -eq "https") { $wasHttps = $true }
                     $current = $next
                     continue
                 }
@@ -79,19 +113,89 @@ function Resolve-OpenFaceHttpsRedirect {
     throw "Too many HTTPS redirects for $Uri"
 }
 
+function Invoke-OpenFaceHttpsString {
+    param(
+        [Parameter(Mandatory = $true)][string]$Uri,
+        [int]$MaxHops = 10,
+        [bool]$AllowLocalHttp = $false
+    )
+    $current = [System.Uri]$Uri
+    Test-OpenFaceAllowedUri -Uri $current -AllowLocalHttp $AllowLocalHttp
+    $wasHttps = ($current.Scheme -eq "https")
+    for ($hop = 0; $hop -lt $MaxHops; $hop++) {
+        $req = [System.Net.HttpWebRequest]::Create($current)
+        $req.Method = "GET"
+        $req.Timeout = 15000
+        $req.ReadWriteTimeout = 15000
+        $req.AllowAutoRedirect = $false
+        $req.UserAgent = "openface-installer"
+        $req.Accept = "application/json"
+        $resp = $null
+        try {
+            $resp = $req.GetResponse()
+            $code = [int]$resp.StatusCode
+            if ($code -in 301, 302, 303, 307, 308) {
+                $loc = $resp.Headers["Location"]
+                if (-not $loc) {
+                    throw "Redirect HTTP $code missing Location header from $($current.AbsoluteUri)"
+                }
+                $next = New-Object System.Uri($current, $loc)
+                if ($wasHttps -and $next.Scheme -ne "https") {
+                    throw "Blocked non-HTTPS redirect downgrade to $($next.AbsoluteUri)"
+                }
+                Test-OpenFaceAllowedUri -Uri $next -AllowLocalHttp $AllowLocalHttp
+                if ($next.Scheme -eq "https") { $wasHttps = $true }
+                $current = $next
+                continue
+            }
+            $reader = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+            try {
+                return $reader.ReadToEnd()
+            } finally {
+                $reader.Dispose()
+            }
+        } catch [System.Net.WebException] {
+            $resp = $_.Exception.Response
+            if ($resp) {
+                $code = [int]$resp.StatusCode
+                if ($code -in 301, 302, 303, 307, 308) {
+                    $loc = $resp.Headers["Location"]
+                    if (-not $loc) {
+                        throw "Redirect HTTP $code missing Location header from $($current.AbsoluteUri)"
+                    }
+                    $next = New-Object System.Uri($current, $loc)
+                    if ($wasHttps -and $next.Scheme -ne "https") {
+                        throw "Blocked non-HTTPS redirect downgrade to $($next.AbsoluteUri)"
+                    }
+                    Test-OpenFaceAllowedUri -Uri $next -AllowLocalHttp $AllowLocalHttp
+                    if ($next.Scheme -eq "https") { $wasHttps = $true }
+                    $current = $next
+                    continue
+                }
+            }
+            throw
+        } finally {
+            if ($resp) { $resp.Close() }
+        }
+    }
+    throw "Too many HTTPS redirects while reading $Uri"
+}
+
 function Invoke-OpenFaceHttpsDownload {
     param(
         [Parameter(Mandatory = $true)][string]$Uri,
         [Parameter(Mandatory = $true)][string]$OutFile,
-        [int]$MaxHops = 10
+        [int]$MaxHops = 10,
+        [bool]$AllowLocalHttp = $false
     )
     $current = [System.Uri]$Uri
-    if ($current.Scheme -ne "https") {
-        throw "Refusing non-HTTPS download URL: $($current.AbsoluteUri)"
-    }
+    Test-OpenFaceAllowedUri -Uri $current -AllowLocalHttp $AllowLocalHttp
+    $wasHttps = ($current.Scheme -eq "https")
     for ($hop = 0; $hop -lt $MaxHops; $hop++) {
         $req = [System.Net.HttpWebRequest]::Create($current)
         $req.Method = "GET"
+        $req.Timeout = 30000
+        $req.ReadWriteTimeout = 120000
         $req.AllowAutoRedirect = $false
         $req.UserAgent = "openface-installer"
         $resp = $null
@@ -101,12 +205,14 @@ function Invoke-OpenFaceHttpsDownload {
             if ($code -in 301, 302, 303, 307, 308) {
                 $loc = $resp.Headers["Location"]
                 if (-not $loc) {
-                    throw "HTTPS redirect HTTP $code missing Location header from $($current.AbsoluteUri)"
+                    throw "Redirect HTTP $code missing Location header from $($current.AbsoluteUri)"
                 }
                 $next = New-Object System.Uri($current, $loc)
-                if ($next.Scheme -ne "https") {
+                if ($wasHttps -and $next.Scheme -ne "https") {
                     throw "Blocked non-HTTPS redirect downgrade to $($next.AbsoluteUri)"
                 }
+                Test-OpenFaceAllowedUri -Uri $next -AllowLocalHttp $AllowLocalHttp
+                if ($next.Scheme -eq "https") { $wasHttps = $true }
                 $current = $next
                 continue
             }
@@ -126,12 +232,14 @@ function Invoke-OpenFaceHttpsDownload {
                 if ($code -in 301, 302, 303, 307, 308) {
                     $loc = $resp.Headers["Location"]
                     if (-not $loc) {
-                        throw "HTTPS redirect HTTP $code missing Location header from $($current.AbsoluteUri)"
+                        throw "Redirect HTTP $code missing Location header from $($current.AbsoluteUri)"
                     }
                     $next = New-Object System.Uri($current, $loc)
-                    if ($next.Scheme -ne "https") {
+                    if ($wasHttps -and $next.Scheme -ne "https") {
                         throw "Blocked non-HTTPS redirect downgrade to $($next.AbsoluteUri)"
                     }
+                    Test-OpenFaceAllowedUri -Uri $next -AllowLocalHttp $AllowLocalHttp
+                    if ($next.Scheme -eq "https") { $wasHttps = $true }
                     $current = $next
                     continue
                 }
@@ -158,25 +266,221 @@ function Find-OpenFacePython3 {
     return $null
 }
 
+function Find-OpenFaceOpenSSL {
+    $candidates = New-Object System.Collections.ArrayList
+    $cmd = Get-Command "openssl" -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) {
+        [void]$candidates.Add($cmd.Source)
+    }
+    $pf = $env:ProgramFiles
+    $pf86 = ${env:ProgramFiles(x86)}
+    if ($pf) {
+        [void]$candidates.Add((Join-Path $pf "Git\usr\bin\openssl.exe"))
+        [void]$candidates.Add((Join-Path $pf "Git\mingw64\bin\openssl.exe"))
+        [void]$candidates.Add((Join-Path $pf "OpenSSL-Win64\bin\openssl.exe"))
+        [void]$candidates.Add((Join-Path $pf "OpenSSL\bin\openssl.exe"))
+    }
+    if ($pf86) {
+        [void]$candidates.Add((Join-Path $pf86 "Git\usr\bin\openssl.exe"))
+    }
+    $seen = @{}
+    foreach ($exe in $candidates) {
+        if (-not $exe) { continue }
+        $key = $exe.ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { continue }
+        $prevEAP = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = "Continue"
+            $helpOut = (& $exe pkeyutl -help 2>&1) -join "`n"
+            if ($helpOut -match '-rawin') {
+                return $exe
+            }
+        } catch {} finally {
+            $ErrorActionPreference = $prevEAP
+        }
+    }
+    return $null
+}
+
+function ConvertFrom-OpenFaceHex {
+    param([Parameter(Mandatory = $true)][string]$Hex)
+    $clean = $Hex.Trim()
+    if (($clean.Length % 2) -ne 0) {
+        throw "Invalid hex length"
+    }
+    $bytes = New-Object byte[] ($clean.Length / 2)
+    for ($i = 0; $i -lt $bytes.Length; $i++) {
+        $bytes[$i] = [System.Convert]::ToByte($clean.Substring($i * 2, 2), 16)
+    }
+    return ,$bytes
+}
+
+function Test-OpenFaceEd25519OpenSSL {
+    param(
+        [Parameter(Mandatory = $true)][string]$OpenSSLExe,
+        [Parameter(Mandatory = $true)][string]$PubKeyHex,
+        [Parameter(Mandatory = $true)][string]$TagVersion,
+        [Parameter(Mandatory = $true)][string]$SumsPath,
+        [Parameter(Mandatory = $true)][string]$SigPath,
+        [Parameter(Mandatory = $true)][string]$WorkDir
+    )
+    $normTag = $TagVersion.Trim()
+    if ($normTag.StartsWith("v")) { $normTag = $normTag.Substring(1) }
+    $prefixBytes = [System.Text.Encoding]::UTF8.GetBytes("openface-release-sums-v1`n$normTag`n")
+    $sumsBytes = [System.IO.File]::ReadAllBytes($SumsPath)
+    $msgBytes = New-Object byte[] ($prefixBytes.Length + $sumsBytes.Length)
+    [System.Buffer]::BlockCopy($prefixBytes, 0, $msgBytes, 0, $prefixBytes.Length)
+    [System.Buffer]::BlockCopy($sumsBytes, 0, $msgBytes, $prefixBytes.Length, $sumsBytes.Length)
+    $msgPath = Join-Path $WorkDir "sums.msg"
+    [System.IO.File]::WriteAllBytes($msgPath, $msgBytes)
+
+    $derBytes = ConvertFrom-OpenFaceHex -Hex ("302a300506032b6570032100" + $PubKeyHex.Trim())
+    $pubDerPath = Join-Path $WorkDir "pub.der"
+    [System.IO.File]::WriteAllBytes($pubDerPath, $derBytes)
+
+    $sigLines = Get-Content -Path $SigPath -ErrorAction Stop
+    foreach ($line in $sigLines) {
+        $s = $line.Trim()
+        if (-not $s -or $s.StartsWith("#")) { continue }
+        $colonIdx = $s.LastIndexOf(":")
+        if ($colonIdx -ge 0) { $s = $s.Substring($colonIdx + 1).Trim() }
+        $rawSig = $null
+        if ($s.Length -eq 128 -and $s -match '^[0-9a-fA-F]{128}$') {
+            $rawSig = ConvertFrom-OpenFaceHex -Hex $s
+        } else {
+            foreach ($pad in @("", "=", "==")) {
+                try {
+                    $cand = [System.Convert]::FromBase64String($s + $pad)
+                    if ($cand.Length -eq 64) {
+                        $rawSig = $cand
+                        break
+                    }
+                } catch {}
+            }
+        }
+        if (-not $rawSig -or $rawSig.Length -ne 64) { continue }
+        $sigBinPath = Join-Path $WorkDir "sig.bin"
+        [System.IO.File]::WriteAllBytes($sigBinPath, $rawSig)
+        $prevEAP = $ErrorActionPreference
+        $verifyExit = 1
+        try {
+            $ErrorActionPreference = "Continue"
+            & $OpenSSLExe pkeyutl -verify -pubin -inkey $pubDerPath -keyform DER -rawin -in $msgPath -sigfile $sigBinPath *> $null
+            $verifyExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEAP
+        }
+        if ($verifyExit -eq 0) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Extract-OpenFaceTagFromJson {
+    param([string]$JsonText)
+    if (-not $JsonText) { return "" }
+    try {
+        $obj = $JsonText | ConvertFrom-Json
+        if ($obj.tag_name) { return "$($obj.tag_name)".Trim() }
+        if ($obj.version) { return "$($obj.version)".Trim() }
+    } catch {}
+    return ""
+}
+
 $Repo = if ($env:OPENFACE_GITHUB_REPO) { $env:OPENFACE_GITHUB_REPO.Trim() } else { "openface-ai/openface" }
 if ($Repo -notmatch '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$' -or $Repo.Contains('..')) {
     throw "Invalid OPENFACE_GITHUB_REPO: $Repo"
 }
 
+$CodebergRepo = if ($env:OPENFACE_CODEBERG_REPO) { $env:OPENFACE_CODEBERG_REPO.Trim() } else { $Repo }
+if ($CodebergRepo -notmatch '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$' -or $CodebergRepo.Contains('..')) {
+    throw "Invalid OPENFACE_CODEBERG_REPO: $CodebergRepo"
+}
+
+$CustomReleaseUrl = if ($env:OPENFACE_RELEASE_URL) { $env:OPENFACE_RELEASE_URL.Trim().TrimEnd('/') } else { "" }
+if ($CustomReleaseUrl) {
+    Test-OpenFaceAllowedUri -Uri ([System.Uri]$CustomReleaseUrl) -AllowLocalHttp $true
+}
+
+$MirrorReleasesUrl = if ($env:OPENFACE_MIRROR_URL) { $env:OPENFACE_MIRROR_URL.Trim().TrimEnd('/') } else { "https://openface.co/releases" }
+Test-OpenFaceAllowedUri -Uri ([System.Uri]$MirrorReleasesUrl) -AllowLocalHttp $false
+
+# Require an Ed25519 verifier up front (100% fail-closed regardless of which mirror serves bytes).
+$PyExe = Find-OpenFacePython3
+$OpenSSLExe = if ($PyExe) { $null } else { Find-OpenFaceOpenSSL }
+if (-not $PyExe -and -not $OpenSSLExe) {
+    throw "Mandatory Ed25519 signature verification requires Python 3 or OpenSSL 1.1.1+ (-rawin); refusing to install unverified binary. Install Python 3 or use Scoop: scoop bucket add openface https://github.com/openface-ai/scoop-bucket && scoop install openface"
+}
+
+# Resolve exact release tag across explicit mirror -> GitHub -> Codeberg -> OpenFace mirror.
 $Version = if ($env:OPENFACE_VERSION) { $env:OPENFACE_VERSION.Trim() } else { "" }
-if (-not $Version) {
-    $LatestUri = Resolve-OpenFaceHttpsRedirect -Uri "https://github.com/$Repo/releases/latest"
-    if ($LatestUri -match '/releases/tag/([^/?#]+)') {
+
+if (-not $Version -and $CustomReleaseUrl) {
+    if ($CustomReleaseUrl -match '/(v[0-9]+\.[0-9]+\.[0-9]+(?:[.-][0-9A-Za-z.-]+)?)$') {
         $Version = $Matches[1]
     } else {
-        throw "Could not resolve latest release tag from $LatestUri (set `$env:OPENFACE_VERSION = 'v0.4.6')"
+        try {
+            $customJson = Invoke-OpenFaceHttpsString -Uri "$CustomReleaseUrl/latest.json" -AllowLocalHttp $true
+            $Version = Extract-OpenFaceTagFromJson -JsonText $customJson
+        } catch {}
     }
 }
-if ($Version -notmatch '^v?[0-9A-Za-z._-]+$' -or $Version.Contains('..')) {
-    throw "Invalid OPENFACE_VERSION: $Version"
+
+if (-not $Version) {
+    try {
+        $LatestUri = Resolve-OpenFaceHttpsRedirect -Uri "https://github.com/$Repo/releases/latest"
+        if ($LatestUri -match '/releases/tag/([^/?#]+)') {
+            $Version = $Matches[1]
+        }
+    } catch {}
+}
+
+if (-not $Version) {
+    try {
+        $ghJson = Invoke-OpenFaceHttpsString -Uri "https://api.github.com/repos/$Repo/releases/latest"
+        $Version = Extract-OpenFaceTagFromJson -JsonText $ghJson
+    } catch {}
+}
+
+if (-not $Version) {
+    Write-Host "[openface] GitHub release lookup unavailable; failing over to Codeberg..."
+    try {
+        $cbJson = Invoke-OpenFaceHttpsString -Uri "https://codeberg.org/api/v1/repos/$CodebergRepo/releases/latest"
+        $Version = Extract-OpenFaceTagFromJson -JsonText $cbJson
+    } catch {}
+}
+
+if (-not $Version) {
+    try {
+        $CbUri = Resolve-OpenFaceHttpsRedirect -Uri "https://codeberg.org/$CodebergRepo/releases/latest"
+        if ($CbUri -match '/releases/tag/([^/?#]+)') {
+            $Version = $Matches[1]
+        }
+    } catch {}
+}
+
+if (-not $Version) {
+    Write-Host "[openface] Codeberg release lookup unavailable; failing over to OpenFace mirrors..."
+    foreach ($mUrl in @($MirrorReleasesUrl, "https://openface.fi/releases", "https://openface.cx/releases")) {
+        try {
+            $mirrorJson = Invoke-OpenFaceHttpsString -Uri "$mUrl/latest.json"
+            $Version = Extract-OpenFaceTagFromJson -JsonText $mirrorJson
+            if ($Version) { break }
+        } catch {}
+    }
+}
+
+if (-not $Version) {
+    throw "Could not resolve latest release tag from GitHub, Codeberg, or OpenFace mirror (set `$env:OPENFACE_VERSION = 'v0.5.0')"
 }
 if (-not $Version.StartsWith('v')) {
     $Version = "v$Version"
+}
+if ($Version -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$' -or $Version.Contains('..')) {
+    throw "Invalid OPENFACE_VERSION: $Version"
 }
 
 $LocalAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { [Environment]::GetFolderPath('LocalApplicationData') }
@@ -219,26 +523,30 @@ if ($env:OPENFACE_BINS) {
     $Bins = @("openface")
 }
 
-$BaseUrl = "https://github.com/$Repo/releases/download/$Version"
-$SumsUrl = "$BaseUrl/SHA256SUMS.txt"
-$SigUrl  = "$BaseUrl/SHA256SUMS.txt.sig"
+# Ordered multi-forge release candidate base URLs.
+$Candidates = New-Object System.Collections.ArrayList
+if ($CustomReleaseUrl) {
+    if ($CustomReleaseUrl.EndsWith("/$Version")) {
+        [void]$Candidates.Add(@{ BaseUrl = $CustomReleaseUrl; AllowLocalHttp = $true })
+    } else {
+        [void]$Candidates.Add(@{ BaseUrl = "$CustomReleaseUrl/$Version"; AllowLocalHttp = $true })
+        [void]$Candidates.Add(@{ BaseUrl = $CustomReleaseUrl; AllowLocalHttp = $true })
+    }
+}
+[void]$Candidates.Add(@{ BaseUrl = "https://github.com/$Repo/releases/download/$Version"; AllowLocalHttp = $false })
+[void]$Candidates.Add(@{ BaseUrl = "https://codeberg.org/$CodebergRepo/releases/download/$Version"; AllowLocalHttp = $false })
+[void]$Candidates.Add(@{ BaseUrl = "$MirrorReleasesUrl/$Version"; AllowLocalHttp = $false })
+if ($MirrorReleasesUrl -ne "https://openface.fi/releases") {
+    [void]$Candidates.Add(@{ BaseUrl = "https://openface.fi/releases/$Version"; AllowLocalHttp = $false })
+}
+if ($MirrorReleasesUrl -ne "https://openface.cx/releases") {
+    [void]$Candidates.Add(@{ BaseUrl = "https://openface.cx/releases/$Version"; AllowLocalHttp = $false })
+}
 
 $WorkDir = Join-Path ([System.IO.Path]::GetTempPath()) ("openface-install-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
 
-try {
-    Write-Host "[openface] downloading SHA-256 manifest from $SumsUrl..."
-    $SumsPath = Join-Path $WorkDir "SHA256SUMS.txt"
-    Invoke-OpenFaceHttpsDownload -Uri $SumsUrl -OutFile $SumsPath
-
-    Write-Host "[openface] downloading Ed25519 signature from $SigUrl..."
-    $SigPath = Join-Path $WorkDir "SHA256SUMS.txt.sig"
-    Invoke-OpenFaceHttpsDownload -Uri $SigUrl -OutFile $SigPath
-
-    $PyExe = Find-OpenFacePython3
-    if ($PyExe) {
-        $VerifierPath = Join-Path $WorkDir "verify_ed25519.py"
-        $VerifierCode = @'
+$VerifierCode = @'
 import base64, hashlib, sys
 
 pub_hex, raw_tag, sums_path, sig_path = sys.argv[1:5]
@@ -358,14 +666,78 @@ for sig in sigs:
 
 sys.exit("SHA256SUMS.txt.sig failed Ed25519 signature verification")
 '@
+
+try {
+    $SumsPath = Join-Path $WorkDir "SHA256SUMS.txt"
+    $SigPath  = Join-Path $WorkDir "SHA256SUMS.txt.sig"
+    $VerifierPath = Join-Path $WorkDir "verify_ed25519.py"
+    if ($PyExe) {
         [System.IO.File]::WriteAllText($VerifierPath, $VerifierCode, (New-Object System.Text.UTF8Encoding($false)))
-        & $PyExe $VerifierPath $PinnedPubKey $Version $SumsPath $SigPath
-        if ($LASTEXITCODE -ne 0) {
-            throw "Ed25519 signature verification FAILED for $Version SHA256SUMS.txt.sig! Aborting installation."
+    }
+
+    $VerifiedCandidate = $null
+    $SigFailures = 0
+    foreach ($cand in $Candidates) {
+        $candBase = $cand.BaseUrl
+        $allowLocal = [bool]$cand.AllowLocalHttp
+        if (Test-Path $SumsPath) { Remove-Item -Path $SumsPath -Force -ErrorAction SilentlyContinue }
+        if (Test-Path $SigPath)  { Remove-Item -Path $SigPath  -Force -ErrorAction SilentlyContinue }
+
+        Write-Host "[openface] fetching signed SHA-256 manifest from $candBase..."
+        try {
+            Invoke-OpenFaceHttpsDownload -Uri "$candBase/SHA256SUMS.txt" -OutFile $SumsPath -AllowLocalHttp $allowLocal
+            Invoke-OpenFaceHttpsDownload -Uri "$candBase/SHA256SUMS.txt.sig" -OutFile $SigPath -AllowLocalHttp $allowLocal
+        } catch {
+            Write-Warning "[openface] source $candBase unavailable ($($_.Exception.Message)); trying next release mirror..."
+            continue
         }
-        Write-Host "[openface] Ed25519 release signature verified for $Version (SHA256SUMS.txt.sig)"
-    } else {
-        Write-Warning "[openface] python3 not found; skipping Ed25519 verification of SHA256SUMS.txt.sig (SHA-256 checksums will still be verified)"
+
+        if ($PyExe) {
+            $prevEAP = $ErrorActionPreference
+            $pyExit = 1
+            try {
+                $ErrorActionPreference = "Continue"
+                & $PyExe $VerifierPath $PinnedPubKey $Version $SumsPath $SigPath 2>&1 | Out-Null
+                $pyExit = $LASTEXITCODE
+            } catch {
+                $pyExit = 1
+            } finally {
+                $ErrorActionPreference = $prevEAP
+            }
+            if ($pyExit -ne 0) {
+                $SigFailures++
+                if (Test-Path $SumsPath) { Remove-Item -Path $SumsPath -Force -ErrorAction SilentlyContinue }
+                if (Test-Path $SigPath)  { Remove-Item -Path $SigPath  -Force -ErrorAction SilentlyContinue }
+                Write-Warning "[openface] Ed25519 signature verification FAILED for $Version from $candBase (possible captive portal or tampered mirror); trying next release mirror..."
+                continue
+            }
+            Write-Host "[openface] Ed25519 release signature verified for $Version via $candBase"
+        } else {
+            $ok = $false
+            try {
+                $ok = Test-OpenFaceEd25519OpenSSL -OpenSSLExe $OpenSSLExe -PubKeyHex $PinnedPubKey -TagVersion $Version -SumsPath $SumsPath -SigPath $SigPath -WorkDir $WorkDir
+            } catch {
+                $ok = $false
+            }
+            if (-not $ok) {
+                $SigFailures++
+                if (Test-Path $SumsPath) { Remove-Item -Path $SumsPath -Force -ErrorAction SilentlyContinue }
+                if (Test-Path $SigPath)  { Remove-Item -Path $SigPath  -Force -ErrorAction SilentlyContinue }
+                Write-Warning "[openface] Ed25519 signature verification FAILED via OpenSSL for $Version from $candBase (possible captive portal or tampered mirror); trying next release mirror..."
+                continue
+            }
+            Write-Host "[openface] Ed25519 release signature verified via OpenSSL for $Version via $candBase"
+        }
+
+        $VerifiedCandidate = $cand
+        break
+    }
+
+    if (-not $VerifiedCandidate) {
+        if ($SigFailures -gt 0) {
+            throw "Ed25519 signature verification FAILED for $Version across all reachable release mirrors; refusing unverified installation"
+        }
+        throw "Failed to fetch Ed25519-signed release manifest for $Version from all release mirrors (GitHub, Codeberg, OpenFace mirror)"
     }
 
     $ExpectedMap = @{}
@@ -391,10 +763,30 @@ sys.exit("SHA256SUMS.txt.sig failed Ed25519 signature verification")
             throw "Checksum entry for $Asset not found in SHA256SUMS.txt"
         }
 
-        $BinUrl = "$BaseUrl/$Asset"
         $TmpBin = Join-Path $WorkDir $Asset
-        Write-Host "[openface] downloading $BinUrl..."
-        Invoke-OpenFaceHttpsDownload -Uri $BinUrl -OutFile $TmpBin
+        $DownloadedFrom = ""
+        # Prefer the verified manifest source first, then fail over across remaining mirrors.
+        $OrderedSources = New-Object System.Collections.ArrayList
+        [void]$OrderedSources.Add($VerifiedCandidate)
+        foreach ($cand in $Candidates) {
+            if ($cand.BaseUrl -ne $VerifiedCandidate.BaseUrl) {
+                [void]$OrderedSources.Add($cand)
+            }
+        }
+        foreach ($src in $OrderedSources) {
+            $BinUrl = "$($src.BaseUrl)/$Asset"
+            try {
+                Write-Host "[openface] downloading $BinUrl..."
+                Invoke-OpenFaceHttpsDownload -Uri $BinUrl -OutFile $TmpBin -AllowLocalHttp ([bool]$src.AllowLocalHttp)
+                $DownloadedFrom = $BinUrl
+                break
+            } catch {
+                Write-Warning "[openface] $BinUrl unavailable ($($_.Exception.Message)); trying next mirror..."
+            }
+        }
+        if (-not $DownloadedFrom) {
+            throw "Failed to download $Asset from all release mirrors"
+        }
 
         $ActualSha = (Get-FileHash -Path $TmpBin -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($ActualSha -ne $ExpectedSha) {

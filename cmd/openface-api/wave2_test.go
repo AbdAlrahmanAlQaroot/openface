@@ -1233,3 +1233,235 @@ func TestWave2WebhookShutdownWaitGroupStressRace(t *testing.T) {
 		svc.WaitWebhooks()
 	}
 }
+
+func TestWave2CatalogDHTRecordSignedUnsignedAndOnionIsolation(t *testing.T) {
+	store, err := catalog.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, priv, err := manifest.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubHex := hex.EncodeToString(pub)
+
+	// 1. Empty store (no verified entries) -> returns nil even when witnessPrivKey is set.
+	svcEmpty := newWave2Service(context.Background(), store, apiConfig{
+		publicURL:      "https://openface.co",
+		witnessPrivKey: priv,
+	})
+	if rec := svcEmpty.catalogDHTRecord(); rec != nil {
+		t.Fatalf("expected nil catalogDHTRecord when store has no verified entries, got %+v", rec)
+	}
+
+	// Seed a verified entry into the store.
+	m, tb := makeSignedWave2ManifestAndTorrent(t, "model", "Qwen/Catalog-DHT-Test", strings.Repeat("a", 40), 0, priv)
+	if _, err := store.UpsertManifest(m, tb); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Unsigned gateway (no witnessPrivKey, no presignedCatalogDHT) -> returns nil.
+	svcUnsigned := newWave2Service(context.Background(), store, apiConfig{
+		publicURL: "https://openface.co",
+	})
+	if rec := svcUnsigned.catalogDHTRecord(); rec != nil {
+		t.Fatalf("expected nil catalogDHTRecord when witnessPrivKey is unset, got %+v", rec)
+	}
+
+	// 3. Signed clearnet gateway -> returns verified openface:catalog:latest BEP-44 record.
+	svcSigned := newWave2Service(context.Background(), store, apiConfig{
+		publicURL:      "https://openface.co",
+		witnessPrivKey: priv,
+	})
+	rec := svcSigned.catalogDHTRecord()
+	if rec == nil {
+		t.Fatal("expected non-nil signed catalogDHTRecord when witnessPrivKey is configured")
+	}
+	wantSaltHex := hex.EncodeToString([]byte(syndicate.CatalogDHTSalt))
+	if !strings.EqualFold(rec.SaltHex, wantSaltHex) {
+		t.Fatalf("expected salt %s (%q), got %s", wantSaltHex, syndicate.CatalogDHTSalt, rec.SaltHex)
+	}
+	payload, _, err := syndicate.VerifyCatalogDHTRecord(rec, map[string]bool{pubHex: true})
+	if err != nil {
+		t.Fatalf("VerifyCatalogDHTRecord failed: %v", err)
+	}
+	if payload.EntryCount != 1 {
+		t.Fatalf("expected payload EntryCount=1, got %d", payload.EntryCount)
+	}
+	if _, _, err := rec.ToBEP44Put(); err != nil {
+		t.Fatalf("catalogDHTRecord must convert cleanly via ToBEP44Put: %v", err)
+	}
+
+	// 4. Tor .onion isolation: onionMode OR .onion publicURL MUST return nil AND skip DHT loop.
+	svcOnion := newWave2Service(context.Background(), store, apiConfig{
+		publicURL:      "http://" + manifest.DefaultTorOnionHost,
+		onionMode:      true,
+		witnessPrivKey: priv,
+	})
+	if rec := svcOnion.catalogDHTRecord(); rec != nil {
+		t.Fatalf("SECURITY: .onion gateway must never return clearnet catalogDHTRecord, got %+v", rec)
+	}
+	if plan := resolveBackgroundLoopPlan(true, true, true, true, nil, true); plan.dhtRepublish {
+		t.Fatal("SECURITY: resolveBackgroundLoopPlan must disable dhtRepublish under Tor .onion isolation")
+	}
+}
+
+func TestReadOnlyMirrorServesVerifiedUpstreamCatalogBundleKeylessly(t *testing.T) {
+	pub, priv, err := manifest.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubHex := hex.EncodeToString(pub)
+	trusted := map[string]bool{pubHex: true}
+
+	// 1. Set up writable primary Helsinki-like upstream server with witness private key.
+	primaryStore, err := catalog.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m1, t1 := makeSignedWave2ManifestAndTorrent(t, "model", "Qwen/Qwen3-32B", strings.Repeat("1", 40), 0, priv)
+	if _, err := primaryStore.UpsertManifest(m1, t1); err != nil {
+		t.Fatal(err)
+	}
+	primaryCfg := apiConfig{
+		publicURL:        "https://openface.co",
+		trustedWitnesses: trusted,
+		witnessPrivKey:   priv,
+		upstreamHF:       "https://huggingface.co",
+	}
+	primaryWave2 := newWave2Service(context.Background(), primaryStore, primaryCfg)
+	primaryCfg.wave2 = primaryWave2
+	primaryHandler := buildRouter(primaryStore, "", primaryCfg)
+	primaryClient := &http.Client{Transport: roundTripHandler{h: primaryHandler}}
+	primaryBase := "https://openface.co"
+
+	// Capture primary's authoritative responses for byte-for-byte comparison.
+	recPrimDHT := httptest.NewRecorder()
+	primaryHandler.ServeHTTP(recPrimDHT, httptest.NewRequest(http.MethodGet, "/api/v1/dht/catalog", nil))
+	if recPrimDHT.Code != http.StatusOK {
+		t.Fatalf("primary /api/v1/dht/catalog status=%d", recPrimDHT.Code)
+	}
+	var primDHT catalogDHTResponse
+	if err := json.Unmarshal(recPrimDHT.Body.Bytes(), &primDHT); err != nil {
+		t.Fatal(err)
+	}
+	recPrimTor := httptest.NewRecorder()
+	primaryHandler.ServeHTTP(recPrimTor, httptest.NewRequest(http.MethodGet, "/api/v1/snapshot/catalog.torrent", nil))
+	if recPrimTor.Code != http.StatusOK {
+		t.Fatalf("primary catalog.torrent status=%d", recPrimTor.Code)
+	}
+	recPrimGZ := httptest.NewRecorder()
+	primaryHandler.ServeHTTP(recPrimGZ, httptest.NewRequest(http.MethodGet, "/api/v1/snapshot/openface-catalog-snapshot/catalog.jsonl.gz", nil))
+	if recPrimGZ.Code != http.StatusOK {
+		t.Fatalf("primary catalog.jsonl.gz status=%d", recPrimGZ.Code)
+	}
+
+	// 2. Sync upstream catalog snapshot bundle on a keyless read-only mirror (ZERO private keys).
+	mirrorStore, err := catalog.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Populate mirror with slightly different local metadata (e.g. different tracker counts)
+	// so local BuildCatalogTorrentBundle would have produced a divergent InfoHashV2!
+	mLocal, tLocal := makeSignedWave2ManifestAndTorrent(t, "model", "Qwen/Qwen3-32B", strings.Repeat("1", 40), 0, priv)
+	if _, err := mirrorStore.UpsertManifest(mLocal, tLocal); err != nil {
+		t.Fatal(err)
+	}
+	mirrorStore.UpdateTrackerScrapeBatch(map[string]catalog.TrackerCounts{mLocal.InfoHashV1: {Seeders: 42, Leechers: 7}})
+
+	mirrorCfg := apiConfig{
+		publicURL:        "https://mirror.openface.example",
+		readOnly:         true,
+		trustedWitnesses: trusted,
+		witnessPrivKey:   nil, // strictly zero private keys!
+		upstreamHF:       "https://huggingface.co",
+	}
+	mirrorWave2 := newWave2Service(context.Background(), mirrorStore, mirrorCfg)
+	mirrorCfg.wave2 = mirrorWave2
+	mirrorHandler := buildRouter(mirrorStore, "", mirrorCfg)
+
+	syncedBundle, err := syncUpstreamCatalogBundleOnce(context.Background(), primaryClient, primaryBase, trusted, true)
+	if err != nil {
+		t.Fatalf("syncUpstreamCatalogBundleOnce failed: %v", err)
+	}
+	if syncedBundle == nil {
+		t.Fatal("expected non-nil verified upstream catalog bundle")
+	}
+	mirrorWave2.SetUpstreamCatalogBundle(syncedBundle)
+
+	// 3. Verify read-only mirror serves identical InfoHashV2, signed DHTRecord, catalog.torrent, and catalog.jsonl.gz.
+	recMirDHT := httptest.NewRecorder()
+	mirrorHandler.ServeHTTP(recMirDHT, httptest.NewRequest(http.MethodGet, "/api/v1/dht/catalog", nil))
+	if recMirDHT.Code != http.StatusOK {
+		t.Fatalf("mirror /api/v1/dht/catalog status=%d body=%s", recMirDHT.Code, recMirDHT.Body.String())
+	}
+	var mirDHT catalogDHTResponse
+	if err := json.Unmarshal(recMirDHT.Body.Bytes(), &mirDHT); err != nil {
+		t.Fatal(err)
+	}
+	if !mirDHT.Signed || mirDHT.DHTRecord == nil {
+		t.Fatalf("expected mirror to serve signed DHTRecord with zero private keys, got %+v", mirDHT)
+	}
+	if mirDHT.InfoHashV2 != primDHT.InfoHashV2 || mirDHT.InfoHashV1 != primDHT.InfoHashV1 {
+		t.Fatalf("mirror infohash mismatch: got %s/%s want %s/%s", mirDHT.InfoHashV1, mirDHT.InfoHashV2, primDHT.InfoHashV1, primDHT.InfoHashV2)
+	}
+	if payload, _, err := syndicate.VerifyCatalogDHTRecord(mirDHT.DHTRecord, trusted); err != nil || payload.InfoHashV2 != primDHT.InfoHashV2 {
+		t.Fatalf("mirror DHTRecord witness verification failed: payload=%+v err=%v", payload, err)
+	}
+	if mirDHT.TorrentURL != "https://mirror.openface.example/api/v1/snapshot/catalog.torrent" {
+		t.Fatalf("expected mirror TorrentURL to point to mirror baseURL, got %q", mirDHT.TorrentURL)
+	}
+
+	recMirTor := httptest.NewRecorder()
+	mirrorHandler.ServeHTTP(recMirTor, httptest.NewRequest(http.MethodGet, "/api/v1/snapshot/catalog.torrent", nil))
+	if recMirTor.Code != http.StatusOK || !bytes.Equal(recMirTor.Body.Bytes(), recPrimTor.Body.Bytes()) {
+		t.Fatalf("mirror catalog.torrent mismatch: status=%d len=%d want=%d", recMirTor.Code, recMirTor.Body.Len(), recPrimTor.Body.Len())
+	}
+
+	recMirGZ := httptest.NewRecorder()
+	mirrorHandler.ServeHTTP(recMirGZ, httptest.NewRequest(http.MethodGet, "/api/v1/snapshot/openface-catalog-snapshot/catalog.jsonl.gz", nil))
+	if recMirGZ.Code != http.StatusOK || !bytes.Equal(recMirGZ.Body.Bytes(), recPrimGZ.Body.Bytes()) {
+		t.Fatalf("mirror catalog.jsonl.gz mismatch: status=%d len=%d want=%d", recMirGZ.Code, recMirGZ.Body.Len(), recPrimGZ.Body.Len())
+	}
+
+	if rec := mirrorWave2.catalogDHTRecord(); rec == nil {
+		t.Fatal("expected mirror catalogDHTRecord() to return verified upstream BEP-44 record for keyless DHT republish")
+	}
+
+	// 4. Security: untrusted witness key MUST be rejected when enforceWitness=true.
+	roguePub, _, err := manifest.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rogueTrusted := map[string]bool{hex.EncodeToString(roguePub): true}
+	if _, err := syncUpstreamCatalogBundleOnce(context.Background(), primaryClient, primaryBase, rogueTrusted, true); err == nil {
+		t.Fatal("SECURITY: expected syncUpstreamCatalogBundleOnce to reject bundle signed by untrusted witness")
+	}
+
+	// 5. Security: tampered catalog.jsonl.gz bytes that don't match catalog.torrent InfoHashV2 MUST be rejected.
+	tamperedClient := &http.Client{Transport: roundTripHandler{h: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/dht/catalog":
+			_, _ = w.Write(recPrimDHT.Body.Bytes())
+		case "/api/v1/snapshot/catalog.torrent":
+			_, _ = w.Write(recPrimTor.Body.Bytes())
+		case "/api/v1/snapshot/openface-catalog-snapshot/catalog.jsonl.gz":
+			tampered := append([]byte(nil), recPrimGZ.Body.Bytes()...)
+			tampered[len(tampered)-1] ^= 0xff
+			_, _ = w.Write(tampered)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})}}
+	if _, err := syncUpstreamCatalogBundleOnce(context.Background(), tamperedClient, primaryBase, trusted, true); err == nil {
+		t.Fatal("SECURITY: expected syncUpstreamCatalogBundleOnce to reject tampered catalog.jsonl.gz")
+	}
+
+	// 6. Graceful fallback on legacy v0.4.6 upstream returning 404/500 (returns nil, nil).
+	legacyClient := &http.Client{Transport: roundTripHandler{h: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})}}
+	if b, err := syncUpstreamCatalogBundleOnce(context.Background(), legacyClient, primaryBase, trusted, true); err != nil || b != nil {
+		t.Fatalf("expected graceful (nil, nil) skip on 404 legacy upstream, got b=%v err=%v", b, err)
+	}
+}

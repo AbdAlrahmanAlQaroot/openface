@@ -1,6 +1,6 @@
 // Lightweight zero-dependency, CSP-safe i18n engine for OpenFace Web UI & Guides.
 // Add a locale here and a matching /i18n/<code>.json file.
-const I18N_VERSION = "54";
+const I18N_VERSION = "56";
 const locales = [
   { code: "en", label: "English", dir: "ltr" },
   { code: "zh-CN", label: "简体中文", dir: "ltr" },
@@ -54,7 +54,9 @@ function preferredLanguage() {
 async function loadDictionary(code) {
   if (dictionaries.has(code)) return;
   try {
-    const response = await fetch(`/i18n/${encodeURIComponent(code)}.json?v=${I18N_VERSION}`);
+    const isStatic = typeof document !== "undefined" && document.querySelector('meta[name="openface-static"]')?.content === "1";
+    const base = isStatic ? "./i18n" : "/i18n";
+    const response = await fetch(`${base}/${encodeURIComponent(code)}.json?v=${I18N_VERSION}`);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const data = await response.json();
     if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Invalid dictionary");

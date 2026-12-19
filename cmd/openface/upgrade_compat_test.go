@@ -221,9 +221,15 @@ func TestUpgradeCompatLegacyCLIFlagAndCommandAliases(t *testing.T) {
 	origTransport := http.DefaultTransport
 	http.DefaultTransport = handlerRoundTripper(func(w http.ResponseWriter, r *http.Request) {
 		seenHosts = append(seenHosts, r.Host)
-		if r.URL.Path == "/api/v1/repos/model/org/alias-repo" {
+		if r.URL.Path == "/api/v1/repos/model/org/alias-repo" || r.URL.Path == "/api/v1/repos/model/org/alias-repo/revisions/"+rev {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write(entryJSON)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/v1/repos/model/org/alias-repo/revisions/") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"revision not found"}`))
 			return
 		}
 		http.NotFound(w, r)

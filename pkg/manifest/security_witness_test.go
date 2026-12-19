@@ -184,6 +184,28 @@ func TestResolveTrustedWitnessKeys(t *testing.T) {
 		t.Fatalf("expected official Tor .onion mirror to enforce %d default pins, got enforce=%v len=%d", len(DefaultTrustedWitnessKeys), enforce, len(keys))
 	}
 
+	// Independent fallback domains (.fi, .cx) and their mirror subdomains MUST be recognized as official gateways.
+	for _, u := range []string{
+		"https://openface.fi",
+		"https://se.mirror.openface.fi",
+		"https://nl.mirror.openface.fi",
+		"https://openface.cx",
+		"https://us.mirror.openface.cx",
+	} {
+		if !IsOfficialGatewayURL(u) {
+			t.Fatalf("expected %s to be recognized as official OpenFace gateway", u)
+		}
+	}
+	for _, bad := range []string{
+		"https://evil-openface.fi",
+		"https://openface.fi.evil.com",
+		"https://evil-openface.cx",
+	} {
+		if IsOfficialGatewayURL(bad) {
+			t.Fatalf("SECURITY: %s must NOT be treated as official OpenFace gateway", bad)
+		}
+	}
+
 	// Strict key parser MUST reject malformed keys instead of silently ignoring them.
 	if _, err := ParseTrustedWitnessKeysStrict("not-a-valid-key"); err == nil {
 		t.Fatal("expected ParseTrustedWitnessKeysStrict to reject malformed key")

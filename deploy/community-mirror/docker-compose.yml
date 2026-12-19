@@ -1,0 +1,95 @@
+# OpenFace 1-Command Community Mirror (HTTPS + Optional Tor v3 .onion)
+# Zero private keys on host: syncs only Ed25519 witness-verified manifests from upstream mirrors.
+#
+# Quick start:
+#   cp .env.example .env   # set MIRROR_DOMAIN=mirror.yourdomain.org
+#   docker compose up -d
+#
+# With Tor v3 hidden service:
+#   docker compose --profile tor up -d
+#   docker compose exec tor cat /var/lib/tor/openface/hostname
+
+services:
+  openface-mirror:
+    image: ghcr.io/openface-ai/openface-api:latest
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      - OPENFACE_ADDR=:8080
+      - OPENFACE_DATA_DIR=/data
+      - OPENFACE_READ_ONLY=true
+      - OPENFACE_UPSTREAM_MIRROR=${OPENFACE_UPSTREAM_MIRROR:-https://openface.co}
+      - OPENFACE_TRUST_PROXY=true
+      # Pin trusted proxy strictly to loopback + Caddy's static bridge IP so the optional
+      # Tor container cannot spoof X-Real-IP headers on forwarded hidden-service traffic.
+      - OPENFACE_TRUSTED_PROXY_CIDRS=${OPENFACE_TRUSTED_PROXY_CIDRS:-127.0.0.1/32,::1/128,172.30.251.2/32}
+      - OPENFACE_PUBLIC_URL=${OPENFACE_PUBLIC_URL:-https://${MIRROR_DOMAIN:-localhost}}
+      - OPENFACE_DHT_REPUBLISH=${OPENFACE_DHT_REPUBLISH:-true}
+      - OPENFACE_NOSTR_REPUBLISH=${OPENFACE_NOSTR_REPUBLISH:-false}
+      # Set OPENFACE_ONION_MODE=true and ALL_PROXY=socks5h://tor:9050 for strict Tor-only mirrors
+      # (blocks all direct clearnet outbound traffic and routes upstream sync through Tor SOCKS5h).
+      - OPENFACE_ONION_MODE=${OPENFACE_ONION_MODE:-false}
+      - ALL_PROXY=${ALL_PROXY:-}
+    volumes:
+      - openface_mirror_data:/data
+    networks:
+      - mirror_net
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - MIRROR_DOMAIN=${MIRROR_DOMAIN:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - openface-mirror
+    networks:
+      mirror_net:
+        ipv4_address: 172.30.251.2
+
+  # Optional isolated Tor v3 hidden service (`docker compose --profile tor up -d`)
+  tor:
+    image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+    profiles: ["tor"]
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    command: >
+      sh -c "apk add --no-cache tor su-exec >/dev/null &&
+      mkdir -p /var/lib/tor/openface && chmod 700 /var/lib/tor /var/lib/tor/openface &&
+      chown -R tor:tor /var/lib/tor &&
+      printf 'DataDirectory /var/lib/tor\nSocksPort 0.0.0.0:9050\nHiddenServiceDir /var/lib/tor/openface\nHiddenServiceVersion 3\nHiddenServicePort 80 openface-mirror:8080\n' > /etc/tor/torrc &&
+      exec su-exec tor tor -f /etc/tor/torrc"
+    volumes:
+      - tor_data:/var/lib/tor
+    depends_on:
+      - openface-mirror
+    networks:
+      - mirror_net
+
+volumes:
+  openface_mirror_data:
+  caddy_data:
+  caddy_config:
+  tor_data:
+
+networks:
+  mirror_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.251.0/24

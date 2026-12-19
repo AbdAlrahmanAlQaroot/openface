@@ -12,6 +12,8 @@ import (
 
 	"github.com/anacrolix/torrent/metainfo"
 
+	"github.com/openface-ai/openface/pkg/catalog"
+	"github.com/openface-ai/openface/pkg/manifest"
 	"github.com/openface-ai/openface/pkg/p2p"
 	"github.com/openface-ai/openface/pkg/torrentpack"
 )
@@ -40,6 +42,7 @@ type rawPullOptions struct {
 	ComfyUIExport        bool
 	VRAMGB               int
 	Quant                string
+	Network              resolvedNetworkConfig
 }
 
 // isPublicUDPTrackerURL permits strictly udp:// trackers pointing to public hosts (blocking
@@ -176,6 +179,110 @@ func parseRawPullTarget(raw string) (*rawPullTarget, bool, error) {
 	return nil, false, nil
 }
 
+// verifyMagnetForManifest checks a magnet URI against a catalog manifest, allowing
+// pure-v1 xt=urn:btih:<infohash_v1> magnets ONLY for BitTorrent-native releases while
+// keeping fail-closed BEP-52 btmh enforcement for all standard Hybrid/v2 manifests.
+func verifyMagnetForManifest(magnetURI string, m manifest.Manifest) error {
+	return verifyMagnetForManifestWithMode(magnetURI, m, catalog.IsBitTorrentNativeManifest(m))
+}
+
+// verifyMagnetForManifestWithMode checks a magnet URI against a catalog manifest,
+// permitting pure-v1 xt=urn:btih:<infohash_v1> magnets only when allowPureV1 is true
+// (e.g. a BitTorrent-native release or a verified pure-v1 .torrent blob) and m.InfoHashV1 is set.
+func verifyMagnetForManifestWithMode(magnetURI string, m manifest.Manifest, allowPureV1 bool) error {
+	pureV1 := allowPureV1 && strings.TrimSpace(m.InfoHashV1) != ""
+	return verifyMagnetMatchesManifest(magnetURI, m.InfoHashV1, m.InfoHashV2, pureV1)
+}
+
+// verifyMagnetMatchesManifest verifies that a magnet URI's BitTorrent v1/v2 xt infohash(es)
+// match the manifest's signed infohash_v1 / infohash_v2 before joining a P2P swarm.
+func verifyMagnetMatchesManifest(magnetURI, wantV1, wantV2 string, allowPureV1 ...bool) error {
+	raw := strings.TrimSpace(magnetURI)
+	if raw == "" {
+		return fmt.Errorf("empty magnet URI")
+	}
+	wantV1 = strings.ToLower(strings.TrimSpace(wantV1))
+	wantV2 = strings.ToLower(strings.TrimSpace(wantV2))
+	if wantV1 == "" && wantV2 == "" {
+		return fmt.Errorf("manifest missing signed infohash_v1/infohash_v2 for magnet verification")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || !strings.EqualFold(u.Scheme, "magnet") {
+		return fmt.Errorf("invalid magnet URI")
+	}
+	xts := u.Query()["xt"]
+	if len(xts) == 0 {
+		return fmt.Errorf("magnet URI missing xt infohash parameter")
+	}
+
+	var gotV1, gotV2 string
+	for _, xt := range xts {
+		t := strings.TrimSpace(xt)
+		lt := strings.ToLower(t)
+		var normXT string
+		switch {
+		case strings.HasPrefix(lt, "urn:btmh:1220"):
+			normXT = "urn:btmh:1220" + strings.ToLower(t[len("urn:btmh:1220"):])
+		case strings.HasPrefix(lt, "urn:btih:"):
+			normXT = "urn:btih:" + t[len("urn:btih:"):]
+		default:
+			return fmt.Errorf("magnet URI contains unsupported xt topic %q", t)
+		}
+		parsed, perr := metainfo.ParseMagnetV2Uri("magnet:?xt=" + normXT)
+		if perr != nil {
+			return fmt.Errorf("invalid magnet URI infohash topic: %w", perr)
+		}
+		if parsed.V2InfoHash.Ok {
+			h := strings.ToLower(parsed.V2InfoHash.Value.HexString())
+			if gotV2 != "" && gotV2 != h {
+				return fmt.Errorf("magnet URI contains conflicting v2 infohashes (%s vs %s)", gotV2, h)
+			}
+			gotV2 = h
+		}
+		if parsed.InfoHash.Ok && !parsed.InfoHash.Value.IsZero() {
+			h := strings.ToLower(parsed.InfoHash.Value.HexString())
+			if gotV1 != "" && gotV1 != h {
+				return fmt.Errorf("magnet URI contains conflicting v1 infohashes (%s vs %s)", gotV1, h)
+			}
+			gotV1 = h
+		}
+	}
+	if gotV1 == "" && gotV2 == "" {
+		return fmt.Errorf("magnet URI contains no valid BitTorrent v1 or v2 infohash")
+	}
+	pureV1Allowed := len(allowPureV1) > 0 && allowPureV1[0]
+	if pureV1Allowed && gotV2 == "" && wantV1 != "" {
+		if gotV1 == "" {
+			return fmt.Errorf("magnet URI missing signed v1 infohash %s", wantV1)
+		}
+		if !strings.EqualFold(gotV1, wantV1) {
+			return fmt.Errorf("magnet URI v1 infohash mismatch (got=%s want=%s)", gotV1, wantV1)
+		}
+		return nil
+	}
+	if wantV2 != "" {
+		if gotV2 == "" {
+			return fmt.Errorf("magnet URI missing signed v2 infohash %s", wantV2)
+		}
+		if !strings.EqualFold(gotV2, wantV2) {
+			return fmt.Errorf("magnet URI v2 infohash mismatch (got=%s want=%s)", gotV2, wantV2)
+		}
+	} else if gotV2 != "" {
+		return fmt.Errorf("magnet URI contains unexpected v2 infohash %s (manifest has no infohash_v2)", gotV2)
+	}
+	if wantV1 != "" {
+		if gotV1 != "" && !strings.EqualFold(gotV1, wantV1) {
+			return fmt.Errorf("magnet URI v1 infohash mismatch (got=%s want=%s)", gotV1, wantV1)
+		}
+		if wantV2 == "" && gotV1 == "" {
+			return fmt.Errorf("magnet URI missing signed v1 infohash %s", wantV1)
+		}
+	} else if gotV1 != "" {
+		return fmt.Errorf("magnet URI contains unexpected v1 infohash %s (manifest has no infohash_v1)", gotV1)
+	}
+	return nil
+}
+
 func pullRawMagnetTarget(ctx context.Context, target *rawPullTarget, opts rawPullOptions) error {
 	if opts.HFCache {
 		return fmt.Errorf("--hf-cache requires a catalog repository ID (org/repo), not a raw %s", target.Kind)
@@ -221,13 +328,23 @@ func pullRawMagnetTarget(ctx context.Context, target *rawPullTarget, opts rawPul
 		strings.ToUpper(target.Kind))
 	fmt.Printf("[openface] joining raw BitTorrent swarm (%s) -> %s\n", target.ShortLabel, downloadDir)
 
-	eng, err := p2p.NewEngine(p2p.Config{
+	p2pCfg := p2p.Config{
 		DataDir:         downloadDir,
 		Seed:            true,
 		DisableWebSeeds: true,
 		LatencyPadMin:   padMin,
 		LatencyPadMax:   padMax,
-	})
+	}
+	if len(opts.Network.Trackers) > 0 {
+		p2pCfg.Trackers = append([]string(nil), opts.Network.Trackers...)
+	}
+	if len(opts.Network.ExtraTrackers) > 0 {
+		p2pCfg.ExtraTrackers = append([]string(nil), opts.Network.ExtraTrackers...)
+	}
+	if strings.TrimSpace(opts.Network.Proxies.P2P) != "" {
+		p2pCfg.ProxyURL = strings.TrimSpace(opts.Network.Proxies.P2P)
+	}
+	eng, err := p2p.NewEngine(p2pCfg)
 	if err != nil {
 		return err
 	}

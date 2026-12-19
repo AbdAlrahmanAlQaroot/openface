@@ -40,19 +40,40 @@ type P2PTorrentFetcher interface {
 	FetchFileWithTorrent(ctx context.Context, entry *catalog.Entry, torrentBytes []byte, relPath, destPath string) error
 }
 
+// Config configures an hfproxy.Server including optional restricted-network proxy and mirror overrides.
+type Config struct {
+	CatalogAPI       string
+	CacheDir         string
+	LocalStore       *catalog.Store
+	UpstreamHF       string
+	AuthToken        string
+	Concurrency      int
+	P2P              P2PFileFetcher
+	TrustedWitnesses map[string]bool
+	AllowUnverified  bool
+	OnVerifiedFile   func(entry *catalog.Entry, relPath, cachePath string)
+	HFMirrors        []string // Optional Hugging Face mirror base URLs (e.g. https://hf-mirror.com)
+	WebSeedProxyURL  string   // Optional proxy URL for WebSeed/HF downloads and upstream HTTP fallback
+	CatalogProxyURL  string   // Optional proxy URL for CatalogAPI lookups (direct / env when empty, isolated from WebSeedProxyURL)
+}
+
 // Server serves Hugging Face Hub compatible endpoints backed by local verified cache,
 // native BitTorrent P2P swarm, and parallel multi-range WebSeed acceleration.
 type Server struct {
-	CatalogAPI       string // e.g. "http://127.0.0.1:8080" or "https://openface.co"
-	CacheDir         string
-	UpstreamHF       string
-	AuthToken        string // Optional HF_TOKEN (sent strictly to huggingface.co only)
-	Concurrency      int
-	HTTPClient       *http.Client
-	LocalStore       *catalog.Store
-	P2P              P2PFileFetcher  // Optional embedded BitTorrent P2P engine
-	TrustedWitnesses map[string]bool // Optional explicit Ed25519 witness key set (hex)
-	AllowUnverified  bool            // Set true to bypass Ed25519 witness verification on remote catalogs
+	CatalogAPI        string // e.g. "http://127.0.0.1:8080" or "https://openface.co"
+	CacheDir          string
+	UpstreamHF        string
+	AuthToken         string // Optional HF_TOKEN (sent strictly to huggingface.co only)
+	Concurrency       int
+	HFMirrors         []string     // Optional Hugging Face mirror base URLs appended for HF candidates
+	WebSeedProxyURL   string       // Optional proxy URL for WebSeed/HF downloads (http/https/socks5/socks5h)
+	CatalogProxyURL   string       // Optional proxy URL for CatalogAPI lookups
+	HTTPClient        *http.Client
+	CatalogHTTPClient *http.Client // Optional dedicated HTTP client for CatalogAPI lookups (falls back to HTTPClient)
+	LocalStore        *catalog.Store
+	P2P               P2PFileFetcher  // Optional embedded BitTorrent P2P engine
+	TrustedWitnesses  map[string]bool // Optional explicit Ed25519 witness key set (hex)
+	AllowUnverified   bool            // Set true to bypass Ed25519 witness verification on remote catalogs
 	// OnVerifiedFile, when non-nil, is invoked after a manifest-verified file (with pinned
 	// SHA-256 and a canonical torrent blob) is written to or served from CacheDir.
 	// Never invoked for unverified/hash-less upstream files or when AllowUnverified is true.
@@ -108,7 +129,38 @@ func (s *Server) lockCachePath(ctx context.Context, key string) (func(), error) 
 
 // NewServer constructs a high-speed drop-in HF_ENDPOINT compatibility proxy.
 func NewServer(catalogAPI, cacheDir string, store *catalog.Store) (*Server, error) {
-	cleanCache := filepath.Clean(cacheDir)
+	return NewServerWithConfig(Config{
+		CatalogAPI: catalogAPI,
+		CacheDir:   cacheDir,
+		LocalStore: store,
+	})
+}
+
+// NewServerWithConfig constructs a drop-in HF_ENDPOINT compatibility proxy with full
+// restricted-network configuration (optional HF mirrors and dedicated WebSeed/Catalog proxies).
+func NewServerWithConfig(cfg Config) (*Server, error) {
+	var hfMirrors []string
+	if len(cfg.HFMirrors) > 0 {
+		parsed, err := fastfetch.ParseHFMirrors(strings.Join(cfg.HFMirrors, ","))
+		if err != nil {
+			return nil, fmt.Errorf("hfproxy: invalid HF mirrors: %w", err)
+		}
+		hfMirrors = parsed
+	}
+	webSeedProxy := strings.TrimSpace(cfg.WebSeedProxyURL)
+	if webSeedProxy != "" {
+		if _, err := fastfetch.ValidateProxyURL(webSeedProxy); err != nil {
+			return nil, fmt.Errorf("hfproxy: invalid WebSeed proxy URL: %w", err)
+		}
+	}
+	catalogProxy := strings.TrimSpace(cfg.CatalogProxyURL)
+	if catalogProxy != "" {
+		if _, err := fastfetch.ValidateProxyURL(catalogProxy); err != nil {
+			return nil, fmt.Errorf("hfproxy: invalid catalog proxy URL: %w", err)
+		}
+	}
+
+	cleanCache := filepath.Clean(cfg.CacheDir)
 	if fi, err := os.Lstat(cleanCache); err == nil {
 		if fi.Mode()&os.ModeSymlink != 0 {
 			return nil, fmt.Errorf("hfproxy: refusing symlink cache directory %q", cleanCache)
@@ -129,22 +181,81 @@ func NewServer(catalogAPI, cacheDir string, store *catalog.Store) (*Server, erro
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
 		return nil, fmt.Errorf("hfproxy: cache directory %q is not a real directory", cleanCache)
 	}
+
+	conc := cfg.Concurrency
+	if conc <= 0 {
+		conc = fastfetch.DefaultConcurrency
+	}
+	upstreamHF := strings.TrimRight(strings.TrimSpace(cfg.UpstreamHF), "/")
+	if upstreamHF == "" {
+		upstreamHF = "https://huggingface.co"
+	}
+
 	var allowedLocalHosts []string
-	if parsedCat, err := url.Parse(strings.TrimSpace(catalogAPI)); err == nil && parsedCat.Hostname() != "" {
+	if parsedCat, err := url.Parse(strings.TrimSpace(cfg.CatalogAPI)); err == nil && parsedCat.Hostname() != "" {
 		allowedLocalHosts = append(allowedLocalHosts, parsedCat.Hostname())
 	}
+
+	var webTransport *http.Transport
+	if webSeedProxy != "" {
+		webTransport, err = fastfetch.NewSafeTransportWithProxyOptions(true, conc, webSeedProxy, allowedLocalHosts...)
+		if err != nil {
+			return nil, fmt.Errorf("hfproxy: build WebSeed transport: %w", err)
+		}
+	} else {
+		webTransport = fastfetch.NewSafeTransport(true, conc, allowedLocalHosts...)
+	}
+
+	var catalogClient *http.Client
+	if catalogProxy != "" && catalogProxy != webSeedProxy {
+		catTr, err := fastfetch.NewSafeTransportWithProxyOptions(true, 4, catalogProxy, allowedLocalHosts...)
+		if err != nil {
+			return nil, fmt.Errorf("hfproxy: build catalog transport: %w", err)
+		}
+		catalogClient = &http.Client{
+			Transport:     catTr,
+			Timeout:       0,
+			CheckRedirect: fastfetch.SafeCheckRedirect,
+		}
+	} else if webSeedProxy != "" && catalogProxy == "" {
+		// Split-proxy isolation: when only WebSeedProxyURL is configured (no CatalogProxyURL),
+		// build a dedicated direct CatalogHTTPClient so catalog lookups never leak through --webseed-proxy.
+		catTr := fastfetch.NewSafeTransport(true, 4, allowedLocalHosts...)
+		catalogClient = &http.Client{
+			Transport:     catTr,
+			Timeout:       0,
+			CheckRedirect: fastfetch.SafeCheckRedirect,
+		}
+	}
+
 	return &Server{
-		CatalogAPI:  strings.TrimRight(catalogAPI, "/"),
-		CacheDir:    cleanCache,
-		UpstreamHF:  "https://huggingface.co",
-		Concurrency: fastfetch.DefaultConcurrency,
+		CatalogAPI:      strings.TrimRight(cfg.CatalogAPI, "/"),
+		CacheDir:        cleanCache,
+		UpstreamHF:      upstreamHF,
+		AuthToken:       cfg.AuthToken,
+		Concurrency:     conc,
+		HFMirrors:       hfMirrors,
+		WebSeedProxyURL: webSeedProxy,
+		CatalogProxyURL: catalogProxy,
 		HTTPClient: &http.Client{
-			Transport:     fastfetch.NewSafeTransport(true, fastfetch.DefaultConcurrency, allowedLocalHosts...),
+			Transport:     webTransport,
 			Timeout:       0,
 			CheckRedirect: fastfetch.SafeCheckRedirect,
 		},
-		LocalStore: store,
+		CatalogHTTPClient: catalogClient,
+		LocalStore:        cfg.LocalStore,
+		P2P:               cfg.P2P,
+		TrustedWitnesses:  cfg.TrustedWitnesses,
+		AllowUnverified:   cfg.AllowUnverified,
+		OnVerifiedFile:    cfg.OnVerifiedFile,
 	}, nil
+}
+
+func (s *Server) catalogHTTPClient() *http.Client {
+	if s.CatalogHTTPClient != nil {
+		return s.CatalogHTTPClient
+	}
+	return s.HTTPClient
 }
 
 // Handler returns the http.Handler implementing HF_ENDPOINT compatibility.
@@ -384,7 +495,7 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 		if matchedFile != nil && matchedFile.SHA256 != "" {
 			webSeeds = entry.Manifest.WebSeeds
 		}
-		hasTorProxy := hasSocks5hProxyEnv()
+		hasTorProxy := hasSocks5hProxyEnv() || isSocks5hProxyURL(s.WebSeedProxyURL)
 		for _, ws := range webSeeds {
 			if strings.HasPrefix(ws, "https://") || strings.HasPrefix(ws, "http://") {
 				if isOnionWebSeedURL(ws) && !hasTorProxy {
@@ -396,6 +507,11 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 				} else {
 					candidates = append(candidates, base+"/"+escapedFilePath)
 				}
+			}
+		}
+		if matchedFile != nil && matchedFile.SHA256 != "" && len(s.HFMirrors) > 0 {
+			if pinnedRev := strings.TrimSpace(entry.Manifest.Revision); pinnedRev != "" {
+				candidates = append(candidates, fastfetch.BuildHFMirrorFileURLs(s.HFMirrors, repoType, repoID, pinnedRev, filePath)...)
 			}
 		}
 	}
@@ -502,6 +618,10 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 		expectedSize = matchedFile.SizeBytes
 		hasExpectedSize = true
 	}
+	var downloadHFMirrors []string
+	if expectedSHA != "" {
+		downloadHFMirrors = s.HFMirrors
+	}
 	res, err := fastfetch.Download(r.Context(), fastfetch.Options{
 		URLs:            candidates,
 		DestPath:        destPath,
@@ -510,13 +630,16 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 		HasExpectedSize: hasExpectedSize,
 		Concurrency:     s.Concurrency,
 		AuthToken:       s.AuthToken,
+		ProxyURL:        s.WebSeedProxyURL,
+		HFMirrors:       downloadHFMirrors,
 		HTTPClient:      s.HTTPClient,
 	})
 	if err != nil {
+		safeErr := fastfetch.RedactURLError(err)
 		// 4. Anti-shutdown failover: if upstream WebSeeds fail (origin offline/blocked),
 		// always attempt P2P swarm recovery for manifest-verified files even with 1-2 seeders or DHT-only discovery.
 		if !p2pTried && s.P2P != nil && hasEntry && entry.HasTorrentBlob && matchedFile != nil && expectedSHA != "" {
-			log.Printf("[hfproxy] WebSeeds unavailable for %s/%s (%v); attempting P2P swarm recovery...", repoID, filePath, err)
+			log.Printf("[hfproxy] WebSeeds unavailable for %s/%s (%v); attempting P2P swarm recovery...", repoID, filePath, safeErr)
 			if p2pErr := s.fetchViaP2PVerified(r.Context(), entry, filePath, cachePath, expectedSHA); p2pErr == nil {
 				if unlockCache != nil {
 					unlockCache()
@@ -526,11 +649,11 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 				http.ServeFile(w, r, cachePath)
 				return
 			} else {
-				log.Printf("[hfproxy] P2P failover also failed for %s/%s: %v", repoID, filePath, p2pErr)
+				log.Printf("[hfproxy] P2P failover also failed for %s/%s: %v", repoID, filePath, fastfetch.RedactURLError(p2pErr))
 			}
 		}
-		log.Printf("[hfproxy] fetch failed for %s@%s/%s: %v", repoID, rev, filePath, err)
-		http.Error(w, fmt.Sprintf("openface proxy fetch failed: %v", err), http.StatusBadGateway)
+		log.Printf("[hfproxy] fetch failed for %s@%s/%s: %v", repoID, rev, filePath, safeErr)
+		http.Error(w, fmt.Sprintf("openface proxy fetch failed: %v", safeErr), http.StatusBadGateway)
 		return
 	}
 
@@ -712,7 +835,7 @@ func (s *Server) lookupTorrentBytes(ctx context.Context, infoHashV2 string) []by
 	if err != nil {
 		return nil
 	}
-	resp, err := s.HTTPClient.Do(req)
+	resp, err := s.catalogHTTPClient().Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		if resp != nil {
 			resp.Body.Close()
@@ -752,7 +875,7 @@ func (s *Server) lookupEntry(ctx context.Context, repoType, repoID string) (*cat
 	if err != nil {
 		return nil, false
 	}
-	resp, err := s.HTTPClient.Do(req)
+	resp, err := s.catalogHTTPClient().Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		if resp != nil {
 			resp.Body.Close()
@@ -807,6 +930,15 @@ func isOnionWebSeedURL(rawURL string) bool {
 	return h == "onion" || strings.HasSuffix(h, ".onion")
 }
 
+func isSocks5hProxyURL(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	u, err := url.Parse(s)
+	return err == nil && strings.EqualFold(u.Scheme, "socks5h") && u.Host != "" && !strings.HasSuffix(u.Host, ":")
+}
+
 func hasSocks5hProxyEnv() bool {
 	noProxy := strings.TrimSpace(os.Getenv("NO_PROXY"))
 	if noProxy == "" {
@@ -852,7 +984,8 @@ func isHFTargetHost(rawURL string) bool {
 func (s *Server) proxyUpstreamGET(w http.ResponseWriter, r *http.Request, target string) {
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, target, nil)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		safeErr := fastfetch.RedactURLError(err)
+		http.Error(w, safeErr.Error(), http.StatusBadGateway)
 		return
 	}
 	req.Header.Set("User-Agent", "openface-proxy/1.0 (+https://openface.co)")
@@ -861,7 +994,9 @@ func (s *Server) proxyUpstreamGET(w http.ResponseWriter, r *http.Request, target
 	}
 	resp, err := s.HTTPClient.Do(req)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		safeErr := fastfetch.RedactURLError(err)
+		log.Printf("[hfproxy] upstream GET failed for %s: %v", fastfetch.RedactURLForLog(target), safeErr)
+		http.Error(w, safeErr.Error(), http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
@@ -876,7 +1011,8 @@ func (s *Server) proxyUpstreamGET(w http.ResponseWriter, r *http.Request, target
 func (s *Server) proxyUpstreamHEAD(w http.ResponseWriter, r *http.Request, target string) {
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodHead, target, nil)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		safeErr := fastfetch.RedactURLError(err)
+		http.Error(w, safeErr.Error(), http.StatusBadGateway)
 		return
 	}
 	if s.AuthToken != "" && isHFTargetHost(target) {
@@ -884,7 +1020,9 @@ func (s *Server) proxyUpstreamHEAD(w http.ResponseWriter, r *http.Request, targe
 	}
 	resp, err := s.HTTPClient.Do(req)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		safeErr := fastfetch.RedactURLError(err)
+		log.Printf("[hfproxy] upstream HEAD failed for %s: %v", fastfetch.RedactURLForLog(target), safeErr)
+		http.Error(w, safeErr.Error(), http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()

@@ -40,16 +40,18 @@ const (
 	// CatalogDHTPayloadVersion is the bencoded schema version for CatalogDHTPayload.
 	CatalogDHTPayloadVersion int64 = 1
 
-	// MaxCatalogCompressedBytes caps inbound compressed catalog snapshots (32 MiB).
-	MaxCatalogCompressedBytes int64 = 32 * 1024 * 1024
+	// MaxCatalogCompressedBytes caps inbound compressed catalog snapshots (128 MiB).
+	MaxCatalogCompressedBytes int64 = 128 * 1024 * 1024
 
-	// MaxCatalogUncompressedBytes caps decompressed catalog JSONL payloads (64 MiB)
-	// to defeat gzip zip-bomb memory exhaustion attacks.
-	MaxCatalogUncompressedBytes int64 = 64 * 1024 * 1024
+	// MaxCatalogUncompressedBytes caps decompressed catalog JSONL payloads (512 MiB)
+	// to defeat gzip zip-bomb memory exhaustion attacks while giving large headroom
+	// above live multi-thousand-archive catalogs.
+	MaxCatalogUncompressedBytes int64 = 512 * 1024 * 1024
 
-	// MaxCatalogLineBytes caps a single decompressed JSONL line (4 MiB) so an attacker
-	// cannot force unbounded per-line buffering before JSON parsing.
-	MaxCatalogLineBytes int = 4 * 1024 * 1024
+	// MaxCatalogLineBytes caps a single decompressed JSONL line (32 MiB) so an attacker
+	// cannot force unbounded per-line buffering before JSON parsing while accommodating
+	// large multi-ten-thousand-file dataset manifests and append-only revision histories.
+	MaxCatalogLineBytes int = 32 * 1024 * 1024
 
 	// MaxCatalogEntries caps total non-empty JSONL entries processed per snapshot
 	// to defeat tiny-line CPU/memory amplification DoS.

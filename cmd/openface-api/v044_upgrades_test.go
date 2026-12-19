@@ -157,7 +157,8 @@ func TestDriftCanaryProbeAutoRefreshAndRateLimit(t *testing.T) {
 	revOld := strings.Repeat("1", 40)
 	revNew := strings.Repeat("2", 40)
 	revNew2 := strings.Repeat("3", 40)
-	files := []manifest.FileEntry{{Path: "model.safetensors", SizeBytes: 1024}}
+	weightSHA := strings.Repeat("a", 64)
+	files := []manifest.FileEntry{{Path: "model.safetensors", SizeBytes: 1024, SHA256: weightSHA}}
 
 	// Tier-0 Official Org model (eligible for auto-refresh)
 	addVerifiedRepoAtRev(t, store, "model", "Qwen/AutoDrift-T0", revOld, 0, []string{"fp8"}, files)
@@ -182,6 +183,14 @@ func TestDriftCanaryProbeAutoRefreshAndRateLimit(t *testing.T) {
 		case ok:
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"sha":"` + sha + `","gated":false}`))
+		case strings.Contains(r.URL.Path, "/tree/"):
+			// Return a safe config_fix tree (original weight unchanged + config.json added)
+			// so drift-aware auto-refresh passes semantic classification cleanly.
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"type":"file","path":"model.safetensors","size":1024,"lfs":{"oid":"` + weightSHA + `","size":1024}},{"type":"file","path":"config.json","size":256}]`))
+		case strings.Contains(r.URL.Path, "/commits/"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"title":"Fix tokenizer config.json","date":"2026-12-17T10:00:00Z"}]`))
 		case r.URL.Path == "/api/models/Qwen/DeletedModel":
 			w.WriteHeader(http.StatusNotFound)
 		case r.URL.Path == "/api/models/Qwen/HugeResp":
@@ -550,8 +559,8 @@ func TestRound1MirrorAndCanarySSRFRedirectBlocking(t *testing.T) {
 	if resp, err := prodClient.Get("https://127.0.0.1:1/"); err == nil {
 		resp.Body.Close()
 		t.Fatal("SECURITY: production upstream client connected to 127.0.0.1")
-	} else if !strings.Contains(err.Error(), "blocked connection") {
-		t.Fatalf("expected fastfetch post-DNS socket block error, got: %v", err)
+	} else if !strings.Contains(err.Error(), "blocked connection") && !strings.Contains(err.Error(), "blocked request to local/private host") {
+		t.Fatalf("expected fastfetch SSRF block error, got: %v", err)
 	}
 }
 
@@ -563,7 +572,8 @@ func TestRound1CanaryMultiSubsetBypassRestartCooldownAndLowercaseSHA(t *testing.
 	revOld := strings.Repeat("1", 40)
 	upperSHA := strings.Repeat("AB", 20)
 	lowerSHA := strings.ToLower(upperSHA)
-	files := []manifest.FileEntry{{Path: "data.parquet", SizeBytes: 1024}}
+	dataSHA := strings.Repeat("d", 64)
+	files := []manifest.FileEntry{{Path: "data.parquet", SizeBytes: 1024, SHA256: dataSHA}}
 
 	// 1. Multi-subset dataset where one entry has Subset == "" AND another has Subset == "eng_Latn"
 	//    (len(subsets) == 2): auto-refresh MUST skip it!
@@ -597,7 +607,14 @@ func TestRound1CanaryMultiSubsetBypassRestartCooldownAndLowercaseSHA(t *testing.
 
 	client := &http.Client{Transport: roundTripHandler{h: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"sha":"` + upperSHA + `","gated":false}`))
+		switch {
+		case strings.Contains(r.URL.Path, "/tree/"):
+			_, _ = w.Write([]byte(`[{"type":"file","path":"data.parquet","size":1024,"lfs":{"oid":"` + dataSHA + `","size":1024}},{"type":"file","path":"config.json","size":128}]`))
+		case strings.Contains(r.URL.Path, "/commits/"):
+			_, _ = w.Write([]byte(`[{"title":"Update config.json","date":"2026-12-17T10:00:00Z"}]`))
+		default:
+			_, _ = w.Write([]byte(`{"sha":"` + upperSHA + `","gated":false}`))
+		}
 	})}}
 
 	// Verify probeUpstreamRepo lowercases SHA!
@@ -644,7 +661,14 @@ func TestRound1CanaryMultiSubsetBypassRestartCooldownAndLowercaseSHA(t *testing.
 	revNext := strings.Repeat("c", 40)
 	clientNext := &http.Client{Transport: roundTripHandler{h: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"sha":"` + revNext + `","gated":false}`))
+		switch {
+		case strings.Contains(r.URL.Path, "/tree/"):
+			_, _ = w.Write([]byte(`[{"type":"file","path":"data.parquet","size":1024},{"type":"file","path":"config.json","size":256}]`))
+		case strings.Contains(r.URL.Path, "/commits/"):
+			_, _ = w.Write([]byte(`[{"title":"Fix config.json","date":"2026-12-17T10:30:00Z"}]`))
+		default:
+			_, _ = w.Write([]byte(`{"sha":"` + revNext + `","gated":false}`))
+		}
 	})}}
 	freshAfterRestart := make(map[string]time.Time)
 	_, drifted, enqueued, err = processCanaryCheck(
@@ -657,12 +681,12 @@ func TestRound1CanaryMultiSubsetBypassRestartCooldownAndLowercaseSHA(t *testing.
 		t.Fatalf("expected restart cooldown via ListArchiveJobs to suppress duplicate enqueue: drifted=%v enqueued=%v err=%v", drifted, enqueued, err)
 	}
 
-	// Verify /healthz reports version 0.4.6!
+	// Verify /healthz reports version 0.5.0!
 	h := buildRouter(store, "", apiConfig{upstreamHF: "https://huggingface.co"})
 	recHealth := httptest.NewRecorder()
 	h.ServeHTTP(recHealth, httptest.NewRequest(http.MethodGet, "/healthz", nil))
-	if recHealth.Code != http.StatusOK || !strings.Contains(recHealth.Body.String(), `"version":"0.4.6"`) {
-		t.Fatalf("expected /healthz version 0.4.6, got code=%d body=%s", recHealth.Code, recHealth.Body.String())
+	if recHealth.Code != http.StatusOK || !strings.Contains(recHealth.Body.String(), `"version":"0.5.0"`) {
+		t.Fatalf("expected /healthz version 0.5.0, got code=%d body=%s", recHealth.Code, recHealth.Body.String())
 	}
 }
 
@@ -925,7 +949,8 @@ func TestCanaryAutoRefreshScansBeyond200PersistedJobs(t *testing.T) {
 	revOld := strings.Repeat("1", 40)
 	revDrifted := strings.Repeat("2", 40)
 	revNext := strings.Repeat("3", 40)
-	files := []manifest.FileEntry{{Path: "model.safetensors", SizeBytes: 1024}}
+	weightSHA := strings.Repeat("a", 64)
+	files := []manifest.FileEntry{{Path: "model.safetensors", SizeBytes: 1024, SHA256: weightSHA}}
 
 	addVerifiedRepoAtRev(t, store, "model", "Qwen/DeepJobHistory", revOld, 0, nil, files)
 
@@ -1013,7 +1038,14 @@ func TestCanaryAutoRefreshScansBeyond200PersistedJobs(t *testing.T) {
 	// and suppress duplicate auto-refresh within 24h cooldown!
 	client := &http.Client{Transport: roundTripHandler{h: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"sha":"` + revNext + `","gated":false}`))
+		switch {
+		case strings.Contains(r.URL.Path, "/tree/"):
+			_, _ = w.Write([]byte(`[{"type":"file","path":"model.safetensors","size":1024,"lfs":{"oid":"` + weightSHA + `","size":1024}},{"type":"file","path":"config.json","size":256}]`))
+		case strings.Contains(r.URL.Path, "/commits/"):
+			_, _ = w.Write([]byte(`[{"title":"Update config.json","date":"2026-12-17T10:00:00Z"}]`))
+		default:
+			_, _ = w.Write([]byte(`{"sha":"` + revNext + `","gated":false}`))
+		}
 	})}}
 	_, drifted, enqueued, err := processCanaryCheck(
 		context.Background(), client, store, "https://hf.test",
