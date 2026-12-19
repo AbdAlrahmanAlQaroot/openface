@@ -544,12 +544,19 @@
             <p class="muted" style="margin-bottom:14px;"><span data-i18n="node.failover">CLI and seeders fail over automatically across clearnet mirrors. Use the Tor v3</span> <code>.onion</code> <span data-i18n="node.endpoint">endpoint for zero-DNS access.</span></p>
             <div class="infra-list">
               <div class="infra-row"><span data-i18n="node.primary">Primary (Helsinki)</span><a class="text-link-sm" href="https://openface.co" target="_blank" rel="noopener">openface.co</a></div>
+              <div class="infra-row"><span>DNSSEC</span><span><a class="text-link-sm" href="https://openface.fi" target="_blank" rel="noopener">openface.fi</a> · <a class="text-link-sm" href="https://openface.cx" target="_blank" rel="noopener">openface.cx</a></span></div>
               <div class="infra-row"><span data-i18n="node.us">Mirror (US Chicago)</span><a class="text-link-sm" href="https://us.mirror.openface.co" target="_blank" rel="noopener">us.mirror.openface.co</a></div>
               <div class="infra-row"><span data-i18n="node.nl">Mirror (NL Amsterdam)</span><a class="text-link-sm" href="https://nl.mirror.openface.co" target="_blank" rel="noopener">nl.mirror.openface.co</a></div>
               <div class="infra-row"><span data-i18n="node.se">Mirror (SE Stockholm)</span><a class="text-link-sm" href="https://se.mirror.openface.co" target="_blank" rel="noopener">se.mirror.openface.co</a></div>
               <div class="infra-row">
                 <span data-i18n="node.tor">Tor v3 Mirror (EU)</span>
                 <button type="button" class="copy-inline" data-copy="http://khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion" data-i18n="node.copyOnion">Copy .onion</button>
+              </div>
+              <div class="infra-row"><span>Codeberg</span><a class="text-link-sm" href="https://codeberg.org/openface-ai/openface" target="_blank" rel="noopener">codeberg.org/openface-ai/openface</a></div>
+              <div class="infra-row"><span>Codeberg (<code>catalog.jsonl.gz</code>)</span><a class="text-link-sm" href="https://codeberg.org/openface-ai/openface-catalog-mirror" target="_blank" rel="noopener">openface-ai/openface-catalog-mirror</a></div>
+              <div class="infra-row">
+                <span>Radicle (<code>rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n</code>)</span>
+                <button type="button" class="copy-inline" data-copy="rad clone rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n --seed z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776" data-i18n="start.copy">Copy</button>
               </div>
               <div class="infra-row"><span>UDP Tracker (BEP-15)</span><code>udp://tracker.openface.co:6969/announce</code></div>
               <div class="infra-row"><span data-i18n="node.snapshot">Full Catalog Snapshot</span><a class="text-link-sm" href="/api/v1/snapshot/catalog.jsonl" download="openface-catalog-snapshot.jsonl" data-i18n="node.download">Download JSONL →</a></div>
@@ -584,6 +591,8 @@
       <div class="footer-links">
         <a href="/#guides" data-nav="guides" data-i18n="nav.guides">Guides</a>
         <a href="https://github.com/openface-ai/openface" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://codeberg.org/openface-ai/openface" target="_blank" rel="noopener">Codeberg</a>
+        <a href="/#node" data-nav="node" title="Radicle P2P RID: rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n">Radicle</a>
         <a href="/#node" data-nav="node" data-scroll="support" data-i18n="footer.donate">Donate / Sponsor</a>
         <a href="/terms.html" data-i18n="footer.terms">Terms</a>
         <a href="/privacy.html" data-i18n="footer.privacy">Privacy</a>
@@ -625,6 +634,6 @@
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
   <script src="/i18n.js?v=56"></script>
   <script src="/guides.js?v=56"></script>
-  <script src="/app.js?v=56"></script>
+  <script src="/app.js?v=57"></script>
 </body>
 </html>

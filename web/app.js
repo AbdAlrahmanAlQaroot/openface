@@ -933,7 +933,9 @@ function renderOpenProtocols() {
   const apHandle = "@archive@openface.co";
   const apWebFingerURL = `${origin}/.well-known/webfinger?resource=acct:archive@openface.co`;
   const didURL = `${origin}/.well-known/did.json`;
-  const gitMirrorCmd = "openface syndicate git-mirror --out ./openface-catalog-mirror";
+  const codebergCatalogURL = "https://codeberg.org/openface-ai/openface-catalog-mirror";
+  const radicleRID = "rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n";
+  const radicleCloneCmd = `rad clone ${radicleRID} --seed z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776`;
   const dnsCmd = "openface resolve --dns openface.co --doh https://cloudflare-dns.com/dns-query --require-dnssec";
   const ipnsCmd = "openface resolve --ipns openface.co";
   const webhookEnv = "OPENFACE_WEBHOOK_URLS=https://your-hook.example/openface OPENFACE_WEBHOOK_SECRET=<hex>";
@@ -1000,8 +1002,9 @@ function renderOpenProtocols() {
     {
       title: t("protocols.gitMirror"),
       desc: t("protocols.gitMirrorDesc"),
-      value: gitMirrorCmd,
-      copy: gitMirrorCmd,
+      value: `${codebergCatalogURL} · ${radicleRID}`,
+      copy: codebergCatalogURL,
+      extraCopy: { label: "Radicle RID", value: radicleCloneCmd },
     },
     {
       title: t("protocols.dnssec"),
@@ -1093,6 +1096,8 @@ function renderFundingChannels() {
   if (cfg.github_repo) {
     rows.push(`<div class="infra-row"><span>${ht("node.source")}</span><a class="text-link-sm" href="https://github.com/${escapeHTML(cfg.github_repo)}" target="_blank" rel="noopener">${escapeHTML(cfg.github_repo)} →</a></div>`);
   }
+  rows.push(`<div class="infra-row"><span>Codeberg Mirror</span><a class="text-link-sm" href="https://codeberg.org/openface-ai/openface" target="_blank" rel="noopener">codeberg.org/openface-ai/openface →</a></div>`);
+  rows.push(`<div class="infra-row"><span>Radicle P2P (<code>rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n</code>)</span><button type="button" class="copy-inline" data-copy="rad clone rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n --seed z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776">${ht("start.copy")}</button></div>`);
 
   box.innerHTML = rows.join("");
   $("#open-crypto-btn")?.addEventListener("click", openCryptoModal);
