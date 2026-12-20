@@ -48,16 +48,65 @@ type MetricsSnapshot struct {
 
 // AdoptedSummary describes one locally adopted archive in the seeder status page.
 type AdoptedSummary struct {
-	RepoID     string   `json:"repo_id"`
-	RepoType   string   `json:"repo_type"`
-	Subset     string   `json:"subset,omitempty"`
-	InfoHashV2 string   `json:"infohash_v2"`
-	SizeBytes  int64    `json:"size_bytes"`
-	Full       bool     `json:"full"`
-	Slices     []string `json:"slices,omitempty"`
-	Tier       *int     `json:"tier,omitempty"`
-	Endangered bool     `json:"endangered,omitempty"`
-	Rescued    bool     `json:"rescued,omitempty"`
+	RepoID      string   `json:"repo_id"`
+	RepoType    string   `json:"repo_type"`
+	Subset      string   `json:"subset,omitempty"`
+	InfoHashV1  string   `json:"infohash_v1,omitempty"`
+	InfoHashV2  string   `json:"infohash_v2"`
+	TorrentName string   `json:"-"`
+	SizeBytes   int64    `json:"size_bytes"`
+	Full        bool     `json:"full"`
+	Slices      []string `json:"slices,omitempty"`
+	Tier        *int     `json:"tier,omitempty"`
+	Endangered  bool     `json:"endangered,omitempty"`
+	Rescued     bool     `json:"rescued,omitempty"`
+	State       string   `json:"state,omitempty"`
+	ProgressPct float64  `json:"progress_pct,omitempty"`
+	ActivePeers int      `json:"active_peers,omitempty"`
+}
+
+func (d *Daemon) currentTorrentProgress() ([]p2p.TorrentProgress, bool) {
+	if d.progressFn != nil {
+		return d.progressFn(), true
+	}
+	if d.p2pEngine != nil {
+		return d.p2pEngine.Progress(), true
+	}
+	return nil, false
+}
+
+func enrichAdoptedProgress(items []AdoptedSummary, progress []p2p.TorrentProgress) {
+	for i := range items {
+		a := &items[i]
+		matched := false
+		for _, tp := range progress {
+			if (a.TorrentName != "" && a.TorrentName == tp.Name) ||
+				(a.InfoHashV1 != "" && strings.EqualFold(a.InfoHashV1, tp.InfoHash)) ||
+				(len(tp.InfoHash) == 40 && strings.HasPrefix(strings.ToLower(a.InfoHashV2), strings.ToLower(tp.InfoHash))) {
+				matched = true
+				a.ActivePeers = tp.ActivePeers
+				if tp.Seeding {
+					a.State = "seeding"
+					a.ProgressPct = 100
+				} else if tp.TargetBytes > 0 {
+					a.State = "syncing"
+					pct := (float64(tp.BytesCompleted) / float64(tp.TargetBytes)) * 100
+					if pct < 0 {
+						pct = 0
+					} else if pct > 100 {
+						pct = 100
+					}
+					a.ProgressPct = pct
+				} else {
+					a.State = "queued"
+				}
+				break
+			}
+		}
+		if !matched {
+			a.State = "queued"
+		}
+	}
 }
 
 // MetricsSnapshot returns a consistent local snapshot of transfer telemetry, milestones, and adopted archives.
@@ -100,6 +149,9 @@ func (d *Daemon) MetricsSnapshot() MetricsSnapshot {
 		}
 		return items[i].Subset < items[j].Subset
 	})
+	if prog, ok := d.currentTorrentProgress(); ok && len(items) > 0 {
+		enrichAdoptedProgress(items, prog)
+	}
 
 	now := time.Now().UTC()
 	sum := d.stats.Summary(now)
@@ -408,7 +460,7 @@ func (d *Daemon) MetricsHandler() http.Handler {
 		}
 
 		var rows strings.Builder
-		tier0Count, rescuedCount := 0, 0
+		tier0Count, rescuedCount, seedingCount, syncingCount := 0, 0, 0, 0
 		for _, a := range snap.Adopted {
 			if a.Tier != nil && *a.Tier == 0 {
 				tier0Count++
@@ -422,6 +474,25 @@ func (d *Daemon) MetricsHandler() http.Handler {
 				covClass = "pill pill-warn"
 				mode = fmt.Sprintf("%d slice%s", len(a.Slices), pluralS(len(a.Slices)))
 			}
+			statusHTML := `<span class="pill pill-neutral">—</span>`
+			switch a.State {
+			case "seeding":
+				seedingCount++
+				if a.ActivePeers > 0 {
+					statusHTML = fmt.Sprintf(`<span class="status-cell"><span class="pill pill-safe">Seeding</span><span class="mono-sm muted">%d peer%s</span></span>`, a.ActivePeers, pluralS(a.ActivePeers))
+				} else {
+					statusHTML = `<span class="pill pill-safe">Seeding</span>`
+				}
+			case "syncing":
+				syncingCount++
+				if a.ActivePeers > 0 {
+					statusHTML = fmt.Sprintf(`<span class="status-cell"><span class="pill pill-warn">Syncing %.1f%%</span><span class="mono-sm muted">%d peer%s</span></span>`, a.ProgressPct, a.ActivePeers, pluralS(a.ActivePeers))
+				} else {
+					statusHTML = fmt.Sprintf(`<span class="pill pill-warn">Syncing %.1f%%</span>`, a.ProgressPct)
+				}
+			case "queued":
+				statusHTML = `<span class="pill pill-neutral">Queued</span>`
+			}
 			var tags strings.Builder
 			if a.Subset != "" {
 				tags.WriteString(fmt.Sprintf(` <span class="pill pill-neutral">%s</span>`, html.EscapeString(a.Subset)))
@@ -432,18 +503,25 @@ func (d *Daemon) MetricsHandler() http.Handler {
 			if a.Rescued {
 				tags.WriteString(` <span class="pill pill-danger">RESCUED</span>`)
 			}
-			rows.WriteString(fmt.Sprintf(`<tr><td><div class="archive-cell"><code>%s</code><span class="archive-tags">%s</span></div></td><td><span class="%s">%s</span></td><td class="num">%s</td></tr>`+"\n",
+			rows.WriteString(fmt.Sprintf(`<tr><td><div class="archive-cell"><code>%s</code><span class="archive-tags">%s</span></div></td><td><span class="%s">%s</span></td><td>%s</td><td class="num">%s</td></tr>`+"\n",
 				html.EscapeString(a.RepoID),
 				tags.String(),
 				covClass,
 				html.EscapeString(mode),
+				statusHTML,
 				html.EscapeString(formatHumanBytes(a.SizeBytes)),
 			))
 		}
 		if rows.Len() == 0 {
-			rows.WriteString(`<tr><td colspan="3" class="empty-row">No archives adopted yet — waiting for first sync cycle.</td></tr>`)
+			rows.WriteString(`<tr><td colspan="4" class="empty-row">No archives adopted yet — waiting for first sync cycle.</td></tr>`)
 		}
 		var tableChips strings.Builder
+		if seedingCount > 0 {
+			tableChips.WriteString(fmt.Sprintf(`<span class="pill pill-safe">%d Seeding</span>`, seedingCount))
+		}
+		if syncingCount > 0 {
+			tableChips.WriteString(fmt.Sprintf(`<span class="pill pill-warn">%d Syncing</span>`, syncingCount))
+		}
 		if tier0Count > 0 {
 			tableChips.WriteString(fmt.Sprintf(`<span class="pill pill-accent">%d Tier-0</span>`, tier0Count))
 		}
@@ -617,6 +695,7 @@ th.num,td.num{text-align:right;font-family:var(--mono);font-variant-numeric:tabu
 .archive-cell{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
 .archive-cell code{font-size:.84rem;font-weight:500;white-space:nowrap}
 .archive-tags{display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap}
+.status-cell{display:inline-flex;align-items:center;gap:7px;white-space:nowrap}
 .pill{display:inline-flex;align-items:center;padding:2px 7px;border-radius:999px;font-size:.71rem;font-weight:600;white-space:nowrap;border:1px solid transparent}
 .pill-safe{background:var(--safe-bg);color:var(--safe-text)}
 .pill-warn{background:var(--warn-bg);color:var(--warn-text)}
@@ -743,7 +822,7 @@ footer{margin-top:26px;padding-top:16px;border-top:1px solid var(--border);font-
     </div>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Archive</th><th>Coverage</th><th class="num">Committed</th></tr></thead>
+        <thead><tr><th>Archive</th><th>Coverage</th><th>Status</th><th class="num">Committed</th></tr></thead>
         <tbody>
 %s
         </tbody>
