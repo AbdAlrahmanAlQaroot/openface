@@ -5,9 +5,9 @@ go 1.27.4
 require (
 	github.com/anacrolix/dht/v2 v2.25.0
 	github.com/anacrolix/generics v0.3.0
-	github.com/anacrolix/torrent v1.66.0
+	github.com/anacrolix/torrent v1.66.2
 	github.com/btcsuite/btcd/btcec/v2 v2.5.1
-	github.com/coder/websocket v1.8.16
+	github.com/coder/websocket v1.8.17
 	github.com/minio/sha256-simd v1.0.1
 	golang.org/x/sys v0.51.0
 	golang.org/x/time v0.16.0
