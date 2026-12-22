@@ -900,7 +900,7 @@ func TestDashboardAndMetricsShowRealTrackerReachability(t *testing.T) {
 		DisableDHT:  true,
 		DisableUPnP: true,
 		Trackers: []string{
-			"https://tracker.opentrackr.org:443/announce",
+			"https://tracker.aburaya.live:443/announce",
 			"udp://tracker.openface.co:6969/announce",
 			"udp://tracker.opentrackr.org:1337/announce",
 		},
@@ -911,8 +911,8 @@ func TestDashboardAndMetricsShowRealTrackerReachability(t *testing.T) {
 	defer eng.Close()
 
 	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
-	eng.RecordTrackerProbeResult("https://tracker.opentrackr.org:443/announce", p2p.TrackerProbeResult{
-		URL: "https://tracker.opentrackr.org:443/announce", Scheme: "https", Reachable: true, Status: "http-200", LatencyMs: 85,
+	eng.RecordTrackerProbeResult("https://tracker.aburaya.live:443/announce", p2p.TrackerProbeResult{
+		URL: "https://tracker.aburaya.live:443/announce", Scheme: "https", Reachable: true, Status: "http-200", LatencyMs: 85,
 	}, now)
 	eng.RecordTrackerProbeResult("udp://tracker.openface.co:6969/announce", p2p.TrackerProbeResult{
 		URL: "udp://tracker.openface.co:6969/announce", Scheme: "udp", Reachable: false, Status: "timeout", Error: "timed out",
@@ -965,7 +965,7 @@ func TestDashboardAndMetricsShowRealTrackerReachability(t *testing.T) {
 		"1 Working",
 		"1 Unsupported by proxy",
 		"1 Unreachable",
-		"https://tracker.opentrackr.org:443/announce",
+		"https://tracker.aburaya.live:443/announce",
 		"85 ms",
 		">Timeout<",
 		">Unsupported by proxy<",

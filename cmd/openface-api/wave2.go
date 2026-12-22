@@ -54,6 +54,8 @@ type catalogDHTResponse struct {
 
 type cachedCatalogBundle struct {
 	ver         uint64
+	builtAt     time.Time
+	gzSHA256    [32]byte
 	bundle      *syndicate.CatalogSnapshotBundle
 	dhtJSON     []byte
 	dhtETag     string
@@ -133,6 +135,7 @@ type wave2Service struct {
 	bundleFlight     map[uint64]*bundleInflight
 	bundleLastSeq    int64
 	bundleBuildCount atomic.Uint64
+	nowFn            func() time.Time
 
 	webhookEnabled    bool
 	webhooks          *syndicate.WebhookDispatcher
@@ -961,6 +964,13 @@ func (s *wave2Service) SetUpstreamCatalogBundle(bundle *syndicate.CatalogSnapsho
 	s.bundleMu.Unlock()
 }
 
+func (s *wave2Service) now() time.Time {
+	if s != nil && s.nowFn != nil {
+		return s.nowFn().UTC()
+	}
+	return time.Now().UTC()
+}
+
 func (s *wave2Service) getOrBuildCatalogBundle() (*cachedCatalogBundle, error) {
 	s.bundleMu.Lock()
 	if s.upstreamBundle != nil {
@@ -971,6 +981,7 @@ func (s *wave2Service) getOrBuildCatalogBundle() (*cachedCatalogBundle, error) {
 	s.bundleMu.Unlock()
 
 	ver := s.store.CatalogVersion()
+	now := s.now()
 
 	s.bundleMu.Lock()
 	if s.upstreamBundle != nil {
@@ -978,10 +989,17 @@ func (s *wave2Service) getOrBuildCatalogBundle() (*cachedCatalogBundle, error) {
 		s.bundleMu.Unlock()
 		return cached, nil
 	}
-	if s.bundleCache != nil && s.bundleCache.ver == ver {
-		cached := s.bundleCache
-		s.bundleMu.Unlock()
-		return cached, nil
+	if s.bundleCache != nil {
+		if s.bundleCache.ver == ver {
+			cached := s.bundleCache
+			s.bundleMu.Unlock()
+			return cached, nil
+		}
+		if s.cfg.catalogSnapshotInterval > 0 && !s.bundleCache.builtAt.IsZero() && now.Sub(s.bundleCache.builtAt) < s.cfg.catalogSnapshotInterval {
+			cached := s.bundleCache
+			s.bundleMu.Unlock()
+			return cached, nil
+		}
 	}
 	if flight, ok := s.bundleFlight[ver]; ok {
 		s.bundleMu.Unlock()
@@ -990,10 +1008,10 @@ func (s *wave2Service) getOrBuildCatalogBundle() (*cachedCatalogBundle, error) {
 	}
 	flight := &bundleInflight{done: make(chan struct{})}
 	s.bundleFlight[ver] = flight
+	prevCache := s.bundleCache
 
 	var priv ed25519.PrivateKey
 	var seq int64
-	now := time.Now().UTC()
 	if len(s.cfg.witnessPrivKey) == ed25519.PrivateKeySize && !s.cfg.readOnly {
 		priv = s.cfg.witnessPrivKey
 		seq = now.Unix()
@@ -1035,36 +1053,49 @@ func (s *wave2Service) getOrBuildCatalogBundle() (*cachedCatalogBundle, error) {
 		var bundle *syndicate.CatalogSnapshotBundle
 		bundle, err = syndicate.BuildCatalogTorrentBundle(entries, s.baseURL, priv, seq, now)
 		if err == nil {
-			// On a keyless read-only mirror, attach a verified pre-signed BEP-44 catalog DHT
-			// record if one was provided and matches this snapshot's exact InfoHashV2.
-			if bundle.DHTRecord == nil && s.cfg.presignedCatalogDHT != nil {
-				if rec := s.matchingPresignedCatalogDHT(bundle.InfoHashV2); rec != nil {
-					bundle.DHTRecord = rec
+			gzHash := sha256.Sum256(bundle.CatalogGZ)
+			// If canonical catalog.jsonl.gz bytes are identical to the previous bundle (e.g.
+			// CatalogVersion bumped only from upstream drift metadata), reuse the exact prior
+			// torrent, infohash, and signed DHT record so seeders experience zero swarm churn.
+			if prevCache != nil && prevCache.bundle != nil && prevCache.gzSHA256 == gzHash && prevCache.bundle.EntryCount == bundle.EntryCount {
+				reused := *prevCache
+				reused.ver = ver
+				reused.builtAt = now
+				built = &reused
+			} else {
+				// On a keyless read-only mirror, attach a verified pre-signed BEP-44 catalog DHT
+				// record if one was provided and matches this snapshot's exact InfoHashV2.
+				if bundle.DHTRecord == nil && s.cfg.presignedCatalogDHT != nil {
+					if rec := s.matchingPresignedCatalogDHT(bundle.InfoHashV2); rec != nil {
+						bundle.DHTRecord = rec
+					}
 				}
-			}
-			resp := catalogDHTResponse{
-				Salt:        syndicate.CatalogDHTSalt,
-				InfoHashV1:  bundle.InfoHashV1,
-				InfoHashV2:  bundle.InfoHashV2,
-				MagnetURI:   bundle.MagnetURI,
-				TorrentURL:  s.baseURL + "/api/v1/snapshot/catalog.torrent",
-				EntryCount:  bundle.EntryCount,
-				GeneratedAt: bundle.GeneratedAt,
-				Signed:      bundle.DHTRecord != nil,
-				DHTRecord:   bundle.DHTRecord,
-			}
-			var dhtJSON []byte
-			dhtJSON, err = marshalCompactWave2JSON(resp)
-			if err == nil {
-				built = &cachedCatalogBundle{
-					ver:         ver,
-					bundle:      bundle,
-					dhtJSON:     dhtJSON,
-					dhtETag:     strongETag(dhtJSON),
-					torrentETag: fmt.Sprintf(`"%s"`, bundle.InfoHashV2),
-					gzETag:      strongETag(bundle.CatalogGZ),
+				resp := catalogDHTResponse{
+					Salt:        syndicate.CatalogDHTSalt,
+					InfoHashV1:  bundle.InfoHashV1,
+					InfoHashV2:  bundle.InfoHashV2,
+					MagnetURI:   bundle.MagnetURI,
+					TorrentURL:  s.baseURL + "/api/v1/snapshot/catalog.torrent",
+					EntryCount:  bundle.EntryCount,
+					GeneratedAt: bundle.GeneratedAt,
+					Signed:      bundle.DHTRecord != nil,
+					DHTRecord:   bundle.DHTRecord,
 				}
-				s.bundleBuildCount.Add(1)
+				var dhtJSON []byte
+				dhtJSON, err = marshalCompactWave2JSON(resp)
+				if err == nil {
+					built = &cachedCatalogBundle{
+						ver:         ver,
+						builtAt:     now,
+						gzSHA256:    gzHash,
+						bundle:      bundle,
+						dhtJSON:     dhtJSON,
+						dhtETag:     strongETag(dhtJSON),
+						torrentETag: fmt.Sprintf(`"%s"`, bundle.InfoHashV2),
+						gzETag:      strongETag(bundle.CatalogGZ),
+					}
+					s.bundleBuildCount.Add(1)
+				}
 			}
 		}
 	}

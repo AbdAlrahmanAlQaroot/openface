@@ -1032,7 +1032,7 @@ func doctorCheckTrackers(ctx context.Context, opts doctorOptions) doctorCheck {
 			Name:    "trackers",
 			Status:  "skip",
 			Summary: fmt.Sprintf("skipped (%d UDP tracker(s) unsupported by proxy %s)", unsupported, fastfetch.RedactProxyURL(opts.Network.Proxies.P2P)),
-			Detail:  strings.Join(details, "; ") + " — use a SOCKS5 proxy with UDP ASSOCIATE or HTTPS trackers (e.g. https://tracker.opentrackr.org:443/announce)",
+			Detail:  strings.Join(details, "; ") + " — use a SOCKS5 proxy with UDP ASSOCIATE or HTTPS trackers (e.g. https://tracker.aburaya.live:443/announce)",
 		}
 	}
 	return doctorCheck{

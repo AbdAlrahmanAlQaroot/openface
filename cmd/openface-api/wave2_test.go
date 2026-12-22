@@ -497,6 +497,12 @@ func TestWave2CatalogSnapshotTorrentDHTCachingSingleflightAndMirrorKeyless(t *te
 	if len(fullGZ) >= 32 && !bytes.Equal(recRange.Body.Bytes(), fullGZ[:32]) {
 		t.Fatalf("206 Partial Content slice mismatch (got %d bytes)", recRange.Body.Len())
 	}
+	// Direct /api/v1/snapshot/catalog.jsonl.gz alias must serve identical bytes (Issue #47).
+	recAlias := httptest.NewRecorder()
+	h.ServeHTTP(recAlias, httptest.NewRequest(http.MethodGet, "/api/v1/snapshot/catalog.jsonl.gz", nil))
+	if recAlias.Code != http.StatusOK || !bytes.Equal(recAlias.Body.Bytes(), fullGZ) {
+		t.Fatalf("direct /api/v1/snapshot/catalog.jsonl.gz alias mismatch: status=%d len=%d want=%d", recAlias.Code, recAlias.Body.Len(), len(fullGZ))
+	}
 
 	// 6. Read-only keyless mirror serves clean bundle (and attaches verified pre-signed DHT record if provided).
 	mirrorCfg := apiConfig{
@@ -1463,5 +1469,80 @@ func TestReadOnlyMirrorServesVerifiedUpstreamCatalogBundleKeylessly(t *testing.T
 	})}}
 	if b, err := syncUpstreamCatalogBundleOnce(context.Background(), legacyClient, primaryBase, trusted, true); err != nil || b != nil {
 		t.Fatalf("expected graceful (nil, nil) skip on 404 legacy upstream, got b=%v err=%v", b, err)
+	}
+}
+
+func TestCatalogSnapshotCooldownAndCanonicalReuse(t *testing.T) {
+	_, priv, err := manifest.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := catalog.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m1, t1 := makeSignedWave2ManifestAndTorrent(t, "model", "Qwen/Qwen3-8B", strings.Repeat("1", 40), 0, priv)
+	if _, err := store.UpsertManifest(m1, t1); err != nil {
+		t.Fatal(err)
+	}
+
+	curNow := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	cfg := apiConfig{
+		publicURL:               "https://openface.co",
+		witnessPrivKey:          priv,
+		catalogSnapshotInterval: 6 * time.Hour,
+		upstreamHF:              "https://huggingface.co",
+	}
+	svc := newWave2Service(context.Background(), store, cfg)
+	svc.nowFn = func() time.Time { return curNow }
+
+	b1, err := svc.getOrBuildCatalogBundle()
+	if err != nil {
+		t.Fatalf("initial getOrBuildCatalogBundle: %v", err)
+	}
+	if svc.bundleBuildCount.Load() != 1 {
+		t.Fatalf("expected bundleBuildCount=1, got %d", svc.bundleBuildCount.Load())
+	}
+
+	// 1. Upstream canary drift bumps CatalogVersion(), but after cooldown expires canonical bytes
+	//    are identical -> must reuse the exact existing InfoHashV2 and DHTRecord (0 churn!).
+	store.RecordUpstreamCheck("model", "Qwen/Qwen3-8B", catalog.UpstreamAlive, strings.Repeat("a", 40), curNow.Add(1*time.Minute))
+	curNow = curNow.Add(6*time.Hour + time.Minute)
+	bDrift, err := svc.getOrBuildCatalogBundle()
+	if err != nil {
+		t.Fatalf("post-drift getOrBuildCatalogBundle: %v", err)
+	}
+	if bDrift.bundle.InfoHashV2 != b1.bundle.InfoHashV2 || bDrift.dhtETag != b1.dhtETag {
+		t.Fatalf("Issue #47: upstream drift rotated catalog snapshot (%s -> %s)", b1.bundle.InfoHashV2, bDrift.bundle.InfoHashV2)
+	}
+	if svc.bundleBuildCount.Load() != 1 {
+		t.Fatalf("expected canonical reuse without incrementing bundleBuildCount, got %d", svc.bundleBuildCount.Load())
+	}
+
+	// 2. Adding a genuine new repo inside the 6h cooldown window coalesces without rotating yet.
+	m2, t2 := makeSignedWave2ManifestAndTorrent(t, "model", "Qwen/Qwen3-32B", strings.Repeat("2", 40), 0, priv)
+	if _, err := store.UpsertManifest(m2, t2); err != nil {
+		t.Fatal(err)
+	}
+	curNow = curNow.Add(30 * time.Minute)
+	bCoalesced, err := svc.getOrBuildCatalogBundle()
+	if err != nil {
+		t.Fatalf("coalesced getOrBuildCatalogBundle: %v", err)
+	}
+	if bCoalesced.bundle.InfoHashV2 != b1.bundle.InfoHashV2 || bCoalesced.bundle.EntryCount != 1 {
+		t.Fatalf("expected 6h cooldown to hold previous bundle, got entries=%d ih=%s", bCoalesced.bundle.EntryCount, bCoalesced.bundle.InfoHashV2)
+	}
+
+	// 3. Once the 6h cooldown elapses, the new repo rolls cleanly into a fresh snapshot bundle.
+	curNow = curNow.Add(6 * time.Hour)
+	bNext, err := svc.getOrBuildCatalogBundle()
+	if err != nil {
+		t.Fatalf("post-cooldown getOrBuildCatalogBundle: %v", err)
+	}
+	if bNext.bundle.EntryCount != 2 || bNext.bundle.InfoHashV2 == b1.bundle.InfoHashV2 {
+		t.Fatalf("expected updated 2-entry snapshot after cooldown, got entries=%d ih=%s", bNext.bundle.EntryCount, bNext.bundle.InfoHashV2)
+	}
+	if svc.bundleBuildCount.Load() != 2 {
+		t.Fatalf("expected bundleBuildCount=2 after real content update, got %d", svc.bundleBuildCount.Load())
 	}
 }

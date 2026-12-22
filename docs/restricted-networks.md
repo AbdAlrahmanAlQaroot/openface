@@ -23,7 +23,7 @@ export OPENFACE_HF_MIRRORS="https://hf-mirror.com"
 
 ## 2. Custom UDP & HTTPS Trackers (with Built-In HTTPS Fallback)
 
-OpenFace's default tracker roster includes both public BEP-15 UDP trackers and an established public HTTPS tracker fallback (`https://tracker.opentrackr.org:443/announce`), so networks where UDP is blocked or proxied over TCP/HTTPS can still discover peers out of the box.
+OpenFace's default tracker roster includes both public BEP-15 UDP trackers and pure-HTTPS tracker fallbacks (`https://tracker.aburaya.live:443/announce` and `https://tracker.pmman.tech:443/announce`, served over TLS without HTTP redirect downgrades), so networks where UDP is blocked or proxied over TCP/HTTPS can still discover peers out of the box.
 
 Append additional trackers or replace the built-in tracker list entirely:
 

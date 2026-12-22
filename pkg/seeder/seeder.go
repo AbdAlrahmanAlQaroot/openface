@@ -11,6 +11,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -50,7 +51,8 @@ const (
 	DefaultMinHoldDuration         = 30 * time.Minute
 	DefaultMinFreeDiskBytes        = int64(10 << 30) // 10 GiB safety floor (used by CLI defaults)
 
-	catalogSnapshotRefreshInterval = 30 * time.Minute
+	catalogSnapshotRefreshInterval = 6 * time.Hour
+	catalogSnapshotRefreshJitter   = 60 * time.Minute
 	maxCatalogTorrentFetchBytes    = int64(2 << 20)  // 2 MiB hard bound on /api/v1/snapshot/catalog.torrent
 	maxCatalogDHTPointerFetchBytes = int64(64 << 10) // 64 KiB hard bound on /api/v1/dht/catalog
 	catalogSnapshotTorrentFilename = "catalog-snapshot.torrent"
@@ -134,6 +136,8 @@ type Daemon struct {
 	catalogInfoHashV1  string
 	catalogETag        string
 	catalogSyncedAt    time.Time
+	catalogNextSyncAt  time.Time
+	catalogJitterFn    func(time.Duration) time.Duration // optional override for deterministic tests
 	lastHeartbeatSig   string
 	dhtRepublishing    atomic.Bool
 	trackerProbing     atomic.Bool
@@ -3038,7 +3042,7 @@ func (d *Daemon) loadCatalogSnapshotFromDisk() {
 		_ = os.Remove(p)
 		return
 	}
-	if _, err := d.p2pEngine.SeedArchive(sanitized, ""); err != nil {
+	if _, err := d.p2pEngine.SeedMetadataArchive(sanitized); err != nil {
 		log.Printf("[openface-seeder] warning: failed to resume persisted catalog snapshot torrent: %v", err)
 		return
 	}
@@ -3049,10 +3053,33 @@ func (d *Daemon) loadCatalogSnapshotFromDisk() {
 	log.Printf("[openface-seeder] resumed P2P catalog snapshot seeding (%s, v2=%s)", syndicate.CatalogTorrentName, v2[:12])
 }
 
-// syncCatalogSnapshot fetches /api/v1/snapshot/catalog.torrent (throttled to at most once every
-// 30 minutes once seeded), strictly validates its root name, single-file catalog.jsonl.gz layout,
-// and <=128 MiB byte bound, then loads it into the embedded P2P engine and drops any older snapshot.
-// Errors are logged as concise warnings and never abort model seeding.
+func (d *Daemon) catalogRefreshJitter() time.Duration {
+	if catalogSnapshotRefreshJitter <= 0 {
+		return 0
+	}
+	if d.catalogJitterFn != nil {
+		j := d.catalogJitterFn(catalogSnapshotRefreshJitter)
+		if j < 0 {
+			return 0
+		}
+		if j > catalogSnapshotRefreshJitter {
+			return catalogSnapshotRefreshJitter
+		}
+		return j
+	}
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return 0
+	}
+	n := binary.BigEndian.Uint64(b[:])
+	return time.Duration(n % uint64(catalogSnapshotRefreshJitter+1))
+}
+
+// syncCatalogSnapshot fetches /api/v1/snapshot/catalog.torrent (throttled to once every
+// 6h + random 0..60m jitter once seeded), strictly validates its root name, single-file
+// catalog.jsonl.gz layout, and <=128 MiB byte bound, then loads it into the embedded P2P
+// engine via SeedMetadataArchive (keeping metadata bytes separate from model download stats)
+// and drops any older snapshot. Errors are logged as concise warnings and never abort model seeding.
 func (d *Daemon) syncCatalogSnapshot(ctx context.Context) {
 	if !d.cfg.SeedCatalog || d.cfg.DryRun || d.p2pEngine == nil {
 		return
@@ -3062,11 +3089,17 @@ func (d *Daemon) syncCatalogSnapshot(ctx context.Context) {
 	prevV2 := d.catalogInfoHashV2
 	prevV1 := d.catalogInfoHashV1
 	prevETag := d.catalogETag
+	nextSync := d.catalogNextSyncAt
 	lastSync := d.catalogSyncedAt
 	d.mu.RUnlock()
 
-	if prevV2 != "" && !lastSync.IsZero() && now.Sub(lastSync) < catalogSnapshotRefreshInterval {
-		return
+	if prevV2 != "" {
+		if !nextSync.IsZero() && now.Before(nextSync) {
+			return
+		}
+		if nextSync.IsZero() && !lastSync.IsZero() && now.Sub(lastSync) < catalogSnapshotRefreshInterval {
+			return
+		}
 	}
 
 	var headers map[string]string
@@ -3084,6 +3117,7 @@ func (d *Daemon) syncCatalogSnapshot(ctx context.Context) {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		d.mu.Lock()
 		d.catalogSyncedAt = now
+		d.catalogNextSyncAt = now.Add(catalogSnapshotRefreshInterval + d.catalogRefreshJitter())
 		d.mu.Unlock()
 		return
 	}
@@ -3123,6 +3157,7 @@ func (d *Daemon) syncCatalogSnapshot(ctx context.Context) {
 			d.catalogETag = newETag
 		}
 		d.catalogSyncedAt = now
+		d.catalogNextSyncAt = now.Add(catalogSnapshotRefreshInterval + d.catalogRefreshJitter())
 		d.mu.Unlock()
 		return
 	}
@@ -3139,13 +3174,14 @@ func (d *Daemon) syncCatalogSnapshot(ctx context.Context) {
 		safeRemoveUnder(filepath.Join(d.cfg.DataDir, "swarm"), syndicate.CatalogTorrentName)
 	}
 
-	if _, seedErr := d.p2pEngine.SeedArchive(sanitized, ""); seedErr != nil {
+	if _, seedErr := d.p2pEngine.SeedMetadataArchive(sanitized); seedErr != nil {
 		log.Printf("[openface-seeder] catalog snapshot seed warning: %v", seedErr)
 		if prevV2 != "" {
 			d.mu.Lock()
 			d.catalogInfoHashV2 = ""
 			d.catalogInfoHashV1 = ""
 			d.catalogETag = ""
+			d.catalogNextSyncAt = time.Time{}
 			d.mu.Unlock()
 		}
 		return
@@ -3162,6 +3198,7 @@ func (d *Daemon) syncCatalogSnapshot(ctx context.Context) {
 	d.catalogInfoHashV1 = v1
 	d.catalogETag = newETag
 	d.catalogSyncedAt = now
+	d.catalogNextSyncAt = now.Add(catalogSnapshotRefreshInterval + d.catalogRefreshJitter())
 	d.mu.Unlock()
 
 	if prevV2 != "" {

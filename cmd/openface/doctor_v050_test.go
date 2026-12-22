@@ -583,7 +583,7 @@ func TestDoctorSOCKS5P2PProxySkipsDirectUDPAndNATProbes(t *testing.T) {
 				},
 				Trackers: []string{
 					"udp://tracker.opentrackr.org:1337/announce",
-					"https://tracker.opentrackr.org:443/announce",
+					"https://tracker.aburaya.live:443/announce",
 				},
 				TrackerProbeFn: func(_ context.Context, rawURL string, _ time.Duration, p string) p2p.TrackerProbeResult {
 					if p != proxyURL {

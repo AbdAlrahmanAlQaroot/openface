@@ -556,8 +556,13 @@ func TestSeedCatalogLifecycle304UpdateAndHostileRejection(t *testing.T) {
 		t.Fatalf("expected 1 active v1 catalog torrent in p2pEngine, got %+v", prog1)
 	}
 
-	// Step 2: Within 30 minutes, SyncOnce MUST throttle and skip fetching catalog.torrent.
-	now = now.Add(10 * time.Minute)
+	// Step 2: Within the 6h (+ jitter) refresh window, SyncOnce MUST throttle and skip fetching catalog.torrent.
+	d.catalogJitterFn = func(max time.Duration) time.Duration { return 30 * time.Minute }
+	d.mu.Lock()
+	d.catalogNextSyncAt = now.Add(catalogSnapshotRefreshInterval + 30*time.Minute)
+	d.mu.Unlock()
+
+	now = now.Add(6*time.Hour + 15*time.Minute)
 	if err := d.SyncOnce(context.Background()); err != nil {
 		t.Fatalf("throttled SyncOnce failed: %v", err)
 	}
@@ -565,11 +570,11 @@ func TestSeedCatalogLifecycle304UpdateAndHostileRejection(t *testing.T) {
 	reqsAfterThrottle := catalogReqs
 	srvMu.Unlock()
 	if reqsAfterThrottle != 1 {
-		t.Fatalf("expected throttled SyncOnce to skip catalog.torrent fetch (want 1 req, got %d)", reqsAfterThrottle)
+		t.Fatalf("expected throttled SyncOnce within 6h+jitter window to skip catalog.torrent fetch (want 1 req, got %d)", reqsAfterThrottle)
 	}
 
-	// Step 3: After 30 minutes, SyncOnce sends If-None-Match and handles 304 Not Modified cleanly.
-	now = now.Add(31 * time.Minute)
+	// Step 3: After 6h+jitter elapses, SyncOnce sends If-None-Match and handles 304 Not Modified cleanly.
+	now = now.Add(20 * time.Minute)
 	if err := d.SyncOnce(context.Background()); err != nil {
 		t.Fatalf("304 SyncOnce failed: %v", err)
 	}
@@ -589,7 +594,7 @@ func TestSeedCatalogLifecycle304UpdateAndHostileRejection(t *testing.T) {
 	servedBytes = hostileMultiFile.TorrentBytes
 	servedETag = `"catalog-hostile"`
 	srvMu.Unlock()
-	now = now.Add(31 * time.Minute)
+	now = now.Add(7 * time.Hour)
 	if err := d.SyncOnce(context.Background()); err != nil {
 		t.Fatalf("SyncOnce must not abort on hostile catalog torrent: %v", err)
 	}
@@ -605,7 +610,7 @@ func TestSeedCatalogLifecycle304UpdateAndHostileRejection(t *testing.T) {
 	srvMu.Lock()
 	servedStatus = http.StatusInternalServerError
 	srvMu.Unlock()
-	now = now.Add(31 * time.Minute)
+	now = now.Add(7 * time.Hour)
 	if err := d.SyncOnce(context.Background()); err != nil {
 		t.Fatalf("SyncOnce must not abort on catalog.torrent HTTP 500: %v", err)
 	}
@@ -620,7 +625,7 @@ func TestSeedCatalogLifecycle304UpdateAndHostileRejection(t *testing.T) {
 	servedDHT = v2DHTRec
 	servedETag = `"catalog-v2"`
 	srvMu.Unlock()
-	now = now.Add(31 * time.Minute)
+	now = now.Add(7 * time.Hour)
 	if err := d.SyncOnce(context.Background()); err != nil {
 		t.Fatalf("v2 update SyncOnce failed: %v", err)
 	}

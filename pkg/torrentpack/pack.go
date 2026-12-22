@@ -24,12 +24,13 @@ import (
 )
 
 // DefaultTrackers provides resilient, public open trackers paired with Mainline DHT/PEX.
-// Includes an established HTTPS tracker fallback so restricted networks and TCP/HTTP/SOCKS5
-// proxies where UDP is blocked can still discover peers without manual tracker configuration.
+// Includes pure-HTTPS tracker fallbacks (no HTTP redirect downgrade) so restricted networks
+// and TCP/HTTP/SOCKS5 proxies where UDP is blocked can still discover peers out of the box.
 var DefaultTrackers = []string{
 	"udp://tracker.openface.co:6969/announce",
 	"udp://tracker.opentrackr.org:1337/announce",
-	"https://tracker.opentrackr.org:443/announce",
+	"https://tracker.aburaya.live:443/announce",
+	"https://tracker.pmman.tech:443/announce",
 	"udp://open.stealth.si:80/announce",
 	"udp://tracker.torrent.eu.org:451/announce",
 	"udp://exodus.desync.com:6969/announce",

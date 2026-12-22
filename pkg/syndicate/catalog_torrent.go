@@ -112,7 +112,7 @@ func BuildCatalogTorrentBundle(entries []catalog.Entry, baseURL string, privKey 
 
 	var jsonlBuf bytes.Buffer
 	for _, e := range verified {
-		line, err := marshalJSONNoEscape(e)
+		line, err := marshalJSONNoEscape(canonicalSnapshotEntry(e))
 		if err != nil {
 			return nil, fmt.Errorf("syndicate: encode catalog entry %s: %w", e.Manifest.RepoID, err)
 		}
@@ -569,6 +569,63 @@ func normalizedRepoType(raw string) string {
 		return "dataset"
 	}
 	return "model"
+}
+
+// canonicalSnapshotEntry strips volatile live-swarm telemetry (seeder counts, tracker
+// scrape counters/timestamps, slice health, upstream canary check/drift fields, and
+// updated_at) from a catalog entry before serializing into the signed P2P catalog snapshot.
+// Preserving only immutable archival metadata, witness attestations, and permanent status
+// markers (rescued deleted/gated or bittorrent_native) prevents live telemetry churn from
+// rotating the snapshot InfoHashV2 and forcing seeders to re-download the full torrent (Issue #47).
+func canonicalSnapshotEntry(e catalog.Entry) catalog.Entry {
+	out := catalog.Entry{
+		Manifest:        e.Manifest,
+		VerifiedWitness: e.Manifest.VerifiedWitnessCount(),
+		VerifiedOrg:     e.VerifiedOrg,
+		HasPickleFiles:  e.HasPickleFiles,
+		HasPythonCode:   e.HasPythonCode,
+		FileCount:       e.FileCount,
+		MinQuantBytes:   e.MinQuantBytes,
+		BaseModel:       e.BaseModel,
+		SubsetCount:     e.SubsetCount,
+		HasTorrentBlob:  e.HasTorrentBlob,
+		DHTRecord:       e.DHTRecord,
+		RevisionCount:   e.RevisionCount,
+	}
+	if len(e.PythonFiles) > 0 {
+		out.PythonFiles = append([]string(nil), e.PythonFiles...)
+	}
+	if catalog.IsRescuedUpstream(e.UpstreamStatus) || strings.EqualFold(strings.TrimSpace(e.UpstreamStatus), catalog.UpstreamBitTorrentNative) {
+		out.UpstreamStatus = strings.ToLower(strings.TrimSpace(e.UpstreamStatus))
+	}
+	if len(e.Subsets) > 0 {
+		out.Subsets = make([]catalog.SubsetSummary, len(e.Subsets))
+		for i, sub := range e.Subsets {
+			sub.SeederCount = 0
+			sub.Health = ""
+			out.Subsets[i] = sub
+		}
+	}
+	if len(e.Variants) > 0 {
+		out.Variants = make([]catalog.VariantSummary, len(e.Variants))
+		for i, v := range e.Variants {
+			v.SeederCount = 0
+			v.Health = ""
+			v.UpstreamAhead = false
+			if !catalog.IsRescuedUpstream(v.UpstreamStatus) && !strings.EqualFold(strings.TrimSpace(v.UpstreamStatus), catalog.UpstreamBitTorrentNative) {
+				v.UpstreamStatus = ""
+			}
+			out.Variants[i] = v
+		}
+	}
+	if len(e.Revisions) > 0 {
+		out.Revisions = make([]catalog.ArchivedRevision, len(e.Revisions))
+		for i, rev := range e.Revisions {
+			rev.SeederCount = 0
+			out.Revisions[i] = rev
+		}
+	}
+	return out
 }
 
 func filterAndSortVerifiedEntries(entries []catalog.Entry) []catalog.Entry {

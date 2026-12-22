@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anacrolix/torrent"
 	"github.com/openface-ai/openface/pkg/fastfetch"
 	"github.com/openface-ai/openface/pkg/torrentpack"
 )
@@ -441,7 +442,8 @@ func TestProbeTrackerBEP15UDPAndHTTPSAndSSRF(t *testing.T) {
 		t.Fatalf("expected bep15-error failure, got %+v", errRes)
 	}
 
-	// 3. HTTPS tracker probe: HEAD 405 -> GET 400 fallback counts as reachable; 503 counts as unreachable.
+	// 3. HTTPS tracker probe: HEAD 405 -> GET 400 fallback, HEAD/GET 404 -> stopped announce bencode fallback,
+	//    HTML 200 rejection, HTTPS->HTTP downgrade rejection, and 503 unreachable.
 	var httpsMode atomic.Int32
 	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch httpsMode.Load() {
@@ -456,27 +458,68 @@ func TestProbeTrackerBEP15UDPAndHTTPSAndSSRF(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 		case 2: // 503 Unavailable
 			w.WriteHeader(http.StatusServiceUnavailable)
+		case 3: // HEAD 404 -> bare GET 404 -> GET ?info_hash=...&event=stopped 200 bencode (aquatic/chihaya/nginx)
+			if r.Method == http.MethodHead || r.URL.Query().Get("info_hash") == "" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if r.URL.Query().Get("event") != "stopped" || r.URL.Query().Get("numwant") != "0" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "d8:completei1e8:intervali1800ee")
+		case 4: // 404 on bare paths, non-bencode HTML 200 on announce fallback -> must fail
+			if r.Method == http.MethodHead || r.URL.Query().Get("info_hash") == "" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "<html><body>not a tracker</body></html>")
+		case 5: // 301 HTTPS -> HTTP downgrade (Issue #48) -> must be rejected by SafeCheckRedirect
+			http.Redirect(w, r, "http://tracker.opentrackr.org:1337/announce", http.StatusMovedPermanently)
 		}
 	}))
 	defer tlsSrv.Close()
 
+	safeTLSClient := tlsSrv.Client()
+	safeTLSClient.CheckRedirect = fastfetch.SafeCheckRedirect
+
 	httpsURL := tlsSrv.URL + "/announce"
 	httpsMode.Store(0)
-	hRes0 := probeTracker(context.Background(), httpsURL, 2*time.Second, "", true, tlsSrv.Client())
+	hRes0 := probeTracker(context.Background(), httpsURL, 2*time.Second, "", true, safeTLSClient)
 	if !hRes0.Reachable || hRes0.Status != "http-400" || hRes0.Scheme != "https" {
 		t.Fatalf("HTTPS tracker HEAD->GET 400 probe failed: %+v", hRes0)
 	}
 
 	httpsMode.Store(1)
-	hRes1 := probeTracker(context.Background(), httpsURL, 2*time.Second, "", true, tlsSrv.Client())
+	hRes1 := probeTracker(context.Background(), httpsURL, 2*time.Second, "", true, safeTLSClient)
 	if !hRes1.Reachable || hRes1.Status != "http-200" {
 		t.Fatalf("HTTPS tracker HEAD 200 probe failed: %+v", hRes1)
 	}
 
 	httpsMode.Store(2)
-	hRes2 := probeTracker(context.Background(), httpsURL, 2*time.Second, "", true, tlsSrv.Client())
+	hRes2 := probeTracker(context.Background(), httpsURL, 2*time.Second, "", true, safeTLSClient)
 	if hRes2.Reachable || hRes2.Status != "http-503" {
 		t.Fatalf("HTTPS tracker 503 should not be reachable: %+v", hRes2)
+	}
+
+	httpsMode.Store(3)
+	hRes3 := probeTracker(context.Background(), httpsURL, 2*time.Second, "", true, safeTLSClient)
+	if !hRes3.Reachable || hRes3.Status != "http-200" {
+		t.Fatalf("HTTPS tracker 404->stopped announce bencode probe failed: %+v", hRes3)
+	}
+
+	httpsMode.Store(4)
+	hRes4 := probeTracker(context.Background(), httpsURL, 2*time.Second, "", true, safeTLSClient)
+	if hRes4.Reachable || !strings.Contains(hRes4.Error, "bencoded") {
+		t.Fatalf("expected non-bencode HTML 200 on announce fallback to fail, got %+v", hRes4)
+	}
+
+	httpsMode.Store(5)
+	hRes5 := probeTracker(context.Background(), httpsURL, 2*time.Second, "", true, safeTLSClient)
+	if hRes5.Reachable || !strings.Contains(strings.ToLower(hRes5.Error), "downgrade") {
+		t.Fatalf("SECURITY (Issue #48): expected HTTPS->HTTP redirect downgrade to be rejected, got %+v", hRes5)
 	}
 }
 
@@ -847,12 +890,15 @@ func TestProbeTrackerSkipsUDPWhenProxyActiveAndRedactsWebSeedErrors(t *testing.T
 }
 
 func TestSOCKS5UDPAssociateTrackerProbeAndEngineRouting(t *testing.T) {
-	// Verify DefaultTrackers ships with an established HTTPS tracker fallback alongside UDP trackers.
+	// Verify DefaultTrackers ships with pure-HTTPS tracker fallbacks alongside UDP trackers
+	// and does not include the downgrading tracker.opentrackr.org:443 URL (Issue #48).
 	hasHTTPSDefault := false
 	for _, tr := range torrentpack.DefaultTrackers {
+		if strings.EqualFold(tr, "https://tracker.opentrackr.org:443/announce") {
+			t.Fatalf("DefaultTrackers must not contain downgrading URL %q (Issue #48)", tr)
+		}
 		if strings.HasPrefix(strings.ToLower(tr), "https://") {
 			hasHTTPSDefault = true
-			break
 		}
 	}
 	if !hasHTTPSDefault {
@@ -1035,5 +1081,157 @@ func TestSOCKS5UDPAssociateTrackerProbeAndEngineRouting(t *testing.T) {
 	}
 	if !sawUDPUnsupported || !sawHTTPSConfigured {
 		t.Fatalf("expected HTTP proxy TrackerStatuses to mark UDP unsupported_by_proxy and HTTPS configured, got %+v", engHTTP.TrackerStatuses())
+	}
+}
+
+func TestSeedMetadataArchiveSeparatedFromModelStats(t *testing.T) {
+	makePayloadTorrent := func(name, relPath string, size int, fill byte) (*torrentpack.PackResult, []byte) {
+		payload := bytes.Repeat([]byte{fill}, size)
+		res, err := torrentpack.PackStream([]torrentpack.FileSpec{
+			{
+				RelPath: relPath,
+				Size:    int64(len(payload)),
+				Open: func() (io.ReadCloser, error) {
+					return io.NopCloser(bytes.NewReader(payload)), nil
+				},
+			},
+		}, torrentpack.PackOptions{
+			Name: name,
+		})
+		if err != nil {
+			t.Fatalf("PackStream(%s): %v", name, err)
+		}
+		return res, payload
+	}
+
+	seedDir := t.TempDir()
+	leechDir := t.TempDir()
+	seeder, err := NewEngine(Config{
+		DataDir:         seedDir,
+		Seed:            true,
+		DisableDHT:      true,
+		DisableUPnP:     true,
+		DisableWebSeeds: true,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine(seeder): %v", err)
+	}
+	defer seeder.Close()
+
+	leecher, err := NewEngine(Config{
+		DataDir:         leechDir,
+		Seed:            true,
+		DisableDHT:      true,
+		DisableUPnP:     true,
+		DisableWebSeeds: true,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine(leecher): %v", err)
+	}
+	defer leecher.Close()
+
+	peerInfo := torrent.PeerInfo{
+		Addr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: seeder.client.LocalPort()},
+	}
+	waitComplete := func(tor *torrent.Torrent, label string) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			if tor.Complete().Bool() {
+				return
+			}
+			tor.AddPeers([]torrent.PeerInfo{peerInfo})
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s to complete (%d/%d bytes)", label, tor.BytesCompleted(), tor.Length())
+	}
+
+	// 1. Seed & download catalog snapshot v1 (64 KiB) as metadata archive.
+	v1Res, v1Data := makePayloadTorrent("openface-catalog-snapshot", "catalog.jsonl.gz", 64<<10, 0x11)
+	v1Dir := filepath.Join(seedDir, "openface-catalog-snapshot")
+	if err := os.MkdirAll(v1Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(v1Dir, "catalog.jsonl.gz"), v1Data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s1, err := seeder.SeedMetadataArchive(v1Res.TorrentBytes)
+	if err != nil {
+		t.Fatalf("seeder v1: %v", err)
+	}
+	s1.VerifyData()
+	l1, err := leecher.SeedMetadataArchive(v1Res.TorrentBytes)
+	if err != nil {
+		t.Fatalf("leecher v1: %v", err)
+	}
+	waitComplete(l1, "catalog-v1")
+
+	st1 := leecher.Stats()
+	if st1.MetadataBytesRead < int64(len(v1Data)) {
+		t.Fatalf("expected MetadataBytesRead >= %d after v1, got %+v", len(v1Data), st1)
+	}
+	if st1.BytesRead != 0 {
+		t.Fatalf("Issue #47: catalog snapshot v1 polluted model BytesRead: %+v", st1)
+	}
+
+	// 2. Drop v1 and replace with catalog snapshot v2 (80 KiB) -> model BytesRead must STILL stay 0!
+	seeder.DropArchive(v1Res.InfoHashV2, v1Res.InfoHashV1, "")
+	leecher.DropArchive(v1Res.InfoHashV2, v1Res.InfoHashV1, "")
+	_ = os.RemoveAll(v1Dir)
+	_ = os.RemoveAll(filepath.Join(leechDir, "openface-catalog-snapshot"))
+
+	v2Res, v2Data := makePayloadTorrent("openface-catalog-snapshot", "catalog.jsonl.gz", 80<<10, 0x22)
+	if err := os.MkdirAll(v1Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(v1Dir, "catalog.jsonl.gz"), v2Data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s2, err := seeder.SeedMetadataArchive(v2Res.TorrentBytes)
+	if err != nil {
+		t.Fatalf("seeder v2: %v", err)
+	}
+	s2.VerifyData()
+	l2, err := leecher.SeedMetadataArchive(v2Res.TorrentBytes)
+	if err != nil {
+		t.Fatalf("leecher v2: %v", err)
+	}
+	waitComplete(l2, "catalog-v2")
+
+	st2 := leecher.Stats()
+	wantMetaTotal := int64(len(v1Data) + len(v2Data))
+	if st2.MetadataBytesRead < wantMetaTotal {
+		t.Fatalf("expected cumulative MetadataBytesRead >= %d across v1+v2 rotation, got %+v", wantMetaTotal, st2)
+	}
+	if st2.BytesRead != 0 {
+		t.Fatalf("Issue #47: catalog snapshot v1+v2 rotation polluted model BytesRead: %+v", st2)
+	}
+
+	// 3. Real model archive download (48 KiB) MUST still count accurately in model BytesRead!
+	mRes, mData := makePayloadTorrent("org--tiny-model@1234567890ab", "weights.bin", 48<<10, 0x33)
+	mDir := filepath.Join(seedDir, "org--tiny-model@1234567890ab")
+	if err := os.MkdirAll(mDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mDir, "weights.bin"), mData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sm, err := seeder.SeedArchive(mRes.TorrentBytes, "")
+	if err != nil {
+		t.Fatalf("seeder model: %v", err)
+	}
+	sm.VerifyData()
+	lm, err := leecher.SeedArchive(mRes.TorrentBytes, "")
+	if err != nil {
+		t.Fatalf("leecher model: %v", err)
+	}
+	waitComplete(lm, "model")
+
+	st3 := leecher.Stats()
+	if st3.BytesRead < int64(len(mData)) {
+		t.Fatalf("expected real model download BytesRead >= %d, got %+v", len(mData), st3)
+	}
+	if st3.BytesRead >= wantMetaTotal {
+		t.Fatalf("expected model BytesRead (%d) to exclude catalog metadata bytes (%d)", st3.BytesRead, st3.MetadataBytesRead)
 	}
 }

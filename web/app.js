@@ -2285,7 +2285,8 @@ function getRevisionCount(entry) {
 const DEFAULT_PUBLIC_TRACKERS = [
   "udp://tracker.openface.co:6969/announce",
   "udp://tracker.opentrackr.org:1337/announce",
-  "https://tracker.opentrackr.org:443/announce",
+  "https://tracker.aburaya.live:443/announce",
+  "https://tracker.pmman.tech:443/announce",
   "udp://open.stealth.si:80/announce",
   "udp://tracker.torrent.eu.org:451/announce",
   "udp://exodus.desync.com:6969/announce",

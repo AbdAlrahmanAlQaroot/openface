@@ -72,13 +72,17 @@ type Config struct {
 }
 
 // SwarmStats reports live telemetry from the embedded P2P engine.
+// BytesRead and BytesWritten track archive/model data transfers (excluding internal catalog
+// snapshot metadata torrents, which are reported separately in MetadataBytesRead/Written).
 type SwarmStats struct {
-	ActiveTorrents   int   `json:"active_torrents"`
-	ConnectedPeers   int   `json:"connected_peers"`
-	BytesRead        int64 `json:"bytes_read"`
-	BytesWritten     int64 `json:"bytes_written"`
-	P2PBytesRead     int64 `json:"p2p_bytes_read"`
-	WebSeedBytesRead int64 `json:"webseed_bytes_read"`
+	ActiveTorrents       int   `json:"active_torrents"`
+	ConnectedPeers       int   `json:"connected_peers"`
+	BytesRead            int64 `json:"bytes_read"`
+	BytesWritten         int64 `json:"bytes_written"`
+	P2PBytesRead         int64 `json:"p2p_bytes_read"`
+	WebSeedBytesRead     int64 `json:"webseed_bytes_read"`
+	MetadataBytesRead    int64 `json:"metadata_bytes_read,omitempty"`
+	MetadataBytesWritten int64 `json:"metadata_bytes_written,omitempty"`
 }
 
 // TorrentProgress captures live download/verification/seeding progress for a single torrent.
@@ -147,6 +151,15 @@ type Engine struct {
 	trackerListenPacket func(network, addr string) (net.PacketConn, error)
 	trackerProbeMu      sync.RWMutex
 	trackerProbes       map[string]cachedTrackerProbe
+
+	// Separate monotonic accounting for internal metadata torrents (e.g. openface-catalog-snapshot)
+	// so periodic catalog snapshot refreshes never inflate model LifetimeDownloaded counters (Issue #47).
+	metaMu             sync.Mutex
+	metaInfoHashes     map[string]struct{}
+	droppedMetaRead    int64
+	droppedMetaWritten int64
+	maxModelRead       int64
+	maxModelWritten    int64
 }
 
 // localCompletionDirName is the directory under DataDir holding the persistent piece
@@ -1312,6 +1325,28 @@ func (e *Engine) SeedArchive(torrentBytes []byte, magnetURI string) (*torrent.To
 	return e.SeedArchiveSlice(torrentBytes, magnetURI, nil)
 }
 
+// SeedMetadataArchive adds an internal metadata torrent (such as openface-catalog-snapshot)
+// and marks its infohash so Engine.Stats separates its transfer bytes into MetadataBytesRead /
+// MetadataBytesWritten instead of inflating model BytesRead / BytesWritten counters (Issue #47).
+func (e *Engine) SeedMetadataArchive(torrentBytes []byte) (*torrent.Torrent, error) {
+	t, err := e.SeedArchive(torrentBytes, "")
+	if err != nil {
+		return nil, err
+	}
+	if t != nil {
+		ih := strings.ToLower(t.InfoHash().HexString())
+		if ih != "" {
+			e.metaMu.Lock()
+			if e.metaInfoHashes == nil {
+				e.metaInfoHashes = make(map[string]struct{})
+			}
+			e.metaInfoHashes[ih] = struct{}{}
+			e.metaMu.Unlock()
+		}
+	}
+	return t, nil
+}
+
 // SeedArchiveSlice adds an OpenFace archive and selectively downloads/seeds ONLY the files
 // listed in allowedPaths (normalized repo-relative paths) using per-file piece priorities
 // (PiecePriorityNone on non-assigned files). Because canonical OpenFace .torrent files are
@@ -1763,6 +1798,14 @@ func (e *Engine) DropArchive(infoHashV2, infoHashV1, torrentName string) (string
 			(wantV2 != "" && len(ih) == 40 && strings.HasPrefix(wantV2, ih)) ||
 			(wantName != "" && name == wantName)
 		if matched {
+			ts := t.Stats()
+			e.metaMu.Lock()
+			if _, isMeta := e.metaInfoHashes[ih]; isMeta {
+				delete(e.metaInfoHashes, ih)
+				e.droppedMetaRead += ts.BytesReadData.Int64()
+				e.droppedMetaWritten += ts.BytesWrittenData.Int64()
+			}
+			e.metaMu.Unlock()
 			t.Drop()
 			e.closeStorage(ih)
 			if e.webSeedTracker != nil {
@@ -2081,14 +2124,60 @@ func (e *Engine) Stats() SwarmStats {
 	if e == nil || e.client == nil {
 		return st
 	}
+	e.metaMu.Lock()
+	var metaSet map[string]struct{}
+	if len(e.metaInfoHashes) > 0 {
+		metaSet = make(map[string]struct{}, len(e.metaInfoHashes))
+		for k := range e.metaInfoHashes {
+			metaSet[k] = struct{}{}
+		}
+	}
+	droppedMetaRead := e.droppedMetaRead
+	droppedMetaWritten := e.droppedMetaWritten
+	e.metaMu.Unlock()
+
 	torrents := e.client.Torrents()
 	st.ActiveTorrents = len(torrents)
+	var activeMetaRead, activeMetaWritten int64
 	for _, t := range torrents {
-		st.ConnectedPeers += t.Stats().ActivePeers
+		ts := t.Stats()
+		st.ConnectedPeers += ts.ActivePeers
+		if len(metaSet) > 0 {
+			ih := strings.ToLower(t.InfoHash().HexString())
+			if _, isMeta := metaSet[ih]; isMeta {
+				activeMetaRead += ts.BytesReadData.Int64()
+				activeMetaWritten += ts.BytesWrittenData.Int64()
+			}
+		}
 	}
 	clStats := e.client.Stats()
-	st.BytesRead = clStats.BytesReadData.Int64()
-	st.BytesWritten = clStats.BytesWrittenData.Int64()
+	metaRead := droppedMetaRead + activeMetaRead
+	metaWritten := droppedMetaWritten + activeMetaWritten
+	modelRead := clStats.BytesReadData.Int64() - metaRead
+	if modelRead < 0 {
+		modelRead = 0
+	}
+	modelWritten := clStats.BytesWrittenData.Int64() - metaWritten
+	if modelWritten < 0 {
+		modelWritten = 0
+	}
+	e.metaMu.Lock()
+	if modelRead > e.maxModelRead {
+		e.maxModelRead = modelRead
+	} else {
+		modelRead = e.maxModelRead
+	}
+	if modelWritten > e.maxModelWritten {
+		e.maxModelWritten = modelWritten
+	} else {
+		modelWritten = e.maxModelWritten
+	}
+	e.metaMu.Unlock()
+
+	st.BytesRead = modelRead
+	st.BytesWritten = modelWritten
+	st.MetadataBytesRead = metaRead
+	st.MetadataBytesWritten = metaWritten
 	st.P2PBytesRead = clStats.PeerConns.BytesReadData.Int64()
 	wsRead := clStats.WebSeeds.BytesReadData.Int64()
 	if e.webSeedTracker != nil {

@@ -36,9 +36,11 @@ type MetricsSnapshot struct {
 	MaxDownloadBps   int64            `json:"max_download_bps"`
 	PinnedRepos       []string            `json:"pinned_repos,omitempty"`
 	NATStatus         *p2p.NATStatus      `json:"nat_status,omitempty"`
-	CatalogSeeding    bool                `json:"catalog_seeding"`
-	CatalogInfoHashV2 string              `json:"catalog_infohash_v2,omitempty"`
-	Trackers          []p2p.TrackerStatus `json:"trackers"`
+	CatalogSeeding              bool                `json:"catalog_seeding"`
+	CatalogInfoHashV2           string              `json:"catalog_infohash_v2,omitempty"`
+	CatalogMetadataBytesRead    int64               `json:"catalog_metadata_bytes_read,omitempty"`
+	CatalogMetadataBytesWritten int64               `json:"catalog_metadata_bytes_written,omitempty"`
+	Trackers                    []p2p.TrackerStatus `json:"trackers"`
 	Stats             StatsSummary        `json:"stats"`
 	AdoptedCount      int                 `json:"adopted_count"`
 	Adopted           []AdoptedSummary    `json:"adopted"`
@@ -134,8 +136,12 @@ func (d *Daemon) MetricsSnapshot() MetricsSnapshot {
 	}
 	natStatus := d.cachedNATStatus()
 	var trackers []p2p.TrackerStatus
+	var catalogMetaRead, catalogMetaWritten int64
 	if d.p2pEngine != nil {
 		trackers = d.p2pEngine.TrackerStatuses()
+		est := d.p2pEngine.Stats()
+		catalogMetaRead = est.MetadataBytesRead
+		catalogMetaWritten = est.MetadataBytesWritten
 	} else if len(d.cfg.Trackers) > 0 || len(d.cfg.ExtraTrackers) > 0 {
 		trackers = configuredTrackerStatuses(d.cfg.Trackers, d.cfg.ExtraTrackers)
 	}
@@ -185,9 +191,11 @@ func (d *Daemon) MetricsSnapshot() MetricsSnapshot {
 		MaxDownloadBps:   maxDown,
 		PinnedRepos:       pinned,
 		NATStatus:         natStatus,
-		CatalogSeeding:    catalogIH != "",
-		CatalogInfoHashV2: catalogIH,
-		Trackers:          trackers,
+		CatalogSeeding:              catalogIH != "",
+		CatalogInfoHashV2:           catalogIH,
+		CatalogMetadataBytesRead:    catalogMetaRead,
+		CatalogMetadataBytesWritten: catalogMetaWritten,
+		Trackers:                    trackers,
 		Stats:             sum,
 		AdoptedCount:      len(items),
 		Adopted:           items,
@@ -277,6 +285,8 @@ func (d *Daemon) MetricsHandler() http.Handler {
 			catalogSeeding = 1
 		}
 		fmt.Fprintf(w, "openface_seeder_catalog_seeding %d\n", catalogSeeding)
+		fmt.Fprintf(w, "openface_seeder_catalog_metadata_downloaded_bytes_total %d\n", snap.CatalogMetadataBytesRead)
+		fmt.Fprintf(w, "openface_seeder_catalog_metadata_uploaded_bytes_total %d\n", snap.CatalogMetadataBytesWritten)
 		workingTrackers := 0
 		for _, tr := range snap.Trackers {
 			if tr.Status == "working" {

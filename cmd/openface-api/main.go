@@ -72,6 +72,7 @@ type apiConfig struct {
 	atprotoKey                string
 	witnessPrivKey            ed25519.PrivateKey
 	presignedCatalogDHT       *dhtkeep.Record
+	catalogSnapshotInterval   time.Duration
 	webhookURLs               []string
 	webhookSecret             string
 	webhookDedupFile          string
@@ -257,6 +258,7 @@ func main() {
 	atprotoPDS := flag.String("atproto-pds", envOr("OPENFACE_ATPROTO_PDS", ""), "Optional HTTPS AT Protocol PDS URL for /.well-known/did.json")
 	atprotoKey := flag.String("atproto-key", envOr("OPENFACE_ATPROTO_KEY", ""), "Optional base58btc Multikey (z...) verification key for /.well-known/did.json")
 	witnessKeyFile := flag.String("witness-key", envOr("OPENFACE_WITNESS_KEY", ""), "Optional Ed25519 witness private key hex file for signing BEP-44 catalog snapshot DHT records")
+	catalogSnapshotIntervalStr := flag.String("catalog-snapshot-interval", envOr("OPENFACE_CATALOG_SNAPSHOT_INTERVAL", "6h"), "Minimum interval between P2P catalog snapshot torrent rebuilds (e.g. 6h; 0 rebuilds on every catalog version change)")
 	webhookURLsCSV := flag.String("webhook-urls", envOr("OPENFACE_WEBHOOK_URLS", ""), "Optional comma-separated HTTPS webhook URLs for signed archive.verified / archive.rescued notifications")
 	webhookSecret := flag.String("webhook-secret", envOr("OPENFACE_WEBHOOK_SECRET", ""), "HMAC-SHA256 signing secret for outbound webhooks (required when --webhook-urls is set)")
 	webhookDedupFile := flag.String("webhook-dedup-file", envOr("OPENFACE_WEBHOOK_DEDUP_FILE", ""), "Optional dedup state file path for idempotent outbound webhook delivery")
@@ -361,32 +363,42 @@ func main() {
 		}
 	}
 
+	catalogSnapInterval := 6 * time.Hour
+	if raw := strings.TrimSpace(*catalogSnapshotIntervalStr); raw != "" {
+		if d, perr := time.ParseDuration(raw); perr == nil && d >= 0 {
+			catalogSnapInterval = d
+		} else {
+			log.Printf("[openface-api] invalid --catalog-snapshot-interval %q; defaulting to %s", raw, catalogSnapInterval)
+		}
+	}
+
 	cfg := applyOnionIsolation(apiConfig{
-		dataDir:            *dataDir,
-		trustedWitnesses:   parsedWitnesses,
-		cosignWitnesses:    parsedCosignWitnesses,
-		publishToken:       strings.TrimSpace(*publishToken),
-		adminToken:         strings.TrimSpace(*adminToken),
-		readOnly:           effectiveReadOnly,
-		trustProxy:         *trustProxy,
-		trustedProxyCIDRs:  proxyCIDRs,
-		trustCloudflare:    *trustCloudflare,
-		upstreamHF:         "https://huggingface.co",
-		previewOfflineOnly: *previewOfflineOnly || effectiveOnion,
-		nostrPubKey:        parsedNostrPubKey,
-		nostrRelays:        parsedNostrRelays,
-		nostrStore:         nostrStore,
-		publicURL:          strings.TrimSpace(*publicURL),
-		onionMode:          effectiveOnion,
-		apDomain:           strings.TrimSpace(*apDomain),
-		apPublicKeyPEM:     apPubPEM,
-		atprotoHandle:      strings.TrimSpace(*atprotoHandle),
-		atprotoPDS:         strings.TrimSpace(*atprotoPDS),
-		atprotoKey:         strings.TrimSpace(*atprotoKey),
-		witnessPrivKey:     witnessPriv,
-		webhookURLs:        parsedWebhookURLs,
-		webhookSecret:      strings.TrimSpace(*webhookSecret),
-		webhookDedupFile:   strings.TrimSpace(*webhookDedupFile),
+		dataDir:                 *dataDir,
+		trustedWitnesses:        parsedWitnesses,
+		cosignWitnesses:         parsedCosignWitnesses,
+		publishToken:            strings.TrimSpace(*publishToken),
+		adminToken:              strings.TrimSpace(*adminToken),
+		readOnly:                effectiveReadOnly,
+		trustProxy:              *trustProxy,
+		trustedProxyCIDRs:       proxyCIDRs,
+		trustCloudflare:         *trustCloudflare,
+		upstreamHF:              "https://huggingface.co",
+		previewOfflineOnly:      *previewOfflineOnly || effectiveOnion,
+		nostrPubKey:             parsedNostrPubKey,
+		nostrRelays:             parsedNostrRelays,
+		nostrStore:              nostrStore,
+		publicURL:               strings.TrimSpace(*publicURL),
+		onionMode:               effectiveOnion,
+		apDomain:                strings.TrimSpace(*apDomain),
+		apPublicKeyPEM:          apPubPEM,
+		atprotoHandle:           strings.TrimSpace(*atprotoHandle),
+		atprotoPDS:              strings.TrimSpace(*atprotoPDS),
+		atprotoKey:              strings.TrimSpace(*atprotoKey),
+		witnessPrivKey:          witnessPriv,
+		catalogSnapshotInterval: catalogSnapInterval,
+		webhookURLs:             parsedWebhookURLs,
+		webhookSecret:           strings.TrimSpace(*webhookSecret),
+		webhookDedupFile:        strings.TrimSpace(*webhookDedupFile),
 	})
 	if serveDID, didErr := validateStartupDIDConfig(cfg); didErr != nil {
 		log.Fatalf("invalid ATProto DID configuration: %v", didErr)
@@ -1647,6 +1659,7 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 	mux.HandleFunc("/api/v1/dht/catalog", wave2Svc.handleDHTCatalog)
 	mux.HandleFunc("/api/v1/snapshot/catalog.torrent", wave2Svc.handleCatalogSnapshotTorrent)
 	mux.HandleFunc("/api/v1/snapshot/openface-catalog-snapshot/catalog.jsonl.gz", wave2Svc.handleCatalogSnapshotGZ)
+	mux.HandleFunc("/api/v1/snapshot/catalog.jsonl.gz", wave2Svc.handleCatalogSnapshotGZ)
 
 	seoSvc := newSEOService(store, webDir, cfg)
 	mux.HandleFunc("/sitemap.xml", seoSvc.handleSitemap)

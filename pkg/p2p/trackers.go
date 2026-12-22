@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -847,24 +848,35 @@ func probeHTTPSTracker(
 		}
 	}
 
-	doProbe := func(method string) (int, error) {
-		req, err := http.NewRequestWithContext(ctx, method, targetURL, nil)
+	doProbe := func(method, reqURL string) (int, []byte, error) {
+		req, err := http.NewRequestWithContext(ctx, method, reqURL, nil)
 		if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 		req.Header.Set("User-Agent", "openface-p2p/1.0 (+https://openface.co)")
 		resp, err := client.Do(req)
 		if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
-		return resp.StatusCode, nil
+		return resp.StatusCode, body, nil
 	}
 
-	code, err := doProbe(http.MethodHead)
-	if err == nil && (code == http.StatusMethodNotAllowed || code == http.StatusNotImplemented) {
-		code, err = doProbe(http.MethodGet)
+	code, body, err := doProbe(http.MethodHead, targetURL)
+	if err == nil && (code == http.StatusNotFound || code == http.StatusMethodNotAllowed || code == http.StatusNotImplemented) {
+		code, body, err = doProbe(http.MethodGet, targetURL)
+	}
+	announceProbed := false
+	if err == nil && code == http.StatusNotFound {
+		// Many pure-HTTPS BitTorrent trackers (e.g. aquatic/chihaya behind reverse proxies)
+		// return 404 on bare /announce without an info_hash query parameter. Fall back to a
+		// read-only BEP-3 stopped announce probe (event=stopped&numwant=0 avoids registering
+		// a peer) and validate a bencoded dictionary response.
+		if probeURL, perr := buildHTTPSAnnounceProbeURL(targetURL); perr == nil {
+			code, body, err = doProbe(http.MethodGet, probeURL)
+			announceProbed = true
+		}
 	}
 	res.Latency = time.Since(start)
 	res.LatencyMs = res.Latency.Milliseconds()
@@ -878,14 +890,49 @@ func probeHTTPSTracker(
 		return res
 	}
 	res.Status = fmt.Sprintf("http-%d", code)
+	if announceProbed {
+		if code == http.StatusOK && isBencodedDict(body) {
+			res.Reachable = true
+			return res
+		}
+		if code == http.StatusBadRequest {
+			res.Reachable = true
+			return res
+		}
+		if code == http.StatusOK {
+			res.Error = "tracker returned HTTP 200 without a bencoded BitTorrent response"
+			return res
+		}
+		res.Error = fmt.Sprintf("tracker returned HTTP %d", code)
+		return res
+	}
 	// BitTorrent HTTP/HTTPS trackers commonly answer 200 OK (bencoded failure reason) or
 	// 400 Bad Request when probed without an info_hash query parameter.
-	if (code >= 200 && code < 400) || code == http.StatusBadRequest {
+	if (code >= 200 && code < 300) || code == http.StatusBadRequest {
 		res.Reachable = true
 		return res
 	}
 	res.Error = fmt.Sprintf("tracker returned HTTP %d", code)
 	return res
+}
+
+func buildHTTPSAnnounceProbeURL(targetURL string) (string, error) {
+	u, err := url.Parse(targetURL)
+	if err != nil {
+		return "", err
+	}
+	const probeQuery = "info_hash=%00%00%00%00%00%00%00%00%00%00%00%00%00%00%00%00%00%00%00%00&peer_id=-OF0500-000000000000&port=6881&uploaded=0&downloaded=0&left=0&compact=1&numwant=0&event=stopped"
+	if u.RawQuery != "" {
+		u.RawQuery += "&" + probeQuery
+	} else {
+		u.RawQuery = probeQuery
+	}
+	return u.String(), nil
+}
+
+func isBencodedDict(b []byte) bool {
+	trimmed := bytes.TrimSpace(b)
+	return len(trimmed) >= 2 && trimmed[0] == 'd' && trimmed[len(trimmed)-1] == 'e'
 }
 
 // socks5PeerDialer implements torrent.Dialer to route outgoing BitTorrent TCP peer connections

@@ -159,6 +159,79 @@ func TestBuildAndVerifyCatalogTorrentBundleDeterministic(t *testing.T) {
 	}
 }
 
+func TestBuildCatalogTorrentBundleStripsVolatileTelemetry(t *testing.T) {
+	pub, priv, err := manifest.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	trusted := map[string]bool{hex.EncodeToString(pub): true}
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+
+	base := makeSignedCatalogEntry(t, "model", "Qwen/Qwen3-32B-GGUF", "", "rev001", 0, catalog.UpstreamAlive, priv)
+	base.Subsets = []catalog.SubsetSummary{{Subset: "part1", SizeBytes: 100, SeederCount: 2, Health: catalog.HealthEndangered, HasTorrentBlob: true}}
+	base.Variants = []catalog.VariantSummary{{RepoID: "Qwen/Qwen3-32B-GGUF", RepoType: "model", Format: "GGUF", SeederCount: 2, Health: catalog.HealthEndangered, UpstreamStatus: catalog.UpstreamAlive, UpstreamAhead: false}}
+	base.Revisions = []catalog.ArchivedRevision{{Manifest: base.Manifest, HasTorrentBlob: true, VerifiedWitness: 1, SeederCount: 1}}
+
+	mutated := base
+	mutated.SeederCount = 99
+	mutated.SyncingCount = 7
+	mutated.TrackerSeeders = 250
+	mutated.TrackerLeechers = 412
+	mutated.TrackerScrapedAt = now.Add(5 * time.Minute)
+	mutated.Health = catalog.HealthImmortal
+	mutated.SliceHealth = &catalog.SliceHealth{TotalSlices: 4, CoveredSlices: 3, MinSliceSeeders: 1}
+	mutated.UpstreamStatus = catalog.UpstreamModified
+	mutated.UpstreamCheckedAt = now.Add(10 * time.Minute)
+	mutated.UpstreamLatestRev = "abcdef0123456789abcdef0123456789abcdef01"
+	mutated.UpstreamCommitSHA = "abcdef0123456789abcdef0123456789abcdef01"
+	mutated.UpstreamAhead = true
+	mutated.UpstreamFailStreak = 2
+	mutated.UpstreamFirstFailAt = now
+	mutated.UpstreamPendingKind = catalog.UpstreamDeleted
+	mutated.Drift = &catalog.DriftSummary{Class: catalog.DriftDocsOnly, UpstreamCommitSHA: mutated.UpstreamCommitSHA}
+	mutated.UpdatedAt = now.Add(20 * time.Minute)
+	mutated.Subsets = []catalog.SubsetSummary{{Subset: "part1", SizeBytes: 100, SeederCount: 44, Health: catalog.HealthImmortal, HasTorrentBlob: true}}
+	mutated.Variants = []catalog.VariantSummary{{RepoID: "Qwen/Qwen3-32B-GGUF", RepoType: "model", Format: "GGUF", SeederCount: 44, Health: catalog.HealthImmortal, UpstreamStatus: catalog.UpstreamModified, UpstreamAhead: true}}
+	mutated.Revisions = []catalog.ArchivedRevision{{Manifest: base.Manifest, HasTorrentBlob: true, VerifiedWitness: 1, SeederCount: 19}}
+
+	rescued := makeSignedCatalogEntry(t, "dataset", "HuggingFaceFW/rescued", "", "rev002", 0, catalog.UpstreamDeleted, priv)
+	btNative := makeSignedCatalogEntry(t, "model", "mistralai/bt-only", "", "rev003", 0, catalog.UpstreamBitTorrentNative, priv)
+
+	b1, err := BuildCatalogTorrentBundle([]catalog.Entry{base, rescued, btNative}, "https://openface.co", priv, now.Unix(), now)
+	if err != nil {
+		t.Fatalf("BuildCatalogTorrentBundle(base): %v", err)
+	}
+	b2, err := BuildCatalogTorrentBundle([]catalog.Entry{mutated, rescued, btNative}, "https://openface.co", priv, now.Unix(), now)
+	if err != nil {
+		t.Fatalf("BuildCatalogTorrentBundle(mutated): %v", err)
+	}
+	if !bytes.Equal(b1.CatalogGZ, b2.CatalogGZ) || b1.InfoHashV2 != b2.InfoHashV2 || b1.InfoHashV1 != b2.InfoHashV1 {
+		t.Fatalf("Issue #47: volatile telemetry mutated snapshot (v2 %s != %s)", b1.InfoHashV2, b2.InfoHashV2)
+	}
+
+	decoded, rejected, err := VerifyCatalogSnapshotGZ(b2.CatalogGZ, trusted)
+	if err != nil || rejected != 0 || len(decoded) != 3 {
+		t.Fatalf("VerifyCatalogSnapshotGZ failed: len=%d rejected=%d err=%v", len(decoded), rejected, err)
+	}
+	byID := make(map[string]catalog.Entry, len(decoded))
+	for _, e := range decoded {
+		byID[e.Manifest.RepoID] = e
+	}
+	gotModel := byID["Qwen/Qwen3-32B-GGUF"]
+	if gotModel.SeederCount != 0 || gotModel.TrackerSeeders != 0 || gotModel.SliceHealth != nil || gotModel.UpstreamAhead || gotModel.Drift != nil || gotModel.UpstreamStatus != "" || !gotModel.UpdatedAt.IsZero() {
+		t.Fatalf("expected volatile fields stripped from snapshot entry, got %+v", gotModel)
+	}
+	if gotModel.Subsets[0].SeederCount != 0 || gotModel.Variants[0].SeederCount != 0 || gotModel.Revisions[0].SeederCount != 0 {
+		t.Fatalf("expected nested volatile counts stripped: subsets=%+v variants=%+v revs=%+v", gotModel.Subsets, gotModel.Variants, gotModel.Revisions)
+	}
+	if byID["HuggingFaceFW/rescued"].UpstreamStatus != catalog.UpstreamDeleted {
+		t.Fatalf("expected permanent RESCUED status preserved, got %q", byID["HuggingFaceFW/rescued"].UpstreamStatus)
+	}
+	if byID["mistralai/bt-only"].UpstreamStatus != catalog.UpstreamBitTorrentNative {
+		t.Fatalf("expected permanent bittorrent_native status preserved, got %q", byID["mistralai/bt-only"].UpstreamStatus)
+	}
+}
+
 func TestCatalogTorrentRejectsForgedWitnessAndDowngrade(t *testing.T) {
 	pubGood, privGood, err := manifest.GenerateKeypair()
 	if err != nil {
