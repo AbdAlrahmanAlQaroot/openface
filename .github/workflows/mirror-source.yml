@@ -62,9 +62,24 @@ jobs:
           fi
 
           REMOTE_URL="https://codeberg.org/${TARGET_REPO}.git"
-          echo "Mirroring refs/heads/main and tags to ${REMOTE_URL}..."
+          echo "Mirroring refs/heads/main and missing tags to ${REMOTE_URL}..."
           git -c "http.https://codeberg.org/.extraheader=${AUTH_HEADER}" push "${REMOTE_URL}" refs/heads/main:refs/heads/main
-          git -c "http.https://codeberg.org/.extraheader=${AUTH_HEADER}" push "${REMOTE_URL}" --tags
+
+          # Push only tags not yet present on Codeberg (never force-overwrite existing immutable tags).
+          REMOTE_TAGS="$(git -c "http.https://codeberg.org/.extraheader=${AUTH_HEADER}" ls-remote --tags --refs "${REMOTE_URL}" | awk '{print $2}' || true)"
+          MISSING_TAGS=()
+          while IFS= read -r ref; do
+            [ -n "${ref}" ] || continue
+            if ! printf '%s\n' "${REMOTE_TAGS}" | grep -Fxq "${ref}"; then
+              MISSING_TAGS+=("${ref}:${ref}")
+            fi
+          done < <(git for-each-ref --format='%(refname)' refs/tags)
+          if [ "${#MISSING_TAGS[@]}" -gt 0 ]; then
+            echo "Pushing ${#MISSING_TAGS[@]} new tag(s) to Codeberg..."
+            git -c "http.https://codeberg.org/.extraheader=${AUTH_HEADER}" push "${REMOTE_URL}" "${MISSING_TAGS[@]}"
+          else
+            echo "All tags are already mirrored on Codeberg."
+          fi
           echo "Successfully mirrored source and tags to Codeberg (${TARGET_REPO})."
 
   mirror-radicle:
