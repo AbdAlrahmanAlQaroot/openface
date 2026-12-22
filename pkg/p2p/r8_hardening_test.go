@@ -147,6 +147,12 @@ func TestSeedArchiveSliceAppliesPrioritiesSynchronouslyWhenInfoReady(t *testing.
 		t.Fatalf("expected completed slice {000} seeding immediately: %+v", prog[0])
 	}
 
+	inventory, truncated := eng.DashboardInventory(1)
+	if truncated || len(inventory) != 1 || len(inventory[0].Files) != 1 ||
+		inventory[0].Files[0].Path != "data/000.parquet" || inventory[0].Files[0].Completed != int64(len(fileA)) {
+		t.Fatalf("dashboard must include only assigned files: %+v", inventory)
+	}
+
 	// 2. Expand slice to {data/000.parquet, data/001.parquet}: Progress() MUST reflect expanded
 	//    TargetBytes and Seeding == false IMMEDIATELY upon SeedArchiveSlice return (zero async race!).
 	if _, err := eng.SeedArchiveSlice(res.TorrentBytes, "", map[string]bool{
@@ -154,6 +160,9 @@ func TestSeedArchiveSliceAppliesPrioritiesSynchronouslyWhenInfoReady(t *testing.
 		"data/001.parquet": true,
 	}); err != nil {
 		t.Fatalf("SeedArchiveSlice(expand): %v", err)
+	}
+	if limited, cut := eng.DashboardInventory(1); !cut || len(limited[0].Files) != 1 {
+		t.Fatal("dashboard must flag a truncated inventory")
 	}
 	progExpanded := eng.Progress()
 	wantExpandedTarget := int64(len(fileA) + len(fileB))

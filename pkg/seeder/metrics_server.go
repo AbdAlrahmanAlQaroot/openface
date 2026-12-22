@@ -22,18 +22,18 @@ var embeddedLogoPNG []byte
 
 // MetricsSnapshot is the JSON payload served by the optional local seeder metrics endpoint (/api/stats).
 type MetricsSnapshot struct {
-	PeerID           string           `json:"peer_id"`
-	Region           string           `json:"region"`
-	Strategy         string           `json:"strategy"`
-	StorageBudget    int64            `json:"storage_budget_bytes"`
-	UsedBytes        int64            `json:"used_bytes"`
-	DiskTotalBytes   int64            `json:"disk_total_bytes"`
-	DiskUsedBytes    int64            `json:"disk_used_bytes"`
-	DiskFreeBytes    int64            `json:"disk_free_bytes"`
-	MinFreeDiskBytes int64            `json:"min_free_disk_bytes"`
-	ActiveSchedule   string           `json:"active_schedule,omitempty"`
-	MaxUploadBps     int64            `json:"max_upload_bps"`
-	MaxDownloadBps   int64            `json:"max_download_bps"`
+	PeerID            string              `json:"peer_id"`
+	Region            string              `json:"region"`
+	Strategy          string              `json:"strategy"`
+	StorageBudget     int64               `json:"storage_budget_bytes"`
+	UsedBytes         int64               `json:"used_bytes"`
+	DiskTotalBytes    int64               `json:"disk_total_bytes"`
+	DiskUsedBytes     int64               `json:"disk_used_bytes"`
+	DiskFreeBytes     int64               `json:"disk_free_bytes"`
+	MinFreeDiskBytes  int64               `json:"min_free_disk_bytes"`
+	ActiveSchedule    string              `json:"active_schedule,omitempty"`
+	MaxUploadBps      int64               `json:"max_upload_bps"`
+	MaxDownloadBps    int64               `json:"max_download_bps"`
 	PinnedRepos       []string            `json:"pinned_repos,omitempty"`
 	NATStatus         *p2p.NATStatus      `json:"nat_status,omitempty"`
 	CatalogSeeding    bool                `json:"catalog_seeding"`
@@ -171,18 +171,18 @@ func (d *Daemon) MetricsSnapshot() MetricsSnapshot {
 		Now:              now,
 	})
 	return MetricsSnapshot{
-		PeerID:           d.cfg.PeerID,
-		Region:           d.cfg.Region,
-		Strategy:         d.cfg.Strategy,
-		StorageBudget:    d.cfg.StorageBudget,
-		UsedBytes:        used,
-		DiskTotalBytes:   diskUsage.TotalBytes,
-		DiskUsedBytes:    diskUsage.UsedBytes,
-		DiskFreeBytes:    diskUsage.FreeBytes,
-		MinFreeDiskBytes: d.cfg.MinFreeDiskBytes,
-		ActiveSchedule:   activeSched,
-		MaxUploadBps:     maxUp,
-		MaxDownloadBps:   maxDown,
+		PeerID:            d.cfg.PeerID,
+		Region:            d.cfg.Region,
+		Strategy:          d.cfg.Strategy,
+		StorageBudget:     d.cfg.StorageBudget,
+		UsedBytes:         used,
+		DiskTotalBytes:    diskUsage.TotalBytes,
+		DiskUsedBytes:     diskUsage.UsedBytes,
+		DiskFreeBytes:     diskUsage.FreeBytes,
+		MinFreeDiskBytes:  d.cfg.MinFreeDiskBytes,
+		ActiveSchedule:    activeSched,
+		MaxUploadBps:      maxUp,
+		MaxDownloadBps:    maxDown,
 		PinnedRepos:       pinned,
 		NATStatus:         natStatus,
 		CatalogSeeding:    catalogIH != "",
@@ -229,6 +229,7 @@ func configuredTrackerStatuses(customTrackers, extraTrackers []string) []p2p.Tra
 // MetricsHandler returns the HTTP handler for the optional local seeder metrics & status dashboard.
 func (d *Daemon) MetricsHandler() http.Handler {
 	mux := http.NewServeMux()
+	d.registerDashboard(mux)
 	mux.HandleFunc("/api/stats", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -774,6 +775,7 @@ footer{margin-top:26px;padding-top:16px;border-top:1px solid var(--border);font-
       <span class="live-pill"><span class="live-dot" aria-hidden="true"></span>Live<span class="nav-hide-sm"> · 5s</span></span>
     </div>
     <nav class="topbar-right" aria-label="Local telemetry endpoints">
+      <a class="nav-link" href="/dashboard">Interactive Dashboard</a>
       <a class="nav-link" href="/api/stats">JSON</a>
       <a class="nav-link" href="/metrics">Prometheus</a>
       <a class="nav-link" href="/badge.svg">Badge SVG</a>
@@ -868,7 +870,7 @@ footer{margin-top:26px;padding-top:16px;border-top:1px solid var(--border);font-
 
   <footer>
     <span>OpenFace Local Seeder · Persistent local telemetry in <code>seeder_stats.json</code></span>
-    <span>Endpoints: <a href="/api/stats" class="mono-sm">/api/stats</a> · <a href="/metrics" class="mono-sm">/metrics</a> · <a href="/badge.svg" class="mono-sm">/badge.svg</a></span>
+    <span>Endpoints: <a href="/dashboard" class="mono-sm">Interactive Dashboard</a> · <a href="/api/stats" class="mono-sm">/api/stats</a> · <a href="/metrics" class="mono-sm">/metrics</a> · <a href="/badge.svg" class="mono-sm">/badge.svg</a></span>
   </footer>
 </main>
 </body></html>`,
@@ -1197,7 +1199,7 @@ func (d *Daemon) startMetricsServer(ctx context.Context) *http.Server {
 	d.metricsWG.Add(2)
 	go func() {
 		defer d.metricsWG.Done()
-		log.Printf("[openface-seeder] local metrics & status dashboard listening on http://%s (/ , /api/stats , /metrics)", addr)
+		log.Printf("[openface-seeder] local metrics & status dashboard listening on http://%s (/dashboard, /, /api/stats, /api/dashboard, /metrics)", addr)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Printf("[openface-seeder] metrics server warning (%s): %v", addr, err)
 		}

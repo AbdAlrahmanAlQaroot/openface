@@ -75,6 +75,7 @@ Before selecting a path, operators typically check local OS/architecture (`uname
    - `ENABLE_UPNP` (`--upnp`): `true` (default) to automatically map `TORRENT_PORT` on UPnP-capable home routers
    - `LATENCY_PAD_MS`: optional P2P/DHT RTT padding range (e.g. `50-200`) behind a VPN
    - `ENABLE_REBALANCE`: `true` (default) or `false`
+   - [Interactive seeder dashboard and screenshot guide](seeder-dashboard.md) · Open `/dashboard` on the configured metrics listener. The root page retains its five-second automatic refresh.
    - `OPENFACE_METRICS_ADDR`: optional local `v0.5.0` status dashboard (`http://127.0.0.1:9090/` — featuring a zero-JS strict-CSP rolling 15-minute SVG upload/download bandwidth chart, active Quiet Hours schedule chip, real data-volume disk usage bar with guard floor, Catalog Snapshot seeding chip, and NAT status), `/api/stats`, and Prometheus `/metrics` (set `127.0.0.1:9090` natively or `:9090` mapped to `127.0.0.1:9090` in Docker; disabled when empty)
    - `TORRENT_PORT`: default `6881` (TCP + UDP) for `openface-seeder` Docker/NAS daemons (the CLI `openface seed` background daemon defaults to port `6883`)
    - **Restricted-network & proxy env vars (`v0.5.0`; see [`docs/restricted-networks.md`](restricted-networks.md)):**

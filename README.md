@@ -225,6 +225,8 @@ docker run -d --name openface-seeder --restart unless-stopped \
 
 Fine-grained homelab controls (`v0.4.4`–`v0.5.0`): cap ingress/egress with `--max-upload` / `--max-download` (`MAX_UPLOAD_RATE` / `MAX_DOWNLOAD_RATE`), set Quiet Hours via `--schedule "23:00-07:00=unlimited,07:00-23:00=5MB"` (`BANDWIDTH_SCHEDULE`), pin favorites with `--pin` (`PIN_REPOS`), filter with `--models-only` / `--only-org` / `--exclude`, enforce `--min-free-disk` (`MIN_FREE_DISK`, default `10GB`), and inspect UPnP/NAT port reachability via `openface doctor` (default port `6883` for `openface seed`; `6881` for `openface-seeder`).
 
+**Local seeder dashboard** · [Setup, screenshots and controls](docs/seeder-dashboard.md). With the metrics listener enabled on this build, open [the interactive dashboard](http://127.0.0.1:9090/dashboard) or use the automatically refreshed zero-JavaScript status page at `/`.
+
 Running on **Unraid, TrueNAS, Synology, CasaOS, or Docker Compose**? Grab a ready-made hardened template from [`deploy/nas/`](deploy/nas/). Enable `-e OPENFACE_METRICS_ADDR=:9090` (mapped to `127.0.0.1:9090`, or `--metrics-addr 127.0.0.1:9090` natively) for a 100% local status dashboard with a 14-day daily upload chart, persistent local starter milestones, `/api/stats`, and Prometheus `/metrics` — or run `openface status` anytime in your terminal.
 
 **Using an AI coding/ops agent (Hermes, Antigravity, Cursor, Codex, etc.)?** Point it at the Git-auditable [docs/node-setup.md](docs/node-setup.md) reference doc and review exact commands before running anything:

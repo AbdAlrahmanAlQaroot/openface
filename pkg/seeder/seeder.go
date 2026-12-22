@@ -122,6 +122,7 @@ type Daemon struct {
 	progress           map[string]*transferTracker // key (torrent name or infohash) -> progress state
 	stats              *StatsStore
 	mu                 sync.RWMutex     // guards snapshot, active schedule/rate limits, cached NAT status, and catalog snapshot state
+	dashboardNames     map[string]string
 	adoptedSnap        []AdoptedSummary // read-only snapshot refreshed whenever adopted changes
 	usedBytesSnap      int64
 	activeScheduleRule string
@@ -2005,7 +2006,14 @@ func (d *Daemon) loadState() {
 
 func (d *Daemon) refreshAdoptedSnapshot() {
 	snap := make([]AdoptedSummary, 0, len(d.adopted))
+	names := make(map[string]string)
 	for _, rec := range d.adopted {
+		if rec.InfoHashV1 != "" {
+			names[strings.ToLower(rec.InfoHashV1)] = rec.RepoID
+		}
+		if len(rec.InfoHashV2) >= 40 {
+			names[strings.ToLower(rec.InfoHashV2[:40])] = rec.RepoID
+		}
 		var tierCopy *int
 		if rec.Tier != nil {
 			t := *rec.Tier
@@ -2028,6 +2036,7 @@ func (d *Daemon) refreshAdoptedSnapshot() {
 	}
 	d.mu.Lock()
 	d.adoptedSnap = snap
+	d.dashboardNames = names
 	d.usedBytesSnap = d.usedBytes
 	d.mu.Unlock()
 }

@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>OpenFace · Local seeder</title>
+    <link rel="icon" href="/logo.png" />
+    <link rel="stylesheet" href="/dashboard/app.css" />
+    <script defer src="/dashboard/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <a class="brand" href="/"
+        ><img alt="" width="28" src="/logo.png" />
+        <div>openface<span>.local</span></div></a
+      >
+      <nav aria-label="Dashboard" id="nav"></nav>
+      <small id="status" role="status">Connecting…</small>
+      <button id="settings">Settings</button>
+    </header>
+    <main>
+      <div class="row">
+        <div>
+          <h1 id="heading">Seeder overview</h1>
+          <div id="meta" class="group muted"></div>
+        </div>
+        <div class="group">
+          <button id="pause">Pause feed</button
+          ><button id="layout">Edit layout</button>
+        </div>
+      </div>
+      <div id="controls" class="group tools"></div>
+      <div id="content"><p>Waiting for local telemetry…</p></div>
+      <footer class="row">
+        <a href="/">Auto-refresh status</a><a href="/api/stats">JSON</a
+        ><a href="/metrics">Prometheus</a><a href="/badge.svg">Badge SVG</a>
+      </footer>
+    </main>
+    <dialog id="settingsPanel">
+      <div class="row">
+        <h2>Display settings</h2>
+        <button id="close">Close</button>
+      </div>
+      <label
+        >Speed units
+        <select id="units">
+          <option>Mbps</option>
+          <option>MB/s</option>
+        </select></label
+      >
+      <label><input type="checkbox" id="density" /> Compact tables</label>
+      <button id="reset">Reset layout and display settings</button>
+    </dialog>
+  </body>
+</html>
