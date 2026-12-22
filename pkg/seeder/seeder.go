@@ -141,10 +141,26 @@ type Daemon struct {
 	metricsCancel      context.CancelFunc
 }
 
+const stalledDownloadLogInterval = 5 * time.Minute
+
 type transferTracker struct {
 	lastBytes      int64
 	lastSample     time.Time
+	lastLoggedAt   time.Time
 	loggedComplete bool
+}
+
+// shouldLogDownloadProgress reports whether an active download should emit a progress log line.
+// It logs immediately on the first sample and whenever bytes advance, while throttling stalled
+// downloads (0 byte change) to stalledDownloadLogInterval to prevent noisy 5-second log spam.
+func shouldLogDownloadProgress(tr *transferTracker, bytesCompleted int64, now time.Time) bool {
+	if tr.lastLoggedAt.IsZero() {
+		return true
+	}
+	if bytesCompleted != tr.lastBytes {
+		return true
+	}
+	return now.Sub(tr.lastLoggedAt) >= stalledDownloadLogInterval
 }
 
 type adoptedRepo struct {
@@ -525,6 +541,7 @@ func (d *Daemon) logTransferProgress() {
 			d.progress[key] = tr
 			if tp.Seeding {
 				tr.loggedComplete = true
+				tr.lastLoggedAt = now
 				log.Printf("[openface-seeder] verified & seeding %s (%s, 100%% verified, peers=%d)",
 					label, formatHumanBytes(tp.TargetBytes), tp.ActivePeers)
 			}
@@ -534,6 +551,7 @@ func (d *Daemon) logTransferProgress() {
 		if tp.Seeding {
 			if !tr.loggedComplete {
 				tr.loggedComplete = true
+				tr.lastLoggedAt = now
 				log.Printf("[openface-seeder] verified & seeding %s (%s, 100%% verified, peers=%d)",
 					label, formatHumanBytes(tp.TargetBytes), tp.ActivePeers)
 			}
@@ -546,18 +564,21 @@ func (d *Daemon) logTransferProgress() {
 		if tp.TargetBytes <= 0 {
 			continue
 		}
-		dt := now.Sub(tr.lastSample).Seconds()
-		var rateBps float64
-		if dt > 0 && tp.BytesCompleted >= tr.lastBytes {
-			rateBps = float64(tp.BytesCompleted-tr.lastBytes) / dt
+		if shouldLogDownloadProgress(tr, tp.BytesCompleted, now) {
+			dt := now.Sub(tr.lastSample).Seconds()
+			var rateBps float64
+			if dt > 0 && tp.BytesCompleted >= tr.lastBytes {
+				rateBps = float64(tp.BytesCompleted-tr.lastBytes) / dt
+			}
+			pct := (float64(tp.BytesCompleted) / float64(tp.TargetBytes)) * 100
+			if pct > 100 {
+				pct = 100
+			}
+			log.Printf("[openface-seeder] downloading %s: %.1f%% (%s / %s, %s/s, peers=%d)",
+				label, pct, formatHumanBytes(tp.BytesCompleted), formatHumanBytes(tp.TargetBytes),
+				formatHumanBytes(int64(rateBps)), tp.ActivePeers)
+			tr.lastLoggedAt = now
 		}
-		pct := (float64(tp.BytesCompleted) / float64(tp.TargetBytes)) * 100
-		if pct > 100 {
-			pct = 100
-		}
-		log.Printf("[openface-seeder] downloading %s: %.1f%% (%s / %s, %s/s, peers=%d)",
-			label, pct, formatHumanBytes(tp.BytesCompleted), formatHumanBytes(tp.TargetBytes),
-			formatHumanBytes(int64(rateBps)), tp.ActivePeers)
 		tr.lastBytes = tp.BytesCompleted
 		tr.lastSample = now
 	}
@@ -1965,10 +1986,12 @@ func (d *Daemon) refreshAdoptedSnapshot() {
 		}
 		snap = append(snap, AdoptedSummary{
 			RepoID:     rec.RepoID,
-			RepoType:   rec.RepoType,
-			Subset:     rec.Subset,
-			InfoHashV2: rec.InfoHashV2,
-			SizeBytes:  rec.SizeBytes,
+			RepoType:    rec.RepoType,
+			Subset:      rec.Subset,
+			InfoHashV1:  rec.InfoHashV1,
+			InfoHashV2:  rec.InfoHashV2,
+			TorrentName: rec.TorrentName,
+			SizeBytes:   rec.SizeBytes,
 			Full:       rec.Full,
 			Slices:     append([]string(nil), rec.Slices...),
 			Tier:       tierCopy,

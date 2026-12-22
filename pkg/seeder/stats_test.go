@@ -13,6 +13,7 @@ import (
 
 	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/manifest"
+	"github.com/openface-ai/openface/pkg/p2p"
 )
 
 func TestStatsStoreRollingWindowsAndRestartPersistence(t *testing.T) {
@@ -755,5 +756,140 @@ func TestDashboardRollingBandwidthChart(t *testing.T) {
 	}
 	if strings.Contains(bodyChart, "<script") {
 		t.Fatalf("dashboard must remain zero-JS under strict CSP")
+	}
+}
+
+func TestShouldLogDownloadProgressThrottlesStalledDownloads(t *testing.T) {
+	base := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	tr := &transferTracker{lastBytes: 480, lastSample: base}
+
+	// 1. First sample always logs immediately.
+	if !shouldLogDownloadProgress(tr, 480, base.Add(5*time.Second)) {
+		t.Fatal("expected first download sample to log immediately")
+	}
+	tr.lastLoggedAt = base.Add(5 * time.Second)
+
+	// 2. Stalled download (no byte change) within 5 minutes is suppressed.
+	if shouldLogDownloadProgress(tr, 480, base.Add(10*time.Second)) {
+		t.Fatal("expected stalled download to be throttled after 5s")
+	}
+	if shouldLogDownloadProgress(tr, 480, base.Add(4*time.Minute+59*time.Second)) {
+		t.Fatal("expected stalled download to remain throttled before 5m interval")
+	}
+
+	// 3. Stalled download logs again once the throttle interval elapses.
+	if !shouldLogDownloadProgress(tr, 480, base.Add(5*time.Minute+5*time.Second)) {
+		t.Fatal("expected stalled download to log once throttle interval elapses")
+	}
+	tr.lastLoggedAt = base.Add(5*time.Minute + 5*time.Second)
+
+	// 4. Actual byte progress always logs immediately even right after a prior log.
+	if !shouldLogDownloadProgress(tr, 1024, base.Add(5*time.Minute+10*time.Second)) {
+		t.Fatal("expected active progress (byte increase) to log immediately")
+	}
+}
+
+func TestDashboardAdoptedArchivesShowLiveSyncStatus(t *testing.T) {
+	d, err := NewDaemon(Config{
+		DataDir:       t.TempDir(),
+		StorageBudget: 400_000_000_000,
+		DryRun:        true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	ihSeed := strings.Repeat("a", 64)
+	ihSync := strings.Repeat("b", 64)
+	ihQueue := strings.Repeat("c", 64)
+	d.adopted[ihSeed] = adoptedRepo{
+		RepoID:      "Qwen/Qwen3-0.6B-FP8",
+		RepoType:    "model",
+		InfoHashV2:  ihSeed,
+		TorrentName: "Qwen--Qwen3-0.6B-FP8@111111111111",
+		SizeBytes:   1_078_885_538,
+		Full:        true,
+	}
+	d.adopted[ihSync] = adoptedRepo{
+		RepoID:      "local-inference-lab/Step-5-Preview-FLARE",
+		RepoType:    "model",
+		InfoHashV2:  ihSync,
+		TorrentName: "local-inference-lab--Step-5-Preview-FLARE@397b7562e7e8",
+		SizeBytes:   7000,
+		Full:        true,
+	}
+	d.adopted[ihQueue] = adoptedRepo{
+		RepoID:      "org/queued-archive",
+		RepoType:    "dataset",
+		InfoHashV2:  ihQueue,
+		TorrentName: "org--queued-archive@222222222222",
+		SizeBytes:   5_000_000,
+		Full:        false,
+		Slices:      []string{"s00"},
+	}
+	d.refreshAdoptedSnapshot()
+
+	d.progressFn = func() []p2p.TorrentProgress {
+		return []p2p.TorrentProgress{
+			{
+				Name:           "Qwen--Qwen3-0.6B-FP8@111111111111",
+				InfoHash:       ihSeed[:40],
+				BytesCompleted: 1_078_885_538,
+				TargetBytes:    1_078_885_538,
+				ActivePeers:    12,
+				Seeding:        true,
+			},
+			{
+				Name:           "local-inference-lab--Step-5-Preview-FLARE@397b7562e7e8",
+				InfoHash:       ihSync[:40],
+				BytesCompleted: 480,
+				TargetBytes:    7000,
+				ActivePeers:    14,
+				Seeding:        false,
+			},
+		}
+	}
+
+	// 1. /api/stats exposes state, progress_pct, and active_peers on adopted archives.
+	recJSON := httptest.NewRecorder()
+	d.MetricsHandler().ServeHTTP(recJSON, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/api/stats", nil))
+	if recJSON.Code != http.StatusOK {
+		t.Fatalf("/api/stats status=%d", recJSON.Code)
+	}
+	var snap MetricsSnapshot
+	if err := json.NewDecoder(recJSON.Body).Decode(&snap); err != nil {
+		t.Fatalf("decode /api/stats: %v", err)
+	}
+	byRepo := make(map[string]AdoptedSummary, len(snap.Adopted))
+	for _, a := range snap.Adopted {
+		byRepo[a.RepoID] = a
+	}
+	if a := byRepo["Qwen/Qwen3-0.6B-FP8"]; a.State != "seeding" || a.ProgressPct != 100 || a.ActivePeers != 12 {
+		t.Fatalf("unexpected seeding summary: %+v", a)
+	}
+	if a := byRepo["local-inference-lab/Step-5-Preview-FLARE"]; a.State != "syncing" || a.ProgressPct < 6.8 || a.ProgressPct > 6.9 || a.ActivePeers != 14 {
+		t.Fatalf("unexpected syncing summary: %+v", a)
+	}
+	if a := byRepo["org/queued-archive"]; a.State != "queued" {
+		t.Fatalf("unexpected queued summary: %+v", a)
+	}
+
+	// 2. HTML dashboard renders Status column, summary chips, and per-row pills cleanly.
+	recHTML := httptest.NewRecorder()
+	d.MetricsHandler().ServeHTTP(recHTML, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/", nil))
+	body := recHTML.Body.String()
+	for _, want := range []string{
+		"<th>Status</th>",
+		"1 Seeding",
+		"1 Syncing",
+		"Syncing 6.9%",
+		"12 peers",
+		"14 peers",
+		">Queued<",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("dashboard HTML missing %q", want)
+		}
 	}
 }
