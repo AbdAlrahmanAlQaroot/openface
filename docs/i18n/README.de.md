@@ -225,7 +225,7 @@ docker run -d --name openface-seeder --restart unless-stopped \
   ghcr.io/openface-ai/openface-seeder:v0.5.0
 ```
 
-Feingranulare Homelab-Steuerung (`v0.4.4`–`v0.5.0`): Begrenze Ein- und Ausgänge mit `--max-upload` / `--max-download` (`MAX_UPLOAD_RATE` / `MAX_DOWNLOAD_RATE`), konfiguriere Ruhezeiten (Quiet Hours) über `--schedule "23:00-07:00=unlimited,07:00-23:00=5MB"` (`BANDWIDTH_SCHEDULE`), pinne Favoriten mit `--pin` (`PIN_REPOS`), filtere mit `--models-only` / `--only-org` / `--exclude`, erzwinge freien Mindestspeicher über `--min-free-disk` (`MIN_FREE_DISK`, Standard `10GB`) und prüfe die UPnP-/NAT-Porterreichbarkeit mit `openface doctor` (Standardport `6883` für `openface seed`; `6881` für `openface-seeder`).
+Feingranulare Homelab-Steuerung (`v0.4.4`–`v0.5.0`): Begrenze Up- und Download-Raten mit `--max-upload` / `--max-download` (`MAX_UPLOAD_RATE` / `MAX_DOWNLOAD_RATE`), konfiguriere Ruhezeiten (Quiet Hours) über `--schedule "23:00-07:00=unlimited,07:00-23:00=5MB"` (`BANDWIDTH_SCHEDULE`), pinne Favoriten mit `--pin` (`PIN_REPOS`), filtere mit `--models-only` / `--only-org` / `--exclude`, erzwinge freien Mindestspeicher über `--min-free-disk` (`MIN_FREE_DISK`, Standard `10GB`) und prüfe die UPnP-/NAT-Porterreichbarkeit mit `openface doctor` (Standardport `6883` für `openface seed`; `6881` für `openface-seeder`).
 
 Läuft dein Setup auf **Unraid, TrueNAS, Synology, CasaOS oder Docker Compose**? Hol dir eine fertige, gehärtete Vorlage aus [`deploy/nas/`](../../deploy/nas/). Aktiviere `-e OPENFACE_METRICS_ADDR=:9090` (gemappt auf `127.0.0.1:9090`, oder nativ `--metrics-addr 127.0.0.1:9090`) für ein 100 % lokales Status-Dashboard mit 14-Tage-Upload-Diagramm, persistenten lokalen Starter-Meilensteinen, `/api/stats` und Prometheus `/metrics` — oder führe jederzeit `openface status` im Terminal aus.
 
@@ -408,7 +408,7 @@ Alle Lese-Endpunkte sind öffentlich, ohne Authentifizierung nutzbar und über a
 | `GET /api/v1/stats` | Live-Katalog, verifizierte Bytes, Tier-0-Abdeckung, aktive Seed-Nodes und Swarm-Seeder-/Leecher-Zahlen |
 | `GET /api/v1/metrics` | Prometheus-Metriken im Textformat für Monitoring & Grafana |
 | `GET /api/v1/repos` | Serverseitige Suche, Facettenfilter (`type`, `format`, `tier`, `health`, `org`, `license`, `tag`, `min_bytes`, `max_bytes`, `verified`, `official`, `slim`) und Paginierung |
-| `GET /api/v1/repos/{type}/{org}/{repo}` | Vollständiges verifiziertes Manifest, dateiweise SHA-256-Liste, Sicherheitsaudit, Geschwister-`variants[]`, unveränderliche `revisions[]`, semantische `drift`, Witness-Attestierungen, Slice-Zustand, `upstream_ahead` und BEP-44-`dht_record` |
+| `GET /api/v1/repos/{type}/{org}/{repo}` | Vollständiges verifiziertes Manifest, dateiweise SHA-256-Liste, Sicherheitsaudit, verwandte `variants[]`, unveränderliche `revisions[]`, semantische `drift`, Witness-Attestierungen, Slice-Zustand, `upstream_ahead` und BEP-44-`dht_record` |
 | `GET /api/v1/repos/{type}/{org}/{repo}/variants` | Format- & Quantisierungswechsler mit verwandten BF16-, FP8-, GGUF-, MLX- und NVFP4-Archiven, sortiert nach Official Org & Sicherheit |
 | `GET /api/v1/badge/{type}/{org}/{repo}.svg` | Live-SVG-Statusbadge im Shields-Stil (`Verified · N seeders`, `Verified · WebSeed`, `RESCUED`) für READMEs |
 | `GET /models/{org}/{repo}` · `/datasets/{org}/{repo}` | Saubere, crawlbare Repo-Seiten mit serverseitig gerenderten SEO-`<head>`-Metadaten, JSON-LD & `/sitemap.xml` |
