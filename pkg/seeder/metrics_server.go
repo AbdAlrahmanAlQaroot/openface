@@ -279,6 +279,27 @@ func (d *Daemon) MetricsHandler() http.Handler {
 		fmt.Fprintf(w, "openface_seeder_catalog_seeding %d\n", catalogSeeding)
 		fmt.Fprintf(w, "openface_seeder_trackers_total %d\n", len(snap.Trackers))
 	})
+	mux.HandleFunc("/badge.svg", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		snap := d.MetricsSnapshot()
+		var svg []byte
+		if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("style")), "card") {
+			svg = RenderLocalImpactCardSVG(snap)
+		} else {
+			svg = RenderLocalImpactBadgeSVG(snap)
+		}
+		w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
+		w.Header().Set("Content-Security-Policy", localBadgeCSP)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			_, _ = w.Write(svg)
+		}
+	})
 	mux.HandleFunc("/logo.png", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -746,6 +767,7 @@ footer{margin-top:26px;padding-top:16px;border-top:1px solid var(--border);font-
     <nav class="topbar-right" aria-label="Local telemetry endpoints">
       <a class="nav-link" href="/api/stats">JSON</a>
       <a class="nav-link" href="/metrics">Prometheus</a>
+      <a class="nav-link" href="/badge.svg">Badge SVG</a>
       <a class="nav-link nav-hide-sm" href="https://openface.co" target="_blank" rel="noopener">openface.co ↗</a>
     </nav>
   </div>
@@ -808,7 +830,10 @@ footer{margin-top:26px;padding-top:16px;border-top:1px solid var(--border);font-
     <section class="panel">
       <div class="panel-head">
         <h2>Local Milestones (%d/%d Earned)</h2>
-        <span class="pill pill-neutral">100%% Local</span>
+        <div class="panel-head-right">
+          <a href="/badge.svg?style=card" class="pill pill-neutral" download="openface-seeder-card.svg" title="Download self-contained local impact SVG card">Share Card SVG</a>
+          <span class="pill pill-neutral">100%% Local</span>
+        </div>
       </div>
       <div class="badges">%s</div>
       %s
@@ -832,7 +857,7 @@ footer{margin-top:26px;padding-top:16px;border-top:1px solid var(--border);font-
 
   <footer>
     <span>OpenFace Local Seeder · Persistent local telemetry in <code>seeder_stats.json</code></span>
-    <span>Endpoints: <a href="/api/stats" class="mono-sm">/api/stats</a> · <a href="/metrics" class="mono-sm">/metrics</a></span>
+    <span>Endpoints: <a href="/api/stats" class="mono-sm">/api/stats</a> · <a href="/metrics" class="mono-sm">/metrics</a> · <a href="/badge.svg" class="mono-sm">/badge.svg</a></span>
   </footer>
 </main>
 </body></html>`,
