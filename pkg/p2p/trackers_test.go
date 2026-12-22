@@ -256,11 +256,28 @@ func TestEngineCustomTrackersAppendReplaceAndHFMirrorsPreserveInfoHash(t *testin
 		}
 	}
 
-	// TrackerStatuses now reports Status="active" and TorrentCount=1.
+	// TrackerStatuses reports TorrentCount=1 and remains "configured" until a live reachability
+	// probe confirms the tracker is actually working (never falsely reporting "active" on timeouts).
 	postStatuses := engReplace.TrackerStatuses()
-	if len(postStatuses) != 2 || postStatuses[0].TorrentCount != 1 || postStatuses[0].Status != "active" ||
-		postStatuses[1].TorrentCount != 1 || postStatuses[1].Status != "active" {
-		t.Fatalf("unexpected active TrackerStatuses: %+v", postStatuses)
+	if len(postStatuses) != 2 || postStatuses[0].TorrentCount != 1 || postStatuses[0].Status != "configured" ||
+		postStatuses[1].TorrentCount != 1 || postStatuses[1].Status != "configured" {
+		t.Fatalf("unexpected post-torrent TrackerStatuses: %+v", postStatuses)
+	}
+
+	// Recording probe outcomes transitions Status cleanly to working / timeout / unsupported_by_proxy.
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	engReplace.RecordTrackerProbeResult(customTr, TrackerProbeResult{
+		URL: customTr, Scheme: "udp", Reachable: false, Status: "timeout", Error: "timed out waiting for BEP-15 UDP response",
+	}, now)
+	engReplace.RecordTrackerProbeResult(extraTr, TrackerProbeResult{
+		URL: extraTr, Scheme: "https", Reachable: true, Status: "http-200", LatencyMs: 42,
+	}, now)
+	probedStatuses := engReplace.TrackerStatuses()
+	if probedStatuses[0].Status != "timeout" || probedStatuses[0].Reachable == nil || *probedStatuses[0].Reachable || !strings.Contains(probedStatuses[0].LastError, "timed out") {
+		t.Fatalf("expected custom UDP tracker timeout status, got %+v", probedStatuses[0])
+	}
+	if probedStatuses[1].Status != "working" || probedStatuses[1].Reachable == nil || !*probedStatuses[1].Reachable || probedStatuses[1].LatencyMs != 42 {
+		t.Fatalf("expected extra HTTPS tracker working status, got %+v", probedStatuses[1])
 	}
 
 	// 2. Append mode (ExtraTrackers only) preserves default trackers + appends extra tracker,
@@ -751,29 +768,66 @@ func TestProbeTrackerSkipsUDPWhenProxyActiveAndRedactsWebSeedErrors(t *testing.T
 	t.Setenv("ALL_PROXY", "")
 	t.Setenv("all_proxy", "")
 
-	// 1. Explicit proxyURL skips UDP tracker probes immediately with zero DNS/UDP leak.
-	for _, proxyURL := range []string{"socks5h://127.0.0.1:9050", "http://127.0.0.1:7890"} {
+	// 1. HTTP proxy skips UDP tracker probes immediately as unsupported_by_proxy with zero DNS/UDP leak.
+	for _, proxyURL := range []string{"http://127.0.0.1:7890", "https://127.0.0.1:7890"} {
 		t0 := time.Now()
 		res := ProbeTracker(context.Background(), "udp://nonexistent-dns-leak-check.invalid:6969/announce", 2*time.Second, proxyURL)
-		if res.Reachable || res.Status != "skipped" {
-			t.Fatalf("SECURITY: ProbeTracker(udp, proxy=%q) = %+v, want Reachable=false Status=skipped", proxyURL, res)
+		if res.Reachable || res.Status != "unsupported_by_proxy" {
+			t.Fatalf("SECURITY: ProbeTracker(udp, proxy=%q) = %+v, want Reachable=false Status=unsupported_by_proxy", proxyURL, res)
 		}
 		if !strings.Contains(strings.ToLower(res.Error), "clearnet") {
-			t.Fatalf("expected clearnet leak explanation in skipped probe error, got %q", res.Error)
+			t.Fatalf("expected clearnet leak explanation in unsupported_by_proxy error, got %q", res.Error)
 		}
 		if time.Since(t0) > 250*time.Millisecond {
 			t.Fatalf("UDP skip took too long (%v), may have attempted DNS", time.Since(t0))
 		}
 	}
 
-	// 2. Env ALL_PROXY=socks5h:// or socks5:// skips UDP tracker probes when proxyURL is empty.
-	for _, envProxy := range []string{"socks5h://127.0.0.1:9050", "socks5://127.0.0.1:1080"} {
-		t.Setenv("ALL_PROXY", envProxy)
-		res := ProbeTracker(context.Background(), "udp://nonexistent-dns-leak-check.invalid:6969/announce", 2*time.Second, "")
-		if res.Reachable || res.Status != "skipped" {
-			t.Fatalf("SECURITY: ProbeTracker(udp, ALL_PROXY=%q) = %+v, want Reachable=false Status=skipped", envProxy, res)
-		}
+	// 2. SOCKS5 proxy rejecting UDP ASSOCIATE (REP=0x07, e.g. Tor) fails closed as unsupported_by_proxy
+	//    with zero clearnet DNS or UDP leak — both for explicit proxyURL and ALL_PROXY env var.
+	torLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock tor socks5: %v", err)
 	}
+	defer torLn.Close()
+	go func() {
+		for {
+			c, err := torLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				var gh [2]byte
+				if _, err := io.ReadFull(conn, gh[:]); err != nil || gh[0] != 0x05 {
+					return
+				}
+				m := make([]byte, int(gh[1]))
+				if _, err := io.ReadFull(conn, m); err != nil {
+					return
+				}
+				_, _ = conn.Write([]byte{0x05, 0x00})
+				var req [10]byte
+				if _, err := io.ReadFull(conn, req[:]); err != nil {
+					return
+				}
+				// Reject CMD=0x03 (UDP ASSOCIATE) with REP=0x07 (Command not supported).
+				_, _ = conn.Write([]byte{0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+			}(c)
+		}
+	}()
+
+	torProxy := "socks5h://" + torLn.Addr().String()
+	resTor := ProbeTracker(context.Background(), "udp://nonexistent-dns-leak-check.invalid:6969/announce", 2*time.Second, torProxy)
+	if resTor.Reachable || resTor.Status != "unsupported_by_proxy" {
+		t.Fatalf("SECURITY: ProbeTracker(udp, tor-like=%q) = %+v, want unsupported_by_proxy", torProxy, resTor)
+	}
+	t.Setenv("ALL_PROXY", torProxy)
+	resEnv := ProbeTracker(context.Background(), "udp://nonexistent-dns-leak-check.invalid:6969/announce", 2*time.Second, "")
+	if resEnv.Reachable || resEnv.Status != "unsupported_by_proxy" {
+		t.Fatalf("SECURITY: ProbeTracker(udp, ALL_PROXY=%q) = %+v, want unsupported_by_proxy", torProxy, resEnv)
+	}
+	t.Setenv("ALL_PROXY", "")
 
 	// 3. safeWebSeedRoundTripper redacts credentials and query tokens in blocked WebSeed URL errors.
 	rt := safeWebSeedRoundTripper{}
@@ -789,5 +843,197 @@ func TestProbeTrackerSkipsUDPWhenProxyActiveAndRedactsWebSeedErrors(t *testing.T
 				t.Fatalf("SECURITY: safeWebSeedRoundTripper error leaked %q: %v", secret, err)
 			}
 		}
+	}
+}
+
+func TestSOCKS5UDPAssociateTrackerProbeAndEngineRouting(t *testing.T) {
+	// Verify DefaultTrackers ships with an established HTTPS tracker fallback alongside UDP trackers.
+	hasHTTPSDefault := false
+	for _, tr := range torrentpack.DefaultTrackers {
+		if strings.HasPrefix(strings.ToLower(tr), "https://") {
+			hasHTTPSDefault = true
+			break
+		}
+	}
+	if !hasHTTPSDefault {
+		t.Fatalf("expected at least one HTTPS tracker fallback in DefaultTrackers, got %v", torrentpack.DefaultTrackers)
+	}
+
+	// Start a mock SOCKS5 UDP ASSOCIATE relay that speaks BEP-15 connect directly over the relay.
+	tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen socks5 tcp: %v", err)
+	}
+	defer tcpLn.Close()
+	udpRelay, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen socks5 udp relay: %v", err)
+	}
+	defer udpRelay.Close()
+
+	var seenMu sync.Mutex
+	var seenTargets []string
+	go func() {
+		for {
+			c, err := tcpLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				var gh [2]byte
+				if _, err := io.ReadFull(conn, gh[:]); err != nil || gh[0] != 0x05 {
+					return
+				}
+				m := make([]byte, int(gh[1]))
+				if _, err := io.ReadFull(conn, m); err != nil {
+					return
+				}
+				_, _ = conn.Write([]byte{0x05, 0x00})
+				var req [10]byte
+				if _, err := io.ReadFull(conn, req[:]); err != nil || req[1] != 0x03 {
+					return
+				}
+				raddr := udpRelay.LocalAddr().(*net.UDPAddr)
+				resp := []byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0} // 0.0.0.0 fallback to proxy TCP IP
+				binary.BigEndian.PutUint16(resp[8:10], uint16(raddr.Port))
+				_, _ = conn.Write(resp)
+				var tmp [16]byte
+				for {
+					if _, err := conn.Read(tmp[:]); err != nil {
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, cli, err := udpRelay.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if n < 10 || buf[0] != 0 || buf[1] != 0 || buf[2] != 0 {
+				continue
+			}
+			var hdrLen int
+			var target string
+			switch buf[3] {
+			case 0x01:
+				hdrLen = 10
+				target = fmt.Sprintf("%s:%d", net.IP(buf[4:8]).String(), binary.BigEndian.Uint16(buf[8:10]))
+			case 0x03:
+				dlen := int(buf[4])
+				hdrLen = 5 + dlen + 2
+				if n < hdrLen {
+					continue
+				}
+				target = fmt.Sprintf("%s:%d", string(buf[5:5+dlen]), binary.BigEndian.Uint16(buf[5+dlen:hdrLen]))
+			default:
+				continue
+			}
+			payload := buf[hdrLen:n]
+			if len(payload) < 16 {
+				continue
+			}
+			if binary.BigEndian.Uint64(payload[0:8]) != bep15ProtocolID || binary.BigEndian.Uint32(payload[8:12]) != bep15ActionConnect {
+				continue
+			}
+			txID := binary.BigEndian.Uint32(payload[12:16])
+			seenMu.Lock()
+			seenTargets = append(seenTargets, target)
+			seenMu.Unlock()
+
+			var bepResp [16]byte
+			binary.BigEndian.PutUint32(bepResp[0:4], bep15ActionConnect)
+			binary.BigEndian.PutUint32(bepResp[4:8], txID)
+			binary.BigEndian.PutUint64(bepResp[8:16], 0x1122334455667788)
+			out := make([]byte, 0, hdrLen+16)
+			out = append(out, buf[:hdrLen]...)
+			out = append(out, bepResp[:]...)
+			_, _ = udpRelay.WriteTo(out, cli)
+		}
+	}()
+
+	proxyURL := "socks5h://" + tcpLn.Addr().String()
+
+	// 1. ProbeTracker probes a domain UDP tracker through SOCKS5 UDP ASSOCIATE without local DNS.
+	res := ProbeTracker(context.Background(), "udp://tracker.blocked-in-cn.invalid:1337/announce", 2*time.Second, proxyURL)
+	if !res.Reachable || res.Status != "bep15-connected" {
+		t.Fatalf("ProbeTracker via SOCKS5 UDP ASSOCIATE failed: %+v", res)
+	}
+
+	// 2. Engine with SOCKS5 ProxyURL routes TrackerListenPacket over SOCKS5 UDP ASSOCIATE
+	//    while still enforcing safeTrackerPacketConn SSRF blocking on private/metadata IPs.
+	eng, err := NewEngine(Config{
+		DataDir:     t.TempDir(),
+		DisableDHT:  true,
+		DisableUPnP: true,
+		ProxyURL:    proxyURL,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine(socks5h): %v", err)
+	}
+	defer eng.Close()
+
+	pc, err := eng.trackerListenPacket("udp4", ":0")
+	if err != nil {
+		t.Fatalf("trackerListenPacket over SOCKS5 UDP ASSOCIATE failed: %v", err)
+	}
+	defer pc.Close()
+
+	// Private/metadata targets must still be blocked by safeTrackerPacketConn!
+	if _, err := pc.WriteTo([]byte("blocked"), &net.UDPAddr{IP: net.ParseIP("169.254.169.254"), Port: 6969}); err == nil {
+		t.Fatal("SECURITY: SOCKS5 tracker PacketConn allowed cloud metadata IP 169.254.169.254")
+	}
+
+	// Public tracker IP sends BEP-15 connect through SOCKS5 UDP relay and receives valid reply!
+	var req [16]byte
+	binary.BigEndian.PutUint64(req[0:8], bep15ProtocolID)
+	binary.BigEndian.PutUint32(req[8:12], bep15ActionConnect)
+	binary.BigEndian.PutUint32(req[12:16], 0x42424242)
+	if _, err := pc.WriteTo(req[:], &net.UDPAddr{IP: net.ParseIP("93.184.216.34"), Port: 6969}); err != nil {
+		t.Fatalf("WriteTo public tracker via SOCKS5 failed: %v", err)
+	}
+	_ = pc.SetReadDeadline(time.Now().Add(2 * time.Second))
+	rbuf := make([]byte, 64)
+	rn, from, err := pc.ReadFrom(rbuf)
+	if err != nil || rn < 16 || binary.BigEndian.Uint32(rbuf[4:8]) != 0x42424242 {
+		t.Fatalf("ReadFrom BEP-15 reply via SOCKS5 failed: n=%d from=%v err=%v", rn, from, err)
+	}
+
+	seenMu.Lock()
+	targetsCopy := append([]string(nil), seenTargets...)
+	seenMu.Unlock()
+	if len(targetsCopy) < 2 || targetsCopy[0] != "tracker.blocked-in-cn.invalid:1337" || targetsCopy[1] != "93.184.216.34:6969" {
+		t.Fatalf("expected both domain probe and public IP engine packet via SOCKS5 relay, got %v", targetsCopy)
+	}
+
+	// 3. Engine with HTTP P2P proxy fails closed on TrackerListenPacket and marks UDP trackers unsupported_by_proxy.
+	engHTTP, err := NewEngine(Config{
+		DataDir:     t.TempDir(),
+		DisableDHT:  true,
+		DisableUPnP: true,
+		ProxyURL:    "http://127.0.0.1:7890",
+	})
+	if err != nil {
+		t.Fatalf("NewEngine(http proxy): %v", err)
+	}
+	defer engHTTP.Close()
+	if _, err := engHTTP.trackerListenPacket("udp4", ":0"); err == nil {
+		t.Fatal("SECURITY: HTTP P2P proxy allowed direct UDP tracker PacketConn")
+	}
+	var sawUDPUnsupported, sawHTTPSConfigured bool
+	for _, st := range engHTTP.TrackerStatuses() {
+		if st.Scheme == "udp" && st.Status == "unsupported_by_proxy" {
+			sawUDPUnsupported = true
+		}
+		if st.Scheme == "https" && st.Status == "configured" {
+			sawHTTPSConfigured = true
+		}
+	}
+	if !sawUDPUnsupported || !sawHTTPSConfigured {
+		t.Fatalf("expected HTTP proxy TrackerStatuses to mark UDP unsupported_by_proxy and HTTPS configured, got %+v", engHTTP.TrackerStatuses())
 	}
 }

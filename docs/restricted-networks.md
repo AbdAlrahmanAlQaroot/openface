@@ -21,7 +21,9 @@ export OPENFACE_HF_MIRRORS="https://hf-mirror.com"
 
 ---
 
-## 2. Custom UDP & HTTPS Trackers
+## 2. Custom UDP & HTTPS Trackers (with Built-In HTTPS Fallback)
+
+OpenFace's default tracker roster includes both public BEP-15 UDP trackers and an established public HTTPS tracker fallback (`https://tracker.opentrackr.org:443/announce`), so networks where UDP is blocked or proxied over TCP/HTTPS can still discover peers out of the box.
 
 Append additional trackers or replace the built-in tracker list entirely:
 
@@ -52,7 +54,7 @@ OpenFace honors standard `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY
 | `--proxy` | `OPENFACE_PROXY` | Default proxy for all components |
 | `--catalog-proxy` | `OPENFACE_CATALOG_PROXY` | Catalog API, mirror failover, snapshots, `.torrent` metadata |
 | `--webseed-proxy` | `OPENFACE_WEBSEED_PROXY` | BEP-19 WebSeeds & Hugging Face / `--hf-mirrors` byte transfers |
-| `--p2p-proxy` | `OPENFACE_P2P_PROXY` | BitTorrent TCP peer dials & HTTPS trackers (`socks5://` / `socks5h://`) |
+| `--p2p-proxy` | `OPENFACE_P2P_PROXY` | BitTorrent TCP peer dials, HTTPS trackers, and BEP-15 UDP trackers via RFC 1928 SOCKS5 UDP ASSOCIATE (`socks5://` / `socks5h://`) |
 
 Example — proxy catalog + WebSeeds through local SOCKS5/HTTP proxy while keeping BitTorrent P2P direct:
 

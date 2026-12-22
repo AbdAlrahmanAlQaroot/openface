@@ -14,9 +14,14 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
+
+// ErrSOCKS5UDPUnsupported is returned when a proxy does not support RFC 1928 SOCKS5 UDP ASSOCIATE
+// (for example, Tor's SOCKS5 listener returning REP=0x07 Command not supported, or an HTTP-only proxy).
+var ErrSOCKS5UDPUnsupported = errors.New("fastfetch: proxy does not support SOCKS5 UDP ASSOCIATE")
 
 // ProxyConfig holds resolved per-component proxy URLs for OpenFace's network paths.
 // Empty fields fall through to standard environment proxy discovery (HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY).
@@ -388,8 +393,8 @@ func NewSOCKS5Dialer(proxyURL *url.URL, timeout time.Duration) (func(ctx context
 	}, nil
 }
 
-func socks5Handshake(conn net.Conn, targetHost string, targetPort uint16, hasAuth bool, username, password string) error {
-	// 1. RFC 1928 §3: Version identifier / method selection.
+func socks5AuthHandshake(conn net.Conn, hasAuth bool, username, password string) error {
+	// RFC 1928 §3: Version identifier / method selection.
 	var greeting []byte
 	if hasAuth {
 		greeting = []byte{0x05, 0x02, 0x00, 0x02} // VER=5, NMETHODS=2, NO_AUTH(0x00), USERPASS(0x02)
@@ -433,6 +438,13 @@ func socks5Handshake(conn net.Conn, targetHost string, targetPort uint16, hasAut
 		return errors.New("no acceptable authentication methods")
 	default:
 		return fmt.Errorf("unsupported authentication method 0x%02x", methodResp[1])
+	}
+	return nil
+}
+
+func socks5Handshake(conn net.Conn, targetHost string, targetPort uint16, hasAuth bool, username, password string) error {
+	if err := socks5AuthHandshake(conn, hasAuth, username, password); err != nil {
+		return err
 	}
 
 	// 2. RFC 1928 §4: CONNECT request [VER=5, CMD=1, RSV=0, ATYP, DST.ADDR, DST.PORT].
@@ -495,6 +507,414 @@ func socks5Handshake(conn net.Conn, targetHost string, targetPort uint16, hasAut
 	}
 	return nil
 }
+
+type socks5DomainAddr struct {
+	host string
+	port int
+}
+
+func (a socks5DomainAddr) Network() string { return "udp" }
+func (a socks5DomainAddr) String() string {
+	return net.JoinHostPort(a.host, strconv.Itoa(a.port))
+}
+
+// SOCKS5PacketConn implements net.PacketConn over an RFC 1928 §7 SOCKS5 UDP ASSOCIATE tunnel.
+// It keeps the SOCKS5 TCP control channel open for the lifetime of the association and closes
+// the underlying UDP socket immediately if the control connection drops so callers (such as
+// anacrolix/torrent's shared UDP tracker socket) cleanly re-establish a fresh association.
+type SOCKS5PacketConn struct {
+	tcpConn   net.Conn
+	udpConn   net.PacketConn
+	relayAddr *net.UDPAddr
+	closeOnce sync.Once
+	watchDone chan struct{}
+}
+
+// NewSOCKS5UDPAssociator validates proxyURL (socks5:// or socks5h://) and returns a constructor
+// for RFC 1928 §7 SOCKS5 UDP ASSOCIATE PacketConns.
+func NewSOCKS5UDPAssociator(proxyURL *url.URL, timeout time.Duration) (func(ctx context.Context, network string) (*SOCKS5PacketConn, error), error) {
+	if proxyURL == nil {
+		return nil, errors.New("fastfetch: nil SOCKS5 proxy URL")
+	}
+	validated, err := ValidateProxyURL(proxyURL.String())
+	if err != nil {
+		return nil, err
+	}
+	if validated.Scheme != "socks5" && validated.Scheme != "socks5h" {
+		return nil, fmt.Errorf("fastfetch: SOCKS5 UDP associator requires socks5:// or socks5h:// scheme, got %q: %w", validated.Scheme, ErrSOCKS5UDPUnsupported)
+	}
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+
+	var hasAuth bool
+	var username, password string
+	if validated.User != nil {
+		username = validated.User.Username()
+		password, _ = validated.User.Password()
+		if len(username) > 255 || len(password) > 255 {
+			return nil, fmt.Errorf("fastfetch: SOCKS5 credentials exceed 255-byte RFC 1929 limit for %s", RedactProxyURL(validated.String()))
+		}
+		hasAuth = true
+	}
+
+	proxyHost, proxyPort := normalizedProxyHostPort(validated)
+	proxyAddr := net.JoinHostPort(proxyHost, proxyPort)
+	redactedProxy := RedactProxyURL(validated.String())
+	baseDialer := newProxyEndpointDialer(timeout)
+
+	return func(ctx context.Context, network string) (*SOCKS5PacketConn, error) {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		switch network {
+		case "", "udp", "udp4", "udp6":
+		default:
+			return nil, fmt.Errorf("fastfetch: SOCKS5 UDP ASSOCIATE supports UDP only (unsupported network %q)", network)
+		}
+
+		deadline := time.Now().Add(timeout)
+		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+			deadline = ctxDeadline
+		}
+		dialCtx, cancelDial := context.WithDeadline(ctx, deadline)
+		defer cancelDial()
+
+		tcpConn, err := baseDialer.DialContext(dialCtx, "tcp", proxyAddr)
+		if err != nil {
+			return nil, fmt.Errorf("fastfetch: dial SOCKS5 proxy %s for UDP ASSOCIATE: %w", redactedProxy, err)
+		}
+		if err := tcpConn.SetDeadline(deadline); err != nil {
+			_ = tcpConn.Close()
+			return nil, fmt.Errorf("fastfetch: set SOCKS5 UDP handshake deadline: %w", err)
+		}
+
+		handshakeDone := make(chan struct{})
+		watchCancelDone := make(chan struct{})
+		go func() {
+			defer close(watchCancelDone)
+			select {
+			case <-ctx.Done():
+				_ = tcpConn.SetDeadline(time.Now())
+			case <-handshakeDone:
+			}
+		}()
+
+		relayAddr, hsErr := socks5UDPAssociateHandshake(dialCtx, tcpConn, network, hasAuth, username, password)
+		close(handshakeDone)
+		<-watchCancelDone
+
+		if hsErr != nil {
+			_ = tcpConn.Close()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("fastfetch: SOCKS5 proxy %s: %w", redactedProxy, hsErr)
+		}
+		if err := tcpConn.SetDeadline(time.Time{}); err != nil {
+			_ = tcpConn.Close()
+			return nil, fmt.Errorf("fastfetch: clear SOCKS5 UDP control deadline: %w", err)
+		}
+
+		udpNet := "udp4"
+		listenAddr := ":0"
+		if relayAddr.IP.To4() == nil {
+			udpNet = "udp6"
+			if relayAddr.IP.IsLoopback() {
+				listenAddr = "[::1]:0"
+			}
+		} else if relayAddr.IP.IsLoopback() {
+			listenAddr = "127.0.0.1:0"
+		}
+		udpConn, err := net.ListenPacket(udpNet, listenAddr)
+		if err != nil {
+			_ = tcpConn.Close()
+			return nil, fmt.Errorf("fastfetch: open local UDP socket for SOCKS5 relay: %w", err)
+		}
+
+		spc := &SOCKS5PacketConn{
+			tcpConn:   tcpConn,
+			udpConn:   udpConn,
+			relayAddr: relayAddr,
+			watchDone: make(chan struct{}),
+		}
+		// Per RFC 1928 §7, a UDP association terminates when its TCP control connection closes.
+		go func() {
+			defer close(spc.watchDone)
+			var scratch [16]byte
+			for {
+				if _, rerr := tcpConn.Read(scratch[:]); rerr != nil {
+					_ = udpConn.Close()
+					return
+				}
+			}
+		}()
+		return spc, nil
+	}, nil
+}
+
+func socks5UDPAssociateHandshake(ctx context.Context, conn net.Conn, network string, hasAuth bool, username, password string) (*net.UDPAddr, error) {
+	if err := socks5AuthHandshake(conn, hasAuth, username, password); err != nil {
+		return nil, err
+	}
+
+	// RFC 1928 §4: UDP ASSOCIATE request [VER=5, CMD=3, RSV=0, ATYP, DST.ADDR=0, DST.PORT=0].
+	var req []byte
+	if network == "udp6" {
+		req = make([]byte, 22)
+		req[0], req[1], req[2], req[3] = 0x05, 0x03, 0x00, 0x04
+	} else {
+		req = []byte{0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0}
+	}
+	if _, err := conn.Write(req); err != nil {
+		return nil, fmt.Errorf("write udp associate request: %w", err)
+	}
+
+	var hdr [4]byte
+	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+		return nil, fmt.Errorf("read udp associate reply: %w", err)
+	}
+	if hdr[0] != 0x05 {
+		return nil, fmt.Errorf("unexpected SOCKS reply version 0x%02x", hdr[0])
+	}
+	if hdr[1] != 0x00 {
+		if hdr[1] == 0x07 || hdr[1] == 0x02 || hdr[1] == 0x08 {
+			return nil, fmt.Errorf("udp associate rejected: %s (code 0x%02x): %w", socks5ReplyText(hdr[1]), hdr[1], ErrSOCKS5UDPUnsupported)
+		}
+		return nil, fmt.Errorf("udp associate rejected: %s (code 0x%02x)", socks5ReplyText(hdr[1]), hdr[1])
+	}
+
+	var bndIP net.IP
+	switch hdr[3] {
+	case 0x01: // IPv4
+		var b [4]byte
+		if _, err := io.ReadFull(conn, b[:]); err != nil {
+			return nil, fmt.Errorf("read udp relay IPv4: %w", err)
+		}
+		bndIP = net.IP(b[:]).To4()
+	case 0x04: // IPv6
+		var b [16]byte
+		if _, err := io.ReadFull(conn, b[:]); err != nil {
+			return nil, fmt.Errorf("read udp relay IPv6: %w", err)
+		}
+		bndIP = net.IP(b[:])
+	case 0x03: // DOMAINNAME
+		var lenBuf [1]byte
+		if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+			return nil, fmt.Errorf("read udp relay domain length: %w", err)
+		}
+		domBuf := make([]byte, int(lenBuf[0]))
+		if _, err := io.ReadFull(conn, domBuf); err != nil {
+			return nil, fmt.Errorf("read udp relay domain: %w", err)
+		}
+		host := strings.TrimSpace(string(domBuf))
+		if lit := ParseHostIP(host); lit != nil {
+			bndIP = lit
+		} else if host != "" {
+			ips, lerr := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if lerr != nil {
+				return nil, fmt.Errorf("resolve udp relay host: %w", lerr)
+			}
+			for _, candidate := range ips {
+				if !IsBlockedIP(candidate.IP, true) {
+					bndIP = candidate.IP
+					break
+				}
+			}
+		}
+	default:
+		return nil, fmt.Errorf("unsupported udp relay address type 0x%02x", hdr[3])
+	}
+
+	var portBuf [2]byte
+	if _, err := io.ReadFull(conn, portBuf[:]); err != nil {
+		return nil, fmt.Errorf("read udp relay port: %w", err)
+	}
+	bndPort := int(binary.BigEndian.Uint16(portBuf[:]))
+	if bndPort <= 0 {
+		return nil, errors.New("udp associate returned zero relay port")
+	}
+
+	// Common proxy behavior (Clash/Mihomo/sing-box/Dante): BND.ADDR 0.0.0.0 or :: means
+	// "send UDP packets to the same IP as the SOCKS5 TCP control endpoint on BND.PORT".
+	if bndIP == nil || bndIP.IsUnspecified() {
+		if tcpAddr, ok := conn.RemoteAddr().(*net.TCPAddr); ok && tcpAddr != nil && tcpAddr.IP != nil {
+			bndIP = tcpAddr.IP
+		}
+	}
+	if bndIP == nil || IsBlockedIP(bndIP, true) {
+		return nil, fmt.Errorf("udp associate returned blocked or invalid relay IP %v", bndIP)
+	}
+	return &net.UDPAddr{IP: bndIP, Port: bndPort}, nil
+}
+
+// WriteToHostPort encapsulates payload p in an RFC 1928 §7 UDP datagram addressed to host:port
+// and forwards it through the SOCKS5 UDP relay. Domain hosts are encoded with ATYP=0x03 so
+// DNS resolution happens remotely on the proxy with zero local clearnet DNS lookups.
+func (c *SOCKS5PacketConn) WriteToHostPort(p []byte, host string, port uint16) (int, error) {
+	if c == nil || c.udpConn == nil || c.relayAddr == nil {
+		return 0, errors.New("fastfetch: SOCKS5 UDP connection is closed")
+	}
+	if port == 0 {
+		return 0, errors.New("fastfetch: invalid zero destination UDP port")
+	}
+	cleanHost := strings.Trim(strings.TrimSpace(host), "[]")
+	if cleanHost == "" {
+		return 0, errors.New("fastfetch: empty destination UDP host")
+	}
+
+	var hdr []byte
+	if ip := net.ParseIP(cleanHost); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			hdr = make([]byte, 0, 10+len(p))
+			hdr = append(hdr, 0x00, 0x00, 0x00, 0x01)
+			hdr = append(hdr, ip4...)
+		} else {
+			hdr = make([]byte, 0, 22+len(p))
+			hdr = append(hdr, 0x00, 0x00, 0x00, 0x04)
+			hdr = append(hdr, ip.To16()...)
+		}
+	} else {
+		if len(cleanHost) > 255 {
+			return 0, fmt.Errorf("fastfetch: SOCKS5 UDP target hostname exceeds 255 bytes")
+		}
+		hdr = make([]byte, 0, 7+len(cleanHost)+len(p))
+		hdr = append(hdr, 0x00, 0x00, 0x00, 0x03, byte(len(cleanHost)))
+		hdr = append(hdr, cleanHost...)
+	}
+	var pb [2]byte
+	binary.BigEndian.PutUint16(pb[:], port)
+	hdr = append(hdr, pb[:]...)
+	hdr = append(hdr, p...)
+
+	if len(hdr) > 65507 {
+		return 0, fmt.Errorf("fastfetch: SOCKS5 UDP datagram too large (%d bytes)", len(hdr))
+	}
+	if _, err := c.udpConn.WriteTo(hdr, c.relayAddr); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// WriteTo implements net.PacketConn by encapsulating p in an RFC 1928 §7 UDP datagram.
+func (c *SOCKS5PacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if addr == nil {
+		return 0, errors.New("fastfetch: nil destination address")
+	}
+	if ua, ok := addr.(*net.UDPAddr); ok && ua != nil {
+		if ua.IP == nil || ua.Port <= 0 || ua.Port > 65535 {
+			return 0, fmt.Errorf("fastfetch: invalid UDP destination %v", addr)
+		}
+		return c.WriteToHostPort(p, ua.IP.String(), uint16(ua.Port))
+	}
+	host, portStr, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return 0, fmt.Errorf("fastfetch: parse UDP destination %q: %w", addr.String(), err)
+	}
+	portNum, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || portNum == 0 {
+		return 0, fmt.Errorf("fastfetch: invalid UDP destination port %q", portStr)
+	}
+	return c.WriteToHostPort(p, host, uint16(portNum))
+}
+
+// ReadFrom implements net.PacketConn by validating the relay sender, stripping the RFC 1928 §7
+// UDP encapsulation header, and returning the logical source address and payload bytes.
+func (c *SOCKS5PacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	if c == nil || c.udpConn == nil || c.relayAddr == nil {
+		return 0, nil, errors.New("fastfetch: SOCKS5 UDP connection is closed")
+	}
+	bufLen := len(b) + 262
+	if bufLen < 2048 {
+		bufLen = 2048
+	}
+	if bufLen > 65535 {
+		bufLen = 65535
+	}
+	buf := make([]byte, bufLen)
+	for {
+		n, from, err := c.udpConn.ReadFrom(buf)
+		if err != nil {
+			return 0, nil, err
+		}
+		fromUDP, ok := from.(*net.UDPAddr)
+		if !ok || fromUDP == nil || fromUDP.Port != c.relayAddr.Port || !fromUDP.IP.Equal(c.relayAddr.IP) {
+			// Ignore spoofed or stray UDP packets not originating from our negotiated relay.
+			continue
+		}
+		if n < 8 || buf[0] != 0x00 || buf[1] != 0x00 || buf[2] != 0x00 {
+			// Drop malformed or fragmented (FRAG != 0) packets per RFC 1928 §7.
+			continue
+		}
+		var hdrLen int
+		var srcAddr net.Addr
+		switch buf[3] {
+		case 0x01: // IPv4
+			if n < 10 {
+				continue
+			}
+			ip := make(net.IP, 4)
+			copy(ip, buf[4:8])
+			port := int(binary.BigEndian.Uint16(buf[8:10]))
+			srcAddr = &net.UDPAddr{IP: ip, Port: port}
+			hdrLen = 10
+		case 0x04: // IPv6
+			if n < 22 {
+				continue
+			}
+			ip := make(net.IP, 16)
+			copy(ip, buf[4:20])
+			port := int(binary.BigEndian.Uint16(buf[20:22]))
+			srcAddr = &net.UDPAddr{IP: ip, Port: port}
+			hdrLen = 22
+		case 0x03: // DOMAINNAME
+			dlen := int(buf[4])
+			hdrLen = 5 + dlen + 2
+			if n < hdrLen {
+				continue
+			}
+			host := string(buf[5 : 5+dlen])
+			port := int(binary.BigEndian.Uint16(buf[5+dlen : hdrLen]))
+			if ip := net.ParseIP(host); ip != nil {
+				srcAddr = &net.UDPAddr{IP: ip, Port: port}
+			} else {
+				srcAddr = socks5DomainAddr{host: host, port: port}
+			}
+		default:
+			continue
+		}
+		copied := copy(b, buf[hdrLen:n])
+		return copied, srcAddr, nil
+	}
+}
+
+func (c *SOCKS5PacketConn) Close() error {
+	var firstErr error
+	c.closeOnce.Do(func() {
+		if c.udpConn != nil {
+			if err := c.udpConn.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		if c.tcpConn != nil {
+			if err := c.tcpConn.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		if c.watchDone != nil {
+			<-c.watchDone
+		}
+	})
+	return firstErr
+}
+
+func (c *SOCKS5PacketConn) LocalAddr() net.Addr                { return c.udpConn.LocalAddr() }
+func (c *SOCKS5PacketConn) SetDeadline(t time.Time) error      { return c.udpConn.SetDeadline(t) }
+func (c *SOCKS5PacketConn) SetReadDeadline(t time.Time) error  { return c.udpConn.SetReadDeadline(t) }
+func (c *SOCKS5PacketConn) SetWriteDeadline(t time.Time) error { return c.udpConn.SetWriteDeadline(t) }
 
 func socks5ReplyText(code byte) string {
 	switch code {

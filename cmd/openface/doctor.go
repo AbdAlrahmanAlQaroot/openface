@@ -956,28 +956,6 @@ func doctorCheckTrackers(ctx context.Context, opts doctorOptions) doctorCheck {
 		}
 	}
 
-	var skippedUDP []string
-	if isExplicitSOCKS5P2PProxy(opts.Network.Proxies.P2P) {
-		var nonUDP []string
-		for _, tr := range trackers {
-			u, perr := url.Parse(strings.TrimSpace(tr))
-			if perr != nil || strings.EqualFold(u.Scheme, "udp") {
-				skippedUDP = append(skippedUDP, tr)
-				continue
-			}
-			nonUDP = append(nonUDP, tr)
-		}
-		trackers = nonUDP
-		if len(trackers) == 0 {
-			return doctorCheck{
-				Name:    "trackers",
-				Status:  "skip",
-				Summary: fmt.Sprintf("skipped (%d direct UDP tracker(s) disabled under SOCKS5 P2P proxy %s)", len(skippedUDP), fastfetch.RedactProxyURL(opts.Network.Proxies.P2P)),
-				Detail:  "direct clearnet UDP/DNS tracker probes are skipped to prevent proxy bypass leaks; configure HTTPS trackers via --extra-trackers or --trackers-file",
-			}
-		}
-	}
-
 	// Keep existing mocked-HTTP unit tests fast and deterministic without hitting real internet trackers.
 	if opts.TrackerProbeFn == nil && opts.HTTPClient != nil && len(opts.Trackers) == 0 && len(opts.Network.Trackers) == 0 && len(opts.Network.ExtraTrackers) == 0 {
 		return doctorCheck{
@@ -1011,6 +989,7 @@ func doctorCheckTrackers(ctx context.Context, opts doctorOptions) doctorCheck {
 	wg.Wait()
 
 	reachable := 0
+	unsupported := 0
 	var details []string
 	for _, r := range results {
 		label := r.URL
@@ -1024,6 +1003,9 @@ func doctorCheckTrackers(ctx context.Context, opts doctorOptions) doctorCheck {
 				lat = time.Duration(r.LatencyMs) * time.Millisecond
 			}
 			details = append(details, fmt.Sprintf("%s (ok %s)", label, lat))
+		} else if r.Status == "unsupported_by_proxy" || r.Status == "skipped" {
+			unsupported++
+			details = append(details, fmt.Sprintf("%s (unsupported by proxy)", label))
 		} else {
 			errMsg := strings.TrimSpace(r.Error)
 			if errMsg == "" {
@@ -1032,30 +1014,31 @@ func doctorCheckTrackers(ctx context.Context, opts doctorOptions) doctorCheck {
 			details = append(details, fmt.Sprintf("%s (fail: %s)", label, errMsg))
 		}
 	}
-	for _, tr := range skippedUDP {
-		label := tr
-		if u, err := url.Parse(tr); err == nil && u.Host != "" {
-			label = strings.ToLower(u.Scheme) + "://" + u.Host
-		}
-		details = append(details, fmt.Sprintf("%s (skipped: direct UDP disabled under SOCKS5 P2P proxy)", label))
-	}
 
-	skipSuffix := ""
-	if len(skippedUDP) > 0 {
-		skipSuffix = fmt.Sprintf(" (%d direct UDP skipped)", len(skippedUDP))
+	unsupSuffix := ""
+	if unsupported > 0 {
+		unsupSuffix = fmt.Sprintf(" (%d unsupported by proxy)", unsupported)
 	}
 	if reachable > 0 {
 		return doctorCheck{
 			Name:    "trackers",
 			Status:  "ok",
-			Summary: fmt.Sprintf("%d/%d BitTorrent tracker(s) reachable%s", reachable, len(trackers), skipSuffix),
+			Summary: fmt.Sprintf("%d/%d BitTorrent tracker(s) reachable%s", reachable, len(trackers), unsupSuffix),
 			Detail:  strings.Join(details, "; "),
+		}
+	}
+	if unsupported == len(trackers) {
+		return doctorCheck{
+			Name:    "trackers",
+			Status:  "skip",
+			Summary: fmt.Sprintf("skipped (%d UDP tracker(s) unsupported by proxy %s)", unsupported, fastfetch.RedactProxyURL(opts.Network.Proxies.P2P)),
+			Detail:  strings.Join(details, "; ") + " — use a SOCKS5 proxy with UDP ASSOCIATE or HTTPS trackers (e.g. https://tracker.opentrackr.org:443/announce)",
 		}
 	}
 	return doctorCheck{
 		Name:    "trackers",
 		Status:  "warn",
-		Summary: fmt.Sprintf("0/%d BitTorrent tracker(s) reachable%s", len(trackers), skipSuffix),
+		Summary: fmt.Sprintf("0/%d BitTorrent tracker(s) reachable%s", len(trackers), unsupSuffix),
 		Detail:  strings.Join(details, "; ") + " — add HTTPS trackers via --extra-trackers / --trackers-file or route via --p2p-proxy",
 	}
 }

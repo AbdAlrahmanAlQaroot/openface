@@ -136,6 +136,7 @@ type Daemon struct {
 	catalogSyncedAt    time.Time
 	lastHeartbeatSig   string
 	dhtRepublishing    atomic.Bool
+	trackerProbing     atomic.Bool
 	dhtWG              sync.WaitGroup
 	metricsWG          sync.WaitGroup
 	metricsCancel      context.CancelFunc
@@ -434,6 +435,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if err := d.SyncOnce(ctx); err != nil {
 		log.Printf("[openface-seeder] initial sync warning: %v", err)
 	}
+	d.startAsyncTrackerProbe(ctx)
 	d.logTransferProgress()
 
 	ticker := time.NewTicker(d.cfg.PollInterval)
@@ -442,6 +444,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 	defer progressTicker.Stop()
 	dhtTicker := time.NewTicker(45 * time.Minute)
 	defer dhtTicker.Stop()
+	trackerTicker := time.NewTicker(5 * time.Minute)
+	defer trackerTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -452,12 +456,35 @@ func (d *Daemon) Run(ctx context.Context) error {
 			d.logTransferProgress()
 		case <-dhtTicker.C:
 			d.startAsyncDHTRepublish(ctx)
+		case <-trackerTicker.C:
+			d.startAsyncTrackerProbe(ctx)
 		case <-ticker.C:
 			if err := d.SyncOnce(ctx); err != nil {
 				log.Printf("[openface-seeder] sync error: %v", err)
 			}
 		}
 	}
+}
+
+// startAsyncTrackerProbe runs a non-blocking single-flight reachability probe across all
+// configured trackers (honoring --p2p-proxy including SOCKS5 UDP ASSOCIATE) so /api/stats
+// and the local dashboard report real working / timeout / unreachable / unsupported_by_proxy states.
+func (d *Daemon) startAsyncTrackerProbe(ctx context.Context) {
+	if d.p2pEngine == nil || d.cfg.DryRun {
+		return
+	}
+	if !d.trackerProbing.CompareAndSwap(false, true) {
+		return
+	}
+	eng := d.p2pEngine
+	d.dhtWG.Add(1)
+	go func() {
+		defer d.dhtWG.Done()
+		defer d.trackerProbing.Store(false)
+		pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		eng.ProbeTrackers(pctx, 4*time.Second)
+	}()
 }
 
 // startAsyncDHTRepublish snapshots verified pre-signed BEP-44 DHT records from the main loop

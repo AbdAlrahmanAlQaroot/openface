@@ -277,7 +277,14 @@ func (d *Daemon) MetricsHandler() http.Handler {
 			catalogSeeding = 1
 		}
 		fmt.Fprintf(w, "openface_seeder_catalog_seeding %d\n", catalogSeeding)
+		workingTrackers := 0
+		for _, tr := range snap.Trackers {
+			if tr.Status == "working" {
+				workingTrackers++
+			}
+		}
 		fmt.Fprintf(w, "openface_seeder_trackers_total %d\n", len(snap.Trackers))
+		fmt.Fprintf(w, "openface_seeder_trackers_working %d\n", workingTrackers)
 	})
 	mux.HandleFunc("/badge.svg", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -549,6 +556,8 @@ func (d *Daemon) MetricsHandler() http.Handler {
 		if rescuedCount > 0 {
 			tableChips.WriteString(fmt.Sprintf(`<span class="pill pill-danger">%d Rescued</span>`, rescuedCount))
 		}
+
+		trackersPanelHTML := renderTrackersPanelHTML(snap.Trackers)
 
 		fmt.Fprintf(w, `<!doctype html>
 <html lang="en">
@@ -855,6 +864,8 @@ footer{margin-top:26px;padding-top:16px;border-top:1px solid var(--border);font-
     </div>
   </section>
 
+  %s
+
   <footer>
     <span>OpenFace Local Seeder · Persistent local telemetry in <code>seeder_stats.json</code></span>
     <span>Endpoints: <a href="/api/stats" class="mono-sm">/api/stats</a> · <a href="/metrics" class="mono-sm">/metrics</a> · <a href="/badge.svg" class="mono-sm">/badge.svg</a></span>
@@ -895,9 +906,66 @@ footer{margin-top:26px;padding-top:16px;border-top:1px solid var(--border);font-
 			snap.AdoptedCount,
 			tableChips.String(),
 			rows.String(),
+			trackersPanelHTML,
 		)
 	})
 	return metricsSecurityMiddleware(mux, !d.cfg.AllowRemoteMetrics, explicitBindIP(d.cfg.MetricsAddr))
+}
+
+func renderTrackersPanelHTML(trackers []p2p.TrackerStatus) string {
+	if len(trackers) == 0 {
+		return ""
+	}
+	var trRows strings.Builder
+	working, failing, unsupported := 0, 0, 0
+	for _, tr := range trackers {
+		var badge string
+		titleAttr := ""
+		if tr.LastError != "" {
+			titleAttr = fmt.Sprintf(` title="%s"`, html.EscapeString(tr.LastError))
+		}
+		switch tr.Status {
+		case "working":
+			working++
+			if tr.LatencyMs > 0 {
+				badge = fmt.Sprintf(`<span class="status-cell"><span class="pill pill-safe">Working</span><span class="mono-sm muted">%d ms</span></span>`, tr.LatencyMs)
+			} else {
+				badge = `<span class="pill pill-safe">Working</span>`
+			}
+		case "timeout":
+			failing++
+			badge = fmt.Sprintf(`<span class="pill pill-danger"%s>Timeout</span>`, titleAttr)
+		case "unreachable":
+			failing++
+			badge = fmt.Sprintf(`<span class="pill pill-danger"%s>Unreachable</span>`, titleAttr)
+		case "unsupported_by_proxy":
+			unsupported++
+			badge = fmt.Sprintf(`<span class="pill pill-warn"%s>Unsupported by proxy</span>`, titleAttr)
+		default:
+			badge = `<span class="pill pill-neutral">Configured</span>`
+		}
+		trRows.WriteString(fmt.Sprintf(`<tr><td><code>%s</code></td><td><span class="pill pill-neutral">%s</span></td><td>%s</td><td class="num">%d</td></tr>`+"\n",
+			html.EscapeString(tr.URL),
+			html.EscapeString(tr.Source),
+			badge,
+			tr.TorrentCount,
+		))
+	}
+	var chips strings.Builder
+	if working > 0 {
+		chips.WriteString(fmt.Sprintf(`<span class="pill pill-safe">%d Working</span>`, working))
+	}
+	if unsupported > 0 {
+		chips.WriteString(fmt.Sprintf(`<span class="pill pill-warn">%d Unsupported by proxy</span>`, unsupported))
+	}
+	if failing > 0 {
+		chips.WriteString(fmt.Sprintf(`<span class="pill pill-danger">%d Unreachable</span>`, failing))
+	}
+	return fmt.Sprintf(`<section class="panel table-panel" style="margin-top:16px;" aria-label="BitTorrent tracker reachability"><div class="panel-head"><h2>Trackers <span class="pill pill-neutral" style="margin-left:6px;">%d</span></h2><div class="panel-head-right">%s</div></div><div class="table-wrap"><table><thead><tr><th>Tracker</th><th>Source</th><th>Status</th><th class="num">Torrents</th></tr></thead><tbody>%s</tbody></table></div></section>`,
+		len(trackers),
+		chips.String(),
+		trRows.String(),
+	)
 }
 
 func pluralS(n int) string {

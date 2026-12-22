@@ -13,6 +13,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/openface-ai/openface/pkg/fastfetch"
@@ -29,13 +30,23 @@ const (
 	bep15ActionError   uint32 = 3
 )
 
-// TrackerStatus reports a configured or active tracker URL and how many active torrents use it.
+// TrackerStatus reports a configured tracker URL, how many active torrents use it,
+// and its last verified reachability status.
 type TrackerStatus struct {
 	URL          string `json:"url"`
 	Scheme       string `json:"scheme"`
 	Source       string `json:"source"` // "default", "custom", "extra", or "torrent"
 	TorrentCount int    `json:"torrent_count"`
-	Status       string `json:"status"` // "active" or "configured"
+	Status       string `json:"status"` // "configured", "working", "timeout", "unreachable", or "unsupported_by_proxy"
+	Reachable    *bool  `json:"reachable,omitempty"`
+	LatencyMs    int64  `json:"latency_ms,omitempty"`
+	LastError    string `json:"last_error,omitempty"`
+	CheckedAt    string `json:"checked_at,omitempty"`
+}
+
+type cachedTrackerProbe struct {
+	Result    TrackerProbeResult
+	CheckedAt time.Time
 }
 
 // TrackerProbeResult reports the outcome of a live BEP-15 UDP or HTTPS tracker reachability probe.
@@ -205,7 +216,9 @@ func (e *Engine) ConfiguredTrackers() []string {
 	return out
 }
 
-// TrackerStatuses reports all configured and active tracker URLs across the engine's torrents.
+// TrackerStatuses reports all configured and torrent-attached tracker URLs along with
+// their latest verified reachability status (or "configured" before the first probe, or
+// "unsupported_by_proxy" when UDP cannot traverse the configured P2P proxy).
 func (e *Engine) TrackerStatuses() []TrackerStatus {
 	if e == nil {
 		return nil
@@ -266,7 +279,6 @@ func (e *Engine) TrackerStatuses() []TrackerStatus {
 					addEntry(tr, "torrent")
 				}
 				byURL[tr].TorrentCount++
-				byURL[tr].Status = "active"
 			}
 			if mi.Announce != "" {
 				record(mi.Announce)
@@ -279,11 +291,126 @@ func (e *Engine) TrackerStatuses() []TrackerStatus {
 		}
 	}
 
+	e.trackerProbeMu.RLock()
+	probesCopy := make(map[string]cachedTrackerProbe, len(e.trackerProbes))
+	for k, v := range e.trackerProbes {
+		probesCopy[k] = v
+	}
+	e.trackerProbeMu.RUnlock()
+
+	udpUnsupported := e.p2pProxyScheme == "http" || e.p2pProxyScheme == "https" ||
+		(e.udpProxyUnsupported != nil && e.udpProxyUnsupported.Load())
+
 	out := make([]TrackerStatus, 0, len(ordered))
 	for _, u := range ordered {
-		out = append(out, *byURL[u])
+		st := *byURL[u]
+		if cp, ok := probesCopy[u]; ok {
+			applyProbeToTrackerStatus(&st, cp.Result, cp.CheckedAt)
+		} else if st.Scheme == "udp" && udpUnsupported {
+			f := false
+			st.Reachable = &f
+			st.Status = "unsupported_by_proxy"
+			if e.p2pProxyScheme == "http" || e.p2pProxyScheme == "https" {
+				st.LastError = fmt.Sprintf("UDP trackers are not supported over %s proxy", e.p2pProxyScheme)
+			} else {
+				st.LastError = "SOCKS5 proxy does not support UDP ASSOCIATE"
+			}
+		}
+		out = append(out, st)
 	}
 	return out
+}
+
+func applyProbeToTrackerStatus(st *TrackerStatus, res TrackerProbeResult, checkedAt time.Time) {
+	reachable := res.Reachable
+	st.Reachable = &reachable
+	st.LatencyMs = res.LatencyMs
+	if !checkedAt.IsZero() {
+		st.CheckedAt = checkedAt.UTC().Format(time.RFC3339)
+	}
+	if res.Reachable {
+		st.Status = "working"
+		st.LastError = ""
+		return
+	}
+	st.LastError = strings.TrimSpace(res.Error)
+	switch res.Status {
+	case "unsupported_by_proxy", "skipped":
+		st.Status = "unsupported_by_proxy"
+	case "timeout":
+		st.Status = "timeout"
+	default:
+		st.Status = "unreachable"
+	}
+}
+
+// RecordTrackerProbeResult caches a tracker reachability probe result on the engine so
+// TrackerStatuses reflects the observed status immediately.
+func (e *Engine) RecordTrackerProbeResult(rawURL string, res TrackerProbeResult, checkedAt time.Time) {
+	if e == nil {
+		return
+	}
+	u := strings.TrimSpace(rawURL)
+	if u == "" {
+		return
+	}
+	if checkedAt.IsZero() {
+		checkedAt = time.Now().UTC()
+	}
+	e.trackerProbeMu.Lock()
+	if e.trackerProbes == nil {
+		e.trackerProbes = make(map[string]cachedTrackerProbe)
+	}
+	e.trackerProbes[u] = cachedTrackerProbe{
+		Result:    res,
+		CheckedAt: checkedAt.UTC(),
+	}
+	e.trackerProbeMu.Unlock()
+	if e.udpProxyUnsupported != nil && strings.HasPrefix(strings.ToLower(u), "udp://") {
+		if res.Status == "unsupported_by_proxy" {
+			e.udpProxyUnsupported.Store(true)
+		} else if res.Reachable {
+			e.udpProxyUnsupported.Store(false)
+		}
+	}
+}
+
+// ProbeTrackers probes all configured and active trackers concurrently (honoring the engine's
+// configured P2P proxy, including SOCKS5 UDP ASSOCIATE), updates cached reachability state,
+// and returns the refreshed TrackerStatuses slice.
+func (e *Engine) ProbeTrackers(ctx context.Context, timeout time.Duration) []TrackerStatus {
+	if e == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if timeout <= 0 {
+		timeout = 4 * time.Second
+	}
+	current := e.TrackerStatuses()
+	if len(current) == 0 {
+		return current
+	}
+
+	sem := make(chan struct{}, 6)
+	var wg sync.WaitGroup
+	for _, st := range current {
+		wg.Add(1)
+		go func(trURL string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			res := ProbeTracker(ctx, trURL, timeout, e.p2pProxyURL)
+			e.RecordTrackerProbeResult(trURL, res, time.Now().UTC())
+		}(st.URL)
+	}
+	wg.Wait()
+	return e.TrackerStatuses()
 }
 
 // ProbeTracker performs a live reachability probe against a BitTorrent tracker URL:
@@ -338,9 +465,13 @@ func probeTracker(
 
 	switch res.Scheme {
 	case "udp":
-		if isUDPProbeProxyActive(proxyURL) {
-			res.Status = "skipped"
-			res.Error = "UDP tracker probe skipped under TCP/SOCKS5 proxy to prevent clearnet DNS/UDP leak"
+		effProxy, effScheme := resolveEffectiveUDPProxy(proxyURL)
+		if effProxy != "" {
+			if effScheme == "socks5" || effScheme == "socks5h" {
+				return probeUDPTrackerViaSOCKS5(probeCtx, res, u, timeout, effProxy, allowLocal)
+			}
+			res.Status = "unsupported_by_proxy"
+			res.Error = "UDP tracker probe unsupported by HTTP/HTTPS proxy (skipped to prevent clearnet DNS/UDP leak; use socks5:// with UDP ASSOCIATE or HTTPS trackers)"
 			return res
 		}
 		return probeUDPTrackerBEP15(probeCtx, res, u, timeout, allowLocal)
@@ -353,23 +484,168 @@ func probeTracker(
 	}
 }
 
-func isUDPProbeProxyActive(proxyURL string) bool {
-	if strings.TrimSpace(proxyURL) != "" {
-		return true
+func resolveEffectiveUDPProxy(proxyURL string) (raw string, scheme string) {
+	if p := strings.TrimSpace(proxyURL); p != "" {
+		if u, err := url.Parse(p); err == nil && u.Host != "" {
+			return p, strings.ToLower(strings.TrimSpace(u.Scheme))
+		}
+		return p, ""
 	}
 	allProxy := strings.TrimSpace(os.Getenv("ALL_PROXY"))
 	if allProxy == "" {
 		allProxy = strings.TrimSpace(os.Getenv("all_proxy"))
 	}
 	if allProxy == "" {
-		return false
+		return "", ""
 	}
 	u, err := url.Parse(allProxy)
 	if err != nil || u.Host == "" {
+		return "", ""
+	}
+	s := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if s == "socks5h" || s == "socks5" {
+		return allProxy, s
+	}
+	return "", ""
+}
+
+func isTimeoutError(ctx context.Context, err error) bool {
+	if ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return true
+	}
+	if err == nil {
 		return false
 	}
-	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
-	return scheme == "socks5h" || scheme == "socks5"
+	if errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func probeUDPTrackerViaSOCKS5(
+	ctx context.Context,
+	res TrackerProbeResult,
+	u *url.URL,
+	timeout time.Duration,
+	proxyURL string,
+	allowLocal bool,
+) TrackerProbeResult {
+	start := time.Now()
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	portNum, err := strconv.Atoi(u.Port())
+	if err != nil || portNum < 1 || portNum > 65535 {
+		res.Status = "blocked"
+		res.Error = fmt.Sprintf("p2p: invalid UDP tracker port %q", u.Port())
+		return res
+	}
+	// Validate literal IP targets before touching the proxy (never resolve domains locally
+	// so clearnet DNS leaks are impossible under SOCKS5/SOCKS5h).
+	if lit := fastfetch.ParseHostIP(host); lit != nil && fastfetch.IsBlockedIP(lit, allowLocal) {
+		res.Status = "blocked"
+		res.Error = fmt.Sprintf("p2p: blocked private/reserved tracker IP %s", lit)
+		return res
+	}
+
+	parsedProxy, err := fastfetch.ValidateProxyURL(proxyURL)
+	if err != nil {
+		res.Status = "error"
+		res.Error = err.Error()
+		return res
+	}
+	associator, err := fastfetch.NewSOCKS5UDPAssociator(parsedProxy, timeout)
+	if err != nil {
+		if errors.Is(err, fastfetch.ErrSOCKS5UDPUnsupported) {
+			res.Status = "unsupported_by_proxy"
+		} else {
+			res.Status = "error"
+		}
+		res.Error = err.Error()
+		return res
+	}
+	spc, err := associator(ctx, "udp")
+	if err != nil {
+		res.Latency = time.Since(start)
+		res.LatencyMs = res.Latency.Milliseconds()
+		switch {
+		case errors.Is(err, fastfetch.ErrSOCKS5UDPUnsupported):
+			res.Status = "unsupported_by_proxy"
+			res.Error = "SOCKS5 proxy does not support UDP ASSOCIATE (zero clearnet UDP leak; use HTTPS trackers)"
+		case isTimeoutError(ctx, err):
+			res.Status = "timeout"
+			res.Error = fastfetch.RedactURLError(err).Error()
+		default:
+			res.Status = "error"
+			res.Error = fastfetch.RedactURLError(err).Error()
+		}
+		return res
+	}
+	defer spc.Close()
+
+	deadline := time.Now().Add(timeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	_ = spc.SetDeadline(deadline)
+
+	doneCh := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-ctx.Done():
+			_ = spc.SetDeadline(time.Now())
+		case <-doneCh:
+		}
+	}()
+	defer func() {
+		close(doneCh)
+		<-watchDone
+	}()
+
+	var txBytes [4]byte
+	if _, err := rand.Read(txBytes[:]); err != nil {
+		res.Status = "error"
+		res.Error = fmt.Sprintf("generate transaction id: %v", err)
+		return res
+	}
+	txID := binary.BigEndian.Uint32(txBytes[:])
+
+	var req [16]byte
+	binary.BigEndian.PutUint64(req[0:8], bep15ProtocolID)
+	binary.BigEndian.PutUint32(req[8:12], bep15ActionConnect)
+	binary.BigEndian.PutUint32(req[12:16], txID)
+
+	if _, err := spc.WriteToHostPort(req[:], host, uint16(portNum)); err != nil {
+		res.Latency = time.Since(start)
+		res.LatencyMs = res.Latency.Milliseconds()
+		if isTimeoutError(ctx, err) {
+			res.Status = "timeout"
+		} else {
+			res.Status = "error"
+		}
+		res.Error = fmt.Sprintf("socks5 udp write failed: %v", err)
+		return res
+	}
+
+	buf := make([]byte, 256)
+	n, _, err := spc.ReadFrom(buf)
+	res.Latency = time.Since(start)
+	res.LatencyMs = res.Latency.Milliseconds()
+	if err != nil {
+		if isTimeoutError(ctx, err) {
+			res.Status = "timeout"
+			res.Error = "timed out waiting for BEP-15 UDP response via SOCKS5 proxy"
+		} else if ctx.Err() != nil {
+			res.Status = "error"
+			res.Error = ctx.Err().Error()
+		} else {
+			res.Status = "error"
+			res.Error = fmt.Sprintf("socks5 udp read failed: %v", err)
+		}
+		return res
+	}
+	return parseBEP15ConnectResponse(res, buf[:n], txID)
 }
 
 func probeUDPTrackerBEP15(
@@ -477,14 +753,23 @@ func probeUDPTrackerBEP15(
 	res.Latency = time.Since(start)
 	res.LatencyMs = res.Latency.Milliseconds()
 	if err != nil {
-		res.Status = "error"
-		if ctx.Err() != nil {
+		if isTimeoutError(ctx, err) {
+			res.Status = "timeout"
+			res.Error = "timed out waiting for BEP-15 UDP response"
+		} else if ctx.Err() != nil {
+			res.Status = "error"
 			res.Error = ctx.Err().Error()
 		} else {
+			res.Status = "error"
 			res.Error = fmt.Sprintf("udp read failed: %v", err)
 		}
 		return res
 	}
+	return parseBEP15ConnectResponse(res, buf[:n], txID)
+}
+
+func parseBEP15ConnectResponse(res TrackerProbeResult, buf []byte, txID uint32) TrackerProbeResult {
+	n := len(buf)
 	if n < 8 {
 		res.Status = "error"
 		res.Error = fmt.Sprintf("short BEP-15 response (%d bytes)", n)
@@ -584,7 +869,11 @@ func probeHTTPSTracker(
 	res.Latency = time.Since(start)
 	res.LatencyMs = res.Latency.Milliseconds()
 	if err != nil {
-		res.Status = "error"
+		if isTimeoutError(ctx, err) {
+			res.Status = "timeout"
+		} else {
+			res.Status = "error"
+		}
 		res.Error = fastfetch.RedactURLError(err).Error()
 		return res
 	}

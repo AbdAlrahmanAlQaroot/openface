@@ -539,24 +539,31 @@ func TestDoctorSOCKS5P2PProxySkipsDirectUDPAndNATProbes(t *testing.T) {
 					natCalled.Add(1)
 					return p2p.NATStatus{ExternalReachable: p2p.NATReachableOpen}
 				},
-				TrackerProbeFn: func(_ context.Context, rawURL string, _ time.Duration, _ string) p2p.TrackerProbeResult {
+				TrackerProbeFn: func(_ context.Context, rawURL string, _ time.Duration, p string) p2p.TrackerProbeResult {
+					if p != proxyURL {
+						t.Errorf("expected proxy %q forwarded to tracker probe, got %q", proxyURL, p)
+					}
 					if strings.HasPrefix(strings.ToLower(rawURL), "udp://") {
 						udpTrackerCalled.Add(1)
-					} else {
-						httpsTrackerCalled.Add(1)
+						// Simulate a Tor-style SOCKS5 proxy that rejects UDP ASSOCIATE (REP=0x07).
+						return p2p.TrackerProbeResult{URL: rawURL, Scheme: "udp", Reachable: false, Status: "unsupported_by_proxy"}
 					}
-					return p2p.TrackerProbeResult{URL: rawURL, Reachable: true}
+					httpsTrackerCalled.Add(1)
+					return p2p.TrackerProbeResult{URL: rawURL, Scheme: "https", Reachable: true}
 				},
 			})
 
-			if dhtCalled.Load() != 0 || natCalled.Load() != 0 || udpTrackerCalled.Load() != 0 {
-				t.Fatalf("SECURITY: direct UDP/NAT probes ran under %s (dht=%d nat=%d udpTrackers=%d)",
-					proxyURL, dhtCalled.Load(), natCalled.Load(), udpTrackerCalled.Load())
+			if dhtCalled.Load() != 0 || natCalled.Load() != 0 {
+				t.Fatalf("SECURITY: direct DHT/NAT probes ran under %s (dht=%d nat=%d)",
+					proxyURL, dhtCalled.Load(), natCalled.Load())
+			}
+			if udpTrackerCalled.Load() != 2 {
+				t.Fatalf("expected both UDP tracker probes to run via SOCKS5 UDP ASSOCIATE hook, got %d calls", udpTrackerCalled.Load())
 			}
 			for _, name := range []string{"dht", "nat_reachability", "trackers"} {
 				chk := findDoctorCheck(t, repUDPOnly, name)
 				if chk.Status != "skip" {
-					t.Fatalf("expected %q status=skip under SOCKS5 P2P proxy, got %+v", name, chk)
+					t.Fatalf("expected %q status=skip under SOCKS5 P2P proxy without UDP ASSOCIATE, got %+v", name, chk)
 				}
 			}
 			rendered := renderDoctorReport(repUDPOnly)
@@ -566,32 +573,35 @@ func TestDoctorSOCKS5P2PProxySkipsDirectUDPAndNATProbes(t *testing.T) {
 				}
 			}
 
-			// 2. Mixed UDP + HTTPS trackers -> HTTPS tracker probed via proxy, UDP trackers NEVER probed.
+			// 2. Mixed UDP + HTTPS trackers -> both routed via SOCKS5 proxy; when proxy rejects UDP
+			//    ASSOCIATE (e.g. Tor) and HTTPS tracker succeeds, check reports ok + unsupported count.
+			udpTrackerCalled.Store(0)
+			httpsTrackerCalled.Store(0)
 			trMixed := doctorCheckTrackers(context.Background(), doctorOptions{
 				Network: resolvedNetworkConfig{
 					Proxies: fastfetch.ProxyConfig{P2P: proxyURL},
 				},
 				Trackers: []string{
 					"udp://tracker.opentrackr.org:1337/announce",
-					"https://tracker.tamersunion.org:443/announce",
+					"https://tracker.opentrackr.org:443/announce",
 				},
 				TrackerProbeFn: func(_ context.Context, rawURL string, _ time.Duration, p string) p2p.TrackerProbeResult {
+					if p != proxyURL {
+						t.Errorf("expected proxy %q forwarded to tracker probe, got %q", proxyURL, p)
+					}
 					if strings.HasPrefix(strings.ToLower(rawURL), "udp://") {
 						udpTrackerCalled.Add(1)
-					} else {
-						httpsTrackerCalled.Add(1)
+						return p2p.TrackerProbeResult{URL: rawURL, Scheme: "udp", Reachable: false, Status: "unsupported_by_proxy"}
 					}
-					if p != proxyURL {
-						t.Errorf("expected proxy %q forwarded to HTTPS tracker probe, got %q", proxyURL, p)
-					}
-					return p2p.TrackerProbeResult{URL: rawURL, Reachable: true, Latency: 15 * time.Millisecond}
+					httpsTrackerCalled.Add(1)
+					return p2p.TrackerProbeResult{URL: rawURL, Scheme: "https", Reachable: true, Latency: 15 * time.Millisecond}
 				},
 			})
-			if udpTrackerCalled.Load() != 0 {
-				t.Fatalf("SECURITY: UDP tracker was probed under SOCKS5 P2P proxy")
+			if udpTrackerCalled.Load() != 1 || httpsTrackerCalled.Load() != 1 {
+				t.Fatalf("expected both UDP (via SOCKS5) and HTTPS trackers probed, got udp=%d https=%d", udpTrackerCalled.Load(), httpsTrackerCalled.Load())
 			}
-			if httpsTrackerCalled.Load() != 1 || trMixed.Status != "ok" || !strings.Contains(trMixed.Summary, "1 direct UDP skipped") {
-				t.Fatalf("expected 1 HTTPS tracker probed and 1 UDP skipped, got calls=%d check=%+v", httpsTrackerCalled.Load(), trMixed)
+			if trMixed.Status != "ok" || !strings.Contains(trMixed.Summary, "1 unsupported by proxy") {
+				t.Fatalf("expected status=ok with 1 unsupported by proxy, got check=%+v", trMixed)
 			}
 		})
 	}

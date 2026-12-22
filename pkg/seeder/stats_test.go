@@ -893,3 +893,85 @@ func TestDashboardAdoptedArchivesShowLiveSyncStatus(t *testing.T) {
 		}
 	}
 }
+
+func TestDashboardAndMetricsShowRealTrackerReachability(t *testing.T) {
+	eng, err := p2p.NewEngine(p2p.Config{
+		DataDir:     t.TempDir(),
+		DisableDHT:  true,
+		DisableUPnP: true,
+		Trackers: []string{
+			"https://tracker.opentrackr.org:443/announce",
+			"udp://tracker.openface.co:6969/announce",
+			"udp://tracker.opentrackr.org:1337/announce",
+		},
+	})
+	if err != nil {
+		t.Fatalf("p2p.NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	eng.RecordTrackerProbeResult("https://tracker.opentrackr.org:443/announce", p2p.TrackerProbeResult{
+		URL: "https://tracker.opentrackr.org:443/announce", Scheme: "https", Reachable: true, Status: "http-200", LatencyMs: 85,
+	}, now)
+	eng.RecordTrackerProbeResult("udp://tracker.openface.co:6969/announce", p2p.TrackerProbeResult{
+		URL: "udp://tracker.openface.co:6969/announce", Scheme: "udp", Reachable: false, Status: "timeout", Error: "timed out",
+	}, now)
+	eng.RecordTrackerProbeResult("udp://tracker.opentrackr.org:1337/announce", p2p.TrackerProbeResult{
+		URL: "udp://tracker.opentrackr.org:1337/announce", Scheme: "udp", Reachable: false, Status: "unsupported_by_proxy", Error: "proxy lacks UDP ASSOCIATE",
+	}, now)
+
+	d, err := NewDaemon(Config{
+		DataDir: t.TempDir(),
+		DryRun:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	d.p2pEngine = eng
+
+	h := d.MetricsHandler()
+
+	// 1. /api/stats reports real reachability states.
+	recJSON := httptest.NewRecorder()
+	h.ServeHTTP(recJSON, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/api/stats", nil))
+	var snap MetricsSnapshot
+	if err := json.NewDecoder(recJSON.Body).Decode(&snap); err != nil {
+		t.Fatalf("decode /api/stats: %v", err)
+	}
+	if len(snap.Trackers) != 3 ||
+		snap.Trackers[0].Status != "working" || snap.Trackers[0].LatencyMs != 85 ||
+		snap.Trackers[1].Status != "timeout" ||
+		snap.Trackers[2].Status != "unsupported_by_proxy" {
+		t.Fatalf("unexpected tracker statuses in /api/stats: %+v", snap.Trackers)
+	}
+
+	// 2. /metrics exposes openface_seeder_trackers_working.
+	recProm := httptest.NewRecorder()
+	h.ServeHTTP(recProm, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/metrics", nil))
+	promBody := recProm.Body.String()
+	for _, want := range []string{"openface_seeder_trackers_total 3", "openface_seeder_trackers_working 1"} {
+		if !strings.Contains(promBody, want) {
+			t.Fatalf("/metrics missing %q", want)
+		}
+	}
+
+	// 3. Root HTML renders zero-JS Trackers reachability panel cleanly.
+	recHTML := httptest.NewRecorder()
+	h.ServeHTTP(recHTML, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/", nil))
+	htmlBody := recHTML.Body.String()
+	for _, want := range []string{
+		"1 Working",
+		"1 Unsupported by proxy",
+		"1 Unreachable",
+		"https://tracker.opentrackr.org:443/announce",
+		"85 ms",
+		">Timeout<",
+		">Unsupported by proxy<",
+	} {
+		if !strings.Contains(htmlBody, want) {
+			t.Fatalf("dashboard HTML missing tracker reachability element %q", want)
+		}
+	}
+}

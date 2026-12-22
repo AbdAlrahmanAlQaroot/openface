@@ -773,8 +773,8 @@ func TestMetricsEndpointsExposeCatalogSeedingTrackersAndDashboardBadge(t *testin
 	for _, tr := range snap.Trackers {
 		if tr.URL == customTracker {
 			foundCustom = true
-			if tr.Scheme != "https" || tr.Status != "active" || tr.TorrentCount < 1 {
-				t.Fatalf("unexpected active custom tracker status: %+v", tr)
+			if tr.Scheme != "https" || tr.Status != "configured" || tr.TorrentCount < 1 {
+				t.Fatalf("unexpected custom tracker status: %+v", tr)
 			}
 		}
 	}

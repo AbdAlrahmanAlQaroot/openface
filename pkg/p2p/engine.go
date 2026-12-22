@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -55,12 +56,12 @@ type Config struct {
 	// torrent (validated public udp:// or https:// URLs only).
 	Trackers []string
 	// ProxyURL routes HTTP/HTTPS tracker announces and (for socks5:// / socks5h://) outgoing
-	// TCP peer connections through the configured P2P proxy. It is intentionally isolated from
-	// BEP-19 HTTP WebSeeds (set WebSeedProxyURL explicitly—or resolve via fastfetch.ResolveProxyConfig
-	// for a global proxy—to proxy WebSeed downloads) so setting --p2p-proxy alone keeps WebSeeds direct.
-	// Note: SOCKS5 TCP CONNECT tunnels TCP peer connections and HTTP/HTTPS trackers, whereas
-	// Mainline DHT and UDP trackers use UDP sockets directly unless DisableDHT and HTTPS-only
-	// trackers are configured.
+	// TCP peer connections and BEP-15 UDP tracker traffic (via RFC 1928 UDP ASSOCIATE) through
+	// the configured P2P proxy. It is intentionally isolated from BEP-19 HTTP WebSeeds (set
+	// WebSeedProxyURL explicitly—or resolve via fastfetch.ResolveProxyConfig for a global
+	// proxy—to proxy WebSeed downloads) so setting --p2p-proxy alone keeps WebSeeds direct.
+	// If the configured proxy does not support UDP ASSOCIATE (e.g. Tor or an HTTP proxy),
+	// UDP trackers fail closed with zero clearnet UDP leak while HTTPS trackers continue to work.
 	ProxyURL string
 	// WebSeedProxyURL sets a dedicated proxy for BEP-19 HTTP WebSeeds only, allowing P2P
 	// peer/DHT/tracker traffic to stay direct (split-proxy mode).
@@ -133,13 +134,19 @@ type Engine struct {
 	ownedStorages  map[string]storage.ClientImplCloser
 
 	// Restricted-network configuration applied at runtime without mutating canonical info dicts.
-	replaceTrackers []string
-	extraTrackers   []string
-	hfMirrors       []string
-	disableWebSeeds bool
-	webTransport    http.RoundTripper
-	directP2PDial   bool
-	socks5P2PActive bool
+	replaceTrackers     []string
+	extraTrackers       []string
+	hfMirrors           []string
+	disableWebSeeds     bool
+	webTransport        http.RoundTripper
+	directP2PDial       bool
+	socks5P2PActive     bool
+	p2pProxyURL         string
+	p2pProxyScheme      string
+	udpProxyUnsupported *atomic.Bool
+	trackerListenPacket func(network, addr string) (net.PacketConn, error)
+	trackerProbeMu      sync.RWMutex
+	trackerProbes       map[string]cachedTrackerProbe
 }
 
 // localCompletionDirName is the directory under DataDir holding the persistent piece
@@ -206,14 +213,21 @@ func NewEngine(cfg Config) (*Engine, error) {
 	baseWebTransport.DisableCompression = true
 
 	var p2pSOCKSDial func(ctx context.Context, network, addr string) (net.Conn, error)
+	var p2pSOCKSUDP func(ctx context.Context, network string) (*fastfetch.SOCKS5PacketConn, error)
 	var p2pHTTPTransport *http.Transport
 	socks5P2P := false
+	p2pProxyScheme := ""
 	if parsedP2PProxy != nil {
+		p2pProxyScheme = parsedP2PProxy.Scheme
 		switch parsedP2PProxy.Scheme {
 		case "socks5", "socks5h":
 			p2pSOCKSDial, err = fastfetch.NewSOCKS5Dialer(parsedP2PProxy, 20*time.Second)
 			if err != nil {
 				return nil, fmt.Errorf("p2p: build SOCKS5 dialer: %w", err)
+			}
+			p2pSOCKSUDP, err = fastfetch.NewSOCKS5UDPAssociator(parsedP2PProxy, 15*time.Second)
+			if err != nil {
+				return nil, fmt.Errorf("p2p: build SOCKS5 UDP associator: %w", err)
 			}
 			p2pHTTPTransport, err = fastfetch.NewSafeTransportWithProxy(false, p2pProxyRaw)
 			if err != nil {
@@ -328,13 +342,37 @@ func NewEngine(cfg Config) (*Engine, error) {
 	if padMax < padMin {
 		padMax = padMin
 	}
+	udpProxyUnsupported := &atomic.Bool{}
+	if p2pProxyScheme == "http" || p2pProxyScheme == "https" {
+		udpProxyUnsupported.Store(true)
+	}
 	// Unconditionally enforce post-DNS SSRF IP filtering on all outbound UDP tracker packets
-	// (anacrolix/torrent's LookupTrackerIp hook is deprecated/unused), chaining latency padding
-	// underneath when enabled so blocked destinations fail fast without entering the delay queue.
+	// (anacrolix/torrent's LookupTrackerIp hook is deprecated/unused), routing through RFC 1928
+	// SOCKS5 UDP ASSOCIATE when a SOCKS5 P2P proxy is configured (failing closed with zero
+	// clearnet UDP leak when a proxy does not support UDP ASSOCIATE or uses HTTP/HTTPS), and
+	// chaining latency padding underneath when enabled so blocked destinations fail fast.
 	tc.TrackerListenPacket = func(network, addr string) (net.PacketConn, error) {
-		pc, err := net.ListenPacket(network, addr)
-		if err != nil {
-			return nil, err
+		var pc net.PacketConn
+		var err error
+		if p2pSOCKSUDP != nil {
+			var spc *fastfetch.SOCKS5PacketConn
+			spc, err = p2pSOCKSUDP(context.Background(), network)
+			if err != nil {
+				if errors.Is(err, fastfetch.ErrSOCKS5UDPUnsupported) {
+					udpProxyUnsupported.Store(true)
+				}
+				return nil, err
+			}
+			udpProxyUnsupported.Store(false)
+			pc = spc
+		} else if parsedP2PProxy != nil {
+			udpProxyUnsupported.Store(true)
+			return nil, fmt.Errorf("p2p: UDP trackers are not supported over %s proxy (use socks5:// with UDP ASSOCIATE or HTTPS trackers): %w", p2pProxyScheme, fastfetch.ErrSOCKS5UDPUnsupported)
+		} else {
+			pc, err = net.ListenPacket(network, addr)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if padEnabled {
 			pc = newDelayPacketConn(pc, padMin, padMax)
@@ -381,8 +419,13 @@ func NewEngine(cfg Config) (*Engine, error) {
 		hfMirrors:       hfMirrors,
 		disableWebSeeds: cfg.DisableWebSeeds,
 		webTransport:    webRT,
-		directP2PDial:   tc.DialForPeerConns,
-		socks5P2PActive: socks5P2P,
+		directP2PDial:       tc.DialForPeerConns,
+		socks5P2PActive:     socks5P2P,
+		p2pProxyURL:         p2pProxyRaw,
+		p2pProxyScheme:      p2pProxyScheme,
+		udpProxyUnsupported: udpProxyUnsupported,
+		trackerListenPacket: tc.TrackerListenPacket,
+		trackerProbes:       make(map[string]cachedTrackerProbe),
 	}
 	if socks5P2P && p2pSOCKSDial != nil {
 		cl.AddDialer(&socks5PeerDialer{
