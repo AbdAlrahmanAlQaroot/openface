@@ -241,13 +241,16 @@ func TestEngineCustomTrackersAppendReplaceAndHFMirrorsPreserveInfoHash(t *testin
 		}
 	}
 
-	// WebSeeds must include original HF + OpenFace WebSeeds PLUS expanded HF mirrors!
+	// Issue #49: when HFMirrors is configured, huggingface.co WebSeeds are replaced with
+	// configured mirrors while preserving non-HF WebSeeds (e.g. openface.co/ws/) and InfoHash.
 	wsSet := make(map[string]bool)
 	for _, ws := range mi.UrlList {
 		wsSet[ws] = true
 	}
+	if wsSet["https://huggingface.co/Qwen/Qwen2.5-7B/resolve/rev1/"] {
+		t.Fatalf("Issue #49: unreachable huggingface.co WebSeed must be replaced when HFMirrors is set: %v", mi.UrlList)
+	}
 	for _, wantWS := range []string{
-		"https://huggingface.co/Qwen/Qwen2.5-7B/resolve/rev1/",
 		"https://openface.co/ws/model/Qwen/Qwen2.5-7B/rev1/",
 		"https://hf-mirror.com/Qwen/Qwen2.5-7B/resolve/rev1/",
 		"https://mirror.uni.edu/hf/Qwen/Qwen2.5-7B/resolve/rev1/",
@@ -325,22 +328,111 @@ func TestEngineCustomTrackersAppendReplaceAndHFMirrorsPreserveInfoHash(t *testin
 		t.Fatalf("append mode missing default (%v) or extra (%v) tracker in %v", hasDefault, hasExtra, seededMI.AnnounceList)
 	}
 
-	// AddMagnet also expands HF mirror WebSeeds and appends ExtraTrackers.
+	// AddMagnet also replaces HF origin WebSeeds with configured mirrors and appends ExtraTrackers.
 	mag := "magnet:?xt=urn:btih:" + strings.Repeat("b", 40) +
-		"&ws=https%3A%2F%2Fhuggingface.co%2Forg%2Frepo%2Fresolve%2Frev9%2F"
+		"&ws=https%3A%2F%2Fhuggingface.co%2Forg%2Frepo%2Fresolve%2Frev9%2F" +
+		"&ws=https%3A%2F%2Fopenface.co%2Fws%2Fmodel%2Forg%2Frepo%2Frev9%2F"
 	magTor, err := engAppend.AddMagnet(mag)
 	if err != nil {
 		t.Fatalf("AddMagnet: %v", err)
 	}
 	magMI := magTor.Metainfo()
 	foundMirrorInMagnet := false
+	foundOpenFaceInMagnet := false
 	for _, ws := range magMI.UrlList {
+		if ws == "https://huggingface.co/org/repo/resolve/rev9/" {
+			t.Fatalf("Issue #49: AddMagnet kept huggingface.co WebSeed when HFMirrors is set: %v", magMI.UrlList)
+		}
 		if ws == "https://hf-mirror.com/org/repo/resolve/rev9/" {
 			foundMirrorInMagnet = true
 		}
+		if ws == "https://openface.co/ws/model/org/repo/rev9/" {
+			foundOpenFaceInMagnet = true
+		}
 	}
-	if !foundMirrorInMagnet {
-		t.Fatalf("AddMagnet did not expand HF mirror WebSeed: %v", magMI.UrlList)
+	if !foundMirrorInMagnet || !foundOpenFaceInMagnet {
+		t.Fatalf("AddMagnet WebSeed rewrite mismatch (mirror=%v openface=%v): %v", foundMirrorInMagnet, foundOpenFaceInMagnet, magMI.UrlList)
+	}
+}
+
+func TestSafeWebSeedRoundTripperRewritesHFOriginAndOpenFaceRedirectsToMirrors(t *testing.T) {
+	var seenHosts []string
+	var mirrorAuth string
+	stubInner := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		seenHosts = append(seenHosts, r.URL.Host+r.URL.Path)
+		rec := httptest.NewRecorder()
+		switch r.URL.Host {
+		case "huggingface.co", "hf.co":
+			t.Fatalf("Issue #49: safeWebSeedRoundTripper dialed unreachable origin %s when hfMirrors configured", r.URL.String())
+		case "openface.co":
+			// Simulate openface.co/ws/ 302 redirect to huggingface.co (Issue #49 hidden trap!).
+			rec.Header().Set("Location", "https://huggingface.co/Qwen/Qwen2.5-7B/resolve/rev1/weights.bin")
+			rec.WriteHeader(http.StatusFound)
+			return rec.Result(), nil
+		case "mirror1.example":
+			if auth := r.Header.Get("Authorization"); auth != "" {
+				mirrorAuth = auth
+			}
+			// Simulate mirror 1 503 triggering failover to mirror 2!
+			rec.WriteHeader(http.StatusServiceUnavailable)
+			return rec.Result(), nil
+		case "mirror2.example":
+			if auth := r.Header.Get("Authorization"); auth != "" {
+				mirrorAuth = auth
+			}
+			rec.WriteHeader(http.StatusPartialContent)
+			_, _ = rec.Write([]byte("verified-mirror-chunk"))
+			return rec.Result(), nil
+		}
+		rec.WriteHeader(http.StatusNotFound)
+		return rec.Result(), nil
+	})
+
+	wsTracker := newWebSeedByteTracker()
+	wsTracker.RegisterTorrent("Qwen--Qwen2.5-7B@rev1")
+	rt := safeWebSeedRoundTripper{
+		inner:     stubInner,
+		tracker:   wsTracker,
+		hfMirrors: []string{"https://mirror1.example", "https://mirror2.example/hf"},
+	}
+
+	// Drive through a real http.Client (exact same redirect loop as anacrolix/torrent)
+	// starting at openface.co/ws/... -> 302 to huggingface.co -> intercepted to mirror1 (503) -> mirror2 (206)!
+	hc := &http.Client{Transport: rt}
+	req, err := http.NewRequest(http.MethodGet, "https://openface.co/ws/model/Qwen/Qwen2.5-7B/rev1/Qwen--Qwen2.5-7B@rev1/weights.bin", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Range", "bytes=0-20")
+	req.Header.Set("Authorization", "Bearer hf_DO_NOT_LEAK")
+	resp, err := hc.Do(req)
+	if err != nil {
+		t.Fatalf("WebSeed redirect rewrite failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+
+	if resp.StatusCode != http.StatusPartialContent || string(body) != "verified-mirror-chunk" {
+		t.Fatalf("unexpected WebSeed response: status=%d body=%q", resp.StatusCode, string(body))
+	}
+	if mirrorAuth != "" {
+		t.Fatalf("SECURITY: Authorization header leaked to untrusted mirror: %q", mirrorAuth)
+	}
+	if wsTracker.BytesForTorrent("Qwen--Qwen2.5-7B@rev1") != int64(len("verified-mirror-chunk")) {
+		t.Fatalf("expected WebSeed byte attribution on rewritten mirror response, got %d", wsTracker.BytesForTorrent("Qwen--Qwen2.5-7B@rev1"))
+	}
+	wantHosts := []string{
+		"openface.co/ws/model/Qwen/Qwen2.5-7B/rev1/Qwen--Qwen2.5-7B@rev1/weights.bin",
+		"mirror1.example/Qwen/Qwen2.5-7B/resolve/rev1/weights.bin",
+		"mirror2.example/hf/Qwen/Qwen2.5-7B/resolve/rev1/weights.bin",
+	}
+	if len(seenHosts) != len(wantHosts) {
+		t.Fatalf("unexpected request chain:\n got: %v\nwant: %v", seenHosts, wantHosts)
+	}
+	for i := range wantHosts {
+		if seenHosts[i] != wantHosts[i] {
+			t.Fatalf("request chain[%d] = %q, want %q (all=%v)", i, seenHosts[i], wantHosts[i], seenHosts)
+		}
 	}
 }
 
@@ -1233,5 +1325,232 @@ func TestSeedMetadataArchiveSeparatedFromModelStats(t *testing.T) {
 	}
 	if st3.BytesRead >= wantMetaTotal {
 		t.Fatalf("expected model BytesRead (%d) to exclude catalog metadata bytes (%d)", st3.BytesRead, st3.MetadataBytesRead)
+	}
+}
+
+func TestEngineSeparatedTrackerAndPeerProxy(t *testing.T) {
+	// Issue #50: users can route tracker announces through a SOCKS5/HTTP proxy while keeping
+	// outgoing BitTorrent TCP peer connections direct via TrackerProxyURL OR DirectPeerConns=true,
+	// without breaking fail-closed peer+tracker proxying when ProxyURL alone is configured.
+	for _, k := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"} {
+		t.Setenv(k, "")
+	}
+
+	// Minimal mock SOCKS5 server supporting UDP ASSOCIATE (CMD=0x03) + BEP-15 UDP relay.
+	udpRelay, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp relay: %v", err)
+	}
+	defer udpRelay.Close()
+	relayAddr := udpRelay.LocalAddr().(*net.UDPAddr)
+
+	tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock socks5: %v", err)
+	}
+	defer tcpLn.Close()
+
+	var udpMu sync.Mutex
+	var udpTargets []string
+	go func() {
+		for {
+			c, err := tcpLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				var gh [2]byte
+				if _, err := io.ReadFull(conn, gh[:]); err != nil || gh[0] != 0x05 {
+					return
+				}
+				m := make([]byte, int(gh[1]))
+				if _, err := io.ReadFull(conn, m); err != nil {
+					return
+				}
+				_, _ = conn.Write([]byte{0x05, 0x00})
+				var rh [4]byte
+				if _, err := io.ReadFull(conn, rh[:]); err != nil {
+					return
+				}
+				switch rh[3] {
+				case 0x01:
+					var b [6]byte
+					_, _ = io.ReadFull(conn, b[:])
+				case 0x03:
+					var l [1]byte
+					_, _ = io.ReadFull(conn, l[:])
+					b := make([]byte, int(l[0])+2)
+					_, _ = io.ReadFull(conn, b)
+				case 0x04:
+					var b [18]byte
+					_, _ = io.ReadFull(conn, b[:])
+				}
+				if rh[1] == 0x03 {
+					var rep [10]byte
+					rep[0] = 0x05
+					rep[1] = 0x00
+					rep[3] = 0x01
+					copy(rep[4:8], relayAddr.IP.To4())
+					binary.BigEndian.PutUint16(rep[8:10], uint16(relayAddr.Port))
+					_, _ = conn.Write(rep[:])
+					_, _ = io.Copy(io.Discard, conn)
+				}
+			}(c)
+		}
+	}()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, cli, err := udpRelay.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if n < 10 || buf[0] != 0 || buf[1] != 0 || buf[2] != 0 {
+				continue
+			}
+			var hdrLen int
+			var target string
+			switch buf[3] {
+			case 0x01:
+				hdrLen = 10
+				target = fmt.Sprintf("%s:%d", net.IP(buf[4:8]).String(), binary.BigEndian.Uint16(buf[8:10]))
+			case 0x03:
+				dlen := int(buf[4])
+				hdrLen = 5 + dlen + 2
+				if n < hdrLen {
+					continue
+				}
+				target = fmt.Sprintf("%s:%d", string(buf[5:5+dlen]), binary.BigEndian.Uint16(buf[5+dlen:hdrLen]))
+			default:
+				continue
+			}
+			payload := buf[hdrLen:n]
+			if len(payload) < 16 || binary.BigEndian.Uint64(payload[0:8]) != bep15ProtocolID || binary.BigEndian.Uint32(payload[8:12]) != bep15ActionConnect {
+				continue
+			}
+			txID := binary.BigEndian.Uint32(payload[12:16])
+			udpMu.Lock()
+			udpTargets = append(udpTargets, target)
+			udpMu.Unlock()
+			var bepResp [16]byte
+			binary.BigEndian.PutUint32(bepResp[0:4], bep15ActionConnect)
+			binary.BigEndian.PutUint32(bepResp[4:8], txID)
+			binary.BigEndian.PutUint64(bepResp[8:16], 0x5566778899aabbcc)
+			out := append(append([]byte(nil), buf[:hdrLen]...), bepResp[:]...)
+			_, _ = udpRelay.WriteTo(out, cli)
+		}
+	}()
+
+	socksProxy := "socks5h://" + tcpLn.Addr().String()
+
+	verifyUDPTrackerViaProxy := func(t *testing.T, eng *Engine, dstIP string, dstPort int, tx uint32) {
+		t.Helper()
+		pc, err := eng.trackerListenPacket("udp4", ":0")
+		if err != nil {
+			t.Fatalf("trackerListenPacket failed: %v", err)
+		}
+		defer pc.Close()
+		var req [16]byte
+		binary.BigEndian.PutUint64(req[0:8], bep15ProtocolID)
+		binary.BigEndian.PutUint32(req[8:12], bep15ActionConnect)
+		binary.BigEndian.PutUint32(req[12:16], tx)
+		if _, err := pc.WriteTo(req[:], &net.UDPAddr{IP: net.ParseIP(dstIP), Port: dstPort}); err != nil {
+			t.Fatalf("WriteTo tracker via SOCKS5 failed: %v", err)
+		}
+		_ = pc.SetReadDeadline(time.Now().Add(2 * time.Second))
+		rbuf := make([]byte, 64)
+		rn, _, err := pc.ReadFrom(rbuf)
+		if err != nil || rn < 16 || binary.BigEndian.Uint32(rbuf[4:8]) != tx {
+			t.Fatalf("ReadFrom BEP-15 reply failed: n=%d err=%v", rn, err)
+		}
+	}
+
+	// Case 1: Dedicated TrackerProxyURL ONLY (ProxyURL empty) ->
+	//   outgoing TCP peers remain DIRECT, while trackers route via TrackerProxyURL.
+	engTrackerOnly, err := NewEngine(Config{
+		DataDir:         t.TempDir(),
+		DisableDHT:      true,
+		DisableUPnP:     true,
+		TrackerProxyURL: socksProxy,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine(TrackerProxyURL only): %v", err)
+	}
+	defer engTrackerOnly.Close()
+
+	if !engTrackerOnly.directP2PDial || engTrackerOnly.socks5P2PActive {
+		t.Fatalf("TrackerProxyURL-only mode must keep peer dialing direct: direct=%v socks5Peer=%v",
+			engTrackerOnly.directP2PDial, engTrackerOnly.socks5P2PActive)
+	}
+	if engTrackerOnly.trackerProxyURL != socksProxy || engTrackerOnly.trackerProxyScheme != "socks5h" {
+		t.Fatalf("unexpected tracker proxy metadata: url=%q scheme=%q", engTrackerOnly.trackerProxyURL, engTrackerOnly.trackerProxyScheme)
+	}
+	verifyUDPTrackerViaProxy(t, engTrackerOnly, "93.184.216.34", 1337, 0x11111111)
+
+	// Case 2: ProxyURL + DirectPeerConns=true (--p2p-proxy ... --proxy-peer-connections=false) ->
+	//   outgoing TCP peers remain DIRECT, while trackers still route via ProxyURL.
+	engDirectPeers, err := NewEngine(Config{
+		DataDir:         t.TempDir(),
+		DisableDHT:      true,
+		DisableUPnP:     true,
+		ProxyURL:        socksProxy,
+		DirectPeerConns: true,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine(DirectPeerConns): %v", err)
+	}
+	defer engDirectPeers.Close()
+
+	if !engDirectPeers.directP2PDial || engDirectPeers.socks5P2PActive {
+		t.Fatalf("DirectPeerConns=true must keep peer dialing direct: direct=%v socks5Peer=%v",
+			engDirectPeers.directP2PDial, engDirectPeers.socks5P2PActive)
+	}
+	if engDirectPeers.trackerProxyURL != socksProxy {
+		t.Fatalf("expected trackerProxyURL to inherit ProxyURL, got %q", engDirectPeers.trackerProxyURL)
+	}
+	verifyUDPTrackerViaProxy(t, engDirectPeers, "93.184.216.35", 6969, 0x22222222)
+
+	udpMu.Lock()
+	gotTargets := append([]string(nil), udpTargets...)
+	udpMu.Unlock()
+	if len(gotTargets) != 2 || gotTargets[0] != "93.184.216.34:1337" || gotTargets[1] != "93.184.216.35:6969" {
+		t.Fatalf("expected both tracker-only and DirectPeerConns engines to relay UDP trackers via SOCKS5, got %v", gotTargets)
+	}
+
+	// Case 3: Separate ProxyURL (SOCKS5 for peers) + TrackerProxyURL (HTTP for trackers) ->
+	//   peers remain fail-closed via SOCKS5, while trackers use HTTP TrackerProxyURL (UDP fails closed).
+	engSplitBoth, err := NewEngine(Config{
+		DataDir:         t.TempDir(),
+		DisableDHT:      true,
+		DisableUPnP:     true,
+		ProxyURL:        socksProxy,
+		TrackerProxyURL: "http://127.0.0.1:7890",
+	})
+	if err != nil {
+		t.Fatalf("NewEngine(split peer+tracker): %v", err)
+	}
+	defer engSplitBoth.Close()
+
+	if engSplitBoth.directP2PDial || !engSplitBoth.socks5P2PActive {
+		t.Fatalf("split peer+tracker mode must still proxy TCP peers via ProxyURL: direct=%v socks5Peer=%v",
+			engSplitBoth.directP2PDial, engSplitBoth.socks5P2PActive)
+	}
+	if engSplitBoth.trackerProxyScheme != "http" || engSplitBoth.trackerProxyURL != "http://127.0.0.1:7890" {
+		t.Fatalf("expected tracker proxy to use TrackerProxyURL (http), got url=%q scheme=%q",
+			engSplitBoth.trackerProxyURL, engSplitBoth.trackerProxyScheme)
+	}
+	if _, err := engSplitBoth.trackerListenPacket("udp4", ":0"); err == nil {
+		t.Fatal("SECURITY: HTTP TrackerProxyURL must fail closed on UDP trackers instead of falling back to direct UDP")
+	}
+
+	// Case 4: Invalid TrackerProxyURL rejects with redacted credentials.
+	if _, err := NewEngine(Config{
+		DataDir:         t.TempDir(),
+		TrackerProxyURL: "ftp://tuser:tsecret@127.0.0.1:21",
+	}); err == nil {
+		t.Fatal("expected invalid TrackerProxyURL to fail")
+	} else if strings.Contains(err.Error(), "tuser") || strings.Contains(err.Error(), "tsecret") {
+		t.Fatalf("SECURITY: TrackerProxyURL error leaked credentials: %v", err)
 	}
 }

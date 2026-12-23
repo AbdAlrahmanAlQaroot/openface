@@ -30,6 +30,7 @@ type ProxyConfig struct {
 	Catalog string
 	WebSeed string
 	P2P     string
+	Tracker string
 }
 
 // IsEmpty reports whether no explicit OpenFace proxy overrides are configured.
@@ -37,7 +38,8 @@ func (c ProxyConfig) IsEmpty() bool {
 	return strings.TrimSpace(c.Global) == "" &&
 		strings.TrimSpace(c.Catalog) == "" &&
 		strings.TrimSpace(c.WebSeed) == "" &&
-		strings.TrimSpace(c.P2P) == ""
+		strings.TrimSpace(c.P2P) == "" &&
+		strings.TrimSpace(c.Tracker) == ""
 }
 
 // Validate verifies that every non-empty proxy URL in c is syntactically valid and uses a supported scheme.
@@ -50,6 +52,7 @@ func (c ProxyConfig) Validate() error {
 		{"catalog", c.Catalog},
 		{"webseed", c.WebSeed},
 		{"p2p", c.P2P},
+		{"tracker", c.Tracker},
 	}
 	for _, f := range fields {
 		if strings.TrimSpace(f.val) == "" {
@@ -64,20 +67,31 @@ func (c ProxyConfig) Validate() error {
 
 // ResolveProxyConfig resolves effective proxy URLs with precedence:
 //
-//	component flag > global flag > OPENFACE_{CATALOG,WEBSEED,P2P}_PROXY > OPENFACE_PROXY
+//	component flag > global flag > OPENFACE_{CATALOG,WEBSEED,P2P,TRACKER}_PROXY > OPENFACE_PROXY
 //
 // Leaving all inputs and OPENFACE_* env vars empty yields empty strings so transports fall
 // through to standard http.ProxyFromEnvironment (HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY).
 func ResolveProxyConfig(flagGlobal, flagCatalog, flagWebSeed, flagP2P string) ProxyConfig {
+	return ResolveProxyConfigWithTracker(flagGlobal, flagCatalog, flagWebSeed, flagP2P, "")
+}
+
+// ResolveProxyConfigWithTracker resolves effective proxy URLs including a dedicated BitTorrent
+// tracker proxy (`--tracker-proxy` / `OPENFACE_TRACKER_PROXY`). Tracker proxy resolution falls back
+// to P2P proxy when not explicitly overridden:
+//
+//	flagTracker > flagP2P > flagGlobal > OPENFACE_TRACKER_PROXY > OPENFACE_P2P_PROXY > OPENFACE_PROXY
+func ResolveProxyConfigWithTracker(flagGlobal, flagCatalog, flagWebSeed, flagP2P, flagTracker string) ProxyConfig {
 	fg := strings.TrimSpace(flagGlobal)
 	fc := strings.TrimSpace(flagCatalog)
 	fw := strings.TrimSpace(flagWebSeed)
 	fp := strings.TrimSpace(flagP2P)
+	ft := strings.TrimSpace(flagTracker)
 
 	envGlobal := strings.TrimSpace(os.Getenv("OPENFACE_PROXY"))
 	envCatalog := strings.TrimSpace(os.Getenv("OPENFACE_CATALOG_PROXY"))
 	envWebSeed := strings.TrimSpace(os.Getenv("OPENFACE_WEBSEED_PROXY"))
 	envP2P := strings.TrimSpace(os.Getenv("OPENFACE_P2P_PROXY"))
+	envTracker := strings.TrimSpace(os.Getenv("OPENFACE_TRACKER_PROXY"))
 
 	firstNonEmpty := func(vals ...string) string {
 		for _, v := range vals {
@@ -93,6 +107,7 @@ func ResolveProxyConfig(flagGlobal, flagCatalog, flagWebSeed, flagP2P string) Pr
 		Catalog: firstNonEmpty(fc, fg, envCatalog, envGlobal),
 		WebSeed: firstNonEmpty(fw, fg, envWebSeed, envGlobal),
 		P2P:     firstNonEmpty(fp, fg, envP2P, envGlobal),
+		Tracker: firstNonEmpty(ft, fp, fg, envTracker, envP2P, envGlobal),
 	}
 }
 

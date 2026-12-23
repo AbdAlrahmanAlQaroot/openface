@@ -73,6 +73,8 @@ type seedConfig struct {
 	CatalogProxyURL       string   `json:"catalog_proxy_url,omitempty"`
 	WebSeedProxyURL       string   `json:"webseed_proxy_url,omitempty"`
 	P2PProxyURL           string   `json:"p2p_proxy_url,omitempty"`
+	TrackerProxyURL       string   `json:"tracker_proxy_url,omitempty"`
+	DirectPeerConns       bool     `json:"direct_peer_conns,omitempty"`
 }
 
 type seedRegistryEntry struct {
@@ -2549,6 +2551,8 @@ func seedSettingsChanged(prev, cur seedConfig) bool {
 		cur.CatalogProxyURL != prev.CatalogProxyURL ||
 		cur.WebSeedProxyURL != prev.WebSeedProxyURL ||
 		cur.P2PProxyURL != prev.P2PProxyURL ||
+		cur.TrackerProxyURL != prev.TrackerProxyURL ||
+		cur.DirectPeerConns != prev.DirectPeerConns ||
 		!slices.Equal(cur.PinnedRepos, prev.PinnedRepos) ||
 		!slices.Equal(cur.OnlyOrgs, prev.OnlyOrgs) ||
 		!slices.Equal(cur.ExcludePatterns, prev.ExcludePatterns) ||
@@ -2640,6 +2644,12 @@ func applyNetworkFlagsToSeedConfig(cfg *seedConfig, nf *networkFlags, visited ma
 	if err := setProxyField("p2p-proxy", nf.p2pProxy, &cfg.P2PProxyURL); err != nil {
 		return err
 	}
+	if err := setProxyField("tracker-proxy", nf.trackerProxy, &cfg.TrackerProxyURL); err != nil {
+		return err
+	}
+	if visited["proxy-peer-connections"] {
+		cfg.DirectPeerConns = !nf.proxyPeerConnections
+	}
 	return nil
 }
 
@@ -2671,6 +2681,12 @@ func applyResolvedNetworkToSeedConfigIfUnset(cfg *seedConfig, netCfg resolvedNet
 	if cfg.P2PProxyURL == "" && netCfg.ExplicitFlags["p2p-proxy"] && strings.TrimSpace(netCfg.ExplicitProxies.P2P) != "" && strings.TrimSpace(netCfg.ExplicitProxies.P2P) != cfg.ProxyURL {
 		cfg.P2PProxyURL = strings.TrimSpace(netCfg.ExplicitProxies.P2P)
 	}
+	if cfg.TrackerProxyURL == "" && netCfg.ExplicitFlags["tracker-proxy"] && strings.TrimSpace(netCfg.ExplicitProxies.Tracker) != "" && strings.TrimSpace(netCfg.ExplicitProxies.Tracker) != cfg.ProxyURL && strings.TrimSpace(netCfg.ExplicitProxies.Tracker) != cfg.P2PProxyURL {
+		cfg.TrackerProxyURL = strings.TrimSpace(netCfg.ExplicitProxies.Tracker)
+	}
+	if !cfg.DirectPeerConns && netCfg.ExplicitFlags["proxy-peer-connections"] && netCfg.DirectPeerConns {
+		cfg.DirectPeerConns = true
+	}
 }
 
 // resolveSeedNetworkConfig merges explicit CLI flags (when nf != nil) > persisted seedConfig >
@@ -2689,9 +2705,20 @@ func resolveSeedNetworkConfig(cfg seedConfig, nf *networkFlags) (resolvedNetwork
 		}
 	}
 
-	proxies := fastfetch.ResolveProxyConfig(merged.ProxyURL, merged.CatalogProxyURL, merged.WebSeedProxyURL, merged.P2PProxyURL)
+	proxies := fastfetch.ResolveProxyConfigWithTracker(merged.ProxyURL, merged.CatalogProxyURL, merged.WebSeedProxyURL, merged.P2PProxyURL, merged.TrackerProxyURL)
 	if err := proxies.Validate(); err != nil {
 		return resolvedNetworkConfig{}, err
+	}
+
+	directPeers := merged.DirectPeerConns
+	if !visited["proxy-peer-connections"] && !directPeers {
+		envProxyPeers, envSet, bErr := parseOptionalBoolEnv("OPENFACE_PROXY_PEER_CONNECTIONS")
+		if bErr != nil {
+			return resolvedNetworkConfig{}, bErr
+		}
+		if envSet {
+			directPeers = !envProxyPeers
+		}
 	}
 
 	hfMirrors := merged.HFMirrors
@@ -2745,15 +2772,16 @@ func resolveSeedNetworkConfig(cfg seedConfig, nf *networkFlags) (resolvedNetwork
 	}
 
 	return resolvedNetworkConfig{
-		HFMirrors:     hfMirrors,
-		ExtraTrackers: extraTrackers,
-		Trackers:      trackers,
-		Proxies:       proxies,
+		HFMirrors:       hfMirrors,
+		ExtraTrackers:   extraTrackers,
+		Trackers:        trackers,
+		Proxies:         proxies,
+		DirectPeerConns: directPeers,
 	}, nil
 }
 
 func seedCatalogHTTPClient(timeout time.Duration, apiBase string, cfg seedConfig) (*http.Client, error) {
-	proxies := fastfetch.ResolveProxyConfig(cfg.ProxyURL, cfg.CatalogProxyURL, cfg.WebSeedProxyURL, cfg.P2PProxyURL)
+	proxies := fastfetch.ResolveProxyConfigWithTracker(cfg.ProxyURL, cfg.CatalogProxyURL, cfg.WebSeedProxyURL, cfg.P2PProxyURL, cfg.TrackerProxyURL)
 	if strings.TrimSpace(proxies.Catalog) == "" {
 		return &http.Client{Timeout: timeout}, nil
 	}

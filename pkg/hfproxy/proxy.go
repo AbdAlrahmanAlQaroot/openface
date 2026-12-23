@@ -491,6 +491,11 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 		// Mirrors/WebSeeds may only serve files that the signed manifest explicitly lists
 		// with a SHA-256 digest so every byte is cryptographically verified. Unlisted files
 		// (e.g. unarchived modeling_*.py or new config files) come from Hugging Face alone.
+		if matchedFile != nil && matchedFile.SHA256 != "" && len(s.HFMirrors) > 0 {
+			if pinnedRev := strings.TrimSpace(entry.Manifest.Revision); pinnedRev != "" {
+				candidates = append(candidates, fastfetch.BuildHFMirrorFileURLs(s.HFMirrors, repoType, repoID, pinnedRev, filePath)...)
+			}
+		}
 		var webSeeds []string
 		if matchedFile != nil && matchedFile.SHA256 != "" {
 			webSeeds = entry.Manifest.WebSeeds
@@ -507,11 +512,6 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 				} else {
 					candidates = append(candidates, base+"/"+escapedFilePath)
 				}
-			}
-		}
-		if matchedFile != nil && matchedFile.SHA256 != "" && len(s.HFMirrors) > 0 {
-			if pinnedRev := strings.TrimSpace(entry.Manifest.Revision); pinnedRev != "" {
-				candidates = append(candidates, fastfetch.BuildHFMirrorFileURLs(s.HFMirrors, repoType, repoID, pinnedRev, filePath)...)
 			}
 		}
 	}

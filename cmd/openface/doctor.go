@@ -450,7 +450,7 @@ func doctorCheckNATReachability(ctx context.Context, opts doctorOptions) doctorC
 			Summary: "skipped (--offline)",
 		}
 	}
-	if isExplicitSOCKS5P2PProxy(opts.Network.Proxies.P2P) {
+	if opts.Network.proxiesPeerConnections() {
 		return doctorCheck{
 			Name:    "nat_reachability",
 			Status:  "skip",
@@ -635,7 +635,7 @@ func doctorCheckProxy(ctx context.Context, opts doctorOptions) doctorCheck {
 		}
 	}
 
-	redactedSummary := formatRedactedProxyConfig(proxies)
+	redactedSummary := opts.Network.redactedProxySummary()
 	if opts.Offline || opts.SkipExtendedNetworkProbes {
 		if redactedSummary == "" {
 			return doctorCheck{
@@ -658,7 +658,7 @@ func doctorCheckProxy(ctx context.Context, opts doctorOptions) doctorCheck {
 	}
 	var targets []uniqueProxy
 	seen := make(map[string]struct{})
-	for _, raw := range []string{proxies.Global, proxies.Catalog, proxies.WebSeed, proxies.P2P} {
+	for _, raw := range []string{proxies.Global, proxies.Catalog, proxies.WebSeed, proxies.P2P, proxies.Tracker} {
 		raw = strings.TrimSpace(raw)
 		if raw == "" {
 			continue
@@ -974,6 +974,7 @@ func doctorCheckTrackers(ctx context.Context, opts doctorOptions) doctorCheck {
 		probeFn = p2p.ProbeTracker
 	}
 
+	trackerProxy := opts.Network.effectiveTrackerProxy()
 	results := make([]p2p.TrackerProbeResult, len(trackers))
 	sem := make(chan struct{}, 8)
 	var wg sync.WaitGroup
@@ -983,7 +984,7 @@ func doctorCheckTrackers(ctx context.Context, opts doctorOptions) doctorCheck {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			results[idx] = probeFn(ctx, rawURL, probeTimeout, opts.Network.Proxies.P2P)
+			results[idx] = probeFn(ctx, rawURL, probeTimeout, trackerProxy)
 		}(i, tr)
 	}
 	wg.Wait()
@@ -1031,7 +1032,7 @@ func doctorCheckTrackers(ctx context.Context, opts doctorOptions) doctorCheck {
 		return doctorCheck{
 			Name:    "trackers",
 			Status:  "skip",
-			Summary: fmt.Sprintf("skipped (%d UDP tracker(s) unsupported by proxy %s)", unsupported, fastfetch.RedactProxyURL(opts.Network.Proxies.P2P)),
+			Summary: fmt.Sprintf("skipped (%d UDP tracker(s) unsupported by proxy %s)", unsupported, fastfetch.RedactProxyURL(trackerProxy)),
 			Detail:  strings.Join(details, "; ") + " — use a SOCKS5 proxy with UDP ASSOCIATE or HTTPS trackers (e.g. https://tracker.aburaya.live:443/announce)",
 		}
 	}
@@ -1039,7 +1040,7 @@ func doctorCheckTrackers(ctx context.Context, opts doctorOptions) doctorCheck {
 		Name:    "trackers",
 		Status:  "warn",
 		Summary: fmt.Sprintf("0/%d BitTorrent tracker(s) reachable%s", len(trackers), unsupSuffix),
-		Detail:  strings.Join(details, "; ") + " — add HTTPS trackers via --extra-trackers / --trackers-file or route via --p2p-proxy",
+		Detail:  strings.Join(details, "; ") + " — add HTTPS trackers via --extra-trackers / --trackers-file or route via --tracker-proxy / --p2p-proxy",
 	}
 }
 
@@ -1133,7 +1134,7 @@ func doctorCheckDHT(ctx context.Context, opts doctorOptions) doctorCheck {
 			Summary: "skipped (--offline)",
 		}
 	}
-	if isExplicitSOCKS5P2PProxy(opts.Network.Proxies.P2P) {
+	if opts.Network.proxiesPeerConnections() {
 		return doctorCheck{
 			Name:    "dht",
 			Status:  "skip",

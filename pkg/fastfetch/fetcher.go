@@ -1200,9 +1200,24 @@ func Download(ctx context.Context, opts Options) (*Result, error) {
 		opts.MaxRetries = DefaultMaxRetries
 	}
 	effectiveURLs := opts.URLs
+	var probeURLs []string
 	// Untrusted Hugging Face mirrors must NEVER serve unhashed bytes without a pinned SHA-256.
+	// When configured, place mirror URLs ahead of huggingface.co and openface.co/ws/ redirects
+	// and probe only the configured mirror URLs up front so an unreachable/DNS-poisoned
+	// huggingface.co never stalls probeMirrors for 10s per file (Issue #49); original URLs
+	// remain trailing in effectiveURLs as automatic fallback if all mirrors fail.
 	if len(opts.HFMirrors) > 0 && strings.TrimSpace(opts.ExpectedSHA256) != "" {
-		effectiveURLs = ExpandURLsWithHFMirrors(opts.URLs, opts.HFMirrors)
+		expanded := ExpandURLsWithHFMirrorsOrdered(opts.URLs, opts.HFMirrors, true)
+		mirrorOnly, fallbackOnly := partitionURLsByHFMirrors(expanded, opts.HFMirrors)
+		if len(mirrorOnly) > 0 {
+			effectiveURLs = append(append([]string(nil), mirrorOnly...), fallbackOnly...)
+			probeURLs = mirrorOnly
+		} else {
+			effectiveURLs = expanded
+		}
+	}
+	if len(probeURLs) == 0 {
+		probeURLs = effectiveURLs
 	}
 	client := opts.HTTPClient
 	if client == nil {
@@ -1241,7 +1256,7 @@ func Download(ctx context.Context, opts Options) (*Result, error) {
 	}
 
 	start := time.Now()
-	probes := probeMirrors(ctx, client, effectiveURLs, opts.AuthToken)
+	probes := probeMirrors(ctx, client, probeURLs, opts.AuthToken)
 	mirrors := make([]*mirrorTarget, 0, len(effectiveURLs))
 	rangeMirrors := make([]*mirrorTarget, 0, len(effectiveURLs))
 	var best *probeInfo

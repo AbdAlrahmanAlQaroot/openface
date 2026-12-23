@@ -1255,10 +1255,11 @@ func cmdPull(args []string) error {
 				sha = te.LFS.OID
 			}
 			hfFileEntries = append(hfFileEntries, manifest.FileEntry{Path: te.Path, SizeBytes: te.Size, SHA256: sha})
-			fileURLs := []string{hf.ResolveFileURL(*repoType, *repoID, rev, te.Path)}
+			var fileURLs []string
 			if len(netCfg.HFMirrors) > 0 && rev != "" && strings.TrimSpace(sha) != "" {
 				fileURLs = append(fileURLs, fastfetch.BuildHFMirrorFileURLs(netCfg.HFMirrors, *repoType, *repoID, rev, te.Path)...)
 			}
+			fileURLs = append(fileURLs, hf.ResolveFileURL(*repoType, *repoID, rev, te.Path))
 			files = append(files, pullFile{
 				path:   te.Path,
 				size:   te.Size,
@@ -4431,6 +4432,11 @@ func buildManifestPullFilesWithOptions(entry *catalog.Entry, repoType, repoID st
 			seen[u] = struct{}{}
 			urls = append(urls, u)
 		}
+		if len(hfMirrors) > 0 && rev != "" && strings.TrimSpace(f.SHA256) != "" {
+			for _, mURL := range fastfetch.BuildHFMirrorFileURLs(hfMirrors, repoType, repoID, rev, f.Path) {
+				addURL(mURL)
+			}
+		}
 		for _, base := range safeWebSeeds {
 			if strings.Contains(base, "/ws/") {
 				addURL(base + "/" + canonRoot + "/" + f.Path)
@@ -4439,11 +4445,6 @@ func buildManifestPullFilesWithOptions(entry *catalog.Entry, repoType, repoID st
 			}
 		}
 		addURL(hf.ResolveFileURL(repoType, repoID, entry.Manifest.Revision, f.Path))
-		if len(hfMirrors) > 0 && rev != "" && strings.TrimSpace(f.SHA256) != "" {
-			for _, mURL := range fastfetch.BuildHFMirrorFileURLs(hfMirrors, repoType, repoID, rev, f.Path) {
-				addURL(mURL)
-			}
-		}
 		files = append(files, pullFile{path: f.Path, size: f.SizeBytes, sha256: f.SHA256, urls: urls})
 	}
 	return files

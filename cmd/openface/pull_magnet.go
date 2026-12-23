@@ -344,6 +344,12 @@ func pullRawMagnetTarget(ctx context.Context, target *rawPullTarget, opts rawPul
 	if strings.TrimSpace(opts.Network.Proxies.P2P) != "" {
 		p2pCfg.ProxyURL = strings.TrimSpace(opts.Network.Proxies.P2P)
 	}
+	if strings.TrimSpace(opts.Network.Proxies.Tracker) != "" {
+		p2pCfg.TrackerProxyURL = strings.TrimSpace(opts.Network.Proxies.Tracker)
+	}
+	if opts.Network.DirectPeerConns {
+		p2pCfg.DirectPeerConns = true
+	}
 	eng, err := p2p.NewEngine(p2pCfg)
 	if err != nil {
 		return err

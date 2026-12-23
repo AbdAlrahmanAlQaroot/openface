@@ -36,6 +36,8 @@ func clearOpenFaceProxyEnv(t *testing.T) {
 		"OPENFACE_CATALOG_PROXY",
 		"OPENFACE_WEBSEED_PROXY",
 		"OPENFACE_P2P_PROXY",
+		"OPENFACE_TRACKER_PROXY",
+		"OPENFACE_PROXY_PEER_CONNECTIONS",
 		"OPENFACE_HF_MIRRORS",
 		"HTTP_PROXY", "http_proxy",
 		"HTTPS_PROXY", "https_proxy",
@@ -96,6 +98,8 @@ func TestProxyConfigResolutionRedactionAndCatalogRouting(t *testing.T) {
 		ProxyURL:        "http://globaluser:globalpass@127.0.0.1:7890",
 		CatalogProxyURL: "http://catuser:catsecret@127.0.0.1:7891",
 		WebSeedProxyURL: "socks5h://wsuser:wssecret@127.0.0.1:9050",
+		TrackerProxyURL: "socks5h://truser:trsecret@127.0.0.1:9051",
+		DirectPeerConns: true,
 		DryRun:          true,
 	})
 	if err != nil {
@@ -105,14 +109,16 @@ func TestProxyConfigResolutionRedactionAndCatalogRouting(t *testing.T) {
 	log.SetOutput(origOut)
 
 	logged := logBuf.String()
-	for _, secret := range []string{"globaluser", "globalpass", "catuser", "catsecret", "wsuser", "wssecret"} {
+	for _, secret := range []string{"globaluser", "globalpass", "catuser", "catsecret", "wsuser", "wssecret", "truser", "trsecret"} {
 		if strings.Contains(logged, secret) {
 			t.Fatalf("SECURITY: startup log leaked proxy secret %q:\n%s", secret, logged)
 		}
 	}
 	if !strings.Contains(logged, "catalog=http://***@127.0.0.1:7891") ||
 		!strings.Contains(logged, "webseed=socks5h://***@127.0.0.1:9050") ||
-		!strings.Contains(logged, "p2p=http://***@127.0.0.1:7890") {
+		!strings.Contains(logged, "p2p=http://***@127.0.0.1:7890") ||
+		!strings.Contains(logged, "tracker=socks5h://***@127.0.0.1:9051") ||
+		!strings.Contains(logged, "peers=direct") {
 		t.Fatalf("expected redacted proxy summary in log, got:\n%s", logged)
 	}
 

@@ -202,3 +202,93 @@ func TestNetworkFlagsTrackersFileAndP2PApply(t *testing.T) {
 		t.Fatal("expected error for insecure local tracker")
 	}
 }
+
+func TestNetworkFlagsTrackerProxyAndDirectPeerConnections(t *testing.T) {
+	for _, k := range []string{
+		"OPENFACE_PROXY", "OPENFACE_CATALOG_PROXY", "OPENFACE_WEBSEED_PROXY",
+		"OPENFACE_P2P_PROXY", "OPENFACE_TRACKER_PROXY", "OPENFACE_PROXY_PEER_CONNECTIONS",
+		"OPENFACE_HF_MIRRORS", "OPENFACE_EXTRA_TRACKERS", "OPENFACE_TRACKERS", "OPENFACE_TRACKERS_FILE",
+	} {
+		t.Setenv(k, "")
+	}
+
+	// 1. Standalone --tracker-proxy sets only TrackerProxyURL (leaving ProxyURL empty -> peers direct).
+	fs1 := flag.NewFlagSet("tr-only", flag.ContinueOnError)
+	nf1 := bindNetworkFlags(fs1)
+	if err := fs1.Parse([]string{"--tracker-proxy", "socks5h://truser:trsecret@127.0.0.1:1081"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg1, err := nf1.resolveNetworkConfig()
+	if err != nil {
+		t.Fatalf("resolveNetworkConfig(tracker-only): %v", err)
+	}
+	if cfg1.Proxies.Tracker != "socks5h://truser:trsecret@127.0.0.1:1081" || cfg1.Proxies.P2P != "" {
+		t.Fatalf("unexpected tracker-only proxies: %+v", cfg1.Proxies)
+	}
+	if cfg1.proxiesPeerConnections() {
+		t.Fatal("standalone --tracker-proxy must NOT report peer connections as proxied")
+	}
+	summary1 := cfg1.redactedProxySummary()
+	if strings.Contains(summary1, "truser") || strings.Contains(summary1, "trsecret") || !strings.Contains(summary1, "tracker=socks5h://***@127.0.0.1:1081") {
+		t.Fatalf("unexpected redacted summary1: %q", summary1)
+	}
+	var p2pCfg1 p2p.Config
+	cfg1.applyToP2PConfig(&p2pCfg1)
+	if p2pCfg1.ProxyURL != "" || p2pCfg1.TrackerProxyURL != "socks5h://truser:trsecret@127.0.0.1:1081" || p2pCfg1.DirectPeerConns {
+		t.Fatalf("unexpected p2pCfg1: %+v", p2pCfg1)
+	}
+
+	// 2. --p2p-proxy + --proxy-peer-connections=false sets DirectPeerConns=true and keeps proxiesPeerConnections()=false.
+	fs2 := flag.NewFlagSet("direct-peers", flag.ContinueOnError)
+	nf2 := bindNetworkFlags(fs2)
+	if err := fs2.Parse([]string{"--p2p-proxy", "socks5h://127.0.0.1:1080", "--proxy-peer-connections=false"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg2, err := nf2.resolveNetworkConfig()
+	if err != nil {
+		t.Fatalf("resolveNetworkConfig(direct-peers): %v", err)
+	}
+	if !cfg2.DirectPeerConns || cfg2.proxiesPeerConnections() {
+		t.Fatalf("expected DirectPeerConns=true and proxiesPeerConnections=false, got direct=%v proxiesPeers=%v",
+			cfg2.DirectPeerConns, cfg2.proxiesPeerConnections())
+	}
+	if !strings.Contains(cfg2.redactedProxySummary(), "(peers direct)") {
+		t.Fatalf("expected (peers direct) in redacted summary, got %q", cfg2.redactedProxySummary())
+	}
+	var p2pCfg2 p2p.Config
+	cfg2.applyToP2PConfig(&p2pCfg2)
+	if !p2pCfg2.DirectPeerConns || p2pCfg2.ProxyURL != "socks5h://127.0.0.1:1080" || p2pCfg2.TrackerProxyURL != "socks5h://127.0.0.1:1080" {
+		t.Fatalf("unexpected p2pCfg2: %+v", p2pCfg2)
+	}
+
+	// 3. Env OPENFACE_PROXY_PEER_CONNECTIONS=false honored, and CLI --proxy-peer-connections=true overrides it.
+	t.Setenv("OPENFACE_PROXY_PEER_CONNECTIONS", "false")
+	fs3 := flag.NewFlagSet("env-direct", flag.ContinueOnError)
+	nf3 := bindNetworkFlags(fs3)
+	if err := fs3.Parse([]string{"--p2p-proxy", "socks5h://127.0.0.1:1080"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg3, err := nf3.resolveNetworkConfig()
+	if err != nil || !cfg3.DirectPeerConns {
+		t.Fatalf("expected OPENFACE_PROXY_PEER_CONNECTIONS=false -> DirectPeerConns=true, got cfg=%+v err=%v", cfg3, err)
+	}
+
+	fs4 := flag.NewFlagSet("cli-override", flag.ContinueOnError)
+	nf4 := bindNetworkFlags(fs4)
+	if err := fs4.Parse([]string{"--p2p-proxy", "socks5h://127.0.0.1:1080", "--proxy-peer-connections=true"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg4, err := nf4.resolveNetworkConfig()
+	if err != nil || cfg4.DirectPeerConns || !cfg4.proxiesPeerConnections() {
+		t.Fatalf("expected CLI --proxy-peer-connections=true to beat env, got cfg=%+v err=%v", cfg4, err)
+	}
+
+	// 4. Invalid OPENFACE_PROXY_PEER_CONNECTIONS rejected explicitly.
+	t.Setenv("OPENFACE_PROXY_PEER_CONNECTIONS", "flase")
+	fs5 := flag.NewFlagSet("bad-env", flag.ContinueOnError)
+	nf5 := bindNetworkFlags(fs5)
+	_ = fs5.Parse(nil)
+	if _, err := nf5.resolveNetworkConfig(); err == nil {
+		t.Fatal("expected error for invalid OPENFACE_PROXY_PEER_CONNECTIONS=flase")
+	}
+}

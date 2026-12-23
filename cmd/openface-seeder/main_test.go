@@ -95,6 +95,8 @@ func TestResolveNetworkFlagsV050(t *testing.T) {
 			"OPENFACE_CATALOG_PROXY",
 			"OPENFACE_WEBSEED_PROXY",
 			"OPENFACE_P2P_PROXY",
+			"OPENFACE_TRACKER_PROXY",
+			"OPENFACE_PROXY_PEER_CONNECTIONS",
 		} {
 			t.Setenv(k, "")
 		}
@@ -211,5 +213,27 @@ func TestResolveNetworkFlagsV050(t *testing.T) {
 	// 6. Invalid HF mirror is rejected.
 	if _, err := resolveNetworkFlags(networkFlags{HFMirrors: "http://not-https.example"}); err == nil {
 		t.Fatal("expected cleartext http:// HF mirror to be rejected")
+	}
+
+	// 7. Issue #50: Dedicated --tracker-proxy / OPENFACE_TRACKER_PROXY & DirectPeerConns.
+	clearEnv()
+	t.Setenv("OPENFACE_TRACKER_PROXY", "socks5h://127.0.0.1:1081")
+	cfgTrEnv, err := resolveNetworkFlags(networkFlags{DirectPeerConns: true})
+	if err != nil {
+		t.Fatalf("resolveNetworkFlags tracker-only env failed: %v", err)
+	}
+	if cfgTrEnv.Proxy.Tracker != "socks5h://127.0.0.1:1081" || cfgTrEnv.Proxy.P2P != "" || !cfgTrEnv.DirectPeerConns {
+		t.Fatalf("unexpected tracker-only env config: %+v", cfgTrEnv)
+	}
+	cfgTrFlag, err := resolveNetworkFlags(networkFlags{
+		P2PProxy:        "socks5h://127.0.0.1:1080",
+		TrackerProxy:    "socks5h://127.0.0.1:1082",
+		DirectPeerConns: false,
+	})
+	if err != nil {
+		t.Fatalf("resolveNetworkFlags split tracker+p2p failed: %v", err)
+	}
+	if cfgTrFlag.Proxy.P2P != "socks5h://127.0.0.1:1080" || cfgTrFlag.Proxy.Tracker != "socks5h://127.0.0.1:1082" || cfgTrFlag.DirectPeerConns {
+		t.Fatalf("unexpected split tracker+p2p config: %+v", cfgTrFlag)
 	}
 }

@@ -97,6 +97,8 @@ type Config struct {
 	CatalogProxyURL         string          // Optional dedicated proxy URL for OpenFace catalog API fetches
 	WebSeedProxyURL         string          // Optional dedicated proxy URL for BEP-19 HTTP WebSeed fetches
 	P2PProxyURL             string          // Optional dedicated proxy URL for P2P tracker/peer traffic
+	TrackerProxyURL         string          // Optional dedicated proxy URL for BitTorrent tracker announces only (keeps peers direct unless P2PProxyURL is also set)
+	DirectPeerConns         bool            // When true, keeps outgoing P2P TCP peer connections direct even when P2PProxyURL/ProxyURL is set (proxies trackers only)
 	SeedCatalog             bool            // Automatically fetch and seed /api/v1/snapshot/catalog.torrent (false default in Go struct; CLI defaults to true)
 	DryRun                  bool
 }
@@ -243,7 +245,7 @@ func NewDaemon(cfg Config) (*Daemon, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid bandwidth schedule: %w", err)
 	}
-	resolvedProxy := fastfetch.ResolveProxyConfig(cfg.ProxyURL, cfg.CatalogProxyURL, cfg.WebSeedProxyURL, cfg.P2PProxyURL)
+	resolvedProxy := fastfetch.ResolveProxyConfigWithTracker(cfg.ProxyURL, cfg.CatalogProxyURL, cfg.WebSeedProxyURL, cfg.P2PProxyURL, cfg.TrackerProxyURL)
 	if err := resolvedProxy.Validate(); err != nil {
 		return nil, err
 	}
@@ -336,7 +338,11 @@ func NewDaemon(cfg Config) (*Daemon, error) {
 	}
 
 	if !resolvedProxy.IsEmpty() {
-		log.Printf("[openface-seeder] proxy configured (%s)", formatRedactedProxySummary(resolvedProxy))
+		summary := formatRedactedProxySummary(resolvedProxy)
+		if cfg.DirectPeerConns && (strings.TrimSpace(resolvedProxy.P2P) != "" || strings.TrimSpace(resolvedProxy.Tracker) != "") {
+			summary += " peers=direct"
+		}
+		log.Printf("[openface-seeder] proxy configured (%s)", summary)
 	}
 
 	d := &Daemon{
@@ -375,6 +381,8 @@ func NewDaemon(cfg Config) (*Daemon, error) {
 			ExtraTrackers:          extraTrackers,
 			Trackers:               trackers,
 			ProxyURL:               resolvedProxy.P2P,
+			TrackerProxyURL:        resolvedProxy.Tracker,
+			DirectPeerConns:        cfg.DirectPeerConns,
 			WebSeedProxyURL:        resolvedProxy.WebSeed,
 			HFMirrors:              hfMirrors,
 		})
@@ -3013,8 +3021,13 @@ func formatRedactedProxySummary(p fastfetch.ProxyConfig) string {
 	if strings.TrimSpace(p.WebSeed) != "" {
 		parts = append(parts, "webseed="+fastfetch.RedactProxyURL(p.WebSeed))
 	}
-	if strings.TrimSpace(p.P2P) != "" {
-		parts = append(parts, "p2p="+fastfetch.RedactProxyURL(p.P2P))
+	pp := fastfetch.RedactProxyURL(p.P2P)
+	if pp != "" {
+		parts = append(parts, "p2p="+pp)
+	}
+	tr := fastfetch.RedactProxyURL(p.Tracker)
+	if tr != "" && tr != pp {
+		parts = append(parts, "tracker="+tr)
 	}
 	return strings.Join(parts, " ")
 }

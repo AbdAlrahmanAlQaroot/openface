@@ -47,11 +47,13 @@ type localStatusReport struct {
 }
 
 type statusProxySummary struct {
-	Global  string `json:"global,omitempty"`
-	Catalog string `json:"catalog,omitempty"`
-	WebSeed string `json:"webseed,omitempty"`
-	P2P     string `json:"p2p,omitempty"`
-	Summary string `json:"summary,omitempty"`
+	Global          string `json:"global,omitempty"`
+	Catalog         string `json:"catalog,omitempty"`
+	WebSeed         string `json:"webseed,omitempty"`
+	P2P             string `json:"p2p,omitempty"`
+	Tracker         string `json:"tracker,omitempty"`
+	DirectPeerConns bool   `json:"direct_peer_conns,omitempty"`
+	Summary         string `json:"summary,omitempty"`
 }
 
 type statusTrackerSummary struct {
@@ -189,14 +191,26 @@ func buildLocalStatusReport(seedHome, seederDataDir, snapshotPath string, now ti
 	}
 
 	// Populate redacted proxy configuration, HF mirrors, and configured tracker summary.
-	effProxies := fastfetch.ResolveProxyConfig(seedCfg.ProxyURL, seedCfg.CatalogProxyURL, seedCfg.WebSeedProxyURL, seedCfg.P2PProxyURL)
+	effProxies := fastfetch.ResolveProxyConfigWithTracker(seedCfg.ProxyURL, seedCfg.CatalogProxyURL, seedCfg.WebSeedProxyURL, seedCfg.P2PProxyURL, seedCfg.TrackerProxyURL)
+	directPeers := seedCfg.DirectPeerConns
+	if !directPeers {
+		if envProxyPeers, envSet, bErr := parseOptionalBoolEnv("OPENFACE_PROXY_PEER_CONNECTIONS"); bErr == nil && envSet {
+			directPeers = !envProxyPeers
+		}
+	}
 	if !effProxies.IsEmpty() {
+		effNetForSummary := resolvedNetworkConfig{
+			Proxies:         effProxies,
+			DirectPeerConns: directPeers,
+		}
 		rep.ProxyConfig = &statusProxySummary{
-			Global:  fastfetch.RedactProxyURL(effProxies.Global),
-			Catalog: fastfetch.RedactProxyURL(effProxies.Catalog),
-			WebSeed: fastfetch.RedactProxyURL(effProxies.WebSeed),
-			P2P:     fastfetch.RedactProxyURL(effProxies.P2P),
-			Summary: formatRedactedProxyConfig(effProxies),
+			Global:          fastfetch.RedactProxyURL(effProxies.Global),
+			Catalog:         fastfetch.RedactProxyURL(effProxies.Catalog),
+			WebSeed:         fastfetch.RedactProxyURL(effProxies.WebSeed),
+			P2P:             fastfetch.RedactProxyURL(effProxies.P2P),
+			Tracker:         fastfetch.RedactProxyURL(effProxies.Tracker),
+			DirectPeerConns: directPeers,
+			Summary:         effNetForSummary.redactedProxySummary(),
 		}
 	}
 	if effNet, nErr := resolveSeedNetworkConfig(seedCfg, nil); nErr == nil {

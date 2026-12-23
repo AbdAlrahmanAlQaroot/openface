@@ -299,7 +299,7 @@ func (e *Engine) TrackerStatuses() []TrackerStatus {
 	}
 	e.trackerProbeMu.RUnlock()
 
-	udpUnsupported := e.p2pProxyScheme == "http" || e.p2pProxyScheme == "https" ||
+	udpUnsupported := e.trackerProxyScheme == "http" || e.trackerProxyScheme == "https" ||
 		(e.udpProxyUnsupported != nil && e.udpProxyUnsupported.Load())
 
 	out := make([]TrackerStatus, 0, len(ordered))
@@ -311,8 +311,8 @@ func (e *Engine) TrackerStatuses() []TrackerStatus {
 			f := false
 			st.Reachable = &f
 			st.Status = "unsupported_by_proxy"
-			if e.p2pProxyScheme == "http" || e.p2pProxyScheme == "https" {
-				st.LastError = fmt.Sprintf("UDP trackers are not supported over %s proxy", e.p2pProxyScheme)
+			if e.trackerProxyScheme == "http" || e.trackerProxyScheme == "https" {
+				st.LastError = fmt.Sprintf("UDP trackers are not supported over %s proxy", e.trackerProxyScheme)
 			} else {
 				st.LastError = "SOCKS5 proxy does not support UDP ASSOCIATE"
 			}
@@ -406,7 +406,7 @@ func (e *Engine) ProbeTrackers(ctx context.Context, timeout time.Duration) []Tra
 			case <-ctx.Done():
 				return
 			}
-			res := ProbeTracker(ctx, trURL, timeout, e.p2pProxyURL)
+			res := ProbeTracker(ctx, trURL, timeout, e.trackerProxyURL)
 			e.RecordTrackerProbeResult(trURL, res, time.Now().UTC())
 		}(st.URL)
 	}

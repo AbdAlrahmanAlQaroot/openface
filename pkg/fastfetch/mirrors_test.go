@@ -10,9 +10,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestParseAndResolveHFMirrors(t *testing.T) {
@@ -127,6 +130,19 @@ func TestExpandURLsWithHFMirrorsAndBuildURLs(t *testing.T) {
 		t.Fatalf("ExpandURLsWithHFMirrorsOrdered(prefer=true):\n got: %v\nwant: %v", preferred, wantPrefer)
 	}
 
+	// ReplaceHFOriginURLsWithMirrors replaces HF origin URLs while keeping non-HF URLs intact.
+	replaced := ReplaceHFOriginURLsWithMirrors(urls, mirrors)
+	wantReplaced := []string{
+		"https://openface.co/ws/model/Qwen/Qwen2.5-7B/abc123/",
+		"https://hf-mirror.com/Qwen/Qwen2.5-7B/resolve/abc123/weights/model%2001.safetensors",
+		"https://mirror.uni.edu/hf/Qwen/Qwen2.5-7B/resolve/abc123/weights/model%2001.safetensors",
+		"https://hf-mirror.com/Qwen/Qwen2.5-7B/resolve/abc123/",
+		"https://mirror.uni.edu/hf/Qwen/Qwen2.5-7B/resolve/abc123/",
+	}
+	if !reflect.DeepEqual(replaced, wantReplaced) {
+		t.Fatalf("ReplaceHFOriginURLsWithMirrors:\n got: %v\nwant: %v", replaced, wantReplaced)
+	}
+
 	// BuildHFMirrorFileURLs for model and dataset repos with segment escaping.
 	modelURLs := BuildHFMirrorFileURLs(mirrors, "model", "Qwen/Qwen2.5-7B", "a09a3545", "weights/shard #1.bin")
 	wantModelURLs := []string{
@@ -233,6 +249,67 @@ func TestDownloadWithHFMirrorsVerifiesSHA256AndNeverLeaksHFToken(t *testing.T) {
 	}
 	if _, statErr := os.Stat(badDest); !os.IsNotExist(statErr) {
 		t.Fatalf("SECURITY: tampered file must not exist at %s", badDest)
+	}
+}
+
+func TestDownloadWithHFMirrorsDoesNotStallOnBlackholedHuggingFace(t *testing.T) {
+	// Issue #49 regression test: when --hf-mirrors is configured and huggingface.co is
+	// blackholed/DNS-poisoned (stalling for 10s), Download() must probe and fetch from the
+	// mirror immediately with zero requests to huggingface.co.
+	payload := []byte("fast-verified-mirror-weights-no-hf-stall")
+	sum := sha256.Sum256(payload)
+	wantSHA := hex.EncodeToString(sum[:])
+
+	var hfHits atomic.Int32
+	client := &http.Client{
+		Transport: stubRT(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "huggingface.co" || r.URL.Host == "openface.co" {
+				hfHits.Add(1)
+				// Simulate a blackholed SYN-SENT socket that stalls until context timeout.
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+			if r.URL.Host == "hf-mirror.example" {
+				rec := httptest.NewRecorder()
+				rec.Header().Set("Accept-Ranges", "bytes")
+				rec.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+				rec.WriteHeader(http.StatusOK)
+				if r.Method != http.MethodHead {
+					_, _ = rec.Write(payload)
+				}
+				return rec.Result(), nil
+			}
+			rec := httptest.NewRecorder()
+			rec.WriteHeader(http.StatusNotFound)
+			return rec.Result(), nil
+		}),
+	}
+
+	start := time.Now()
+	dest := filepath.Join(t.TempDir(), "weights.bin")
+	res, err := Download(context.Background(), Options{
+		URLs: []string{
+			"https://openface.co/ws/model/org/repo/rev1/org--repo@rev1/weights.bin",
+			"https://huggingface.co/org/repo/resolve/rev1/weights.bin",
+		},
+		HFMirrors:      []string{"https://hf-mirror.example"},
+		DestPath:       dest,
+		ExpectedSHA256: wantSHA,
+		ExpectedSize:   int64(len(payload)),
+		HTTPClient:     client,
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Download with mirror failed: %v", err)
+	}
+	if res.SHA256Hex != wantSHA {
+		t.Fatalf("SHA256 mismatch: got=%s want=%s", res.SHA256Hex, wantSHA)
+	}
+	if hfHits.Load() != 0 {
+		t.Fatalf("Issue #49: expected 0 requests to blackholed huggingface.co/openface.co when mirror is healthy, got %d", hfHits.Load())
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("Issue #49: Download stalled for %s waiting on blackholed origin", elapsed)
 	}
 }
 

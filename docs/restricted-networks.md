@@ -17,7 +17,7 @@ openface run unsloth/Qwen3-4B-GGUF --hf-mirrors https://hf-mirror.com
 export OPENFACE_HF_MIRRORS="https://hf-mirror.com"
 ```
 
-**Security model:** Mirrors are treated strictly as **untrusted byte caches**. Canonical BitTorrent InfoHashes (`btih`/`btmh`) are never modified; every downloaded file is still verified byte-for-byte against the Ed25519-signed manifest's SHA-256 checksum and BEP-52 Merkle piece hashes.
+**Security model & redirect behavior:** Mirrors are treated strictly as **untrusted byte caches**. When `--hf-mirrors` / `OPENFACE_HF_MIRRORS` is configured, OpenFace prioritizes the configured mirrors ahead of `huggingface.co` for SHA-256-pinned HTTP pulls and rewrites `huggingface.co`/`hf.co` BEP-19 WebSeed URLs (including `302 Found` redirects emitted by `openface.co/ws/...` while preserving `.pad/` alignment synthesis) so zero requests stall against a blocked `huggingface.co`. Canonical BitTorrent InfoHashes (`btih`/`btmh`) are never modified, `HF_TOKEN` / `Authorization` headers are stripped on mirror requests, and every downloaded file is still verified byte-for-byte against the Ed25519-signed manifest's SHA-256 checksum and BEP-52 Merkle piece hashes.
 
 ---
 
@@ -55,22 +55,39 @@ OpenFace honors standard `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY
 | `--catalog-proxy` | `OPENFACE_CATALOG_PROXY` | Catalog API, mirror failover, snapshots, `.torrent` metadata |
 | `--webseed-proxy` | `OPENFACE_WEBSEED_PROXY` | BEP-19 WebSeeds & Hugging Face / `--hf-mirrors` byte transfers |
 | `--p2p-proxy` | `OPENFACE_P2P_PROXY` | BitTorrent TCP peer dials, HTTPS trackers, and BEP-15 UDP trackers via RFC 1928 SOCKS5 UDP ASSOCIATE (`socks5://` / `socks5h://`) |
+| `--tracker-proxy` | `OPENFACE_TRACKER_PROXY` | BitTorrent tracker announces **only** (HTTPS + BEP-15 UDP via SOCKS5 UDP ASSOCIATE), leaving outgoing TCP BitTorrent peer connections direct |
+| `--proxy-peer-connections` | `OPENFACE_PROXY_PEER_CONNECTIONS` | `true` (default) routes TCP peers through `--p2p-proxy`/`--proxy`; set `false` to proxy trackers only while keeping bulk P2P peer transfers direct |
 
-Example — proxy catalog + WebSeeds through local SOCKS5/HTTP proxy while keeping BitTorrent P2P direct:
+Example 1 — proxy catalog + WebSeeds through local SOCKS5/HTTP proxies while keeping BitTorrent P2P direct:
 
 ```bash
 openface pull Qwen/Qwen3-0.6B-FP8 --p2p \
   --catalog-proxy socks5h://127.0.0.1:1080 \
   --webseed-proxy http://127.0.0.1:7890
+```
+
+Example 2 — proxy **trackers only** (when trackers are blocked, but direct P2P peer connections work at full speed without consuming proxy bandwidth):
+
+```bash
+# Dedicated --tracker-proxy keeps TCP peers, uTP, and Mainline DHT direct:
+openface pull Qwen/Qwen3-0.6B-FP8 --p2p \
+  --hf-mirrors https://hf-mirror.com \
+  --tracker-proxy socks5h://127.0.0.1:1080
+
+# Equivalent using --p2p-proxy with --proxy-peer-connections=false:
+openface-seeder \
+  --p2p-proxy socks5h://127.0.0.1:1080 \
+  --proxy-peer-connections=false \
+  --hf-mirrors https://hf-mirror.com
 
 # Docker seeder example (.env)
 OPENFACE_CATALOG_PROXY=socks5h://127.0.0.1:1080
-OPENFACE_WEBSEED_PROXY=http://127.0.0.1:7890
+OPENFACE_TRACKER_PROXY=socks5h://127.0.0.1:1080
 OPENFACE_HF_MIRRORS=https://hf-mirror.com
 SEED_CATALOG=true
 ```
 
-> **Note on `socks5h://` vs `socks5://`:** Use `socks5h://` (especially with Tor `socks5h://127.0.0.1:9050`) so DNS resolution happens remotely through the proxy with zero local DNS leaks. Proxy credentials (`user:pass@`) are always redacted as `***@` in logs, `openface status`, and `openface doctor`.
+> **Note on `socks5h://` vs `socks5://` and direct peers/DHT:** Use `socks5h://` (especially with Tor `socks5h://127.0.0.1:9050`) so DNS resolution happens remotely through the proxy with zero local DNS leaks. When using `--tracker-proxy` alone or `--proxy-peer-connections=false`, outgoing BitTorrent TCP/uTP peer connections and Mainline DHT UDP remain **direct** (do not set `--proxy-peer-connections=false` if you need your host IP hidden from swarm peers). Proxy credentials (`user:pass@`) are always redacted as `***@` in logs, `openface status`, and `openface doctor`.
 
 ---
 

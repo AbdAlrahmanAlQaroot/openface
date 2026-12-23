@@ -283,6 +283,8 @@ func TestV050SeedConfigStatusRedactionPullMirrorsAndCompletions(t *testing.T) {
 	t.Setenv("OPENFACE_CATALOG_PROXY", "")
 	t.Setenv("OPENFACE_WEBSEED_PROXY", "")
 	t.Setenv("OPENFACE_P2P_PROXY", "")
+	t.Setenv("OPENFACE_TRACKER_PROXY", "")
+	t.Setenv("OPENFACE_PROXY_PEER_CONNECTIONS", "")
 	t.Setenv("OPENFACE_HF_MIRRORS", "")
 	t.Setenv("OPENFACE_EXTRA_TRACKERS", "")
 	t.Setenv("OPENFACE_TRACKERS", "")
@@ -383,6 +385,7 @@ func TestV050SeedConfigStatusRedactionPullMirrorsAndCompletions(t *testing.T) {
 			"trust", "build-static",
 			"hf-mirrors", "extra-trackers", "trackers-file",
 			"catalog-proxy", "webseed-proxy", "p2p-proxy",
+			"tracker-proxy", "proxy-peer-connections",
 			"release-mirrors", "offline",
 		} {
 			if !strings.Contains(script, tok) {
@@ -397,6 +400,8 @@ func TestPullSeedDoesNotPersistAmbientEnvProxyCredentials(t *testing.T) {
 	t.Setenv("OPENFACE_CATALOG_PROXY", "http://cat:catsecret@127.0.0.1:7891")
 	t.Setenv("OPENFACE_WEBSEED_PROXY", "http://ws:wssecret@127.0.0.1:7892")
 	t.Setenv("OPENFACE_P2P_PROXY", "socks5h://p2p:p2psecret@127.0.0.1:9050")
+	t.Setenv("OPENFACE_TRACKER_PROXY", "socks5h://tr:trsecret@127.0.0.1:9051")
+	t.Setenv("OPENFACE_PROXY_PEER_CONNECTIONS", "false")
 	t.Setenv("OPENFACE_HF_MIRRORS", "")
 	t.Setenv("OPENFACE_EXTRA_TRACKERS", "")
 	t.Setenv("OPENFACE_TRACKERS", "")
@@ -446,7 +451,7 @@ func TestPullSeedDoesNotPersistAmbientEnvProxyCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read full pull seed config: %v", err)
 	}
-	for _, secret := range []string{"secret", "catsecret", "wssecret", "p2psecret", "127.0.0.1:7890", "127.0.0.1:9050"} {
+	for _, secret := range []string{"secret", "catsecret", "wssecret", "p2psecret", "trsecret", "127.0.0.1:7890", "127.0.0.1:9050", "127.0.0.1:9051", "direct_peer_conns"} {
 		if strings.Contains(string(rawFull), secret) {
 			t.Fatalf("SECURITY: ambient env proxy %q leaked into full pull --seed config.json:\n%s", secret, string(rawFull))
 		}
@@ -459,7 +464,7 @@ func TestPullSeedDoesNotPersistAmbientEnvProxyCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read filtered pull seed config: %v", err)
 	}
-	for _, secret := range []string{"secret", "catsecret", "wssecret", "p2psecret", "127.0.0.1:7890", "127.0.0.1:9050"} {
+	for _, secret := range []string{"secret", "catsecret", "wssecret", "p2psecret", "trsecret", "127.0.0.1:7890", "127.0.0.1:9050", "127.0.0.1:9051", "direct_peer_conns"} {
 		if strings.Contains(string(rawFiltered), secret) {
 			t.Fatalf("SECURITY: ambient env proxy %q leaked into filtered pull --seed config.json:\n%s", secret, string(rawFiltered))
 		}
@@ -472,7 +477,7 @@ func TestPullSeedDoesNotPersistAmbientEnvProxyCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read run --seed config: %v", err)
 	}
-	for _, secret := range []string{"secret", "catsecret", "wssecret", "p2psecret", "127.0.0.1:7890", "127.0.0.1:9050"} {
+	for _, secret := range []string{"secret", "catsecret", "wssecret", "p2psecret", "trsecret", "127.0.0.1:7890", "127.0.0.1:9050", "127.0.0.1:9051", "direct_peer_conns"} {
 		if strings.Contains(string(rawRun), secret) {
 			t.Fatalf("SECURITY: ambient env proxy %q leaked into run --seed config.json:\n%s", secret, string(rawRun))
 		}
@@ -494,7 +499,7 @@ func TestPullSeedDoesNotPersistAmbientEnvProxyCredentials(t *testing.T) {
 	if cfgExplicit.ProxyURL != "http://explicit:flagpw@127.0.0.1:8888" {
 		t.Fatalf("expected explicit --proxy to persist, got %q", cfgExplicit.ProxyURL)
 	}
-	if cfgExplicit.P2PProxyURL != "" || cfgExplicit.CatalogProxyURL != "" || cfgExplicit.WebSeedProxyURL != "" {
+	if cfgExplicit.P2PProxyURL != "" || cfgExplicit.CatalogProxyURL != "" || cfgExplicit.WebSeedProxyURL != "" || cfgExplicit.TrackerProxyURL != "" || cfgExplicit.DirectPeerConns {
 		t.Fatalf("SECURITY: ambient per-component env proxies must not persist when only --proxy was passed: %+v", cfgExplicit)
 	}
 }
@@ -663,5 +668,97 @@ func TestDoctorWitnessPinningIncludesUserTrustStoreAndFailsOnCorrupt(t *testing.
 	chkCorrupt := doctorCheckWitnessPinning(doctorOptions{APIURL: "https://openface.co"})
 	if chkCorrupt.Status != "fail" {
 		t.Fatalf("expected corrupt witnesses.json to return status=fail, got %+v", chkCorrupt)
+	}
+}
+
+func TestDoctorTrackerOnlyProxyAllowsDirectDHTAndNATProbes(t *testing.T) {
+	mockOKClient := &http.Client{
+		Transport: handlerRoundTripper(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"status":"ok"}`)
+		}),
+	}
+	cases := []struct {
+		name string
+		net  resolvedNetworkConfig
+		want string
+	}{
+		{
+			name: "standalone_tracker_proxy",
+			net: resolvedNetworkConfig{
+				Proxies: fastfetch.ProxyConfig{
+					Tracker: "socks5h://truser:trsecret@127.0.0.1:1081",
+				},
+			},
+			want: "socks5h://truser:trsecret@127.0.0.1:1081",
+		},
+		{
+			name: "p2p_proxy_with_direct_peers",
+			net: resolvedNetworkConfig{
+				Proxies: fastfetch.ProxyConfig{
+					P2P:     "socks5h://p2puser:p2psecret@127.0.0.1:1080",
+					Tracker: "socks5h://p2puser:p2psecret@127.0.0.1:1080",
+				},
+				DirectPeerConns: true,
+			},
+			want: "socks5h://p2puser:p2psecret@127.0.0.1:1080",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var dhtCalled, natCalled, trackerCalled, proxyDialCalled atomic.Int32
+			rep := runDoctorChecks(context.Background(), doctorOptions{
+				APIURL:           "https://openface.co",
+				SeedHome:         t.TempDir(),
+				HFCacheDir:       t.TempDir(),
+				HTTPClient:       mockOKClient,
+				LinkProbeBaseDir: t.TempDir(),
+				Network:          tc.net,
+				Trackers:         []string{"udp://tracker.opentrackr.org:1337/announce"},
+				ProxyDialFn: func(_ context.Context, _ string) error {
+					proxyDialCalled.Add(1)
+					return nil
+				},
+				DHTProbeFn: func(context.Context, time.Duration) (int, int, string, error) {
+					dhtCalled.Add(1)
+					return 3, 3, "ok", nil
+				},
+				NATProbeFn: func(context.Context, int, bool) p2p.NATStatus {
+					natCalled.Add(1)
+					return p2p.NATStatus{ExternalReachable: p2p.NATReachableOpen}
+				},
+				TrackerProbeFn: func(_ context.Context, rawURL string, _ time.Duration, proxyURL string) p2p.TrackerProbeResult {
+					trackerCalled.Add(1)
+					if proxyURL != tc.want {
+						t.Errorf("expected tracker probe proxy %q, got %q", tc.want, proxyURL)
+					}
+					return p2p.TrackerProbeResult{URL: rawURL, Scheme: "udp", Reachable: true, Status: "bep15-connected"}
+				},
+			})
+
+			if proxyDialCalled.Load() != 1 {
+				t.Fatalf("expected proxy endpoint TCP dial check to run once, got %d", proxyDialCalled.Load())
+			}
+			if dhtCalled.Load() != 1 || natCalled.Load() != 1 {
+				t.Fatalf("tracker-only proxy mode must STILL run direct DHT and NAT probes (dht=%d nat=%d)",
+					dhtCalled.Load(), natCalled.Load())
+			}
+			if trackerCalled.Load() != 1 {
+				t.Fatalf("expected tracker probe to run via tracker proxy, got %d", trackerCalled.Load())
+			}
+			for _, name := range []string{"proxy", "dht", "nat_reachability", "trackers"} {
+				chk := findDoctorCheck(t, rep, name)
+				if chk.Status != "ok" {
+					t.Fatalf("expected %q status=ok, got %+v", name, chk)
+				}
+			}
+			rendered := renderDoctorReport(rep)
+			for _, secret := range []string{"truser", "trsecret", "p2puser", "p2psecret"} {
+				if strings.Contains(rendered, secret) {
+					t.Fatalf("SECURITY: credential %q leaked in doctor report:\n%s", secret, rendered)
+				}
+			}
+		})
 	}
 }

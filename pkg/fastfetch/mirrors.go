@@ -123,6 +123,12 @@ func ResolveHFMirrors(flagCSV string) ([]string, error) {
 	return nil, nil
 }
 
+// IsHFOriginURL reports whether u points to https://huggingface.co, https://www.huggingface.co,
+// or https://hf.co (without embedded userinfo).
+func IsHFOriginURL(u *url.URL) bool {
+	return isHFOriginURL(u)
+}
+
 // isHFOriginURL reports whether u points to https://huggingface.co, https://www.huggingface.co,
 // or https://hf.co (without embedded userinfo).
 func isHFOriginURL(u *url.URL) bool {
@@ -131,6 +137,74 @@ func isHFOriginURL(u *url.URL) bool {
 	}
 	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
 	return host == "huggingface.co" || host == "www.huggingface.co" || host == "hf.co"
+}
+
+// RewriteHFOriginURLToMirrors rewrites a Hugging Face origin URL (huggingface.co / hf.co)
+// into deduplicated mirror URLs using hfMirrors. Returns nil if orig is not an HF origin URL
+// or hfMirrors contains no usable entries.
+func RewriteHFOriginURLToMirrors(orig *url.URL, hfMirrors []string) []string {
+	if !isHFOriginURL(orig) || len(hfMirrors) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(hfMirrors))
+	seen := make(map[string]struct{}, len(hfMirrors))
+	for _, m := range hfMirrors {
+		rewritten := rewriteToHFMirror(m, orig)
+		if rewritten == "" {
+			continue
+		}
+		if _, dup := seen[rewritten]; dup {
+			continue
+		}
+		seen[rewritten] = struct{}{}
+		out = append(out, rewritten)
+	}
+	return out
+}
+
+// ReplaceHFOriginURLsWithMirrors replaces any https://huggingface.co/... or https://hf.co/...
+// URLs in urls with their configured hfMirrors equivalents while preserving non-HF URLs (such as
+// openface.co/ws/ WebSeeds) and deduplicating results. When hfMirrors is empty, urls is returned
+// unchanged. Used by P2P WebSeed scheduling so unreachable/DNS-poisoned huggingface.co origins
+// do not stall downloads when the operator explicitly configured --hf-mirrors (Issue #49).
+func ReplaceHFOriginURLsWithMirrors(urls []string, hfMirrors []string) []string {
+	if len(urls) == 0 {
+		return nil
+	}
+	cleanMirrors := make([]string, 0, len(hfMirrors))
+	for _, m := range hfMirrors {
+		if trimmed := strings.TrimRight(strings.TrimSpace(m), "/"); trimmed != "" {
+			cleanMirrors = append(cleanMirrors, trimmed)
+		}
+	}
+	if len(cleanMirrors) == 0 {
+		out := make([]string, len(urls))
+		copy(out, urls)
+		return out
+	}
+
+	out := make([]string, 0, len(urls)+len(cleanMirrors))
+	seen := make(map[string]struct{}, len(urls)+len(cleanMirrors))
+	addUnique := func(s string) {
+		if s == "" {
+			return
+		}
+		if _, dup := seen[s]; dup {
+			return
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	for _, raw := range urls {
+		if u, err := url.Parse(strings.TrimSpace(raw)); err == nil && isHFOriginURL(u) {
+			for _, m := range cleanMirrors {
+				addUnique(rewriteToHFMirror(m, u))
+			}
+			continue
+		}
+		addUnique(raw)
+	}
+	return out
 }
 
 func rewriteToHFMirror(mirrorBase string, orig *url.URL) string {
@@ -223,6 +297,49 @@ func ExpandURLsWithHFMirrorsOrdered(urls []string, hfMirrors []string, preferMir
 		addUnique(mURL)
 	}
 	return out
+}
+
+func partitionURLsByHFMirrors(urls []string, hfMirrors []string) (mirrorURLs, otherURLs []string) {
+	if len(urls) == 0 || len(hfMirrors) == 0 {
+		return nil, urls
+	}
+	prefixes := make([]string, 0, len(hfMirrors))
+	for _, m := range hfMirrors {
+		clean := strings.TrimRight(strings.TrimSpace(m), "/")
+		if clean == "" {
+			continue
+		}
+		if u, err := url.Parse(clean); err == nil && u.Scheme != "" && u.Host != "" {
+			u.Scheme = strings.ToLower(u.Scheme)
+			u.Host = strings.ToLower(u.Host)
+			clean = strings.TrimRight(u.String(), "/")
+		}
+		prefixes = append(prefixes, clean+"/")
+	}
+	if len(prefixes) == 0 {
+		return nil, urls
+	}
+	for _, raw := range urls {
+		cand := strings.TrimSpace(raw)
+		if u, err := url.Parse(cand); err == nil && u.Scheme != "" && u.Host != "" {
+			u.Scheme = strings.ToLower(u.Scheme)
+			u.Host = strings.ToLower(u.Host)
+			cand = u.String()
+		}
+		isMirror := false
+		for _, p := range prefixes {
+			if strings.HasPrefix(cand, p) {
+				isMirror = true
+				break
+			}
+		}
+		if isMirror {
+			mirrorURLs = append(mirrorURLs, raw)
+		} else {
+			otherURLs = append(otherURLs, raw)
+		}
+	}
+	return mirrorURLs, otherURLs
 }
 
 func escapeURLPathSegments(p string) string {

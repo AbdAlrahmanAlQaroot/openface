@@ -63,6 +63,8 @@ func main() {
 	catalogProxyURL := flag.String("catalog-proxy", "", "Optional dedicated proxy URL for OpenFace catalog API requests (env: OPENFACE_CATALOG_PROXY)")
 	webSeedProxyURL := flag.String("webseed-proxy", "", "Optional dedicated proxy URL for BEP-19 HTTP WebSeed traffic (env: OPENFACE_WEBSEED_PROXY)")
 	p2pProxyURL := flag.String("p2p-proxy", "", "Optional dedicated proxy URL for P2P tracker/peer traffic (env: OPENFACE_P2P_PROXY)")
+	trackerProxyURL := flag.String("tracker-proxy", "", "Optional dedicated proxy URL for BitTorrent tracker announces only, keeping peer connections direct (env: OPENFACE_TRACKER_PROXY)")
+	proxyPeerConnections := flag.Bool("proxy-peer-connections", envBoolOr("OPENFACE_PROXY_PEER_CONNECTIONS", true), "Route outgoing BitTorrent TCP peer connections through --p2p-proxy/--proxy; set false to proxy trackers only (env: OPENFACE_PROXY_PEER_CONNECTIONS)")
 	seedCatalog := flag.Bool("seed-catalog", envBoolOr("SEED_CATALOG", true), "Automatically fetch and seed OpenFace's P2P catalog snapshot torrent (opt-out with --seed-catalog=false or SEED_CATALOG=false)")
 	dryRun := flag.Bool("dry-run", false, "Log planned adoptions without writing files or sending heartbeats")
 	once := flag.Bool("once", false, "Run a single sync cycle and exit")
@@ -119,14 +121,16 @@ func main() {
 	}
 
 	netCfg, err := resolveNetworkFlags(networkFlags{
-		HFMirrors:     *hfMirrorsStr,
-		ExtraTrackers: *extraTrackersStr,
-		Trackers:      *trackersStr,
-		TrackersFile:  *trackersFile,
-		Proxy:         *proxyURL,
-		CatalogProxy:  *catalogProxyURL,
-		WebSeedProxy:  *webSeedProxyURL,
-		P2PProxy:      *p2pProxyURL,
+		HFMirrors:       *hfMirrorsStr,
+		ExtraTrackers:   *extraTrackersStr,
+		Trackers:        *trackersStr,
+		TrackersFile:    *trackersFile,
+		Proxy:           *proxyURL,
+		CatalogProxy:    *catalogProxyURL,
+		WebSeedProxy:    *webSeedProxyURL,
+		P2PProxy:        *p2pProxyURL,
+		TrackerProxy:    *trackerProxyURL,
+		DirectPeerConns: !*proxyPeerConnections,
 	})
 	if err != nil {
 		log.Fatalf("invalid network configuration: %v", err)
@@ -170,6 +174,8 @@ func main() {
 		CatalogProxyURL:         netCfg.Proxy.Catalog,
 		WebSeedProxyURL:         netCfg.Proxy.WebSeed,
 		P2PProxyURL:             netCfg.Proxy.P2P,
+		TrackerProxyURL:         netCfg.Proxy.Tracker,
+		DirectPeerConns:         netCfg.DirectPeerConns,
 		SeedCatalog:             *seedCatalog,
 		DryRun:                  *dryRun,
 	})
@@ -292,21 +298,24 @@ func parseMinFreeDiskFlag(raw string) (int64, error) {
 }
 
 type networkFlags struct {
-	HFMirrors     string
-	ExtraTrackers string
-	Trackers      string
-	TrackersFile  string
-	Proxy         string
-	CatalogProxy  string
-	WebSeedProxy  string
-	P2PProxy      string
+	HFMirrors       string
+	ExtraTrackers   string
+	Trackers        string
+	TrackersFile    string
+	Proxy           string
+	CatalogProxy    string
+	WebSeedProxy    string
+	P2PProxy        string
+	TrackerProxy    string
+	DirectPeerConns bool
 }
 
 type resolvedNetworkConfig struct {
-	HFMirrors     []string
-	Trackers      []string
-	ExtraTrackers []string
-	Proxy         fastfetch.ProxyConfig
+	HFMirrors       []string
+	Trackers        []string
+	ExtraTrackers   []string
+	Proxy           fastfetch.ProxyConfig
+	DirectPeerConns bool
 }
 
 func resolveNetworkFlags(nf networkFlags) (resolvedNetworkConfig, error) {
@@ -318,11 +327,12 @@ func resolveNetworkFlags(nf networkFlags) (resolvedNetworkConfig, error) {
 	}
 	out.HFMirrors = hfMirrors
 
-	proxyCfg := fastfetch.ResolveProxyConfig(nf.Proxy, nf.CatalogProxy, nf.WebSeedProxy, nf.P2PProxy)
+	proxyCfg := fastfetch.ResolveProxyConfigWithTracker(nf.Proxy, nf.CatalogProxy, nf.WebSeedProxy, nf.P2PProxy, nf.TrackerProxy)
 	if err := proxyCfg.Validate(); err != nil {
 		return out, err
 	}
 	out.Proxy = proxyCfg
+	out.DirectPeerConns = nf.DirectPeerConns
 
 	replaceRaw := splitCSV(nf.Trackers)
 	extraRaw := splitCSV(nf.ExtraTrackers)

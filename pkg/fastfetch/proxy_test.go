@@ -19,7 +19,7 @@ import (
 func clearProxyEnv(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{
-		"OPENFACE_PROXY", "OPENFACE_CATALOG_PROXY", "OPENFACE_WEBSEED_PROXY", "OPENFACE_P2P_PROXY",
+		"OPENFACE_PROXY", "OPENFACE_CATALOG_PROXY", "OPENFACE_WEBSEED_PROXY", "OPENFACE_P2P_PROXY", "OPENFACE_TRACKER_PROXY",
 		"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
 	} {
 		t.Setenv(k, "")
@@ -67,6 +67,45 @@ func TestResolveProxyConfigPrecedence(t *testing.T) {
 	}
 	if err := c.Validate(); err != nil {
 		t.Fatalf("valid ProxyConfig.Validate() failed: %v", err)
+	}
+
+	// 5. Tracker proxy resolution (Issue #50):
+	//    flagTracker > flagP2P > flagGlobal > OPENFACE_TRACKER_PROXY > OPENFACE_P2P_PROXY > OPENFACE_PROXY
+	clearProxyEnv(t)
+	// Tracker-only env leaves P2P empty so peer connections stay direct.
+	t.Setenv("OPENFACE_TRACKER_PROXY", "socks5h://127.0.0.1:1081")
+	ct := ResolveProxyConfigWithTracker("", "", "", "", "")
+	if ct.IsEmpty() {
+		t.Fatalf("expected non-empty ProxyConfig when only Tracker is set: %+v", ct)
+	}
+	if ct.Tracker != "socks5h://127.0.0.1:1081" || ct.P2P != "" || ct.Global != "" || ct.Catalog != "" || ct.WebSeed != "" {
+		t.Fatalf("expected tracker-only env to set only Tracker, got %+v", ct)
+	}
+
+	// Tracker env beats OPENFACE_P2P_PROXY and OPENFACE_PROXY; P2P falls back to OPENFACE_P2P_PROXY.
+	t.Setenv("OPENFACE_PROXY", "http://127.0.0.1:7890")
+	t.Setenv("OPENFACE_P2P_PROXY", "socks5h://127.0.0.1:1080")
+	ct = ResolveProxyConfigWithTracker("", "", "", "", "")
+	if ct.P2P != "socks5h://127.0.0.1:1080" || ct.Tracker != "socks5h://127.0.0.1:1081" {
+		t.Fatalf("expected OPENFACE_TRACKER_PROXY to override OPENFACE_P2P_PROXY for trackers only, got %+v", ct)
+	}
+
+	// Flag --tracker-proxy overrides --p2p-proxy; without --tracker-proxy, Tracker inherits --p2p-proxy.
+	ct = ResolveProxyConfigWithTracker("", "", "", "socks5h://127.0.0.1:9050", "")
+	if ct.P2P != "socks5h://127.0.0.1:9050" || ct.Tracker != "socks5h://127.0.0.1:9050" {
+		t.Fatalf("expected --p2p-proxy to drive both P2P and Tracker when --tracker-proxy unset, got %+v", ct)
+	}
+	ct = ResolveProxyConfigWithTracker("", "", "", "socks5h://127.0.0.1:9050", "socks5h://127.0.0.1:9051")
+	if ct.P2P != "socks5h://127.0.0.1:9050" || ct.Tracker != "socks5h://127.0.0.1:9051" {
+		t.Fatalf("expected --tracker-proxy to override --p2p-proxy for trackers only, got %+v", ct)
+	}
+
+	// Invalid tracker proxy must fail Validate with credentials redacted.
+	badTr := ProxyConfig{Tracker: "ftp://truser:trsecret@127.0.0.1:21"}
+	if err := badTr.Validate(); err == nil {
+		t.Fatal("expected invalid tracker proxy to fail Validate")
+	} else if strings.Contains(err.Error(), "truser") || strings.Contains(err.Error(), "trsecret") {
+		t.Fatalf("SECURITY: invalid tracker proxy leaked credentials: %v", err)
 	}
 }
 

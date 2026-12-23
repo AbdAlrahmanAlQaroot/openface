@@ -107,7 +107,8 @@ PATH A: DOCKER AUTO-HEALING SEEDER
    - ENABLE_REBALANCE: true (default) or false
    - OPENFACE_HF_MIRRORS: comma-separated untrusted HTTPS Hugging Face mirrors (e.g. https://hf-mirror.com; CLI: --hf-mirrors; full Ed25519 + SHA-256/BEP-52 verification still enforced)
    - OPENFACE_EXTRA_TRACKERS / OPENFACE_TRACKERS / OPENFACE_TRACKERS_FILE: append or override public UDP/HTTPS trackers (CLI: --extra-trackers, --trackers, --trackers-file)
-   - OPENFACE_PROXY / OPENFACE_CATALOG_PROXY / OPENFACE_WEBSEED_PROXY / OPENFACE_P2P_PROXY: global or split per-component HTTP/HTTPS/SOCKS5/SOCKS5h proxies (CLI: --proxy, --catalog-proxy, --webseed-proxy, --p2p-proxy; prefer socks5h:// to avoid local DNS leaks)
+   - OPENFACE_PROXY / OPENFACE_CATALOG_PROXY / OPENFACE_WEBSEED_PROXY / OPENFACE_P2P_PROXY / OPENFACE_TRACKER_PROXY: global or split per-component HTTP/HTTPS/SOCKS5/SOCKS5h proxies (CLI: --proxy, --catalog-proxy, --webseed-proxy, --p2p-proxy, --tracker-proxy; prefer socks5h:// to avoid local DNS leaks)
+   - OPENFACE_PROXY_PEER_CONNECTIONS: true (default) proxies TCP peers via --p2p-proxy/--proxy; set false to proxy trackers only while keeping bulk P2P peer connections direct (CLI: --proxy-peer-connections)
    - OPENFACE_METRICS_ADDR: optional local HTML/JSON/Prometheus dashboard + NAT status (empty = off)
    - TORRENT_PORT: default 6881 (TCP + UDP) for openface-seeder Docker/NAS (CLI `openface seed` background daemon defaults to port 6883; verify reachability via `openface doctor` or NAT status on :9090)
 
@@ -224,8 +225,10 @@ PATH C: CROSS-SEEDING, HUGGING FACE CACHE & PULL SEEDING (0 EXTRA DISK)
        --webseed-proxy http://127.0.0.1:7890
      # Or route all components through a single proxy (prefer socks5h:// to avoid local DNS leaks):
      openface pull Qwen/Qwen3-0.6B-FP8 --p2p --proxy socks5h://127.0.0.1:1080
-     # Route BitTorrent TCP peer dials + HTTPS trackers separately via SOCKS5h:
+     # Route BitTorrent TCP peer dials + trackers separately via SOCKS5h:
      openface pull Qwen/Qwen3-0.6B-FP8 --p2p --p2p-proxy socks5h://127.0.0.1:1080
+     # Or proxy trackers ONLY while keeping bulk BitTorrent peer connections direct:
+     openface pull Qwen/Qwen3-0.6B-FP8 --p2p --tracker-proxy socks5h://127.0.0.1:1080
 
 ===============================================================================
 PATH D: EXTERNAL BIT-TORRENT CLIENT WATCH-DIR HANDOFF

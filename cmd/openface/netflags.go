@@ -17,7 +17,7 @@ import (
 // trackers, and global/per-component HTTP/SOCKS5 proxies).
 //
 // Flag defaults are intentionally empty strings so:
-//   - Precedence follows component flag > global flag > OPENFACE_{CATALOG,WEBSEED,P2P}_PROXY > OPENFACE_PROXY.
+//   - Precedence follows component flag > global flag > OPENFACE_{CATALOG,WEBSEED,P2P,TRACKER}_PROXY > OPENFACE_PROXY.
 //   - Environment proxy credentials are never printed in `-h` help defaults.
 type networkFlags struct {
 	fs             *flag.FlagSet
@@ -27,23 +27,26 @@ type networkFlags struct {
 	boundWebSeed   bool
 	boundP2P       bool
 
-	hfMirrors     string
-	extraTrackers string
-	trackers      string
-	trackersFile  string
-	proxy         string
-	catalogProxy  string
-	webSeedProxy  string
-	p2pProxy      string
+	hfMirrors            string
+	extraTrackers        string
+	trackers             string
+	trackersFile         string
+	proxy                string
+	catalogProxy         string
+	webSeedProxy         string
+	p2pProxy             string
+	trackerProxy         string
+	proxyPeerConnections bool
 }
 
 // resolvedNetworkConfig holds validated restricted-network overrides ready to wire into
 // catalog HTTP clients, fastfetch, hfproxy, and p2p.Engine.
 type resolvedNetworkConfig struct {
-	HFMirrors     []string
-	ExtraTrackers []string
-	Trackers      []string
-	Proxies       fastfetch.ProxyConfig
+	HFMirrors       []string
+	ExtraTrackers   []string
+	Trackers        []string
+	Proxies         fastfetch.ProxyConfig
+	DirectPeerConns bool
 
 	// ExplicitFlags and ExplicitProxies record only values passed explicitly via CLI flags
 	// (never ambient OPENFACE_* environment variables), so `pull --seed` / `run --seed`
@@ -55,12 +58,13 @@ type resolvedNetworkConfig struct {
 // bindNetworkFlags registers the complete v0.5.0 restricted-network flag set on fs.
 func bindNetworkFlags(fs *flag.FlagSet) *networkFlags {
 	nf := &networkFlags{
-		fs:             fs,
-		boundHFMirrors: true,
-		boundTrackers:  true,
-		boundCatalog:   true,
-		boundWebSeed:   true,
-		boundP2P:       true,
+		fs:                   fs,
+		boundHFMirrors:       true,
+		boundTrackers:        true,
+		boundCatalog:         true,
+		boundWebSeed:         true,
+		boundP2P:             true,
+		proxyPeerConnections: true,
 	}
 	fs.StringVar(&nf.hfMirrors, "hf-mirrors", "", "Comma-separated HTTPS Hugging Face mirror base URLs (e.g. https://hf-mirror.com; env OPENFACE_HF_MIRRORS)")
 	fs.StringVar(&nf.extraTrackers, "extra-trackers", "", "Comma-separated extra udp:// or https:// BitTorrent tracker URLs appended at runtime (env OPENFACE_EXTRA_TRACKERS)")
@@ -69,7 +73,9 @@ func bindNetworkFlags(fs *flag.FlagSet) *networkFlags {
 	fs.StringVar(&nf.proxy, "proxy", "", "Global proxy URL for catalog, WebSeed, and P2P traffic (http/https/socks5/socks5h; env OPENFACE_PROXY)")
 	fs.StringVar(&nf.catalogProxy, "catalog-proxy", "", "Dedicated proxy URL for OpenFace catalog API and mirror lookups (env OPENFACE_CATALOG_PROXY)")
 	fs.StringVar(&nf.webSeedProxy, "webseed-proxy", "", "Dedicated proxy URL for Hugging Face and BEP-19 WebSeed downloads (env OPENFACE_WEBSEED_PROXY)")
-	fs.StringVar(&nf.p2pProxy, "p2p-proxy", "", "Dedicated proxy URL for P2P TCP peers and HTTPS trackers (env OPENFACE_P2P_PROXY)")
+	fs.StringVar(&nf.p2pProxy, "p2p-proxy", "", "Dedicated proxy URL for P2P TCP peers and BitTorrent trackers (env OPENFACE_P2P_PROXY)")
+	fs.StringVar(&nf.trackerProxy, "tracker-proxy", "", "Dedicated proxy URL for BitTorrent tracker announces only, keeping peer connections direct (env OPENFACE_TRACKER_PROXY)")
+	fs.BoolVar(&nf.proxyPeerConnections, "proxy-peer-connections", true, "Route outgoing BitTorrent TCP peer connections through --p2p-proxy/--proxy; set false to proxy trackers only (env OPENFACE_PROXY_PEER_CONNECTIONS)")
 	return nf
 }
 
@@ -110,6 +116,21 @@ func splitCSVNonEmpty(csv string) []string {
 	return out
 }
 
+func parseOptionalBoolEnv(key string) (val bool, set bool, err error) {
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	if raw == "" {
+		return false, false, nil
+	}
+	switch raw {
+	case "1", "true", "yes", "on":
+		return true, true, nil
+	case "0", "false", "no", "off":
+		return false, true, nil
+	default:
+		return false, true, fmt.Errorf("invalid %s=%q (expected true or false)", key, raw)
+	}
+}
+
 // resolveNetworkConfig resolves CLI flags and OPENFACE_* environment fallbacks, validating
 // all proxy URLs, HF mirrors, and BitTorrent trackers with strict SSRF and credential redaction.
 func (nf *networkFlags) resolveNetworkConfig() (resolvedNetworkConfig, error) {
@@ -118,7 +139,7 @@ func (nf *networkFlags) resolveNetworkConfig() (resolvedNetworkConfig, error) {
 	}
 	visited := nf.visitedFlags()
 
-	proxies := fastfetch.ResolveProxyConfig(nf.proxy, nf.catalogProxy, nf.webSeedProxy, nf.p2pProxy)
+	proxies := fastfetch.ResolveProxyConfigWithTracker(nf.proxy, nf.catalogProxy, nf.webSeedProxy, nf.p2pProxy, nf.trackerProxy)
 	if !nf.boundCatalog {
 		proxies.Catalog = ""
 	}
@@ -127,14 +148,31 @@ func (nf *networkFlags) resolveNetworkConfig() (resolvedNetworkConfig, error) {
 	}
 	if !nf.boundP2P {
 		proxies.P2P = ""
+		proxies.Tracker = ""
 	}
 	if err := proxies.Validate(); err != nil {
 		return resolvedNetworkConfig{}, err
 	}
 
+	directPeers := false
+	if nf.boundP2P {
+		if visited["proxy-peer-connections"] {
+			directPeers = !nf.proxyPeerConnections
+		} else {
+			envProxyPeers, envSet, bErr := parseOptionalBoolEnv("OPENFACE_PROXY_PEER_CONNECTIONS")
+			if bErr != nil {
+				return resolvedNetworkConfig{}, bErr
+			}
+			if envSet {
+				directPeers = !envProxyPeers
+			}
+		}
+	}
+
 	out := resolvedNetworkConfig{
-		Proxies:       proxies,
-		ExplicitFlags: visited,
+		Proxies:         proxies,
+		DirectPeerConns: directPeers,
+		ExplicitFlags:   visited,
 	}
 	if visited["proxy"] {
 		out.ExplicitProxies.Global = strings.TrimSpace(nf.proxy)
@@ -147,6 +185,9 @@ func (nf *networkFlags) resolveNetworkConfig() (resolvedNetworkConfig, error) {
 	}
 	if nf.boundP2P && visited["p2p-proxy"] {
 		out.ExplicitProxies.P2P = strings.TrimSpace(nf.p2pProxy)
+	}
+	if nf.boundP2P && visited["tracker-proxy"] {
+		out.ExplicitProxies.Tracker = strings.TrimSpace(nf.trackerProxy)
 	}
 	if err := out.ExplicitProxies.Validate(); err != nil {
 		return resolvedNetworkConfig{}, err
@@ -230,7 +271,7 @@ func (c resolvedNetworkConfig) catalogHTTPClient(timeout time.Duration, apiURL s
 	return client, nil
 }
 
-// applyToP2PConfig applies resolved trackers, HF mirrors, and P2P/WebSeed proxy settings
+// applyToP2PConfig applies resolved trackers, HF mirrors, and P2P/tracker/WebSeed proxy settings
 // to cfg without mutating canonical torrent info dictionaries.
 func (c resolvedNetworkConfig) applyToP2PConfig(cfg *p2p.Config) {
 	if cfg == nil {
@@ -245,12 +286,33 @@ func (c resolvedNetworkConfig) applyToP2PConfig(cfg *p2p.Config) {
 	if strings.TrimSpace(c.Proxies.P2P) != "" {
 		cfg.ProxyURL = strings.TrimSpace(c.Proxies.P2P)
 	}
+	if strings.TrimSpace(c.Proxies.Tracker) != "" {
+		cfg.TrackerProxyURL = strings.TrimSpace(c.Proxies.Tracker)
+	}
+	if c.DirectPeerConns {
+		cfg.DirectPeerConns = true
+	}
 	if strings.TrimSpace(c.Proxies.WebSeed) != "" {
 		cfg.WebSeedProxyURL = strings.TrimSpace(c.Proxies.WebSeed)
 	}
 	if len(c.HFMirrors) > 0 {
 		cfg.HFMirrors = append([]string(nil), c.HFMirrors...)
 	}
+}
+
+// effectiveTrackerProxy returns the resolved tracker proxy URL (explicit Tracker > P2P).
+func (c resolvedNetworkConfig) effectiveTrackerProxy() string {
+	if s := strings.TrimSpace(c.Proxies.Tracker); s != "" {
+		return s
+	}
+	return strings.TrimSpace(c.Proxies.P2P)
+}
+
+// proxiesPeerConnections reports whether outgoing BitTorrent peer connections are routed
+// through an explicit SOCKS5/SOCKS5h P2P proxy (false when only trackers are proxied or
+// when --proxy-peer-connections=false / DirectPeerConns is set).
+func (c resolvedNetworkConfig) proxiesPeerConnections() bool {
+	return !c.DirectPeerConns && isExplicitSOCKS5P2PProxy(c.Proxies.P2P)
 }
 
 // effectiveTrackers returns the deduplicated tracker announce list resulting from
@@ -283,7 +345,11 @@ func (c resolvedNetworkConfig) effectiveTrackers() []string {
 // redactedProxySummary formats configured proxies with all userinfo credentials redacted
 // via fastfetch.RedactProxyURL. Returns "" if no explicit proxies are configured.
 func (c resolvedNetworkConfig) redactedProxySummary() string {
-	return formatRedactedProxyConfig(c.Proxies)
+	s := formatRedactedProxyConfig(c.Proxies)
+	if s != "" && c.DirectPeerConns && (strings.TrimSpace(c.Proxies.P2P) != "" || strings.TrimSpace(c.Proxies.Tracker) != "") {
+		s += " (peers direct)"
+	}
+	return s
 }
 
 func formatRedactedProxyConfig(p fastfetch.ProxyConfig) string {
@@ -294,8 +360,9 @@ func formatRedactedProxyConfig(p fastfetch.ProxyConfig) string {
 	cat := fastfetch.RedactProxyURL(p.Catalog)
 	ws := fastfetch.RedactProxyURL(p.WebSeed)
 	pp := fastfetch.RedactProxyURL(p.P2P)
+	tr := fastfetch.RedactProxyURL(p.Tracker)
 
-	if g != "" && (cat == "" || cat == g) && (ws == "" || ws == g) && (pp == "" || pp == g) {
+	if g != "" && (cat == "" || cat == g) && (ws == "" || ws == g) && (pp == "" || pp == g) && (tr == "" || tr == g) {
 		return "all=" + g
 	}
 	var parts []string
@@ -307,6 +374,9 @@ func formatRedactedProxyConfig(p fastfetch.ProxyConfig) string {
 	}
 	if pp != "" {
 		parts = append(parts, "p2p="+pp)
+	}
+	if tr != "" && tr != pp {
+		parts = append(parts, "tracker="+tr)
 	}
 	if len(parts) == 0 && g != "" {
 		parts = append(parts, "global="+g)

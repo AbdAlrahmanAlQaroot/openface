@@ -63,11 +63,21 @@ type Config struct {
 	// If the configured proxy does not support UDP ASSOCIATE (e.g. Tor or an HTTP proxy),
 	// UDP trackers fail closed with zero clearnet UDP leak while HTTPS trackers continue to work.
 	ProxyURL string
+	// TrackerProxyURL sets a dedicated proxy for BitTorrent tracker announces only (HTTP/HTTPS
+	// trackers and BEP-15 UDP trackers via RFC 1928 SOCKS5 UDP ASSOCIATE), leaving outgoing TCP
+	// BitTorrent peer connections direct unless ProxyURL is also set (with DirectPeerConns == false).
+	// When empty, tracker traffic falls back to ProxyURL.
+	TrackerProxyURL string
+	// DirectPeerConns, when true, keeps outgoing BitTorrent TCP peer connections direct even
+	// when ProxyURL is set — proxying only tracker announces (HTTP/HTTPS and BEP-15 UDP via
+	// SOCKS5 UDP ASSOCIATE). Defaults to false so ProxyURL alone preserves fail-closed peer +
+	// tracker proxying (e.g. Tor / privacy setups).
+	DirectPeerConns bool
 	// WebSeedProxyURL sets a dedicated proxy for BEP-19 HTTP WebSeeds only, allowing P2P
 	// peer/DHT/tracker traffic to stay direct (split-proxy mode).
 	WebSeedProxyURL string
-	// HFMirrors appends rewritten Hugging Face mirror BEP-19 WebSeed URLs at runtime for
-	// huggingface.co / hf.co WebSeeds without modifying the canonical .torrent info dict or InfoHash.
+	// HFMirrors replaces Hugging Face origin BEP-19 WebSeed URLs at runtime with rewritten mirror
+	// URLs without modifying the canonical .torrent info dict or InfoHash.
 	HFMirrors []string
 }
 
@@ -147,6 +157,8 @@ type Engine struct {
 	socks5P2PActive     bool
 	p2pProxyURL         string
 	p2pProxyScheme      string
+	trackerProxyURL     string
+	trackerProxyScheme  string
 	udpProxyUnsupported *atomic.Bool
 	trackerListenPacket func(network, addr string) (net.PacketConn, error)
 	trackerProbeMu      sync.RWMutex
@@ -198,8 +210,31 @@ func NewEngine(cfg Config) (*Engine, error) {
 			return nil, fmt.Errorf("p2p: invalid proxy URL: %w", err)
 		}
 	}
-	// Keep BEP-19 WebSeed proxy strictly isolated from P2P ProxyURL so configuring only
-	// --p2p-proxy keeps WebSeeds direct (global --proxy resolves both fields via ResolveProxyConfig).
+	trackerProxyRaw := strings.TrimSpace(cfg.TrackerProxyURL)
+	var parsedTrackerProxy *url.URL
+	if trackerProxyRaw != "" {
+		parsedTrackerProxy, err = fastfetch.ValidateProxyURL(trackerProxyRaw)
+		if err != nil {
+			return nil, fmt.Errorf("p2p: invalid tracker proxy URL: %w", err)
+		}
+	}
+
+	// Effective tracker proxy: explicit TrackerProxyURL overrides ProxyURL; falls back to ProxyURL.
+	effectiveTrackerProxyRaw := trackerProxyRaw
+	parsedEffectiveTrackerProxy := parsedTrackerProxy
+	if effectiveTrackerProxyRaw == "" && p2pProxyRaw != "" {
+		effectiveTrackerProxyRaw = p2pProxyRaw
+		parsedEffectiveTrackerProxy = parsedP2PProxy
+	}
+	// Effective peer proxy: ProxyURL unless DirectPeerConns is true (Issue #50: proxy trackers
+	// without forcing bulk BitTorrent TCP peer traffic through the proxy).
+	var parsedEffectivePeerProxy *url.URL
+	if !cfg.DirectPeerConns && parsedP2PProxy != nil {
+		parsedEffectivePeerProxy = parsedP2PProxy
+	}
+
+	// Keep BEP-19 WebSeed proxy strictly isolated from P2P/tracker proxies so configuring only
+	// --p2p-proxy or --tracker-proxy keeps WebSeeds direct (global --proxy resolves all via ResolveProxyConfig).
 	effectiveWebSeedProxy := strings.TrimSpace(cfg.WebSeedProxyURL)
 	if effectiveWebSeedProxy != "" {
 		if _, err := fastfetch.ValidateProxyURL(effectiveWebSeedProxy); err != nil {
@@ -226,29 +261,36 @@ func NewEngine(cfg Config) (*Engine, error) {
 	baseWebTransport.DisableCompression = true
 
 	var p2pSOCKSDial func(ctx context.Context, network, addr string) (net.Conn, error)
-	var p2pSOCKSUDP func(ctx context.Context, network string) (*fastfetch.SOCKS5PacketConn, error)
-	var p2pHTTPTransport *http.Transport
 	socks5P2P := false
 	p2pProxyScheme := ""
-	if parsedP2PProxy != nil {
-		p2pProxyScheme = parsedP2PProxy.Scheme
-		switch parsedP2PProxy.Scheme {
-		case "socks5", "socks5h":
-			p2pSOCKSDial, err = fastfetch.NewSOCKS5Dialer(parsedP2PProxy, 20*time.Second)
+	if parsedEffectivePeerProxy != nil {
+		p2pProxyScheme = parsedEffectivePeerProxy.Scheme
+		if parsedEffectivePeerProxy.Scheme == "socks5" || parsedEffectivePeerProxy.Scheme == "socks5h" {
+			p2pSOCKSDial, err = fastfetch.NewSOCKS5Dialer(parsedEffectivePeerProxy, 20*time.Second)
 			if err != nil {
 				return nil, fmt.Errorf("p2p: build SOCKS5 dialer: %w", err)
 			}
-			p2pSOCKSUDP, err = fastfetch.NewSOCKS5UDPAssociator(parsedP2PProxy, 15*time.Second)
+			socks5P2P = true
+		}
+	}
+
+	var trackerSOCKSUDP func(ctx context.Context, network string) (*fastfetch.SOCKS5PacketConn, error)
+	var trackerHTTPTransport *http.Transport
+	trackerProxyScheme := ""
+	if parsedEffectiveTrackerProxy != nil {
+		trackerProxyScheme = parsedEffectiveTrackerProxy.Scheme
+		switch parsedEffectiveTrackerProxy.Scheme {
+		case "socks5", "socks5h":
+			trackerSOCKSUDP, err = fastfetch.NewSOCKS5UDPAssociator(parsedEffectiveTrackerProxy, 15*time.Second)
 			if err != nil {
 				return nil, fmt.Errorf("p2p: build SOCKS5 UDP associator: %w", err)
 			}
-			p2pHTTPTransport, err = fastfetch.NewSafeTransportWithProxy(false, p2pProxyRaw)
+			trackerHTTPTransport, err = fastfetch.NewSafeTransportWithProxy(false, effectiveTrackerProxyRaw)
 			if err != nil {
 				return nil, fmt.Errorf("p2p: build tracker proxy transport: %w", err)
 			}
-			socks5P2P = true
 		case "http", "https":
-			p2pHTTPTransport, err = fastfetch.NewSafeTransportWithProxy(false, p2pProxyRaw)
+			trackerHTTPTransport, err = fastfetch.NewSafeTransportWithProxy(false, effectiveTrackerProxyRaw)
 			if err != nil {
 				return nil, fmt.Errorf("p2p: build HTTP proxy transport: %w", err)
 			}
@@ -289,13 +331,13 @@ func NewEngine(cfg Config) (*Engine, error) {
 	tc.HTTPUserAgent = "openface-p2p/1.0 (+https://openface.co)"
 
 	wsTracker := newWebSeedByteTracker()
-	webRT := safeWebSeedRoundTripper{inner: baseWebTransport, tracker: wsTracker}
+	webRT := safeWebSeedRoundTripper{inner: baseWebTransport, tracker: wsTracker, hfMirrors: hfMirrors}
 	tc.WebTransport = webRT
 	// Guard HTTP/HTTPS and UDP tracker resolution/dialing against DNS-rebinding & private IP SSRF.
-	if p2pHTTPTransport != nil {
-		tc.HTTPProxy = p2pHTTPTransport.Proxy
-		tc.TrackerDialContext = p2pHTTPTransport.DialContext
-		tc.HTTPDialContext = p2pHTTPTransport.DialContext
+	if trackerHTTPTransport != nil {
+		tc.HTTPProxy = trackerHTTPTransport.Proxy
+		tc.TrackerDialContext = trackerHTTPTransport.DialContext
+		tc.HTTPDialContext = trackerHTTPTransport.DialContext
 	} else {
 		tc.TrackerDialContext = fastfetch.SafeDialContextDirect(false)
 	}
@@ -356,20 +398,20 @@ func NewEngine(cfg Config) (*Engine, error) {
 		padMax = padMin
 	}
 	udpProxyUnsupported := &atomic.Bool{}
-	if p2pProxyScheme == "http" || p2pProxyScheme == "https" {
+	if trackerProxyScheme == "http" || trackerProxyScheme == "https" {
 		udpProxyUnsupported.Store(true)
 	}
 	// Unconditionally enforce post-DNS SSRF IP filtering on all outbound UDP tracker packets
 	// (anacrolix/torrent's LookupTrackerIp hook is deprecated/unused), routing through RFC 1928
-	// SOCKS5 UDP ASSOCIATE when a SOCKS5 P2P proxy is configured (failing closed with zero
+	// SOCKS5 UDP ASSOCIATE when a SOCKS5 tracker/P2P proxy is configured (failing closed with zero
 	// clearnet UDP leak when a proxy does not support UDP ASSOCIATE or uses HTTP/HTTPS), and
 	// chaining latency padding underneath when enabled so blocked destinations fail fast.
 	tc.TrackerListenPacket = func(network, addr string) (net.PacketConn, error) {
 		var pc net.PacketConn
 		var err error
-		if p2pSOCKSUDP != nil {
+		if trackerSOCKSUDP != nil {
 			var spc *fastfetch.SOCKS5PacketConn
-			spc, err = p2pSOCKSUDP(context.Background(), network)
+			spc, err = trackerSOCKSUDP(context.Background(), network)
 			if err != nil {
 				if errors.Is(err, fastfetch.ErrSOCKS5UDPUnsupported) {
 					udpProxyUnsupported.Store(true)
@@ -378,9 +420,9 @@ func NewEngine(cfg Config) (*Engine, error) {
 			}
 			udpProxyUnsupported.Store(false)
 			pc = spc
-		} else if parsedP2PProxy != nil {
+		} else if parsedEffectiveTrackerProxy != nil {
 			udpProxyUnsupported.Store(true)
-			return nil, fmt.Errorf("p2p: UDP trackers are not supported over %s proxy (use socks5:// with UDP ASSOCIATE or HTTPS trackers): %w", p2pProxyScheme, fastfetch.ErrSOCKS5UDPUnsupported)
+			return nil, fmt.Errorf("p2p: UDP trackers are not supported over %s proxy (use socks5:// with UDP ASSOCIATE or HTTPS trackers): %w", trackerProxyScheme, fastfetch.ErrSOCKS5UDPUnsupported)
 		} else {
 			pc, err = net.ListenPacket(network, addr)
 			if err != nil {
@@ -436,6 +478,8 @@ func NewEngine(cfg Config) (*Engine, error) {
 		socks5P2PActive:     socks5P2P,
 		p2pProxyURL:         p2pProxyRaw,
 		p2pProxyScheme:      p2pProxyScheme,
+		trackerProxyURL:     effectiveTrackerProxyRaw,
+		trackerProxyScheme:  trackerProxyScheme,
 		udpProxyUnsupported: udpProxyUnsupported,
 		trackerListenPacket: tc.TrackerListenPacket,
 		trackerProbes:       make(map[string]cachedTrackerProbe),
@@ -444,7 +488,7 @@ func NewEngine(cfg Config) (*Engine, error) {
 		cl.AddDialer(&socks5PeerDialer{
 			network:    "tcp",
 			dial:       p2pSOCKSDial,
-			allowOnion: parsedP2PProxy != nil && parsedP2PProxy.Scheme == "socks5h",
+			allowOnion: parsedEffectivePeerProxy != nil && parsedEffectivePeerProxy.Scheme == "socks5h",
 			padMin:     padMin,
 			padMax:     padMax,
 		})
@@ -916,8 +960,31 @@ func (c *countingReadCloser) Close() error {
 }
 
 type safeWebSeedRoundTripper struct {
-	inner   http.RoundTripper
-	tracker *webSeedByteTracker
+	inner     http.RoundTripper
+	tracker   *webSeedByteTracker
+	hfMirrors []string
+}
+
+func (rt safeWebSeedRoundTripper) wrapCountingBody(resp *http.Response, urls ...*url.URL) *http.Response {
+	if resp == nil || resp.Body == nil || rt.tracker == nil {
+		return resp
+	}
+	var bucket *atomic.Int64
+	for _, u := range urls {
+		if u == nil {
+			continue
+		}
+		if b := rt.tracker.bucketForURL(u); b != nil {
+			bucket = b
+			break
+		}
+	}
+	resp.Body = &countingReadCloser{
+		rc:     resp.Body,
+		total:  &rt.tracker.total,
+		bucket: bucket,
+	}
+	return resp
 }
 
 func (rt safeWebSeedRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -929,16 +996,54 @@ func (rt safeWebSeedRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 			return ""
 		}())
 	}
+	// When --hf-mirrors is configured, rewrite any direct huggingface.co / hf.co WebSeed
+	// request (including 302 redirects from openface.co/ws/...) straight to the configured
+	// mirror(s) without dialing the unreachable/DNS-poisoned origin (Issue #49). Every byte
+	// remains verified against BEP-52 / SHA-1 piece hashes, and Authorization is stripped.
+	if len(rt.hfMirrors) > 0 && fastfetch.IsHFOriginURL(req.URL) {
+		mirrorURLs := fastfetch.RewriteHFOriginURLToMirrors(req.URL, rt.hfMirrors)
+		var lastResp *http.Response
+		var lastErr error
+		triedAny := false
+		for _, mRaw := range mirrorURLs {
+			if !isSafePublicWebSeed(mRaw) {
+				continue
+			}
+			mURL, perr := url.Parse(mRaw)
+			if perr != nil {
+				continue
+			}
+			triedAny = true
+			if lastResp != nil && lastResp.Body != nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(lastResp.Body, 4096))
+				_ = lastResp.Body.Close()
+				lastResp = nil
+			}
+			clone := req.Clone(req.Context())
+			clone.URL = mURL
+			clone.Host = mURL.Host
+			clone.Header.Del("Authorization")
+			resp, err := rt.inner.RoundTrip(clone)
+			if err == nil && resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 400 {
+				return rt.wrapCountingBody(resp, req.URL, mURL), nil
+			}
+			lastResp, lastErr = resp, err
+		}
+		if triedAny {
+			if lastErr != nil {
+				if lastResp != nil && lastResp.Body != nil {
+					_ = lastResp.Body.Close()
+				}
+				return nil, lastErr
+			}
+			return rt.wrapCountingBody(lastResp, req.URL), nil
+		}
+	}
 	resp, err := rt.inner.RoundTrip(req)
-	if err != nil || resp == nil || resp.Body == nil || rt.tracker == nil {
+	if err != nil {
 		return resp, err
 	}
-	resp.Body = &countingReadCloser{
-		rc:     resp.Body,
-		total:  &rt.tracker.total,
-		bucket: rt.tracker.bucketForURL(req.URL),
-	}
-	return resp, nil
+	return rt.wrapCountingBody(resp, req.URL), nil
 }
 
 // safeTrackerPacketConn wraps a UDP tracker net.PacketConn and enforces post-DNS
@@ -1240,44 +1345,51 @@ func (e *Engine) applyConfiguredTrackers(t *torrent.Torrent) {
 	t.AddTrackers(tiers)
 }
 
-// applyHFMirrors appends rewritten Hugging Face mirror BEP-19 WebSeed URLs at runtime
-// without touching canonical info dict bytes or altering the torrent InfoHash.
-func (e *Engine) applyHFMirrors(t *torrent.Torrent, baseWebSeeds []string) {
-	if e == nil || t == nil || e.disableWebSeeds || len(e.hfMirrors) == 0 || len(baseWebSeeds) == 0 {
-		return
+// rewriteWebSeedsForMirrors replaces Hugging Face origin WebSeed URLs (huggingface.co / hf.co)
+// with configured --hf-mirrors equivalents at runtime while preserving non-HF WebSeeds (such as
+// openface.co/ws/ for BEP-47 .pad/ synthesis) and leaving canonical InfoBytes/InfoHash untouched.
+func (e *Engine) rewriteWebSeedsForMirrors(baseWebSeeds []string) []string {
+	if e == nil || e.disableWebSeeds || len(e.hfMirrors) == 0 || len(baseWebSeeds) == 0 {
+		return baseWebSeeds
 	}
-	expanded := fastfetch.ExpandURLsWithHFMirrors(baseWebSeeds, e.hfMirrors)
-	existing := make(map[string]struct{}, len(baseWebSeeds))
-	for _, u := range baseWebSeeds {
-		existing[u] = struct{}{}
-	}
-	var extra []string
-	for _, u := range expanded {
-		if _, dup := existing[u]; dup {
-			continue
-		}
+	replaced := fastfetch.ReplaceHFOriginURLsWithMirrors(baseWebSeeds, e.hfMirrors)
+	out := make([]string, 0, len(replaced))
+	for _, u := range replaced {
 		if isSafePublicWebSeed(u) {
-			extra = append(extra, u)
+			out = append(out, u)
 		}
 	}
-	if len(extra) > 0 {
-		t.AddWebSeeds(extra)
-	}
+	return out
 }
 
-func extractMagnetWebSeeds(cleanMagnet string) []string {
+func rewriteMagnetWebSeeds(cleanMagnet string, hfMirrors []string) string {
+	if len(hfMirrors) == 0 || cleanMagnet == "" {
+		return cleanMagnet
+	}
 	u, err := url.Parse(cleanMagnet)
 	if err != nil || u.RawQuery == "" {
-		return nil
+		return cleanMagnet
 	}
 	q, err := url.ParseQuery(u.RawQuery)
 	if err != nil {
-		return nil
+		return cleanMagnet
 	}
-	var out []string
-	out = append(out, q["ws"]...)
-	out = append(out, q["as"]...)
-	return out
+	rewriteParam := func(key string) {
+		vals := q[key]
+		if len(vals) == 0 {
+			return
+		}
+		replaced := fastfetch.ReplaceHFOriginURLsWithMirrors(vals, hfMirrors)
+		q.Del(key)
+		for _, v := range replaced {
+			if isSafePublicWebSeed(v) {
+				q.Add(key, v)
+			}
+		}
+	}
+	rewriteParam("ws")
+	rewriteParam("as")
+	return "magnet:?" + q.Encode()
 }
 
 // AddTorrentBytes loads a canonical .torrent blob immediately (zero magnet metadata delay),
@@ -1289,7 +1401,9 @@ func (e *Engine) AddTorrentBytes(raw []byte) (*torrent.Torrent, error) {
 		return nil, fmt.Errorf("p2p: load metainfo: %w", err)
 	}
 	sanitizeMetaInfo(mi)
-	origWebSeeds := append([]string(nil), mi.UrlList...)
+	if len(e.hfMirrors) > 0 && !e.disableWebSeeds {
+		mi.UrlList = e.rewriteWebSeedsForMirrors(mi.UrlList)
+	}
 	t, err := e.client.AddTorrent(mi)
 	if err != nil {
 		return nil, err
@@ -1298,7 +1412,6 @@ func (e *Engine) AddTorrentBytes(raw []byte) (*torrent.Torrent, error) {
 		e.webSeedTracker.RegisterTorrent(t.Name())
 	}
 	e.applyConfiguredTrackers(t)
-	e.applyHFMirrors(t, origWebSeeds)
 	return t, nil
 }
 
@@ -1310,12 +1423,14 @@ func (e *Engine) AddMagnet(magnetURI string) (*torrent.Torrent, error) {
 	if clean == "" {
 		return nil, fmt.Errorf("p2p: invalid or malformed magnet URI")
 	}
+	if len(e.hfMirrors) > 0 && !e.disableWebSeeds {
+		clean = rewriteMagnetWebSeeds(clean, e.hfMirrors)
+	}
 	t, err := e.client.AddMagnet(clean)
 	if err != nil {
 		return nil, err
 	}
 	e.applyConfiguredTrackers(t)
-	e.applyHFMirrors(t, extractMagnetWebSeeds(clean))
 	return t, nil
 }
 
@@ -1445,7 +1560,9 @@ func (e *Engine) SeedExistingLocalWith(torrentBytes []byte, opts SeedLocalOption
 		return nil, fmt.Errorf("p2p: load metainfo: %w", err)
 	}
 	sanitizeMetaInfo(mi)
-	origWebSeeds := append([]string(nil), mi.UrlList...)
+	if len(e.hfMirrors) > 0 && !e.disableWebSeeds {
+		mi.UrlList = e.rewriteWebSeedsForMirrors(mi.UrlList)
+	}
 	spec, err := torrent.TorrentSpecFromMetaInfoErr(mi)
 	if err != nil {
 		return nil, fmt.Errorf("p2p: build torrent spec: %w", err)
@@ -1505,7 +1622,6 @@ func (e *Engine) SeedExistingLocalWith(torrentBytes []byte, opts SeedLocalOption
 		_ = localStorage.Close()
 	}
 	e.applyConfiguredTrackers(t)
-	e.applyHFMirrors(t, origWebSeeds)
 	<-t.GotInfo()
 	if e.webSeedTracker != nil && t.Info() != nil {
 		e.webSeedTracker.RegisterTorrent(t.Name())
