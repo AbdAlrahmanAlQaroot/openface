@@ -701,7 +701,7 @@ func TestDashboardRollingBandwidthChart(t *testing.T) {
 	}
 	defer d.Close()
 
-	// 1. Before rate samples exist, show clean empty state with 5s refresh and strict CSP.
+	// 1. Before rate samples exist, show clean empty state with 5s refresh, interactive dashboard links and strict CSP.
 	recEmpty := httptest.NewRecorder()
 	d.MetricsHandler().ServeHTTP(recEmpty, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/", nil))
 	bodyEmpty := recEmpty.Body.String()
@@ -709,6 +709,9 @@ func TestDashboardRollingBandwidthChart(t *testing.T) {
 		"Live Bandwidth (Last 15 Minutes)",
 		"Collecting transfer rate samples",
 		`<meta http-equiv="refresh" content="5">`,
+		`Live<span class="nav-hide-sm"> · 5s</span>`,
+		`href="/dashboard">Interactive Dashboard</a>`,
+		`href="/dashboard" class="mono-sm">Interactive Dashboard</a>`,
 	} {
 		if !strings.Contains(bodyEmpty, want) {
 			t.Fatalf("empty bandwidth dashboard missing %q", want)
