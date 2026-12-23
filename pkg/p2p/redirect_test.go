@@ -16,6 +16,7 @@ func TestSafeWebSeedRoundTripperMirrorRedirects(t *testing.T) {
 		cached = "/api/resolve-cache/model.bin"
 		hfC    = "https://huggingface.co" + cached
 		mirC   = "https://hf-mirror.com" + cached
+		cdn    = "https://cdn.hf-mirror.com/model.bin"
 	)
 	tests := []struct {
 		name      string
@@ -29,6 +30,7 @@ func TestSafeWebSeedRoundTripperMirrorRedirects(t *testing.T) {
 		{"origin redirect after mirror stays on origin", hf, map[string]string{mirror: hf, hf: cached}, []string{mirror, hf, hfC}},
 		{"relative mirror redirect stays on mirror", hf, map[string]string{mirror: cached}, []string{mirror, mirC}},
 		{"relative then absolute mirror redirect", hf, map[string]string{mirror: cached, mirC: hfC}, []string{mirror, mirC, hfC}},
+		{"mirror redirects to origin through another host", hf, map[string]string{mirror: cdn, cdn: hf}, []string{mirror, cdn, hf}},
 		{"openface redirect is rewritten", ows, map[string]string{ows: hf}, []string{ows, mirror}},
 		{"openface redirect then mirror back to origin", ows, map[string]string{ows: hf, mirror: hf}, []string{ows, mirror, hf}},
 	}

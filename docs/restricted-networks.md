@@ -17,7 +17,7 @@ openface run unsloth/Qwen3-4B-GGUF --hf-mirrors https://hf-mirror.com
 export OPENFACE_HF_MIRRORS="https://hf-mirror.com"
 ```
 
-**Security model & redirect behavior:** Mirrors are treated strictly as **untrusted byte caches**. When `--hf-mirrors` / `OPENFACE_HF_MIRRORS` is configured, OpenFace prioritizes the configured mirrors ahead of `huggingface.co` for SHA-256-pinned HTTP pulls and rewrites `huggingface.co`/`hf.co` BEP-19 WebSeed URLs (including `302 Found` redirects emitted by `openface.co/ws/...` while preserving `.pad/` alignment synthesis) so zero requests stall against a blocked `huggingface.co`. Canonical BitTorrent InfoHashes (`btih`/`btmh`) are never modified, `HF_TOKEN` / `Authorization` headers are stripped on mirror requests, and every downloaded file is still verified byte-for-byte against the Ed25519-signed manifest's SHA-256 checksum and BEP-52 Merkle piece hashes.
+**Security model & redirect behavior:** Mirrors are treated strictly as **untrusted byte caches**. When `--hf-mirrors` / `OPENFACE_HF_MIRRORS` is configured, OpenFace prioritizes the configured mirrors ahead of `huggingface.co` for SHA-256-pinned HTTP pulls and rewrites `huggingface.co`/`hf.co` BEP-19 WebSeed URLs (including `302 Found` redirects emitted by `openface.co/ws/...` while preserving `.pad/` alignment synthesis) so zero requests stall against a blocked `huggingface.co`. A mirror's own redirects are followed as they are, including one back to `huggingface.co`. Canonical BitTorrent InfoHashes (`btih`/`btmh`) are never modified, `HF_TOKEN` / `Authorization` headers are stripped on mirror requests, and every downloaded file is still verified byte-for-byte against the Ed25519-signed manifest's SHA-256 checksum and BEP-52 Merkle piece hashes.
 
 ---
 

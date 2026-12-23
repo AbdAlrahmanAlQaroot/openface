@@ -1047,9 +1047,13 @@ func (rt safeWebSeedRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 }
 
 func (rt safeWebSeedRoundTripper) redirectedToOriginByMirror(req *http.Request) bool {
+	toOrigin := false
 	for r := req; r.Response != nil && r.Response.Request != nil; r = r.Response.Request {
 		loc, err := url.Parse(r.Response.Header.Get("Location"))
-		if err == nil && loc.Host != "" && fastfetch.IsHFOriginURL(r.URL) && rt.isMirrorURL(r.Response.Request.URL) {
+		if err == nil && loc.Host != "" && fastfetch.IsHFOriginURL(r.URL) {
+			toOrigin = true
+		}
+		if toOrigin && rt.isMirrorURL(r.Response.Request.URL) {
 			return true
 		}
 	}
