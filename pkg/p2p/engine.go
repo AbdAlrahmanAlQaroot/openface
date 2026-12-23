@@ -1000,7 +1000,7 @@ func (rt safeWebSeedRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 	// request (including 302 redirects from openface.co/ws/...) straight to the configured
 	// mirror(s) without dialing the unreachable/DNS-poisoned origin (Issue #49). Every byte
 	// remains verified against BEP-52 / SHA-1 piece hashes, and Authorization is stripped.
-	if len(rt.hfMirrors) > 0 && fastfetch.IsHFOriginURL(req.URL) {
+	if len(rt.hfMirrors) > 0 && fastfetch.IsHFOriginURL(req.URL) && !rt.redirectedToOriginByMirror(req) {
 		mirrorURLs := fastfetch.RewriteHFOriginURLToMirrors(req.URL, rt.hfMirrors)
 		var lastResp *http.Response
 		var lastErr error
@@ -1044,6 +1044,26 @@ func (rt safeWebSeedRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 		return resp, err
 	}
 	return rt.wrapCountingBody(resp, req.URL), nil
+}
+
+func (rt safeWebSeedRoundTripper) redirectedToOriginByMirror(req *http.Request) bool {
+	for r := req; r.Response != nil && r.Response.Request != nil; r = r.Response.Request {
+		loc, err := url.Parse(r.Response.Header.Get("Location"))
+		if err == nil && loc.Host != "" && fastfetch.IsHFOriginURL(r.URL) && rt.isMirrorURL(r.Response.Request.URL) {
+			return true
+		}
+	}
+	return false
+}
+
+func (rt safeWebSeedRoundTripper) isMirrorURL(u *url.URL) bool {
+	for _, raw := range rt.hfMirrors {
+		m, err := url.Parse(raw)
+		if err == nil && strings.EqualFold(m.Scheme, u.Scheme) && strings.EqualFold(m.Host, u.Host) {
+			return true
+		}
+	}
+	return false
 }
 
 // safeTrackerPacketConn wraps a UDP tracker net.PacketConn and enforces post-DNS
